@@ -261,6 +261,8 @@ struct Shared {
     ice_mode: IceMode,
     /// Datagrams given to the UDP socket ([`Peer::udp_out`]).
     udp_out: AtomicU64,
+    /// The path media last went on ([`note_path`]), said once per change.
+    path: Mutex<Option<(&'static str, SocketAddr)>>,
     /// Datagrams read off the UDP socket ([`Peer::udp_in`]).
     udp_in: AtomicU64,
     /// Packets ICE-TCP dropped ([`Peer::tcp_dropped`]).
@@ -383,6 +385,7 @@ impl Peer {
             refused_said: Mutex::new(None),
             ice_mode: cfg.ice_mode,
             udp_out: AtomicU64::new(0),
+            path: Mutex::new(None),
             udp_in: AtomicU64::new(0),
             tcp_dropped: AtomicU64::new(0),
             tcp_stalls: AtomicU64::new(0),
@@ -908,16 +911,21 @@ fn pump(
             // From a TCP candidate: on the connection of its two addresses,
             // never on the UDP socket.
             Output::Transmit(t) if t.proto != Protocol::Udp => {
+                note_path(sh, "tcp", t.destination, &t.contents);
                 conns.send(t.source, t.destination, &t.contents, now);
             }
             Output::Transmit(t) => {
                 sh.udp_out.fetch_add(1, Ordering::Relaxed);
                 if relays.send(sock, t.source, t.destination, &t.contents, now) {
+                    note_path(sh, "relay", t.destination, &t.contents);
                     if let Some((server, e)) = relays.take_refused() {
                         note_refused(sh, sh.local, server, &e);
                     }
-                } else if let Err(e) = sock.try_send_to(&t.contents, t.destination) {
-                    note_refused(sh, sh.local, t.destination, &e);
+                } else {
+                    note_path(sh, "direct udp", t.destination, &t.contents);
+                    if let Err(e) = sock.try_send_to(&t.contents, t.destination) {
+                        note_refused(sh, sh.local, t.destination, &e);
+                    }
                 }
             }
             Output::Event(e) => {
@@ -1333,6 +1341,29 @@ fn feed_udp<E>(sh: &Shared, now: Instant, r: Result<Receive<'_>, E>) -> Result<b
     #[cfg(test)]
     sh.udp_fed.fetch_add(1, Ordering::Relaxed);
     feed(sh, now, r)
+}
+
+/// Says, at info, the path media goes on once it starts and whenever it
+/// moves: `relay` (through a TURN allocation), `direct udp` (the host
+/// socket, a host or server-reflexive pair as the far end sees it) or `tcp`.
+/// Only what str0m sends on the nominated pair counts (DTLS, SRTP, SRTCP):
+/// a STUN message (first byte 0 or 1) may be a check on any pair.
+fn note_path(sh: &Shared, kind: &'static str, destination: SocketAddr, contents: &[u8]) {
+    if contents.first().is_none_or(|b| *b < 2) {
+        return;
+    }
+    let mut path = lock(&sh.path);
+    if path.is_some_and(|(k, d)| k == kind && d == destination) {
+        return;
+    }
+    let moved = path.is_some();
+    *path = Some((kind, destination));
+    drop(path);
+    olc_net::info!(
+        "webrtc: {} ICE nominated pair: {kind}{}",
+        sh.name,
+        if moved { " (moved)" } else { "" }
+    );
 }
 
 /// Hands str0m one datagram (one it cannot parse is dropped, as before).
