@@ -758,6 +758,13 @@ impl Negotiation {
                 .set_pion_rtcp(true)
         })
         .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
+        // As the Go engine: pion asks a resend only for a codec that takes
+        // `rtcp-fb nack`, and its view of VK's offer gives the forwarded
+        // RED none (the cli sends no NACK on the gate's fake). str0m would
+        // ask for every stream with a repair SSRC (`ssrc-group:FID`). KCP
+        // repairs the tunnel itself; a NACK only shows the SFU's downlink
+        // estimator a consumer that loses packets.
+        peer.quiet_nacks();
         match Self::settle(&peer, offer, &given, (memo, claims), ids) {
             Ok((negotiation, answer, native)) => Ok((
                 Opened {
