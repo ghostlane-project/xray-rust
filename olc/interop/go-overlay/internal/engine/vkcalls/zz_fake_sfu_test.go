@@ -67,9 +67,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,6 +100,7 @@ const (
 	fakeVKVP8        = 100
 	fakeVKRTX        = 101
 	fakeVKRed        = 104
+	fakeVKRedRTX     = 105
 	// The publish slot's header extensions, by the ids the offer gives them.
 	fakeVKExtAbsSendTime = 3
 	fakeVKExtRid         = 10
@@ -166,6 +169,13 @@ type fakeVKGuest struct {
 type fakeVKSlot struct {
 	mid  string
 	ssrc uint32
+	// rtx is the slot's RTX SSRC (the offer's a=ssrc-group:FID, as the
+	// live offer has one: the Go server's pion reads an rtxSsrc for every
+	// camera it is forwarded), rtxSeq its next sequence number, and sent
+	// the RED packets forwarded here lately, for resends (under room.mu).
+	rtx    uint32
+	rtxSeq uint16
+	sent   map[uint16]fakeVKSent
 	// from is the publisher forwarded here; src its SSRC as last seen,
 	// offset what its sequence numbers are moved by, next the slot's next.
 	from    string
@@ -173,6 +183,31 @@ type fakeVKSlot struct {
 	started bool
 	offset  uint16
 	next    uint16
+}
+
+// fakeVKSent is one forwarded packet a slot keeps for a resend.
+type fakeVKSent struct {
+	header rtp.Header
+	red    []byte
+}
+
+// fakeVKSentKept is how many forwarded packets a slot keeps for resends.
+const fakeVKSentKept = 2048
+
+// fakeVKLoss is the share of forwarded packets, in per cent, the fake
+// drops on the way to a leg (OLC_FAKE_VK_FORWARD_LOSS, 0 by default): a
+// lossy downlink, which a receiver repairs with NACKs the fake answers
+// over the slot's RTX. Resends are never dropped.
+func fakeVKLoss() int {
+	n, err := strconv.Atoi(os.Getenv("OLC_FAKE_VK_FORWARD_LOSS"))
+	if err != nil || n < 0 || n > 90 {
+		return 0
+	}
+	return n
+}
+
+func newFakeVKSlot(mid string) *fakeVKSlot {
+	return &fakeVKSlot{mid: mid, ssrc: fakeVKSSRC(), rtx: fakeVKSSRC(), sent: make(map[uint16]fakeVKSent)}
 }
 
 // fakeVKLeg is one signalling socket and the media behind it.
@@ -211,6 +246,10 @@ type fakeVKLeg struct {
 	twccSeq     uint16
 	feedback    int
 	nacks       int
+	nacked      int
+	resent      int
+	dropped     int
+	camBlocks   int
 	rrs         int
 	sources     map[uint32]bool
 	pubSSRC     uint32
@@ -284,6 +323,16 @@ type FakeVKLeg struct {
 	Feedback int `json:"feedback"`
 	NACKs    int `json:"nacks"`
 	RRs      int `json:"rrs"`
+	// Dropped is what the fake's loss (OLC_FAKE_VK_FORWARD_LOSS) took of
+	// what it forwarded; Nacked the sequence numbers the NACKs asked for,
+	// Resent the ones it had and sent again over RTX.
+	Dropped int `json:"dropped"`
+	Nacked  int `json:"nacked"`
+	Resent  int `json:"resent"`
+	// CamBlocks is the reception report blocks (in RRs and SRs alike) on
+	// the cameras forwarded to the leg: what the SFU reads of the
+	// receiver's loss and jitter on what it forwards.
+	CamBlocks int `json:"cam_blocks"`
 }
 
 // FakeVKState is a room as the fake saw it.
@@ -414,6 +463,7 @@ func (r *FakeVKRoom) State() FakeVKState {
 			Reports: l.reports, Sources: len(l.sources), RTX: l.rtx, OtherPT: l.otherPT,
 			Lost: l.lost, Forwarded: l.forwarded, Stalled: l.stalled, Pongs: l.pongs,
 			Feedback: l.feedback, NACKs: l.nacks, RRs: l.rrs,
+			Dropped: l.dropped, Nacked: l.nacked, Resent: l.resent, CamBlocks: l.camBlocks,
 		})
 	}
 	return st
@@ -436,7 +486,7 @@ func (r *FakeVKRoom) Reoffer() int {
 		ok := l.up && l.answers > 0
 		var note map[string]any
 		if ok {
-			l.slots = append(l.slots, &fakeVKSlot{mid: strconv.Itoa(5 + len(l.slots)), ssrc: fakeVKSSRC()})
+			l.slots = append(l.slots, newFakeVKSlot(strconv.Itoa(5+len(l.slots))))
 			note = l.offerLocked()
 		}
 		r.mu.Unlock()
@@ -531,7 +581,7 @@ func (f *FakeVK) serveWS(w http.ResponseWriter, req *http.Request) {
 		shapeID:     -1, audioSSRC: fakeVKSSRC(),
 	}
 	for range fakeVKSlots {
-		leg.slots = append(leg.slots, &fakeVKSlot{mid: strconv.Itoa(5 + len(leg.slots)), ssrc: fakeVKSSRC()})
+		leg.slots = append(leg.slots, newFakeVKSlot(strconv.Itoa(5+len(leg.slots))))
 	}
 
 	// The socket as the engine dials it.
@@ -1004,8 +1054,11 @@ func fakeVKOffer(version int, candidates []string, ufrag, pwd, sum string, audio
 		w(vp8...)
 		w(h264...)
 		w("a=rtpmap:104 red/90000", "a=rtpmap:105 rtx/90000", "a=fmtp:105 apt=104", "a=rtpmap:106 ulpfec/90000",
+			fmt.Sprintf("a=ssrc-group:FID %d %d", s.ssrc, s.rtx),
 			fmt.Sprintf("a=ssrc:%d cname:pat-%s", s.ssrc, s.mid),
-			fmt.Sprintf("a=ssrc:%d msid:pat-%s video-pat-%s", s.ssrc, s.mid, s.mid))
+			fmt.Sprintf("a=ssrc:%d msid:pat-%s video-pat-%s", s.ssrc, s.mid, s.mid),
+			fmt.Sprintf("a=ssrc:%d cname:pat-%s", s.rtx, s.mid),
+			fmt.Sprintf("a=ssrc:%d msid:pat-%s video-pat-%s", s.rtx, s.mid, s.mid))
 	}
 	return b.String()
 }
@@ -1208,18 +1261,76 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 	if err != nil {
 		return
 	}
+	var resends [][]byte
 	l.room.mu.Lock()
-	defer l.room.mu.Unlock()
 	for _, p := range packets {
-		switch p.(type) {
+		switch p := p.(type) {
 		case *rtcp.TransportLayerCC:
 			l.feedback++
 		case *rtcp.TransportLayerNack:
 			l.nacks++
+			resends = append(resends, l.resendLocked(p)...)
 		case *rtcp.ReceiverReport:
 			l.rrs++
+			l.countBlocksLocked(p.Reports)
+		case *rtcp.SenderReport:
+			l.countBlocksLocked(p.Reports)
 		}
 	}
+	l.room.mu.Unlock()
+	for _, raw := range resends {
+		l.send(func(out *srtp.Context) ([]byte, error) { return out.EncryptRTP(nil, raw, nil) })
+	}
+}
+
+// countBlocksLocked counts the reception report blocks, in an RR or an
+// SR, that report on a camera slot of the leg; the caller holds room.mu.
+func (l *fakeVKLeg) countBlocksLocked(reports []rtcp.ReceptionReport) {
+	for _, r := range reports {
+		for _, s := range l.slots {
+			if s.ssrc == r.SSRC {
+				l.camBlocks++
+			}
+		}
+	}
+}
+
+// resendLocked answers a NACK as an SFU with RTX does: each asked-for
+// packet the slot still has goes again on the slot's RTX SSRC, its original
+// sequence number first in the payload (RFC 4588); the caller holds room.mu.
+func (l *fakeVKLeg) resendLocked(nack *rtcp.TransportLayerNack) [][]byte {
+	var slot *fakeVKSlot
+	for _, s := range l.slots {
+		if s.ssrc == nack.MediaSSRC {
+			slot = s
+		}
+	}
+	if slot == nil {
+		return nil
+	}
+	var out [][]byte
+	for _, pair := range nack.Nacks {
+		for _, seq := range pair.PacketList() {
+			l.nacked++
+			kept, ok := slot.sent[seq]
+			if !ok {
+				continue
+			}
+			l.resent++
+			l.twccSeq++
+			h := rtp.Header{
+				Version: 2, Marker: kept.header.Marker, PayloadType: fakeVKRedRTX, SequenceNumber: slot.rtxSeq,
+				Timestamp: kept.header.Timestamp, SSRC: slot.rtx,
+			}
+			slot.rtxSeq++
+			_ = h.SetExtension(fakeVKExtTWCC, []byte{byte(l.twccSeq >> 8), byte(l.twccSeq)})
+			payload := append([]byte{byte(seq >> 8), byte(seq)}, kept.red...)
+			if raw, err := (&rtp.Packet{Header: h, Payload: payload}).Marshal(); err == nil {
+				out = append(out, raw)
+			}
+		}
+	}
+	return out
 }
 
 // onRTP takes one packet the client published.
@@ -1275,6 +1386,7 @@ type fakeVKForward struct {
 func (r *FakeVKRoom) published(l *fakeVKLeg, header *rtp.Header, payload []byte) {
 	var targets []fakeVKForward
 	now := time.Now()
+	loss := fakeVKLoss()
 	r.mu.Lock()
 	switch header.PayloadType {
 	case fakeVKVP8:
@@ -1346,6 +1458,12 @@ func (r *FakeVKRoom) published(l *fakeVKLeg, header *rtp.Header, payload []byte)
 			}
 			// The leg's own transport-wide number, as VK stamps it.
 			_ = out.SetExtension(fakeVKExtTWCC, []byte{byte(c.twccSeq >> 8), byte(c.twccSeq)})
+			slot.sent[seq] = fakeVKSent{header: out, red: append([]byte{fakeVKVP8}, payload...)}
+			delete(slot.sent, seq-fakeVKSentKept)
+			if loss > 0 && c.guest.role != "server" && mrand.IntN(100) < loss { //nolint:gosec // a test's loss, not a secret
+				c.dropped++
+				continue
+			}
 			targets = append(targets, fakeVKForward{to: c, header: out})
 		}
 	}

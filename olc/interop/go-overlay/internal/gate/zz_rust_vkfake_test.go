@@ -79,6 +79,10 @@ type vkFakeLeg struct {
 	Feedback    int      `json:"feedback"`
 	NACKs       int      `json:"nacks"`
 	RRs         int      `json:"rrs"`
+	Dropped     int      `json:"dropped"`
+	Nacked      int      `json:"nacked"`
+	Resent      int      `json:"resent"`
+	CamBlocks   int      `json:"cam_blocks"`
 }
 
 // vkFakeState is a room as the fake saw it.
@@ -602,6 +606,10 @@ func TestGateRustVKFake(t *testing.T) {
 			sum.Feedback += leg.Feedback
 			sum.NACKs += leg.NACKs
 			sum.RRs += leg.RRs
+			sum.Dropped += leg.Dropped
+			sum.Nacked += leg.Nacked
+			sum.Resent += leg.Resent
+			sum.CamBlocks += leg.CamBlocks
 			sum.Answers += leg.Answers
 			if leg.Hangup {
 				sum.Commands = append(sum.Commands, "hangup")
@@ -615,10 +623,12 @@ func TestGateRustVKFake(t *testing.T) {
 		t.Logf("%s in the fake: %d connected legs in %d rooms, %d hangups; change-simulcast %d, layouts %d (%d by key), "+
 			"perf reports %d; published %d packets, every one with its mid and rid (%d after a receiver report, %d reports), "+
 			"%d resent, %d lost on the way to the fake; forwarded to it %d as RED, %d withheld for want of a perf report; %d pongs; "+
-			"it answered what it was forwarded with %d transport-wide feedback packets, %d NACKs and %d receiver reports",
+			"it answered what it was forwarded with %d transport-wide feedback packets, %d NACKs and %d receiver reports; "+
+			"the fake's loss took %d forwarded packets, the NACKs asked for %d, %d were resent over RTX; "+
+			"%d report blocks on the cameras forwarded to it",
 			role, joined[role], len(ended), len(sum.Commands), sum.Simulcast, sum.Layouts, sum.KeyAsks, sum.Perf,
 			sum.Packets, sum.AfterReport, sum.Reports, sum.RTX, sum.Lost, sum.Forwarded, sum.Stalled, sum.Pongs,
-			sum.Feedback, sum.NACKs, sum.RRs)
+			sum.Feedback, sum.NACKs, sum.RRs, sum.Dropped, sum.Nacked, sum.Resent, sum.CamBlocks)
 	}
 	for _, name := range splitList(*gateFlavours) {
 		sum := total[name]
@@ -634,9 +644,9 @@ func TestGateRustVKFake(t *testing.T) {
 		// feedback whenever the offer names the extension (pion's default
 		// interceptors key it on the extension, not on an rtcp-fb line, and
 		// VK's offer names none): the SFU sizes what it forwards to a
-		// receiver from it (the Rust client sent none before this check:
-		// vkcalls S2 on the live gate run 46189184026, 2-4 Mbit/s against
-		// Go's 14).
+		// receiver from it. Parity with Go on the fake's offer; VK's live
+		// offer also has an rtcp-fb transport-cc line, which str0m turns
+		// the feedback on for by itself.
 		if sum.Forwarded > 0 && sum.Feedback == 0 {
 			t.Errorf("%s: forwarded %d packets stamped with a transport-wide number and answered none of them "+
 				"with transport-wide feedback", name, sum.Forwarded)
