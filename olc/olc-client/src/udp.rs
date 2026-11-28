@@ -26,9 +26,10 @@
 //!   budget (`FwdBytes`); a full queue or budget drops the datagram (the
 //!   lane is lossy by contract); a quiet connection holds no read buffer.
 
+use ghostlane_atomic64::AtomicU64;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

@@ -11,7 +11,8 @@
 //! before the hello) is the caller's: [`Wire`]. The reconnect is the
 //! caller's too: [`BridgeConfig::on_reconnect`] says a rejoin is wanted.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use ghostlane_atomic64::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

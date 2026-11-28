@@ -1,0 +1,16 @@
+[package]
+name = "ghostlane-atomic64"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "AtomicU64 and AtomicI64 on every target: std's where the target has 64-bit atomics, portable-atomic's lock-based fallback where it has not (mips32 routers)"
+
+# Only a target without 64-bit atomics (mipsel-unknown-linux-musl and the
+# other 32-bit MIPS targets) compiles portable-atomic at all; amd64, arm64,
+# armv7, x86 and every Apple and Android target use std's types and pull in
+# nothing.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1.11", features = ["fallback"] }

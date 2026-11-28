@@ -25,6 +25,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 crate-type = ["cdylib", "rlib", "staticlib"]
 
 [dependencies]
+# AtomicU64 on targets without 64-bit atomics (mips32): the alias crate of the xray-rust workspace.
+ghostlane-atomic64 = { path = "../../crates/ghostlane-atomic64" }
 zeroize = { version = "1.8.2", features = ["alloc"] }
 aead = { version = "0.5.2" }
 aws-lc-rs = { version = "1.16.2", optional = true }

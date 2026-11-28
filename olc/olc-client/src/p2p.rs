@@ -38,11 +38,12 @@
 //! is not the one it offered to (or answered) is ignored, as vp8channel's
 //! binding token would ignore its frames anyway.
 
+use ghostlane_atomic64::AtomicU64;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 

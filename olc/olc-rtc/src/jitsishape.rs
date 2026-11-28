@@ -11,8 +11,9 @@
 //! is one line of the plan's list, and a red one names a patch or a
 //! workaround.
 
+use ghostlane_atomic64::AtomicU64;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

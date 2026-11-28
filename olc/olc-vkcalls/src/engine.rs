@@ -49,9 +49,10 @@
 //! No room link, endpoint, token or TURN credential is in any log line,
 //! error or `Debug` of this module.
 
+use ghostlane_atomic64::AtomicU64;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 

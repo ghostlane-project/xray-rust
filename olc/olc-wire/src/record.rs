@@ -22,7 +22,8 @@
 //! runs: its prefixes and counters must survive a reconnect, or the server's
 //! replay window rejects the new session's records (W06).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use ghostlane_atomic64::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use chacha20poly1305::aead::inout::InOutBuf;

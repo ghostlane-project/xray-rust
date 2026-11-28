@@ -17,6 +17,7 @@ aes-gcm.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+ghostlane-atomic64.workspace = true
 hkdf.workspace = true
 libc.workspace = true
 rand.workspace = true

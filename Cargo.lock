@@ -1328,6 +1328,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-atomic64"
+version = "0.10.0"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "ghostlane-core"
 version = "0.10.0"
 dependencies = [
@@ -1359,6 +1366,7 @@ dependencies = [
 name = "ghostlane-runtime"
 version = "0.10.0"
 dependencies = [
+ "ghostlane-atomic64",
  "tokio",
 ]
 
@@ -1400,6 +1408,7 @@ dependencies = [
  "either",
  "eyre",
  "futures",
+ "ghostlane-atomic64",
  "hex",
  "hmac 0.12.1",
  "ip_network",
@@ -2132,6 +2141,7 @@ dependencies = [
 name = "olc-client"
 version = "0.10.0"
 dependencies = [
+ "ghostlane-atomic64",
  "ghostlane-runtime",
  "libc",
  "olc-jitsi",
@@ -2189,6 +2199,7 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "flate2",
+ "ghostlane-atomic64",
  "olc-interop",
  "olc-net",
  "olc-rtc",
@@ -2214,6 +2225,7 @@ name = "olc-mtslink"
 version = "0.10.0"
 dependencies = [
  "bytes",
+ "ghostlane-atomic64",
  "h2",
  "http",
  "olc-interop",
@@ -2232,6 +2244,7 @@ dependencies = [
 name = "olc-muxconn"
 version = "0.10.0"
 dependencies = [
+ "ghostlane-atomic64",
  "olc-interop",
  "olc-wire",
  "serde_json",
@@ -2248,6 +2261,7 @@ dependencies = [
  "bytes",
  "flate2",
  "foreign-types",
+ "ghostlane-atomic64",
  "h2",
  "http",
  "libc",
@@ -2269,6 +2283,7 @@ dependencies = [
  "boring-sys",
  "brotli-decompressor",
  "foreign-types",
+ "ghostlane-atomic64",
  "is",
  "libc",
  "olc-interop",
@@ -2292,6 +2307,7 @@ dependencies = [
 name = "olc-salutejazz"
 version = "0.10.0"
 dependencies = [
+ "ghostlane-atomic64",
  "olc-net",
  "olc-rtc",
  "rand 0.8.6",
@@ -2316,6 +2332,7 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "ghostlane-atomic64",
  "h2",
  "http",
  "olc-interop",
@@ -2349,6 +2366,7 @@ name = "olc-wire"
 version = "0.10.0"
 dependencies = [
  "chacha20poly1305 0.11.0",
+ "ghostlane-atomic64",
  "hkdf",
  "olc-interop",
  "rand 0.8.6",
@@ -4384,6 +4402,7 @@ version = "0.10.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "ghostlane-atomic64",
  "libc",
  "rcgen",
  "rustls",
@@ -4445,6 +4464,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-util",
+ "ghostlane-atomic64",
  "h2",
  "hkdf",
  "http",
@@ -4566,6 +4586,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghash",
+ "ghostlane-atomic64",
  "ghostlane-runtime",
  "h2",
  "h3",
@@ -4608,6 +4629,7 @@ name = "xray-tun"
 version = "0.10.0"
 dependencies = [
  "bytes",
+ "ghostlane-atomic64",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4639,6 +4661,7 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "ghostlane-atomic64",
  "gotatun",
  "rand 0.8.6",
  "serde_json",

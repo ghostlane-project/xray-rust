@@ -54,7 +54,7 @@ lifetime guarantee. Caller JSON/string buffers also remain caller-owned; the
 runtime guarantees redaction and cleanup for its decoded key owners, not removal
 of every compiler/crypto temporary or memory locking against swap/core dumps.
 
-The shared guard verifies all five patches with zero fuzz, compares the vendor tree,
+The shared guard verifies all six patches with zero fuzz, compares the vendor tree,
 runs all 90 engine tests, and tests PSK TCP/UDP and failed authentication against
 Xray-core v26.7.28. Algorithm code and both upstream reference revisions remain
 unchanged.
@@ -85,3 +85,14 @@ Apply [gotatun-windows-build.patch](gotatun-windows-build.patch) after the progr
 crate is a dependency only with the `tun` feature, which production does not
 select (`ring,device`). Gate the downcast on `tun`; the `ERROR_HANDLE_EOF` check
 before it stays. Nothing changes on other platforms or with `tun` on.
+
+## Router atomics patch
+
+Apply [gotatun-router-atomics.patch](gotatun-router-atomics.patch) after the Windows build patch.
+32-bit MIPS (`mipsel-unknown-linux-musl`, most cheap routers) has no 64-bit
+atomics, so `std::sync::atomic::AtomicU64` does not exist there. The Noise
+session counters and the rate limiter take `AtomicU64` from the workspace's
+`crates/ghostlane-atomic64` instead (a path dependency): it re-exports std's
+type wherever the target has 64-bit atomics, so nothing changes on amd64,
+arm64, armv7 or any Apple, Android or Windows target, and uses
+portable-atomic's lock-based fallback only where it has not.

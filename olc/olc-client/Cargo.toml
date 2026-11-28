@@ -8,6 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+ghostlane-atomic64.workspace = true
 ghostlane-runtime = { path = "../../crates/ghostlane-runtime" }
 libc.workspace = true
 olc-jitsi = { path = "../olc-jitsi" }

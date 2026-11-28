@@ -1,12 +1,13 @@
 use crate::Config;
 use crate::{io as transport, stack};
 use bytes::Bytes;
+use ghostlane_atomic64::AtomicU64;
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::{Context, Poll},

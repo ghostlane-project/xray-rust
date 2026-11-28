@@ -28,6 +28,7 @@ members = [
     "olc/olc-client",
     "olc/olc-ffi",
     "olc/interop/oracle-client",
+    "crates/ghostlane-atomic64",
     "crates/ghostlane-runtime",
     "crates/ghostlane-core",
     "crates/ghostlane-engine",
@@ -47,6 +48,8 @@ repository = "https://github.com/aimalygin/xray-rust"
 publish = false
 
 [workspace.dependencies]
+# AtomicU64/AtomicI64 for every target, mips32 included (crates/ghostlane-atomic64).
+ghostlane-atomic64 = { path = "crates/ghostlane-atomic64" }
 aho-corasick = "1.1.4"
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }

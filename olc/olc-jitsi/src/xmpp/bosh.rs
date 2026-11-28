@@ -49,9 +49,10 @@
 //!   on the WebSocket, where the library leaves Go's own; and no
 //!   `Accept-Encoding`, because `olc-net` reads no coded answer.
 
+use ghostlane_atomic64::AtomicU64;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

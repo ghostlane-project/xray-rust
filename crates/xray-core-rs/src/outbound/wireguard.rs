@@ -22,7 +22,7 @@ struct Owner {
     session: Mutex<Option<Cached>>,
     connecting: tokio::sync::Mutex<()>,
     shutdown: tokio::sync::watch::Sender<bool>,
-    network_generation: std::sync::atomic::AtomicU64,
+    network_generation: ghostlane_atomic64::AtomicU64,
 }
 struct Cached {
     client: Client,
@@ -83,7 +83,7 @@ impl WireguardOutbound {
             session: Mutex::new(None),
             connecting: tokio::sync::Mutex::new(()),
             shutdown: tokio::sync::watch::channel(false).0,
-            network_generation: std::sync::atomic::AtomicU64::new(0),
+            network_generation: ghostlane_atomic64::AtomicU64::new(0),
         })))
     }
     /// `dialer` with this outbound's socket options: the same dialer each

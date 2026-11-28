@@ -33,7 +33,7 @@ struct SessionOwner {
     session: Mutex<Option<CachedSession>>,
     connecting: AsyncMutex<()>,
     closed: AtomicBool,
-    network_generation: std::sync::atomic::AtomicU64,
+    network_generation: ghostlane_atomic64::AtomicU64,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -213,7 +213,7 @@ impl HysteriaOutbound {
                 session: Mutex::new(None),
                 connecting: AsyncMutex::new(()),
                 closed: AtomicBool::new(false),
-                network_generation: std::sync::atomic::AtomicU64::new(0),
+                network_generation: ghostlane_atomic64::AtomicU64::new(0),
                 shutdown: tokio::sync::watch::channel(false).0,
             }),
         })

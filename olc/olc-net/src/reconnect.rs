@@ -36,10 +36,11 @@
 //! It holds no payload: one flag, two counters and, while it waits, one
 //! timer.
 
+use ghostlane_atomic64::AtomicU64;
 use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

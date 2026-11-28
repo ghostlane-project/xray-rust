@@ -9,4 +9,5 @@ publish.workspace = true
 description = "The one Tokio runtime and the counting allocator that the cores in ghostlane-core share"
 
 [dependencies]
+ghostlane-atomic64.workspace = true
 tokio.workspace = true

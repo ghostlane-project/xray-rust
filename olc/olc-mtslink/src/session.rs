@@ -93,9 +93,10 @@
 //! of the room: what the SFU says when it refuses a join, which can repeat
 //! the request, is cleared of them first ([`crate::signal::Held`]).
 
+use ghostlane_atomic64::AtomicU64;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 

@@ -14,8 +14,9 @@
 //! prove is that a real Jicofo and a real JVB accept the same bytes: that is
 //! plan W5.
 
+use ghostlane_atomic64::AtomicU64;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

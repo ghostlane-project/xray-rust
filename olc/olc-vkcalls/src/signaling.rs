@@ -20,10 +20,11 @@
 //! at most [`NOTIFICATION_BYTES`] together wait for the engine, and a
 //! notification the queue has no room for is dropped.
 
+use ghostlane_atomic64::AtomicI64;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

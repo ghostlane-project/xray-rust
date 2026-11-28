@@ -8,6 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+ghostlane-atomic64.workspace = true
 olc-net = { path = "../olc-net" }
 olc-rtc = { path = "../olc-rtc" }
 olc-vp8channel = { path = "../olc-vp8channel" }

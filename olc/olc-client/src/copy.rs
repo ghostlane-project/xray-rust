@@ -29,10 +29,11 @@
 //! byte sat in a write to a destination that stopped reading, the bytes'
 //! own readers among them; the floor is what keeps every direction moving.
 
+use ghostlane_atomic64::AtomicU64;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;

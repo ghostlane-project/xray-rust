@@ -3,8 +3,9 @@
 //! bounded queue that reads as a byte stream; [`Stats`] are the counters the
 //! client's liveness check and handshake classifier read.
 
+use ghostlane_atomic64::AtomicU64;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -22,8 +22,9 @@
 //! The lines `client reconnect reason=…` and `client reconnect attempt=…`
 //! are Go's, which the gate's S4 and the apps read.
 
+use ghostlane_atomic64::AtomicU64;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

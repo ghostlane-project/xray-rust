@@ -10,8 +10,9 @@
 //! static ALLOC: ghostlane_runtime::alloc::CountingAlloc = ghostlane_runtime::alloc::CountingAlloc;
 //! ```
 
+use ghostlane_atomic64::AtomicU64;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The counting allocator over [`System`].
 #[derive(Debug, Default, Clone, Copy)]

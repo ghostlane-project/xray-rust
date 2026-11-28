@@ -45,9 +45,10 @@
 //! extensions a peer is built with, a send stream's sequence and resend
 //! cache, the count of video packets received.
 
+use ghostlane_atomic64::AtomicU64;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 

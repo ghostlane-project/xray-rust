@@ -6,10 +6,11 @@ use crate::client::{
 };
 use crate::stack;
 use bytes::Bytes;
+use ghostlane_atomic64::AtomicU64;
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::AtomicU64, Arc},
+    sync::Arc,
 };
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 

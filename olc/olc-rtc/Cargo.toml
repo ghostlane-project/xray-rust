@@ -8,6 +8,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+ghostlane-atomic64.workspace = true
 is = { version = "=0.12.0", default-features = false }
 olc-net = { path = "../olc-net" }
 rand.workspace = true

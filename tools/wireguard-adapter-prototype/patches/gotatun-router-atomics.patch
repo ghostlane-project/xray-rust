@@ -1,0 +1,41 @@
+--- a/gotatun/Cargo.toml
++++ b/gotatun/Cargo.toml
+@@ -33,6 +33,8 @@
+ harness = false
+ 
+ [dependencies]
++# AtomicU64 on targets without 64-bit atomics (mips32): the alias crate of the xray-rust workspace.
++ghostlane-atomic64 = { path = "../../crates/ghostlane-atomic64" }
+ zeroize = { version = "1.8.2", features = ["alloc"] }
+ aead = { workspace = true }
+ aws-lc-rs = { workspace = true, optional = true }
+--- a/gotatun/src/noise/rate_limiter.rs
++++ b/gotatun/src/noise/rate_limiter.rs
+@@ -16,12 +16,13 @@
+ use crate::packet::{Packet, WgCookieReply, WgHandshakeBase, WgKind};
+ 
+ use constant_time_eq::constant_time_eq;
++use ghostlane_atomic64::AtomicU64;
+ #[cfg(feature = "mock_instant")]
+ use mock_instant::thread_local::Instant;
+ use rand::TryRngCore;
+ use std::collections::HashMap;
+ use std::net::{IpAddr, SocketAddr};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ 
+ #[cfg(not(feature = "mock_instant"))]
+--- a/gotatun/src/noise/session.rs
++++ b/gotatun/src/noise/session.rs
+@@ -17,8 +17,9 @@
+     packet::{Packet, WgData, WgDataHeader, WgKind},
+ };
+ use bytes::{Buf, BytesMut};
++use ghostlane_atomic64::AtomicU64;
+ use parking_lot::Mutex;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::Ordering;
+ use zerocopy::FromBytes;
+ 
+ /// The maximum number of transport data messages that may be sent or received under a single

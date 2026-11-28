@@ -14,10 +14,11 @@
 //! stanza that nobody waits for is dropped, so a room full of presences can
 //! never stall the reader.
 
+use ghostlane_atomic64::AtomicU64;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 

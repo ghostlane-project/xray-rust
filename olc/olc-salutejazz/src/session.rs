@@ -25,12 +25,13 @@
 //! roster's departed set ([`LEFT_KEPT`]) and the relay window's per-peer
 //! state ([`crate::relaywin`]).
 
+use ghostlane_atomic64::{AtomicI64, AtomicU64};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
