@@ -289,6 +289,10 @@ struct Shared {
     /// Receive statistics off str0m's raw packets, when the link turned
     /// them on ([`crate::rxstats`]).
     rx_stats: Mutex<crate::rxstats::RxStats>,
+    /// [`Peer::quiet_nacks`]: the receive streams ask for no resend.
+    quiet_nacks: AtomicBool,
+    /// The receive SSRCs already quieted, while `quiet_nacks` holds.
+    quieted: Mutex<Vec<u32>>,
     /// The remote passive candidates dialled so far, [`MAX_DIALS`] at most.
     tcp_asked: Mutex<Vec<SocketAddr>>,
     /// Dials on their way. A dial that connected queues its stream in
@@ -422,6 +426,8 @@ impl Peer {
             tcp_stalls: AtomicU64::new(0),
             rtp_refused: AtomicU64::new(0),
             rx_stats: Mutex::new(crate::rxstats::RxStats::default()),
+            quiet_nacks: AtomicBool::new(false),
+            quieted: Mutex::new(Vec::new()),
             tcp_asked: Mutex::new(Vec::new()),
             tcp_dialing: AtomicUsize::new(0),
             tcp_dial_failed: Mutex::new(None),
@@ -485,6 +491,21 @@ impl Peer {
                 .map(Candidate::to_sdp_string)
                 .ok_or_else(|| PeerError::Rtc("str0m refused the host candidate".into()))
         })
+    }
+
+    /// From now on no receive stream sends a NACK: each new SSRC is told so
+    /// (`StreamRx::suppress_nack`) at its first packet, before a gap can
+    /// arm str0m's NACK timer. str0m otherwise asks for every stream with
+    /// a repair SSRC or a payload with `rtcp-fb nack`; pion asks only for
+    /// a stream whose codec takes `nack`. Says nothing in the SDP.
+    pub fn quiet_nacks(&self) {
+        self.sh.quiet_nacks.store(true, Ordering::Relaxed);
+    }
+
+    /// The receive streams [`Peer::quiet_nacks`] quieted so far.
+    #[must_use]
+    pub fn nacks_quieted(&self) -> usize {
+        lock(&self.sh.quieted).len()
     }
 
     /// Where the RTP the remote sends goes from now on; `None` drops it.
@@ -967,6 +988,21 @@ fn pump(
                 if let Event::RtpPacket(p) = &e {
                     if crate::media::is_video(rtc.codec_config(), p.header.payload_type) {
                         sh.video_in.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if sh.quiet_nacks.load(Ordering::Relaxed) {
+                        let ssrc = p.header.ssrc;
+                        let mut quieted = lock(&sh.quieted);
+                        if !quieted.contains(&*ssrc) {
+                            if let Some(rx) = rtc.direct_api().stream_rx(&ssrc) {
+                                rx.suppress_nack(true);
+                                quieted.push(*ssrc);
+                                olc_net::info!(
+                                    "webrtc: {} asks no resend on receive stream {}",
+                                    sh.name,
+                                    quieted.len()
+                                );
+                            }
+                        }
                     }
                 }
                 events.push(e);
