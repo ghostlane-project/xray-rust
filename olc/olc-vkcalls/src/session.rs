@@ -64,6 +64,15 @@ pub const COMMAND_CHANNEL: &str = "producerCommand";
 pub const ICE_SERVERS_MAX: usize = 8;
 
 const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+/// How often every stream is reported on (RTCP RR and SR): pion's report
+/// interceptors' 1 s (`report.ReceiverInterval`, `SenderInterval`), for
+/// audio and video alike. str0m's own defaults are 1 s for video and 5 s
+/// for audio, and it takes a receive stream with no RTX SSRC for audio
+/// (`StreamRx::is_audio`): the SFU's audio mix, and a camera slot whose
+/// offer names no `ssrc-group:FID`, were reported on every five seconds.
+/// Video stays at str0m's (and pion's) 1 s.
+const RECEIVER_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 const TRANSPORT_CC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
@@ -722,8 +731,10 @@ impl Negotiation {
         let mut claims = StackClaims::new();
         claims.admit(&given)?;
         olc_rtc::init();
-        let (peer, events) = Peer::start_tuned(config, |c| with_codecs(c, &codecs))
-            .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
+        let (peer, events) = Peer::start_tuned(config, |c| {
+            with_codecs(c, &codecs).set_rtcp_report_interval_audio(RECEIVER_REPORT_EVERY)
+        })
+        .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
         match Self::settle(&peer, offer, &given, (memo, claims), ids) {
             Ok((negotiation, answer, native)) => Ok((
                 Opened {
