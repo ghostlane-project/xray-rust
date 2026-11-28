@@ -64,6 +64,46 @@ pub const COMMAND_CHANNEL: &str = "producerCommand";
 pub const ICE_SERVERS_MAX: usize = 8;
 
 const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+const TRANSPORT_CC: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+
+/// Whether the description `sdp` names the transport-wide sequence number
+/// (`a=extmap:<id> <TRANSPORT_CC>`) and whether any of its payload types
+/// takes `a=rtcp-fb:<pt> transport-cc`.
+fn transport_cc_in(sdp: &str) -> (bool, bool) {
+    let mut ext = false;
+    let mut fb = false;
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("a=extmap:") {
+            ext |= rest.split_whitespace().nth(1) == Some(TRANSPORT_CC);
+        } else if let Some(rest) = line.strip_prefix("a=rtcp-fb:") {
+            fb |= rest.split_whitespace().nth(1) == Some("transport-cc");
+        }
+    }
+    (ext, fb)
+}
+
+/// Turns transport-wide feedback on when `given` names the extension, as
+/// the Go engine has it: pion's TWCC interceptor (`ConfigureTWCCSender`,
+/// in `RegisterDefaultInterceptors`) answers every packet that carries the
+/// number, whatever the `rtcp-fb` lines say. str0m turns it on by itself
+/// only when some payload type also takes `a=rtcp-fb:<pt> transport-cc`.
+/// This is parity with pion, not a fix: VK's live offer carries such a line
+/// (the debug line below said so on gate run 46194965985), so str0m already
+/// had it on there; the gate's live-shaped fake offer has none. Once on it
+/// stays on (str0m's own switch never turns it off either). Says whether
+/// it is on.
+fn transport_feedback(peer: &Peer, given: &str) -> bool {
+    let (ext, fb) = transport_cc_in(given);
+    if ext {
+        peer.with_rtc(|rtc| rtc.direct_api().enable_twcc_feedback());
+        olc_net::debug!(
+            "vkcalls: transport-wide feedback on (the offer names the extension; rtcp-fb transport-cc: {})",
+            if fb { "yes" } else { "no" }
+        );
+    }
+    ext
+}
 
 // ---------------------------------------------------------------------------
 // The service's ICE servers.
@@ -731,6 +771,7 @@ impl Negotiation {
         }
         let native_answer = accept(peer, given).map_err(NegotiateError::Remote)?;
         peer.remote_described(given);
+        transport_feedback(peer, given);
         let known = section_mids(given);
 
         // The service channels come before the track, in the SDK's order.
@@ -830,6 +871,7 @@ impl Negotiation {
         let native_answer =
             accept(&self.peer, &given).map_err(NegotiateError::RenegotiationRemote)?;
         self.peer.remote_described(&given);
+        transport_feedback(&self.peer, &given);
         self.known = section_mids(&given);
         drop(given);
         let answer = shape_answer(offer, &self.native, &mut self.shape)?;
@@ -1011,6 +1053,38 @@ pub(crate) mod tests {
             ("peer ahead of the publish slot", offer_with_peer(true)),
             ("live shape", live_shape_offer()),
         ]
+    }
+
+    /// Transport-wide feedback is keyed on the extension, as pion's is: the
+    /// live shape names it on every video section with no `rtcp-fb
+    /// transport-cc` line, the pion fixture names both, and a description
+    /// with neither turns nothing on.
+    #[test]
+    fn transport_feedback_follows_the_extension_not_the_feedback_line() {
+        assert_eq!(transport_cc_in(&live_shape_offer()), (true, false));
+        assert_eq!(transport_cc_in(&pion_offer()), (true, true));
+        let none = live_shape_offer()
+            .split("\r\n")
+            .filter(|l| !l.contains(TRANSPORT_CC))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(transport_cc_in(&none), (false, false));
+        // A line naming another extension, or another feedback, says no.
+        assert_eq!(
+            transport_cc_in("a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\na=rtcp-fb:100 nack\r\n"),
+            (false, false)
+        );
+    }
+
+    /// What the stack is given of every fixture keeps the extension, so
+    /// the peer each opens has transport-wide feedback on.
+    #[test]
+    fn every_fixtures_view_keeps_the_extension() {
+        for (name, offer) in fixtures() {
+            let view = offer_view(&offer, &PUBLISH_CODECS, None).unwrap();
+            let given = for_stack(&view, &[]).unwrap();
+            assert!(transport_cc_in(&given).0, "{name}");
+        }
     }
 
     /// Review finding S2 of wave 1: what the shaper needs of the native
