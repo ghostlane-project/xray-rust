@@ -102,6 +102,11 @@ const (
 	fakeVKExtAbsSendTime = 3
 	fakeVKExtRid         = 10
 	fakeVKExtMid         = 14
+	// fakeVKExtTWCC is the transport-wide sequence number's id, in every
+	// video section of the offer: VK stamps it on what it forwards, and a
+	// receiver that answers it with transport-wide feedback is how the SFU
+	// learns what the receiver's path carries.
+	fakeVKExtTWCC = 4
 	// fakeVKSlots is how many receive slots an offer opens with; a later
 	// offer (Reoffer) adds one.
 	fakeVKSlots = 2
@@ -203,6 +208,10 @@ type fakeVKLeg struct {
 	forwarded   int
 	stalled     int
 	pongs       int
+	twccSeq     uint16
+	feedback    int
+	nacks       int
+	rrs         int
 	sources     map[uint32]bool
 	pubSSRC     uint32
 	pubSeq      uint16
@@ -268,6 +277,13 @@ type FakeVKLeg struct {
 	Forwarded int `json:"forwarded"`
 	Stalled   int `json:"stalled"`
 	Pongs     int `json:"pongs"`
+	// What the leg's client said back about what it was forwarded: RTCP
+	// transport-wide feedback packets (what pion's default interceptors
+	// send whenever the offer names the extension, and the SFU's view of
+	// the receiver's path), NACKs and receiver reports.
+	Feedback int `json:"feedback"`
+	NACKs    int `json:"nacks"`
+	RRs      int `json:"rrs"`
 }
 
 // FakeVKState is a room as the fake saw it.
@@ -397,6 +413,7 @@ func (r *FakeVKRoom) State() FakeVKState {
 			LastLayout: append([]string{}, l.lastLayout...), Packets: l.packets, AfterReport: l.afterRR,
 			Reports: l.reports, Sources: len(l.sources), RTX: l.rtx, OtherPT: l.otherPT,
 			Lost: l.lost, Forwarded: l.forwarded, Stalled: l.stalled, Pongs: l.pongs,
+			Feedback: l.feedback, NACKs: l.nacks, RRs: l.rrs,
 		})
 	}
 	return st
@@ -1155,7 +1172,7 @@ func (l *fakeVKLeg) media(ufrag, pwd, sum string) {
 }
 
 // read sorts what arrives on the leg's ICE connection: DTLS to the
-// handshake, RTP to the publish slot, RTCP nowhere.
+// handshake, RTP to the publish slot, RTCP to the feedback counts.
 func (l *fakeVKLeg) read(conn *ice.Conn, dtlsIn *packetio.Buffer) {
 	buf := make([]byte, 8192)
 	for {
@@ -1169,6 +1186,38 @@ func (l *fakeVKLeg) read(conn *ice.Conn, dtlsIn *packetio.Buffer) {
 			_, _ = dtlsIn.Write(buf[:n])
 		case buf[0] >= 128 && buf[0] <= 191 && (buf[1] < 192 || buf[1] > 223):
 			l.onRTP(buf[:n])
+		case buf[0] >= 128 && buf[0] <= 191:
+			l.onRTCP(buf[:n])
+		}
+	}
+}
+
+// onRTCP counts the feedback in one compound RTCP packet of the client's.
+func (l *fakeVKLeg) onRTCP(raw []byte) {
+	l.mediaMu.Lock()
+	in := l.in
+	l.mediaMu.Unlock()
+	if in == nil {
+		return
+	}
+	plain, err := in.DecryptRTCP(nil, raw, nil)
+	if err != nil {
+		return
+	}
+	packets, err := rtcp.Unmarshal(plain)
+	if err != nil {
+		return
+	}
+	l.room.mu.Lock()
+	defer l.room.mu.Unlock()
+	for _, p := range packets {
+		switch p.(type) {
+		case *rtcp.TransportLayerCC:
+			l.feedback++
+		case *rtcp.TransportLayerNack:
+			l.nacks++
+		case *rtcp.ReceiverReport:
+			l.rrs++
 		}
 	}
 }
@@ -1290,10 +1339,14 @@ func (r *FakeVKRoom) published(l *fakeVKLeg, header *rtp.Header, payload []byte)
 				slot.next = seq + 1
 			}
 			c.forwarded++
-			targets = append(targets, fakeVKForward{to: c, header: rtp.Header{
+			c.twccSeq++
+			out := rtp.Header{
 				Version: 2, Marker: header.Marker, PayloadType: fakeVKRed, SequenceNumber: seq,
 				Timestamp: header.Timestamp, SSRC: slot.ssrc,
-			}})
+			}
+			// The leg's own transport-wide number, as VK stamps it.
+			_ = out.SetExtension(fakeVKExtTWCC, []byte{byte(c.twccSeq >> 8), byte(c.twccSeq)})
+			targets = append(targets, fakeVKForward{to: c, header: out})
 		}
 	}
 	r.mu.Unlock()

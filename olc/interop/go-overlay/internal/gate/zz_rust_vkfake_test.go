@@ -76,6 +76,9 @@ type vkFakeLeg struct {
 	Forwarded   int      `json:"forwarded"`
 	Stalled     int      `json:"stalled"`
 	Pongs       int      `json:"pongs"`
+	Feedback    int      `json:"feedback"`
+	NACKs       int      `json:"nacks"`
+	RRs         int      `json:"rrs"`
 }
 
 // vkFakeState is a room as the fake saw it.
@@ -596,6 +599,9 @@ func TestGateRustVKFake(t *testing.T) {
 			sum.Forwarded += leg.Forwarded
 			sum.Stalled += leg.Stalled
 			sum.Pongs += leg.Pongs
+			sum.Feedback += leg.Feedback
+			sum.NACKs += leg.NACKs
+			sum.RRs += leg.RRs
 			sum.Answers += leg.Answers
 			if leg.Hangup {
 				sum.Commands = append(sum.Commands, "hangup")
@@ -608,9 +614,11 @@ func TestGateRustVKFake(t *testing.T) {
 	for role, sum := range total {
 		t.Logf("%s in the fake: %d connected legs in %d rooms, %d hangups; change-simulcast %d, layouts %d (%d by key), "+
 			"perf reports %d; published %d packets, every one with its mid and rid (%d after a receiver report, %d reports), "+
-			"%d resent, %d lost on the way to the fake; forwarded to it %d as RED, %d withheld for want of a perf report; %d pongs",
+			"%d resent, %d lost on the way to the fake; forwarded to it %d as RED, %d withheld for want of a perf report; %d pongs; "+
+			"it answered what it was forwarded with %d transport-wide feedback packets, %d NACKs and %d receiver reports",
 			role, joined[role], len(ended), len(sum.Commands), sum.Simulcast, sum.Layouts, sum.KeyAsks, sum.Perf,
-			sum.Packets, sum.AfterReport, sum.Reports, sum.RTX, sum.Lost, sum.Forwarded, sum.Stalled, sum.Pongs)
+			sum.Packets, sum.AfterReport, sum.Reports, sum.RTX, sum.Lost, sum.Forwarded, sum.Stalled, sum.Pongs,
+			sum.Feedback, sum.NACKs, sum.RRs)
 	}
 	for _, name := range splitList(*gateFlavours) {
 		sum := total[name]
@@ -621,6 +629,17 @@ func TestGateRustVKFake(t *testing.T) {
 		if sum.Layouts == 0 || sum.Perf == 0 || sum.Packets == 0 || sum.AfterReport == 0 || sum.Forwarded == 0 {
 			t.Errorf("%s: layouts %d, perf reports %d, published %d (%d after a receiver report), forwarded %d: "+
 				"none may be zero over a whole run", name, sum.Layouts, sum.Perf, sum.Packets, sum.AfterReport, sum.Forwarded)
+		}
+		// The Go engine answers what it is forwarded with transport-wide
+		// feedback whenever the offer names the extension (pion's default
+		// interceptors key it on the extension, not on an rtcp-fb line, and
+		// VK's offer names none): the SFU sizes what it forwards to a
+		// receiver from it (the Rust client sent none before this check:
+		// vkcalls S2 on the live gate run 46189184026, 2-4 Mbit/s against
+		// Go's 14).
+		if sum.Forwarded > 0 && sum.Feedback == 0 {
+			t.Errorf("%s: forwarded %d packets stamped with a transport-wide number and answered none of them "+
+				"with transport-wide feedback", name, sum.Forwarded)
 		}
 	}
 
