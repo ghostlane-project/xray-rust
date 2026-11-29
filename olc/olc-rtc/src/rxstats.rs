@@ -11,8 +11,11 @@
 //! is an RTX one): the RTP packets received, what the last receiver report
 //! (or sender report) block str0m sent on it said (the share lost of its
 //! interval, the cumulative count lost, the jitter), and the NACK packets
-//! str0m sent on it with the sequence numbers they asked for. Per peer: the
-//! transport-wide feedback packets sent, and the path media goes on.
+//! str0m sent on it with the sequence numbers they asked for, and what the
+//! sender's own reports (RTCP SR) say it sent on it: packets the receiver
+//! report counts lost that the sender says it never sent were lost before
+//! it (an SFU's sender, or the SFU itself), the rest on the way. Per peer:
+//! the transport-wide feedback packets sent, and the path media goes on.
 //!
 //! And the peer's own receive path ([`Local`]): what the kernel dropped of
 //! the UDP socket's datagrams (Linux and Android, off `/proc/net/udp`), how
@@ -57,6 +60,19 @@ struct Stream {
     fraction_lost: Option<u8>,
     cumulative_lost: Option<u32>,
     jitter: Option<u32>,
+    /// The sender's packet count in its first report on the stream, and
+    /// the packets received by then.
+    sent_first: Option<(u32, u64)>,
+    /// Its count in the last report, and in the last report before the
+    /// last statistics.
+    sent_last: Option<u32>,
+    sent_said: Option<u32>,
+}
+
+impl Stream {
+    fn received(&self) -> u64 {
+        self.now.packets + self.all.packets
+    }
 }
 
 /// The driver's time at work, by part ([`crate::peer`]'s turn).
@@ -136,6 +152,9 @@ impl RxStats {
                     fraction_lost: None,
                     cumulative_lost: None,
                     jitter: None,
+                    sent_first: None,
+                    sent_last: None,
+                    sent_said: None,
                 });
                 self.streams.len() - 1
             }
@@ -164,6 +183,14 @@ impl RxStats {
                 }
             }
             RawPacket::RtcpTx(rtcp) => self.sent(rtcp),
+            RawPacket::RtcpRx(Rtcp::SenderReport(sr)) => {
+                let count = sr.sender_info.sender_packet_count;
+                if let Some(s) = self.stream(*sr.sender_info.ssrc, None) {
+                    let received = s.received();
+                    s.sent_first.get_or_insert((count, received));
+                    s.sent_last = Some(count);
+                }
+            }
             RawPacket::RtcpRx(_) | RawPacket::RtpTx(..) => {}
         }
     }
@@ -231,7 +258,15 @@ impl RxStats {
             let c = s.now;
             s.all.add(c);
             s.now = Counts::default();
-            lines.push(stream_line(name, i, s, c, "in 5 s"));
+            let sent = match (s.sent_said.or(s.sent_first.map(|f| f.0)), s.sent_last) {
+                (Some(before), Some(last)) => format!(
+                    "; the sender's reports say it sent {} in 5 s",
+                    last.wrapping_sub(before)
+                ),
+                _ => "; no sender report on it".to_owned(),
+            };
+            s.sent_said = s.sent_last;
+            lines.push(stream_line(name, i, s, c, "in 5 s") + &sent);
         }
         lines.push(format!(
             "webrtc: {name} receive: {} transport-wide feedback packets in 5 s, {} in all; path {path}",
@@ -290,13 +325,23 @@ impl RxStats {
             s.all.add(c);
             s.now = Counts::default();
             let all = s.all;
-            lines.push(stream_line(
-                name,
-                i,
-                s,
-                all,
-                &format!("in all ({}s, the peer ended)", took.as_secs()),
-            ));
+            let sent = match (s.sent_first, s.sent_last) {
+                (Some((first, received_then)), Some(last)) => format!(
+                    "; since its first report the sender says it sent {}, {} received",
+                    last.wrapping_sub(first),
+                    s.received().saturating_sub(received_then)
+                ),
+                _ => "; no sender report on it".to_owned(),
+            };
+            lines.push(
+                stream_line(
+                    name,
+                    i,
+                    s,
+                    all,
+                    &format!("in all ({}s, the peer ended)", took.as_secs()),
+                ) + &sent,
+            );
         }
         self.feedback_all += self.feedback_now;
         self.feedback_now = 0;
@@ -503,6 +548,51 @@ mod tests {
             "{all}"
         );
         assert!(all.contains("its longest turn 1500 ms"), "{all}");
+    }
+
+    /// A stream's line says what the sender's reports (SR) say it sent in
+    /// the interval, and the line in all what it sent since its first report
+    /// against what was received since.
+    #[test]
+    fn the_sender_reports_say_what_it_sent() {
+        use str0m::media::MediaTime;
+        use str0m::rtp::rtcp::{ReportList, SenderInfo, SenderReport};
+
+        fn sr(count: u32) -> RawPacket {
+            RawPacket::RtcpRx(Rtcp::SenderReport(SenderReport {
+                sender_info: SenderInfo {
+                    ssrc: 7.into(),
+                    ntp_time: std::time::SystemTime::now(),
+                    rtp_time: MediaTime::from_90khz(0),
+                    sender_packet_count: count,
+                    sender_octet_count: 0,
+                },
+                reports: ReportList::default(),
+            }))
+        }
+        let table = CodecConfig::new_with_defaults();
+        let mut stats = RxStats::default();
+        let t0 = Instant::now();
+        stats.take(&sr(1000), &table, t0);
+        stats.stream(7, None).unwrap().now.packets = 40;
+        stats.take(&sr(1100), &table, t0);
+        let lines = stats.due("p", "direct udp", &Local::default(), t0 + EVERY);
+        assert!(
+            lines[0].starts_with("webrtc: p receive stream 0 (main): 40 packets in 5 s;")
+                && lines[0].ends_with("; the sender's reports say it sent 100 in 5 s"),
+            "{}",
+            lines[0]
+        );
+        stats.stream(7, None).unwrap().now.packets = 10;
+        stats.take(&sr(1150), &table, t0);
+        let lines = stats.due("p", "direct udp", &Local::default(), t0 + EVERY * 2);
+        assert!(lines[0].ends_with("it sent 50 in 5 s"), "{}", lines[0]);
+        let lines = stats.ended("p", "direct udp", &Local::default(), t0 + EVERY * 2);
+        assert!(
+            lines[0].ends_with("; since its first report the sender says it sent 150, 50 received"),
+            "{}",
+            lines[0]
+        );
     }
 
     /// The row of the inode asked for, its last column; another inode's row
