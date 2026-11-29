@@ -731,8 +731,13 @@ impl Negotiation {
         let mut claims = StackClaims::new();
         claims.admit(&given)?;
         olc_rtc::init();
+        // Raw packets feed the receive statistics said at info (olc-rtc's
+        // rxstats): a diagnostic of the S2 gap, what the live downlink
+        // loses, what it asks for again and what it reports.
         let (peer, events) = Peer::start_tuned(config, |c| {
-            with_codecs(c, &codecs).set_rtcp_report_interval_audio(RECEIVER_REPORT_EVERY)
+            with_codecs(c, &codecs)
+                .set_rtcp_report_interval_audio(RECEIVER_REPORT_EVERY)
+                .enable_raw_packets(true)
         })
         .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
         match Self::settle(&peer, offer, &given, (memo, claims), ids) {

@@ -43,6 +43,7 @@ mod jitsishape;
 pub mod media;
 pub mod pcstate;
 pub mod peer;
+mod rxstats;
 pub mod sdp;
 #[cfg(feature = "boring")]
 #[allow(unsafe_code)]
