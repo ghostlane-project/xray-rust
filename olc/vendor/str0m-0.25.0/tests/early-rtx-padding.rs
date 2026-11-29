@@ -132,8 +132,11 @@ fn invalid_or_nonpadding_packets_do_not_create_receive_history() {
         inject(&mut receiver, &packet);
     }
     advance(&mut receiver, FEEDBACK_WAIT);
-    assert!(feedback(&receiver).is_empty());
-    assert_eq!(raw_receipts(&receiver), 0);
+    // XRAY-PATCH: an authenticated packet that reaches no stream still has its transport-wide
+    // number reported received (`register_twcc_only`, tests/twcc-unmapped.rs): the first is,
+    // the others share its SSRC and sequence number and are left out as its replays.
+    assert_eq!(feedback(&receiver), [(40, true)]);
+    assert_eq!(raw_receipts(&receiver), 1);
     assert_no_stream(&mut receiver, mid);
 
     // A valid packet with the same sequence number must still be accepted: none of the
@@ -143,7 +146,7 @@ fn invalid_or_nonpadding_packets_do_not_create_receive_history() {
     inject(&mut receiver, &packet);
     advance(&mut receiver, FEEDBACK_WAIT);
     assert_eq!(feedback(&receiver), [(40, true)]);
-    assert_eq!(raw_receipts(&receiver), 1);
+    assert_eq!(raw_receipts(&receiver), 2);
 }
 
 #[test]

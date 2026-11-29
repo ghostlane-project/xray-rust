@@ -142,14 +142,15 @@ diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
 # The library and the integration tests that cover what the patches touch:
 # NACK, RTX and padding; RED (audio's, and video's as a payload type of its
 # own); the Mid and Rid on a stream's packets and the count of the packets a
-# stream still holds (both in rtp-direct-mid-rid), SDP negotiation, and the
-# close inside SCTP's handshake (dtls-close).
+# stream still holds (both in rtp-direct-mid-rid), SDP negotiation, the close
+# inside SCTP's handshake (dtls-close), and the transport-wide number of a
+# packet that reaches no stream (twcc-unmapped).
 # Upstream's tests reach internals through `_internal_test_exports`, which
 # its workspace turns on with a dev-dependency the published crate drops.
 cargo test --locked --manifest-path "$temporary/str0m-0.25.0/Cargo.toml" \
   --features _internal_test_exports --lib --test nack --test rtx-cache-0 --test early-rtx-padding --test sdp-rtx-apt \
   --test red --test rtp-direct-mid-rid --test rtp-direct-mid --test simulcast-rid-mapping --test sdp-negotiation \
-  --test dtls-close
+  --test dtls-close --test twcc-unmapped
 
 # str0m's ICE crate, the olcRTC engine's STUN crate and its TURN client
 # (olc/vendor): each keeps the published manifest, README and sources and
