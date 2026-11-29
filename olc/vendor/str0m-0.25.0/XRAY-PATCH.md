@@ -1,4 +1,4 @@
-# str0m 0.25.0: seven patches for the olcRTC engine
+# str0m 0.25.0: eight patches for the olcRTC engine
 
 1. A NACK is answered when no RTX is negotiated.
 2. Video RED is a payload type of its own.
@@ -7,13 +7,14 @@
 5. A close inside SCTP's handshake still says DTLS's goodbye.
 6. An offer numbers its lines as browsers do.
 7. A packet that reaches no stream still has its transport-wide number acknowledged.
+8. The transport-wide feedback names the SSRC of the last packet it registered.
 
 Source: the complete unchanged-version crates.io `str0m` **0.25.0** archive,
 SHA256 `357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f`.
 Upstream licenses and the published lockfile remain intact. `XRAY-PATCH.diff`
 reconstructs the local source from that archive with zero fuzz. Run
 `scripts/check-vendored-sources.sh` to verify the archive, exact reconstruction,
-and the crate's library tests and the integration tests of the seven patches
+and the crate's library tests and the integration tests of the eight patches
 from an isolated copy. The olcRTC
 engine (`olc/olc-rtc`) uses it through the workspace's `[patch.crates-io]`.
 
@@ -262,3 +263,29 @@ a forged packet is not, and does not move the rollover counter
 (`a_forged_packet_is_not_reported_and_keeps_the_rollover`, whose valid packets
 after the forged one are reported). Before the patch all three failed: no
 number of a packet that reaches no stream was reported.
+
+## The transport-wide feedback names the SSRC of the last packet it registered
+
+Upstream fills a transport-wide feedback packet's media SSRC with
+`Streams::first_ssrc_remote`: the first key of a `HashMap` of receive streams,
+whichever its random hasher gives first, for the whole session. libwebrtc's
+`RemoteEstimatorProxy` and pion's `twcc.Recorder` (interceptor 0.1.45,
+`pkg/twcc/twcc.go` `Record`) name the SSRC of the last packet they recorded:
+in practice the video a consumer is forwarded. An SFU that keeps an estimate
+per forwarded stream and finds it by that SSRC applies upstream's feedback to
+whatever stream the hash gave, the audio for one.
+
+On the VK fake SFU (`olc/interop`) every feedback of the Go engine named the
+camera's SSRC (1037 of 1037); every feedback of the Rust client named the audio
+mix's (1523 of 1523). The answers of the two were the same line for line.
+
+The patch, `session.rs`: the session keeps the SSRC of the last packet whose
+transport-wide number was registered (by a stream, or by
+`register_twcc_only`), as it arrived (an RTX packet's own SSRC, as pion
+records it), and `create_twcc_feedback` names it; upstream's choice remains
+for a feedback before any packet. The sender SSRC is unchanged.
+
+`tests/twcc-unmapped.rs` `the_feedback_names_the_last_packets_ssrc`: a
+packet on the stream the offer names, then one on an SSRC it does not name;
+each next feedback names that packet's SSRC. Before the patch the second still
+named the first stream.

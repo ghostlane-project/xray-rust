@@ -99,6 +99,9 @@ pub(crate) struct Session {
     // XRAY-PATCH: the highest sequence numbers of the SSRCs whose packets
     // only reach the transport-wide register (`register_twcc_only`).
     twcc_only_rx_seq: HashMap<Ssrc, SeqNoWindow>,
+    // XRAY-PATCH: the SSRC of the last packet whose transport-wide number was
+    // registered, which the feedback names (`create_twcc_feedback`).
+    twcc_media_ssrc: Option<Ssrc>,
 
     bwe: Option<Bwe>,
     bwe_last_event: Option<(Bitrate, bool)>,
@@ -206,6 +209,7 @@ impl Session {
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: HashMap::new(),
             twcc_only_rx_seq: HashMap::new(),
+            twcc_media_ssrc: None,
             bwe,
             bwe_last_event: None,
             enable_twcc_feedback: false,
@@ -453,7 +457,12 @@ impl Session {
         // These SSRC are on media level, but twcc is on session level,
         // we fill in the first discovered media SSRC in each direction.
         twcc.sender_ssrc = sender_ssrc;
-        twcc.ssrc = self.streams.first_ssrc_remote();
+        // XRAY-PATCH: the media SSRC is the last packet's that was registered, as
+        // libwebrtc's RemoteEstimatorProxy and pion's Recorder name it, not whichever
+        // receive stream a HashMap gives first (an SFU may find its estimate by it).
+        twcc.ssrc = self
+            .twcc_media_ssrc
+            .unwrap_or_else(|| self.streams.first_ssrc_remote());
 
         trace!("Created feedback TWCC: {:?}", twcc);
         self.feedback_tx.push_front(Rtcp::Twcc(twcc));
@@ -632,6 +641,7 @@ impl Session {
                     srtp,
                     &mut self.twcc_only_rx_seq,
                     &mut self.twcc_rx_register,
+                    &mut self.twcc_media_ssrc,
                     self.raw_packets.as_mut(),
                     now,
                     &header,
@@ -668,6 +678,7 @@ impl Session {
                     srtp,
                     &mut self.twcc_only_rx_seq,
                     &mut self.twcc_rx_register,
+                    &mut self.twcc_media_ssrc,
                     self.raw_packets.as_mut(),
                     now,
                     &header,
@@ -763,6 +774,7 @@ impl Session {
             let prev = self.twcc_rx_register.max_seq();
             let extended = extend_u16(prev.map(|s| *s), transport_cc);
             self.twcc_rx_register.update_seq(extended.into(), now);
+            self.twcc_media_ssrc = Some(header.ssrc);
         }
 
         // Store largest seen seq_no for the SSRC. This is used in case we get SSRC changes
@@ -1645,10 +1657,12 @@ fn un_red<'a>(header: &mut RtpHeader, data: &'a [u8], pt: Pt) -> Option<UnRed<'a
 /// duplicate is left out. The sequence numbers are kept apart from the
 /// streams' (`max_rx_seq_lookup`): such a packet takes no place a stream
 /// discovered later would want (`tests/early-rtx-padding.rs`).
+#[allow(clippy::too_many_arguments)]
 fn register_twcc_only(
     srtp: &mut SrtpContext,
     seqs: &mut HashMap<Ssrc, SeqNoWindow>,
     twcc_rx_register: &mut TwccRecvRegister,
+    twcc_media_ssrc: &mut Option<Ssrc>,
     raw_packets: Option<&mut VecDeque<Box<RawPacket>>>,
     now: Instant,
     header: &RtpHeader,
@@ -1680,6 +1694,7 @@ fn register_twcc_only(
     let prev = twcc_rx_register.max_seq();
     let extended = extend_u16(prev.map(|s| *s), transport_cc);
     twcc_rx_register.update_seq(extended.into(), now);
+    *twcc_media_ssrc = Some(header.ssrc);
     if seqs.len() >= TWCC_ONLY_SSRCS && !seqs.contains_key(&header.ssrc) {
         seqs.clear();
     }

@@ -1,7 +1,8 @@
 //! XRAY-PATCH: an authenticated RTP packet that reaches no stream still has its transport-wide
 //! number reported received, as pion's feedback reports every packet that carries one: an
 //! SFU's pacer probes a consumer's downlink with padding on SSRCs of its own, and its estimator
-//! counts every number the feedback leaves out as lost.
+//! counts every number the feedback leaves out as lost. And the feedback names the last
+//! packet's SSRC, as libwebrtc and pion do.
 //!
 //! Negotiate and connect real peers, then inject encrypted packets through `Rtc::handle_input`.
 
@@ -103,6 +104,39 @@ fn a_forged_packet_is_not_reported_and_keeps_the_rollover() {
         .collect();
     assert_eq!(received, [(40, true), (41, true)]);
     assert_eq!(raw_receipts(&receiver), 2);
+}
+
+/// XRAY-PATCH: the feedback's media SSRC is the last registered packet's, as libwebrtc and
+/// pion name it, not whichever receive stream comes first.
+#[test]
+fn the_feedback_names_the_last_packets_ssrc() {
+    let (mut receiver, mut srtp, main) = receiver(true);
+    let packet = srtp.protect(
+        header(main, 96, false, 100, 40),
+        100,
+        &[0x10, 1, 2, 3],
+        receiver._exts(),
+    );
+    inject(&mut receiver, &packet);
+    advance(&mut receiver, FEEDBACK_WAIT);
+    assert_eq!(last_feedback_ssrc(&receiver), Some(main));
+
+    let header = header(UNANNOUNCED, 97, true, 7, 41);
+    let packet = srtp.protect(header, 7, &[0, 0, 0, 4], receiver._exts());
+    inject(&mut receiver, &packet);
+    advance(&mut receiver, FEEDBACK_WAIT);
+    assert_eq!(last_feedback_ssrc(&receiver), Some(UNANNOUNCED));
+}
+
+fn last_feedback_ssrc(receiver: &TestRtc) -> Option<u32> {
+    receiver
+        .events
+        .iter()
+        .rev()
+        .find_map(|(_, event)| match event.as_raw_packet() {
+            Some(RawPacket::RtcpTx(Rtcp::Twcc(twcc))) => Some(*twcc.ssrc),
+            _ => None,
+        })
 }
 
 /// A connected receiver of one VP8 stream the offer names by SSRC, its SRTP keys replaced by
