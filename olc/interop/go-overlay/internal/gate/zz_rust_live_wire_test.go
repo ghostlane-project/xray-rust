@@ -44,7 +44,7 @@ const liveAB = true
 
 // wireClient logs when each start and stop of its client happens, so the
 // wire's ports and buckets can be told apart; verbose turns the engine's own
-// debug lines on for the first engineVerboseFor of each start (the Go client
+// debug lines on for engineVerboseFor from each start, the whole run (the Go client
 // runs in this process; pion's own trace and debug lines are left out).
 type wireClient struct {
 	Client
@@ -52,7 +52,7 @@ type wireClient struct {
 	verbose bool
 }
 
-const engineVerboseFor = 20 * time.Second
+const engineVerboseFor = 20 * time.Minute
 
 func (c wireClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 	c.logf("wire: client %s starts at %s UTC", c.Name(), time.Now().UTC().Format("15:04:05.000"))
