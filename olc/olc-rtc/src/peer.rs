@@ -1314,6 +1314,13 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 said.push(format!("webrtc: {} sctp: {l}", sh.name));
             }
         }
+        // XRAY-DIAG (not for landing): the association's sending events
+        // (each message's TSNs, retransmissions, FORWARD-TSN, resets), every
+        // turn; on, as the receive statistics are on this branch.
+        str0m::set_sctp_diag_events(true);
+        for e in lock(&sh.rtc).sctp_diag_events() {
+            said.push(format!("webrtc: {} sctp event: {e}", sh.name));
+        }
         for line in said {
             olc_net::info!("{line}");
         }
@@ -1821,6 +1828,41 @@ mod tests {
         b.add_remote_candidate(ca);
         both_open(&mut a_rx, &mut b_rx).await;
         (a, a_rx, b, b_rx, id)
+    }
+
+    /// XRAY-DIAG (not for landing): the SCTP events count every message the
+    /// channel sent, fragments and all, and a clean run has no ANOMALY.
+    #[tokio::test]
+    async fn the_sctp_events_name_every_message_and_no_anomaly() {
+        crate::testing::bounded(async {
+            let said = Arc::new(Mutex::new(Vec::<String>::new()));
+            let keep = Arc::clone(&said);
+            olc_net::log::set_sink(Some(Arc::new(move |l: &str| {
+                if l.contains("webrtc: a sctp event: ") {
+                    lock(&keep).push(l.to_owned());
+                }
+            })));
+            let (a, _a_rx, b, mut b_rx, id) = pair(1 << 20).await;
+            // The channel's open and 127 messages: two batches of 64.
+            send_through(&a, &mut b_rx, id, 127, 5_000).await;
+            let until = Instant::now() + Duration::from_secs(3);
+            let batches = |s: &[String]| s.iter().filter(|l| l.contains(" msgs sid ")).count();
+            while Instant::now() < until && batches(&lock(&said)) < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            olc_net::log::set_sink(None);
+            let said = lock(&said).clone();
+            assert!(!said.iter().any(|l| l.contains("ANOMALY")), "{said:?}");
+            assert_eq!(batches(&said), 2, "{said:?}");
+            assert!(
+                said.iter().any(|l| l.contains(" msgs sid ")
+                    && l.contains("count 64 bytes 320000 min 5000 max 5000")),
+                "{said:?}"
+            );
+            a.close();
+            b.close();
+        })
+        .await;
     }
 
     /// Moves `n` messages of `len` bytes from `from` to `to` on `id`, and

@@ -664,6 +664,16 @@ impl RtcSctp {
         Some(format!("{assoc}; buffered per stream {}", buffered.join(" ")))
     }
 
+    /// XRAY-DIAG (not for landing): the association's sending events since
+    /// the last call (retransmissions, FORWARD-TSN, resets, each message's
+    /// TSNs); none unless they were switched on.
+    pub fn diag_events(&mut self) -> Vec<String> {
+        self.assoc
+            .as_mut()
+            .map(|a| a.take_diag_events())
+            .unwrap_or_default()
+    }
+
     pub fn buffered_amount(&mut self, id: u16) -> usize {
         let Some(assoc) = self.assoc.as_mut() else {
             return 0;

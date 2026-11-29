@@ -62,6 +62,8 @@ use std::time::Instant;
 
 mod association;
 pub use crate::association::Association;
+/// XRAY-DIAG (not for landing): the switch for the association's sending events.
+pub use crate::association::diag::DIAG_EVENTS;
 pub use crate::association::AssociationError;
 pub use crate::association::Event;
 pub use crate::association::stats::AssociationStats;

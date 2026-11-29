@@ -2221,6 +2221,13 @@ impl Rtc {
         self.sctp.diag_line()
     }
 
+    /// XRAY-DIAG (not for landing): the SCTP association's sending events
+    /// since the last call; none unless [`set_sctp_diag_events`] switched them on.
+    #[doc(hidden)]
+    pub fn sctp_diag_events(&mut self) -> Vec<String> {
+        self.sctp.diag_events()
+    }
+
     /// Obtain handle for writing to a data channel.
     ///
     /// This is first available when a [`ChannelId`] is advertised via [`Event::ChannelOpen`].
@@ -2385,4 +2392,11 @@ pub mod unversioned {
         Depacketizer, H264Depacketizer, H264Packetizer, OpusPacketizer, Packetizer, TelephoneEvent,
         Vp8Depacketizer, Vp8Packetizer,
     };
+}
+
+/// XRAY-DIAG (not for landing): keep the SCTP associations' sending events
+/// (process-wide), for [`Rtc::sctp_diag_events`].
+#[doc(hidden)]
+pub fn set_sctp_diag_events(on: bool) {
+    sctp_proto::DIAG_EVENTS.store(on, std::sync::atomic::Ordering::Relaxed);
 }

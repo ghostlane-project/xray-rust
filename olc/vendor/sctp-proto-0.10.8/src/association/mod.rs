@@ -59,6 +59,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use thiserror::Error;
 
+pub(crate) mod diag;
 pub(crate) mod state;
 pub(crate) mod stats;
 pub(crate) mod stream;
@@ -325,6 +326,9 @@ pub struct Association {
 
     // for testing
     pub(crate) ack_mode: AckMode,
+
+    // XRAY-DIAG (not for landing): the sending events in words.
+    diag: diag::Diag,
 }
 
 impl Default for Association {
@@ -426,6 +430,8 @@ impl Default for Association {
 
             // for testing
             ack_mode: AckMode::default(),
+
+            diag: diag::Diag::default(),
         }
     }
 }
@@ -869,6 +875,12 @@ impl Association {
     /// Returns Association statistics
     pub fn stats(&self) -> AssociationStats {
         self.stats
+    }
+
+    /// XRAY-DIAG (not for landing): the sending events since the last call
+    /// (none unless [`diag::DIAG_EVENTS`] is set).
+    pub fn take_diag_events(&mut self) -> Vec<String> {
+        self.diag.take()
     }
 
     /// XRAY-DIAG (not for landing): the congestion state in words.
@@ -2548,6 +2560,22 @@ impl Association {
         }
 
         self.stats.inc_sacks();
+        if diag::on() && (!d.gap_ack_blocks.is_empty() || !d.duplicate_tsn.is_empty()) {
+            let gaps: Vec<String> = d
+                .gap_ack_blocks
+                .iter()
+                .map(|g| format!("+{}..+{}", g.start, g.end))
+                .collect();
+            self.diag.push(format_args!(
+                "SACK cum {} (ours {}) gaps [{}] dups {:?} a_rwnd {} in flight {} chunks",
+                d.cumulative_tsn_ack,
+                self.cumulative_tsn_ack_point,
+                gaps.join(" "),
+                d.duplicate_tsn,
+                d.advertised_receiver_window_credit,
+                self.outbound_queue.inflight_len()
+            ));
+        }
 
         if sna32gt(self.cumulative_tsn_ack_point, d.cumulative_tsn_ack) {
             // RFC 4960 sec 6.2.1.  Processing a Received SACK
@@ -2654,6 +2682,10 @@ impl Association {
 
     fn handle_forward_tsn(&mut self, c: &ChunkForwardTsn) -> Result<Vec<Packet>> {
         trace!("[{}] FwdTSN: {}", self.side, c);
+        if diag::on() {
+            self.diag
+                .push(format_args!("FORWARD-TSN in: new cum {}", c.new_cumulative_tsn));
+        }
 
         if !self.use_forward_tsn {
             warn!("[{}] received FwdTSN but not enabled", self.side);
@@ -2932,6 +2964,12 @@ impl Association {
         reply: &mut Vec<Packet>,
     ) -> Result<()> {
         if let Some(p) = raw.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
+            if diag::on() {
+                self.diag.push(format_args!(
+                    "RECONFIG in: the peer resets streams {:?} rsn {} sender's last tsn {}",
+                    p.stream_identifiers, p.reconfig_request_sequence_number, p.sender_last_tsn
+                ));
+            }
             // RFC 6525 section 5.2.2 E1: the response sequence number in an
             // Outgoing Reset Request implicitly acknowledges our request.
             self.finish_reconfig(p.reconfig_response_sequence_number, Ok(()));
@@ -3298,6 +3336,12 @@ impl Association {
                             self.cwnd = self.ssthresh;
                             self.partial_bytes_acked = 0;
                             self.will_retransmit_fast = true;
+                            if diag::on() {
+                                self.diag.push(format_args!(
+                                    "fast recovery in: tsn {tsn} missed 3 times, cum {cum_tsn_ack_point} htna {htna} cwnd {} ssthresh {}",
+                                    self.cwnd, self.ssthresh
+                                ));
+                            }
 
                             trace!(
                                 "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
@@ -3724,6 +3768,11 @@ impl Association {
                 "[{}] sending RECONFIG: rsn={} tsn={} streams={:?}",
                 self.side, rsn, tsn, stream_ids
             );
+            if diag::on() {
+                self.diag.push(format_args!(
+                    "RECONFIG out: reset streams {stream_ids:?} rsn {rsn} sender's last tsn {tsn}"
+                ));
+            }
 
             self.reconfig_reset_streams.insert(rsn, stream_ids.clone());
             let c = ChunkReconfig {
@@ -3819,6 +3868,9 @@ impl Association {
                         "[{}] fast-retransmit: tsn={} sent={} htna={}",
                         self.side, c.tsn, c.nsent, self.fast_recover_exit_point
                     );
+                    if diag::on() {
+                        self.diag.retransmitted("fast", c);
+                    }
                 }
                 i += 1;
             }
@@ -3899,6 +3951,19 @@ impl Association {
                 self.cumulative_tsn_ack_point,
             ) {
                 let fwd_tsn = self.create_forward_tsn();
+                if diag::on() {
+                    let streams: Vec<String> = fwd_tsn
+                        .streams
+                        .iter()
+                        .map(|st| format!("{}:{}", st.identifier, st.sequence))
+                        .collect();
+                    self.diag.push(format_args!(
+                        "FORWARD-TSN new cum {} (ours {}) streams [{}]",
+                        fwd_tsn.new_cumulative_tsn,
+                        self.cumulative_tsn_ack_point,
+                        streams.join(" ")
+                    ));
+                }
                 if let Ok(raw) = self.create_packet(vec![Box::new(fwd_tsn)]).marshal() {
                     raw_packets.push(raw);
                 } else {
@@ -4024,6 +4089,9 @@ impl Association {
             c.retransmit = false;
             c.nsent += 1;
             chunk.nsent = c.nsent;
+            if diag::on() {
+                self.diag.retransmitted("T3", chunk);
+            }
         }
         self.bundle_data_chunks_into_packets(chunks)
     }
@@ -4045,6 +4113,11 @@ impl Association {
             loop {
                 if self.use_forward_tsn {
                     if let Some((id, unordered, bytes)) = self.outbound_queue.expire_pending(now) {
+                        if diag::on() {
+                            self.diag.push(format_args!(
+                                "abandon an unsent message: sid {id} {bytes} B unordered {unordered}"
+                            ));
+                        }
                         if let Some(stream) = self.streams.get_mut(&id) {
                             if !unordered {
                                 stream.sequence_number = stream.sequence_number.wrapping_sub(1);
@@ -4141,6 +4214,11 @@ impl Association {
                 .outbound_queue
                 .expire_pending_tail(now, &mut self.my_next_tsn)
             {
+                if diag::on() {
+                    self.diag.push(format_args!(
+                        "abandon an unsent tail: sid {id} message {message_id} {bytes} B"
+                    ));
+                }
                 self.release_abandoned_buffer(id, message_id, bytes);
                 abandoned = true;
             }
@@ -4185,6 +4263,12 @@ impl Association {
         }
         let message_id = c.message_id;
         trace!("[{}] abandoning message containing tsn={}", self.side, tsn);
+        if diag::on() {
+            let (sid, ssn, nsent) = (c.stream_identifier, c.stream_sequence_number, c.nsent);
+            self.diag.push(format_args!(
+                "abandon tsn {tsn} sid {sid} ssn {ssn} nsent {nsent} ({reliability_type:?})"
+            ));
+        }
         if let Some((id, bytes)) = self.outbound_queue.abandon(tsn, &mut self.my_next_tsn) {
             self.release_abandoned_buffer(id, message_id, bytes);
         }
@@ -4261,6 +4345,9 @@ impl Association {
     /// Assign a TSN to the next pending fragment and retain it for retransmission.
     fn send_next_data_chunk(&mut self, now: Instant) -> Option<ChunkPayloadData> {
         let chunk = self.outbound_queue.send_next(&mut self.my_next_tsn, now)?;
+        if diag::on() {
+            self.diag.sent(&chunk);
+        }
         trace!(
             "[{}] sending ppi={} tsn={} ssn={} len={}",
             self.side,
@@ -4413,6 +4500,19 @@ impl Association {
                     "[{}] T3-rtx timed out: n_rtos={} cwnd={} ssthresh={}",
                     self.side, n_rtos, self.cwnd, self.ssthresh
                 );
+                if diag::on() {
+                    self.diag.push(format_args!(
+                        "T3 timeout n_rtos {} cwnd {} ssthresh {} cum {} in flight {} chunks {} B rto {} ms forward-tsn {}",
+                        n_rtos,
+                        self.cwnd,
+                        self.ssthresh,
+                        self.cumulative_tsn_ack_point,
+                        self.outbound_queue.inflight_len(),
+                        self.outbound_queue.inflight_bytes(),
+                        self.rto_mgr.get_rto(),
+                        self.will_send_forward_tsn
+                    ));
+                }
 
                 self.outbound_queue.mark_all_to_retransmit();
                 self.awake_write_loop();
