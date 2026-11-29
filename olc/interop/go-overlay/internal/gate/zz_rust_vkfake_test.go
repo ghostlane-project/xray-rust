@@ -486,6 +486,8 @@ func TestGateRustVKFake(t *testing.T) {
 	if *gateTargetName != targetVKFake {
 		t.Skip("the fake VK Calls gate runs with -olcrtc.gate-target=vkfake")
 	}
+	// The receive statistics' lines in the Rust client's log (rxStatsEnv).
+	t.Setenv(rxStatsEnv, "1")
 	root := moduleRoot(t)
 	dir, err := resolveDir(root, *gateDir)
 	if err != nil {

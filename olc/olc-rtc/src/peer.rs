@@ -288,8 +288,10 @@ struct Shared {
     /// RTP packets a send line refused ([`Peer::rtp_refused`]).
     rtp_refused: AtomicU64,
     /// Receive statistics off str0m's raw packets, when the link turned
-    /// them on ([`crate::rxstats`]).
-    rx_stats: Mutex<crate::rxstats::RxStats>,
+    /// them on ([`crate::rxstats`]); `None` while the switch is off
+    /// ([`crate::rx_stats_enabled`]): no datagram is looked at, no kernel
+    /// count read and no line said.
+    rx_stats: Option<Mutex<crate::rxstats::RxStats>>,
     /// [`Peer::quiet_nacks`]: the receive streams ask for no resend.
     quiet_nacks: AtomicBool,
     /// The receive SSRCs already quieted, while `quiet_nacks` holds.
@@ -319,6 +321,9 @@ struct Shared {
     /// them were heard on, as of its last turn.
     #[cfg(test)]
     tcp_counts: Mutex<(usize, usize)>,
+    /// Tests: the raw packets str0m handed up.
+    #[cfg(test)]
+    raw_seen: AtomicU64,
     /// Tests: run by a dial's task between its two steps (its stream
     /// queued and the count left; the count left and its failure told).
     #[cfg(test)]
@@ -382,6 +387,17 @@ impl Peer {
         cfg: &PeerConfig,
         tune: impl FnOnce(RtcConfig) -> RtcConfig,
     ) -> Result<(Peer, mpsc::Receiver<PeerEvent>), PeerError> {
+        Peer::start_with(cfg, crate::rx_stats_enabled(), tune)
+    }
+
+    /// [`Peer::start_tuned`] with the receive statistics on or off for this
+    /// peer whatever the switch says; off, str0m hands up no raw packet even
+    /// when `tune` asks for them.
+    fn start_with(
+        cfg: &PeerConfig,
+        rx_stats: bool,
+        tune: impl FnOnce(RtcConfig) -> RtcConfig,
+    ) -> Result<(Peer, mpsc::Receiver<PeerEvent>), PeerError> {
         let std_sock = std::net::UdpSocket::bind(SocketAddr::new(cfg.host_ip, 0))?;
         olc_net::net::protect(crate::ice::raw_handle(&std_sock))?;
         std_sock.set_nonblocking(true)?;
@@ -401,7 +417,11 @@ impl Peer {
         let local = std_sock.local_addr()?;
         let sock = UdpSocket::from_std(std_sock)?;
         let creds = crate::ice::chrome_creds();
-        let rtc = tune(rtc_config(cfg, &creds)).build(Instant::now());
+        let mut rtc = tune(rtc_config(cfg, &creds));
+        if !rx_stats {
+            rtc = rtc.enable_raw_packets(false);
+        }
+        let rtc = rtc.build(Instant::now());
         let sh = Arc::new(Shared {
             name: cfg.name,
             rtc: Mutex::new(rtc),
@@ -426,7 +446,7 @@ impl Peer {
             tcp_dropped: AtomicU64::new(0),
             tcp_stalls: AtomicU64::new(0),
             rtp_refused: AtomicU64::new(0),
-            rx_stats: Mutex::new(crate::rxstats::RxStats::default()),
+            rx_stats: rx_stats.then(|| Mutex::new(crate::rxstats::RxStats::default())),
             quiet_nacks: AtomicBool::new(false),
             quieted: Mutex::new(Vec::new()),
             tcp_asked: Mutex::new(Vec::new()),
@@ -437,6 +457,8 @@ impl Peer {
             tcp_cut: AtomicBool::new(false),
             #[cfg(test)]
             tcp_counts: Mutex::new((0, 0)),
+            #[cfg(test)]
+            raw_seen: AtomicU64::new(0),
             #[cfg(test)]
             tcp_dial_mid: Mutex::new(None),
             #[cfg(test)]
@@ -983,7 +1005,11 @@ fn pump(
                 }
             }
             Output::Event(Event::RawPacket(raw)) => {
-                lock(&sh.rx_stats).take(&raw, rtc.codec_config(), now);
+                #[cfg(test)]
+                sh.raw_seen.fetch_add(1, Ordering::Relaxed);
+                if let Some(stats) = &sh.rx_stats {
+                    lock(stats).take(&raw, rtc.codec_config(), now);
+                }
             }
             Output::Event(e) => {
                 if let Event::RtpPacket(p) = &e {
@@ -1163,7 +1189,10 @@ fn path_failed(
 async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     let inbound = Arc::new(Semaphore::new(INBOUND_BYTES));
     let sock = Arc::new(sock);
-    let inode = crate::rxstats::socket_inode(&*sock);
+    let inode = sh
+        .rx_stats
+        .as_ref()
+        .and_then(|_| crate::rxstats::socket_inode(&*sock));
     let (read_tx, mut reads) = mpsc::channel(READ_QUEUE);
     tokio::spawn(read_socket(
         Arc::clone(&sock),
@@ -1298,17 +1327,19 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
         let now = Instant::now();
         turns.turn(now.saturating_duration_since(woke));
         woke = now;
-        let said = {
-            let mut stats = lock(&sh.rx_stats);
-            if stats.is_due(now) {
-                let local = receive_path(&sh, inode, std::mem::take(&mut turns));
-                stats.due(sh.name, path_kind(&sh), &local, now)
-            } else {
-                Vec::new()
+        if let Some(stats) = &sh.rx_stats {
+            let said = {
+                let mut stats = lock(stats);
+                if stats.is_due(now) {
+                    let local = receive_path(&sh, inode, std::mem::take(&mut turns));
+                    stats.due(sh.name, path_kind(&sh), &local, now)
+                } else {
+                    Vec::new()
+                }
+            };
+            for line in said {
+                olc_net::info!("{line}");
             }
-        };
-        for line in said {
-            olc_net::info!("{line}");
         }
         if sh.closing.load(Ordering::Acquire) && drain_until.is_none() {
             let _ = lock(&sh.rtc).close();
@@ -1360,14 +1391,14 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                     woke = now;
                     let fed = match relays.recv(src, &data, now) {
                         Arrival::Direct => {
-                            lock(&sh.rx_stats).wire(&data);
+                            on_wire(&sh, &data);
                             feed_udp(&sh, at, Receive::new(Protocol::Udp, src, sh.local, &data))
                         }
                         // The TURN server's own words are no packet of the
                         // peer's.
                         Arrival::Handled => Ok(false),
                         Arrival::Relayed { relayed, data } => {
-                            lock(&sh.rx_stats).wire(data.data());
+                            on_wire(&sh, data.data());
                             feed_udp(
                                 &sh,
                                 at,
@@ -1390,7 +1421,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 let mut fed = Ok(false);
                 relays.recv_stream(&chunk, now, |relayed, peer, data| {
                     if let Ok(heard) = fed {
-                        lock(&sh.rx_stats).wire(data);
+                        on_wire(&sh, data);
                         fed = feed_udp(&sh, now, Receive::new(Protocol::Udp, peer, relayed, data))
                             .map(|took| took || heard);
                     }
@@ -1405,7 +1436,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 let now = Instant::now();
                 woke = now;
                 let fed = conns.turn(i, what, |from, to, packet| {
-                    lock(&sh.rx_stats).wire(packet);
+                    on_wire(&sh, packet);
                     feed(&sh, now, Receive::new(Protocol::Tcp, from, to, packet)).map(|_| ())
                 });
                 if let Err(e) = fed {
@@ -1427,10 +1458,12 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     }
     sh.ended.store(true, Ordering::Release);
     sh.progressed.notify_waiters();
-    let local = receive_path(&sh, inode, turns);
-    let said = lock(&sh.rx_stats).ended(sh.name, path_kind(&sh), &local, Instant::now());
-    for line in said {
-        olc_net::info!("{line}");
+    if let Some(stats) = &sh.rx_stats {
+        let local = receive_path(&sh, inode, turns);
+        let said = lock(stats).ended(sh.name, path_kind(&sh), &local, Instant::now());
+        for line in said {
+            olc_net::info!("{line}");
+        }
     }
     olc_net::info!("webrtc: {} peer connection ended: {reason}", sh.name);
     if sh.ice_mode.tcp() {
@@ -1530,6 +1563,14 @@ fn receive_buffer(sock: &std::net::UdpSocket) -> Option<usize> {
     let sock = socket2::SockRef::from(sock);
     let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUFFER);
     sock.recv_buffer_size().ok()
+}
+
+/// A datagram that reached the peer, for the receive statistics; nothing
+/// while they are off.
+fn on_wire(sh: &Shared, datagram: &[u8]) {
+    if let Some(stats) = &sh.rx_stats {
+        lock(stats).wire(datagram);
+    }
 }
 
 /// The receive path's counts for the statistics: the kernel's drops for the
@@ -2985,67 +3026,105 @@ mod tests {
         .await;
     }
 
-    /// A peer whose link turned raw packets on counts what it receives in
-    /// its receive statistics (rxstats): str0m hands them up in RTP mode.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn raw_packets_feed_the_receive_statistics() {
+    /// `a` sends `b` 20 RTP packets on a video line; returns both once `b`
+    /// took them all. `b`'s link asks for raw packets; `stats` is the
+    /// receive statistics' switch for `b`, `None` the process's.
+    async fn twenty_rtp_packets(b_name: &'static str, stats: Option<bool>) -> (Peer, Peer) {
         use str0m::format::Codec;
         use str0m::media::{Direction, MediaKind};
         use str0m::rtp::{RtpWrite, SeqNo};
 
+        crate::init();
+        let (a, mut a_rx) = Peer::start(&config("a", 1 << 20)).unwrap();
+        let raw = |c: RtcConfig| c.enable_raw_packets(true);
+        let (b, mut b_rx) = match stats {
+            Some(on) => Peer::start_with(&config(b_name, 1 << 20), on, raw),
+            None => Peer::start_tuned(&config(b_name, 1 << 20), raw),
+        }
+        .unwrap();
+        let (got_tx, mut got) = mpsc::unbounded_channel();
+        b.set_rtp_sink(Some(Box::new(move |p: &RtpPacket| {
+            let _ = got_tx.send(p.header.sequence_number);
+        })));
+        let (offer, pending, mid) = a.with_rtc(|rtc| {
+            let mut api = rtc.sdp_api();
+            let mid = api.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+            let (offer, pending) = api.apply().unwrap();
+            (offer, pending, mid)
+        });
+        let offer = SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap();
+        let answer = b.with_rtc(|rtc| rtc.sdp_api().accept_offer(offer)).unwrap();
+        a.with_rtc(|rtc| rtc.sdp_api().accept_answer(pending, answer))
+            .unwrap();
+        let ca = Candidate::from_sdp_string(&a.add_host_candidate().unwrap()).unwrap();
+        let cb = Candidate::from_sdp_string(&b.add_host_candidate().unwrap()).unwrap();
+        a.add_remote_candidate(cb);
+        b.add_remote_candidate(ca);
+        let mut up = (false, false);
+        while !(up.0 && up.1) {
+            tokio::select! {
+                Some(e) = a_rx.recv() => if let PeerEvent::Connected = e { up.0 = true },
+                Some(e) = b_rx.recv() => if let PeerEvent::Connected = e { up.1 = true },
+            }
+        }
+        let pt = a.with_rtc(|rtc| {
+            rtc.codec_config()
+                .find(|p| p.spec().codec == Codec::Vp8)
+                .unwrap()
+                .pt()
+        });
+        for i in 0..20u16 {
+            a.with_rtc(|rtc| {
+                let mut api = rtc.direct_api();
+                let tx = api.stream_tx_by_mid(mid, None).unwrap();
+                tx.write_rtp(RtpWrite::new(
+                    pt,
+                    SeqNo::from(u64::from(i) + 1),
+                    3000 * u32::from(i),
+                    Instant::now(),
+                    vec![0x90, 0x80, u8::try_from(i).unwrap(), 7, 7],
+                ));
+            });
+        }
+        for _ in 0..20 {
+            got.recv().await.unwrap();
+        }
+        b.set_rtp_sink(None);
+        (a, b)
+    }
+
+    /// With the switch unset (the default), a peer keeps no receive
+    /// statistics and str0m hands up no raw packet, even for a link that
+    /// asks for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_receive_statistics_are_off_by_default() {
+        if std::env::var_os(crate::RX_STATS_ENV).is_some() {
+            eprintln!(
+                "{} is set: the default is not what this run tests",
+                crate::RX_STATS_ENV
+            );
+            return;
+        }
+        assert!(!crate::rx_stats_enabled());
         bounded(async {
-            crate::init();
-            let (a, mut a_rx) = Peer::start(&config("a", 1 << 20)).unwrap();
-            let (b, mut b_rx) =
-                Peer::start_tuned(&config("b", 1 << 20), |c| c.enable_raw_packets(true)).unwrap();
-            let (got_tx, mut got) = mpsc::unbounded_channel();
-            b.set_rtp_sink(Some(Box::new(move |p: &RtpPacket| {
-                let _ = got_tx.send(p.header.sequence_number);
-            })));
-            let (offer, pending, mid) = a.with_rtc(|rtc| {
-                let mut api = rtc.sdp_api();
-                let mid = api.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
-                let (offer, pending) = api.apply().unwrap();
-                (offer, pending, mid)
-            });
-            let offer = SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap();
-            let answer = b.with_rtc(|rtc| rtc.sdp_api().accept_offer(offer)).unwrap();
-            a.with_rtc(|rtc| rtc.sdp_api().accept_answer(pending, answer))
-                .unwrap();
-            let ca = Candidate::from_sdp_string(&a.add_host_candidate().unwrap()).unwrap();
-            let cb = Candidate::from_sdp_string(&b.add_host_candidate().unwrap()).unwrap();
-            a.add_remote_candidate(cb);
-            b.add_remote_candidate(ca);
-            let mut up = (false, false);
-            while !(up.0 && up.1) {
-                tokio::select! {
-                    Some(e) = a_rx.recv() => if let PeerEvent::Connected = e { up.0 = true },
-                    Some(e) = b_rx.recv() => if let PeerEvent::Connected = e { up.1 = true },
-                }
-            }
-            let pt = a.with_rtc(|rtc| {
-                rtc.codec_config()
-                    .find(|p| p.spec().codec == Codec::Vp8)
-                    .unwrap()
-                    .pt()
-            });
-            for i in 0..20u16 {
-                a.with_rtc(|rtc| {
-                    let mut api = rtc.direct_api();
-                    let tx = api.stream_tx_by_mid(mid, None).unwrap();
-                    tx.write_rtp(RtpWrite::new(
-                        pt,
-                        SeqNo::from(u64::from(i) + 1),
-                        3000 * u32::from(i),
-                        Instant::now(),
-                        vec![0x90, 0x80, u8::try_from(i).unwrap(), 7, 7],
-                    ));
-                });
-            }
-            for _ in 0..20 {
-                got.recv().await.unwrap();
-            }
-            assert_eq!(lock(&b.sh.rx_stats).packets(), 20);
+            let (a, b) = twenty_rtp_packets("b-off", None).await;
+            assert!(b.sh.rx_stats.is_none());
+            assert_eq!(b.sh.raw_seen.load(Ordering::Relaxed), 0);
+            a.close();
+            b.close();
+        })
+        .await;
+    }
+
+    /// A peer whose link turned raw packets on counts what it receives in
+    /// its receive statistics (rxstats) when the switch is on: str0m hands
+    /// them up in RTP mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_packets_feed_the_receive_statistics() {
+        bounded(async {
+            let (a, b) = twenty_rtp_packets("b", Some(true)).await;
+            assert!(b.sh.raw_seen.load(Ordering::Relaxed) >= 20);
+            assert_eq!(lock(b.sh.rx_stats.as_ref().unwrap()).packets(), 20);
             // The driver says the counts once the interval passed.
             let said = Arc::new(Mutex::new(Vec::<String>::new()));
             let keep = Arc::clone(&said);
@@ -3085,7 +3164,6 @@ mod tests {
                 path.contains("dropped 0 in 5 s (0 in all); the driver was busy"),
                 "{path}"
             );
-            b.set_rtp_sink(None);
             a.close();
             b.close();
         })

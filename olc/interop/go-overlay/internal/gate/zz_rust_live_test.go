@@ -52,10 +52,16 @@ var gateRustOnly = flag.Bool("olcrtc.gate-rust-only", false,
 	"TestGateRustLive without the Go client: one join fewer (the server and the Rust client)")
 
 // TestGateRustLive is the rust step on the local target's SaluteJazz pair.
+// rxStatsEnv turns the Rust client's receive statistics on (olc-rtc's
+// rxstats, off by default): the runs whose logs are read for them set it,
+// and the client child inherits it.
+const rxStatsEnv = "OLC_RX_STATS"
+
 func TestGateRustLive(t *testing.T) {
 	if !*gateOn || !*gateRustLive || *gateTargetName != targetLocal {
 		t.Skip("the live rust step runs with -olcrtc.gate -olcrtc.gate-rust-live -olcrtc.gate-target=local")
 	}
+	t.Setenv(rxStatsEnv, "1")
 	// SaluteJazz is a fresh anonymous room per run, over datachannel alone,
 	// and runs on the live budget below. The other carriers are the gate's
 	// pool rooms (the OLCRTC_GATE_*_ROOMS and _HOSTS of the leg), over the

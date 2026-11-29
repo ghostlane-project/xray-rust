@@ -747,14 +747,16 @@ impl Negotiation {
         olc_rtc::init();
         // Raw packets feed the receive statistics said at info (olc-rtc's
         // rxstats): a diagnostic of the S2 gap, what the live downlink
-        // loses, what it asks for again and what it reports.
+        // loses, what it asks for again and what it reports. Only while
+        // `OLC_RX_STATS=1` (`olc_rtc::rx_stats_enabled`): off, str0m hands
+        // up nothing.
         let (peer, events) = Peer::start_tuned(config, |c| {
             // RTCP as pion's default interceptors send it (str0m's XRAY-PATCH
             // `set_pion_rtcp`): the Go engine's receiver reports, feedback
             // cadence and sender SSRCs, nothing it does not send.
             with_codecs(c, &codecs)
                 .set_rtcp_report_interval_audio(RECEIVER_REPORT_EVERY)
-                .enable_raw_packets(true)
+                .enable_raw_packets(olc_rtc::rx_stats_enabled())
                 .set_pion_rtcp(true)
         })
         .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;

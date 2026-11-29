@@ -61,6 +61,7 @@ mod vkshape;
 
 use std::sync::Arc;
 
+pub use rxstats::{enabled as rx_stats_enabled, RX_STATS_ENV};
 pub use str0m;
 pub use str0m::config::{CryptoProvider, DtlsVersion};
 

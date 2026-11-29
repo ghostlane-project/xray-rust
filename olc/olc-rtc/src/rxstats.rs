@@ -31,7 +31,15 @@
 //! deep the queue between the socket's reader and the driver got and what
 //! it dropped, and how busy the driver was, split into what str0m took in,
 //! what it put out, and the media sink.
+//!
+//! All of it is off unless the process is started with [`RX_STATS_ENV`]`=1`
+//! ([`enabled`], read once): off, a peer asks str0m for no raw packet, looks
+//! at no datagram, reads no kernel count and says none of these lines. The
+//! path line (`ICE nominated pair: direct udp`, ` (moved)` when it moves)
+//! and the socket's receive buffer line are said either way.
 
+use std::ffi::OsStr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use str0m::format::CodecConfig;
@@ -361,6 +369,24 @@ pub(crate) struct RxStats {
     queue_dropped_last: u64,
     queue_high_all: usize,
     turns_all: Turns,
+}
+
+/// The environment variable that turns the receive statistics on for the
+/// process: `1` is on, anything else or nothing is off. The gate's live and
+/// fake runs set it where they read the lines.
+pub const RX_STATS_ENV: &str = "OLC_RX_STATS";
+
+/// Whether the receive statistics are on ([`RX_STATS_ENV`]); read from the
+/// environment once per process.
+#[must_use]
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var_os(RX_STATS_ENV).as_deref()))
+}
+
+/// The switch's value: on for `1` alone.
+fn switch_on(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 impl RxStats {
@@ -826,6 +852,16 @@ impl RxStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OLC_RX_STATS=1` alone turns the statistics on; unset is off.
+    #[test]
+    fn the_switch_is_on_for_one_alone() {
+        assert!(!switch_on(None));
+        assert!(switch_on(Some(OsStr::new("1"))));
+        for off in ["", "0", "true", "yes", " 1", "1 "] {
+            assert!(!switch_on(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
 
     #[test]
     fn nothing_is_said_before_a_raw_packet() {
