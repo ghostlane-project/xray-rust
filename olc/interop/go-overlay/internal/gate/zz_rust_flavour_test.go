@@ -345,6 +345,11 @@ func startChild(ctx context.Context, who, bin, dir, name string, cfg []byte, env
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(runCtx, bin, path)
+	// LAB ONLY (lab/jitsi-live-upload-*): the clients run through the lab's
+	// wrapper, which puts them in the cgroup whose sockets lab-netem.sh marks.
+	if wrap := os.Getenv("OLC_LAB_WRAP"); wrap != "" {
+		cmd = exec.CommandContext(runCtx, wrap, bin, path)
+	}
 	if len(env) != 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
