@@ -25,8 +25,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 crate-type = ["cdylib", "rlib", "staticlib"]
 
 [dependencies]
-# AtomicU64 on targets without 64-bit atomics (mips32): the alias crate of the xray-rust workspace.
-ghostlane-atomic64 = { path = "../../crates/ghostlane-atomic64" }
 zeroize = { version = "1.8.2", features = ["alloc"] }
 aead = { version = "0.5.2" }
 aws-lc-rs = { version = "1.16.2", optional = true }
@@ -96,6 +94,11 @@ nix = { version = "0.31", default-features = false, features = [
   "uio",
   "user",
 ] }
+
+# AtomicU64 where the target has no 64-bit atomics (mips32): portable-atomic's
+# lock-based fallback, behind src/atomic64.rs (xray-rust router patch).
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1.11", features = ["fallback"] }
 
 [features]
 default = ["aws-lc-rs"]

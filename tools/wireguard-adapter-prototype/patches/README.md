@@ -91,8 +91,15 @@ before it stays. Nothing changes on other platforms or with `tun` on.
 Apply [gotatun-router-atomics.patch](gotatun-router-atomics.patch) after the Windows build patch.
 32-bit MIPS (`mipsel-unknown-linux-musl`, most cheap routers) has no 64-bit
 atomics, so `std::sync::atomic::AtomicU64` does not exist there. The Noise
-session counters and the rate limiter take `AtomicU64` from the workspace's
-`crates/ghostlane-atomic64` instead (a path dependency): it re-exports std's
-type wherever the target has 64-bit atomics, so nothing changes on amd64,
-arm64, armv7 or any Apple, Android or Windows target, and uses
-portable-atomic's lock-based fallback only where it has not.
+session counters and the rate limiter take `AtomicU64` from a new module of
+GotaTun's own, `src/atomic64.rs`, instead: it re-exports std's type wherever
+the target has 64-bit atomics, so nothing changes on amd64, arm64, armv7 or any
+Apple, Android or Windows target, and uses portable-atomic's lock-based
+fallback only where it has not. portable-atomic is a dependency only for those
+targets (`cfg(not(target_has_atomic = "64"))`); the patch adds it, at the
+1.15.0 the workspace already locks, and its one edge to upstream's lockfile.
+The patch is self-contained on purpose: `scripts/check-wireguard-runtime.sh`
+builds and tests upstream's tree, patched, in a temporary directory of its own,
+where no path into this workspace resolves. The workspace's other crates take
+the same types from `crates/ghostlane-atomic64`;
+`scripts/ghostlane/check-atomic64.py` allows only these two aliases.

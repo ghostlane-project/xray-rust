@@ -19,6 +19,7 @@
 // `RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features`
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod atomic64;
 mod crypto;
 mod preshared_key;
 pub use preshared_key::PresharedKey;

@@ -2,7 +2,9 @@
 """check-atomic64.py [--selftest] [root]
 
 Fails when shipped Rust code takes AtomicU64 or AtomicI64 from anywhere but
-crates/ghostlane-atomic64. 32-bit MIPS routers (mipsel-unknown-linux-musl)
+crates/ghostlane-atomic64 (or, inside vendored GotaTun, its own alias module
+src/atomic64.rs, which the router patch adds so that upstream's tree, patched
+in a directory of its own, needs nothing from this workspace). 32-bit MIPS routers (mipsel-unknown-linux-musl)
 have no 64-bit atomics: std's AtomicU64 and AtomicI64 do not exist there, and
 one direct use breaks the router build of the whole engine. The alias crate
 is std's own type wherever the target has 64-bit atomics, so amd64 and arm64
@@ -10,7 +12,7 @@ pay nothing; portable-atomic named directly would cost them its lock-based
 fallback, so that is refused too.
 
 Scanned: every tracked .rs file under crates/, olc/ and vendor/, except the
-alias crate and test, bench, example and fuzz code (no router build compiles
+two aliases and test, bench, example and fuzz code (no router build compiles
 them). Refused:
   std::sync::atomic::AtomicU64 (or core::, or AtomicI64)
   atomic::{..., AtomicU64, ...}   a use tree, nested or over several lines
@@ -22,7 +24,7 @@ import re
 import subprocess
 import sys
 
-ALIAS = "crates/ghostlane-atomic64/"
+ALIASES = ("crates/ghostlane-atomic64/", "vendor/gotatun/src/atomic64.rs")
 SKIP_DIRS = {"tests", "benches", "examples", "fuzz"}
 RULES = [
     (re.compile(r"\b(?:std|core)::sync::atomic::Atomic[UI]64\b"), "std's 64-bit atomic named directly"),
@@ -36,7 +38,7 @@ COMMENT = re.compile(r"//[^\n]*")
 
 
 def scanned(path):
-    if not path.endswith(".rs") or path.startswith(ALIAS):
+    if not path.endswith(".rs") or path.startswith(ALIASES):
         return False
     if not path.startswith(("crates/", "olc/", "vendor/")):
         return False
@@ -70,6 +72,8 @@ def selftest():
     good = {
         "alias": "use ghostlane_atomic64::AtomicU64;\nuse std::sync::atomic::{AtomicBool, Ordering};\n",
         "alias path": "x: ghostlane_atomic64::AtomicI64,\n",
+        "gotatun's alias": "use crate::atomic64::AtomicU64;\nuse std::sync::atomic::Ordering;\n",
+        "gotatun's alias in a tree": "use crate::{\n    atomic64::AtomicU64,\n    noise::errors::WireGuardError,\n};\n",
         "32-bit only": "use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};\n",
         "glob without 64": "use std::sync::atomic::*;\nstatic X: AtomicU32 = AtomicU32::new(0);\n",
         "comment": "// std::sync::atomic::AtomicU64 does not exist on mips32\n",
@@ -89,6 +93,8 @@ def selftest():
         ("olc/olc-rtc/src/peer.rs", True),
         ("vendor/gotatun/src/noise/session.rs", True),
         ("crates/ghostlane-atomic64/src/lib.rs", False),
+        ("vendor/gotatun/src/atomic64.rs", False),
+        ("vendor/gotatun/src/noise/rate_limiter.rs", True),
         ("crates/xray-core-rs/tests/udp.rs", False),
         ("olc/vendor/str0m-0.25.0/examples/chat.rs", False),
         ("fuzz/fuzz_targets/x.rs", False),
@@ -116,12 +122,12 @@ def main(argv):
         with open(f"{root}/{path}", encoding="utf-8", errors="replace") as f:
             text = f.read()
         for line, why in problems(path, text):
-            print(f"{path}:{line}: {why}; take it from ghostlane_atomic64 (crates/ghostlane-atomic64)")
+            print(f"{path}:{line}: {why}; take it from ghostlane_atomic64 (crates/ghostlane-atomic64), in GotaTun from crate::atomic64")
             bad += 1
     if bad:
         print(f"check-atomic64: {bad} direct 64-bit atomic(s) in {count} files: the mipsel router build has none", file=sys.stderr)
         return 1
-    print(f"check-atomic64: ok, {count} files take AtomicU64/AtomicI64 only from ghostlane_atomic64")
+    print(f"check-atomic64: ok, {count} files take AtomicU64/AtomicI64 only from the aliases")
     return 0
 
 

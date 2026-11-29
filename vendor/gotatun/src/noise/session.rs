@@ -12,12 +12,12 @@
 
 use crate::crypto::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use crate::{
+    atomic64::AtomicU64,
     noise::errors::WireGuardError,
     noise::index_table::Index,
     packet::{Packet, WgData, WgDataHeader, WgKind},
 };
 use bytes::{Buf, BytesMut};
-use ghostlane_atomic64::AtomicU64;
 use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 use zerocopy::FromBytes;

@@ -34,10 +34,12 @@ The Windows build patch gates one `wintun_bindings` error downcast in
 Without it the production feature set (`ring,device`) does not compile for
 Windows. Nothing changes where `tun` is on or off elsewhere.
 The router atomics patch takes `AtomicU64` in `noise/session.rs` and
-`noise/rate_limiter.rs` from the workspace's `crates/ghostlane-atomic64` (a
-path dependency): std's own type wherever the target has 64-bit atomics, and
-portable-atomic's lock-based fallback on 32-bit MIPS routers, which have none.
-Nothing changes on any other target.
+`noise/rate_limiter.rs` from a new module, `src/atomic64.rs`: std's own type
+wherever the target has 64-bit atomics, and portable-atomic's lock-based
+fallback on 32-bit MIPS routers, which have none. portable-atomic 1.15.0 is a
+dependency only where the target has no 64-bit atomics, with one new package
+and one edge in the upstream lockfile. The patch needs nothing outside
+upstream's tree. Nothing changes on any other target.
 `tools/wireguard-adapter-prototype/prepare_vendor.py` copies the crate sources,
 README and license notices, expands workspace manifest fields/dependencies and
 removes benchmark declarations. It does not copy upstream's privileged TUN runner.
