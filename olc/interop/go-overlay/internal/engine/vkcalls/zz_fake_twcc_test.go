@@ -56,6 +56,11 @@ type FakeVKTWCC struct {
 	// did not.
 	Received int `json:"received"`
 	Missing  int `json:"missing"`
+	// Unnamed is the numbers between the end of one feedback and the base
+	// of the next: numbers no feedback said anything of (a receiver that
+	// starts each feedback at its first unreported arrival leaves a loss
+	// that falls between two feedbacks out; Chrome and pion name it).
+	Unnamed int `json:"unnamed"`
 	// Pairs is the consecutive received packets compared: AbsSumUS adds
 	// |arrival delta - send delta|, SignedSumUS adds arrival delta - send
 	// delta (above zero: the receiver saw the gaps grow), Zero counts the
@@ -82,6 +87,9 @@ type fakeVKFeedbackRecord struct {
 	probe   [1 << 16]bool  // the number went on a padding-only probe
 	lastFb  time.Time
 	buckets []*FakeVKTWCC
+	// end is one past the highest number a feedback named so far.
+	end     uint16
+	haveEnd bool
 }
 
 // stamp keeps when the packet with transport-wide number seq went out,
@@ -140,6 +148,14 @@ func (f *fakeVKFeedbackRecord) read(fb *rtcp.TransportLayerCC, at time.Time) {
 	}
 	f.lastFb = at
 	seq := fb.BaseSequenceNumber
+	if f.haveEnd {
+		if d := int16(seq - f.end); d > 0 {
+			b.Unnamed += int(d)
+		}
+	}
+	if end := seq + fb.PacketStatusCount; !f.haveEnd || int16(end-f.end) > 0 {
+		f.end, f.haveEnd = end, true
+	}
 	arrival := int64(fb.ReferenceTime) * 64000 // µs
 	next := 0
 	var prevArrival, prevSent int64

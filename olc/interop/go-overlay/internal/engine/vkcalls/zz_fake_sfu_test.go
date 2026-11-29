@@ -238,6 +238,11 @@ type fakeVKLeg struct {
 	conn  *websocket.Conn
 	wsMu  sync.Mutex
 
+	// signalMu guards signalAt, when the leg's first signalling arrived
+	// (OLC_FAKE_VK_SIGNAL_DIR).
+	signalMu sync.Mutex
+	signalAt time.Time
+
 	// Under room.mu.
 	commands    []string
 	answers     int
@@ -791,7 +796,48 @@ func fakeVKWant(name string, sequence int64) ([]byte, error) {
 }
 
 // onFrame holds one signalling frame to the engine's.
+// signal appends one thing the leg sent to <OLC_FAKE_VK_SIGNAL_DIR>/<role>-<id>.txt,
+// with the milliseconds since its first: every WebSocket frame (its SDP and
+// session id left out) and every producerCommand frame, for a diff of what
+// two clients say to the SFU.
+func (l *fakeVKLeg) signal(kind string, data []byte) {
+	dir := os.Getenv("OLC_FAKE_VK_SIGNAL_DIR")
+	if dir == "" {
+		return
+	}
+	l.signalMu.Lock()
+	defer l.signalMu.Unlock()
+	now := time.Now()
+	if l.signalAt.IsZero() {
+		l.signalAt = now
+	}
+	line := string(data)
+	if kind == "ws" {
+		var frame map[string]any
+		if json.Unmarshal(data, &frame) == nil {
+			for _, k := range []string{"description", "sessionId", "candidate"} {
+				if _, ok := frame[k]; ok {
+					frame[k] = "<" + k + ">"
+				}
+			}
+			if b, err := json.Marshal(frame); err == nil {
+				line = string(b)
+			}
+		}
+	} else {
+		line = hex.EncodeToString(data)
+	}
+	name := filepath.Join(dir, fmt.Sprintf("%s-%s.txt", l.guest.role, l.guest.id))
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(f, "%6d %s %s\n", now.Sub(l.signalAt).Milliseconds(), kind, line)
+	_ = f.Close()
+}
+
 func (l *fakeVKLeg) onFrame(data []byte) {
+	l.signal("ws", data)
 	var head struct {
 		Command     string `json:"command"`
 		Sequence    int64  `json:"sequence"`
@@ -1911,6 +1957,7 @@ func fakeVKReadControl(frame []byte) (fakeVKControl, error) {
 
 // onControl takes one producerCommand frame.
 func (l *fakeVKLeg) onControl(frame []byte) {
+	l.signal("dc", frame)
 	r := l.room
 	cmd, err := fakeVKReadControl(frame)
 	if err != nil {
