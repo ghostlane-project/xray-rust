@@ -574,6 +574,10 @@ impl Generation {
     /// Writes one command on `producerCommand`, fire and forget as Go's
     /// `Send`.
     fn send(&self, what: &str, frame: &[u8]) {
+        olc_net::debug!(
+            "vkcalls: {what} sent on producerCommand: {}",
+            hex_bytes(frame)
+        );
         match self.peer.write(self.command, true, frame) {
             Ok(true) => {}
             Ok(false) => olc_net::debug!("vkcalls: {what}: the command channel is full"),
@@ -1936,6 +1940,16 @@ pub async fn join(join: Join<'_>) -> Result<Joined, Error> {
     })
 }
 
+/// `bytes` in lowercase hex, as the Go engine logs a producer command.
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+}
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};

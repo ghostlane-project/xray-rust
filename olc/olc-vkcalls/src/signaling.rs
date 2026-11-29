@@ -1393,6 +1393,16 @@ impl Signaling {
             return Err(SignalingError::Closed(name.to_owned()));
         };
         let frame = ordered_command_frame(name, sequence, payload)?;
+        // A live run's record of what was said to the SFU; an answer's SDP is
+        // logged where it is made (session.rs).
+        if name == "accept-producer" {
+            olc_net::debug!(
+                "vkcalls: command {name} {sequence} sent, {} bytes",
+                frame.len()
+            );
+        } else {
+            olc_net::debug!("vkcalls: command {name} {sequence} sent: {frame}");
+        }
         let mut unfinished = Unfinished(Some(shared));
         let sent = writer.send_text(&frame).await;
         // The frame is not kept while its response is waited for.
