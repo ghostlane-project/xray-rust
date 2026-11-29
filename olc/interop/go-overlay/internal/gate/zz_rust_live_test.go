@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 var gateRustLive = flag.Bool("olcrtc.gate-rust-live", false,
@@ -86,6 +87,15 @@ func TestGateRustLive(t *testing.T) {
 	if *gateRustLiveScenarios != "" {
 		want := strings.Split(*gateRustLiveScenarios, ",")
 		registry = slices.DeleteFunc(slices.Clone(registry), func(s Scenario) bool { return !slices.Contains(want, s.ID) })
+	}
+	// XRAY-DIAG (not for landing): on the A/B, S0 pushes liveS0Pushes times,
+	// so one run gives several samples of an upload through the bridge.
+	if liveAB {
+		for i := range registry {
+			if registry[i].ID == "S0" {
+				registry[i].Run = repeatedS0(liveS0Pushes)
+			}
+		}
 	}
 	registryMu.Unlock()
 	t.Cleanup(func() {
@@ -203,4 +213,29 @@ func (c *onceClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 		return nil, errLiveBudget
 	}
 	return c.Client.Start(ctx, ep)
+}
+
+// liveS0Pushes is how many pushes S0 makes on the A/B (a diagnosis branch).
+const liveS0Pushes = 6
+
+// repeatedS0 is S0 with n pushes instead of one: each is logged with its
+// time, and the cell's push flag is 1 only if every one went whole.
+func repeatedS0(n int) func(ctx context.Context, env *Env) (Metrics, error) {
+	return func(ctx context.Context, env *Env) (Metrics, error) {
+		m, err := runS0(ctx, env)
+		if err != nil || m[MetricPushOK] != 1 {
+			return m, err
+		}
+		for i := 2; i <= n; i++ {
+			at := time.Now()
+			err := Push(ctx, env.HTTP, env.Load.Sink, pushBytes)
+			env.Logf("S0 push %d of %d: %s..%s (%s): %v", i, n, at.UTC().Format("15:04:05.000"),
+				time.Now().UTC().Format("15:04:05.000"), time.Since(at).Round(time.Millisecond), err)
+			if err != nil {
+				m[MetricPushOK] = 0
+				break
+			}
+		}
+		return m, nil
+	}
 }
