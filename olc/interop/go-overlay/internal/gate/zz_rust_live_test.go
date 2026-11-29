@@ -18,6 +18,11 @@
 // run is the create call and two joins (the server, the Rust client). Go's known S2/S3 failures on this pair (known.go) apply to
 // the rust cells as they do to Go's. olc/interop/live.sh runs it with the
 // phones' build tags (the Go client is then the mobile flavour).
+//
+// The app's release gate runs the same test for Jitsi, MTS Link and VK Calls
+// too, in the gate's pool rooms (the OLCRTC_GATE_* of the leg) with the Rust
+// client alone and -olcrtc.gate-rust-live-scenarios=S0,S1,S2,S3: the cells of
+// the Go legs, under the client rust (scripts/gate-rust-live.sh of the app).
 
 package gate
 
@@ -28,12 +33,20 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
 
 var gateRustLive = flag.Bool("olcrtc.gate-rust-live", false,
 	"run TestGateRustLive: the Rust client in a real SaluteJazz room (joins the live service)")
+
+// gateRustLiveScenarios narrows the live step to some scenarios (the app's
+// release gate runs S0-S3 on every carrier, as its Go legs do); empty runs
+// every scenario the fakes' targets run.
+var gateRustLiveScenarios = flag.String("olcrtc.gate-rust-live-scenarios", "",
+	"TestGateRustLive: only these scenarios, comma-separated (S0,S1,S2,S3); empty = all")
 
 var gateRustOnly = flag.Bool("olcrtc.gate-rust-only", false,
 	"TestGateRustLive without the Go client: one join fewer (the server and the Rust client)")
@@ -43,20 +56,37 @@ func TestGateRustLive(t *testing.T) {
 	if !*gateOn || !*gateRustLive || *gateTargetName != targetLocal {
 		t.Skip("the live rust step runs with -olcrtc.gate -olcrtc.gate-rust-live -olcrtc.gate-target=local")
 	}
-	if *gateProviders != providerSaluteJazz || *gateTransports != transportData {
-		t.Fatalf("the live rust step runs SaluteJazz over datachannel alone: -olcrtc.gate-providers=%s "+
-			"-olcrtc.gate-transports=%s", providerSaluteJazz, transportData)
+	// SaluteJazz is a fresh anonymous room per run, over datachannel alone,
+	// and runs on the live budget below. The other carriers are the gate's
+	// pool rooms (the OLCRTC_GATE_*_ROOMS and _HOSTS of the leg), over the
+	// carrier's own transports, and run as the Go legs do: a server that did
+	// not come up and a client the provider refused are tried once more.
+	provider := *gateProviders
+	switch provider {
+	case providerSaluteJazz:
+		if *gateTransports != transportData {
+			t.Fatalf("the live rust step runs SaluteJazz over datachannel alone: -olcrtc.gate-providers=%s "+
+				"-olcrtc.gate-transports=%s", providerSaluteJazz, transportData)
+		}
+	case "jitsi", "mtslink", "vkcalls":
+	default:
+		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink or vkcalls: -olcrtc.gate-providers=%s", provider)
 	}
 	root := moduleRoot(t)
 	local, thresholds, secrets := gateTarget(t, root, "", false)
-	// The live budget: one room, and the Rust client joins once. The gate
-	// tries a server that did not come up and a client the provider refused
-	// once more; here neither is tried again.
-	target := &onceTarget{Target: local}
+	var target Target = local
+	if provider == providerSaluteJazz {
+		// The live budget: one room, and the Rust client joins once.
+		target = &onceTarget{Target: local}
+	}
 
 	registryMu.Lock()
 	saved := registry
 	registry = rtcScenarios(saved)
+	if *gateRustLiveScenarios != "" {
+		want := strings.Split(*gateRustLiveScenarios, ",")
+		registry = slices.DeleteFunc(slices.Clone(registry), func(s Scenario) bool { return !slices.Contains(want, s.ID) })
+	}
 	registryMu.Unlock()
 	t.Cleanup(func() {
 		registryMu.Lock()
@@ -64,17 +94,25 @@ func TestGateRustLive(t *testing.T) {
 		registryMu.Unlock()
 	})
 
-	rust := &onceClient{Client: rustClient{bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
+	var rust Client = rustClient{bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
 		extra: func(cfg *rustConfig) {
-			cfg.Provider = providerSaluteJazz
-			cfg.MaxJoins = 1
+			cfg.Provider = provider
+			if provider == providerSaluteJazz {
+				cfg.MaxJoins = 1
+			}
 			// What the run is for besides the cells: the preconnect's ALPN
 			// (tls: ... picked) and the DTLS line. The gate scrubs the room
 			// and the key from what it keeps.
 			cfg.Debug = true
-		}}}
+		}}
+	if provider == providerSaluteJazz {
+		rust = &onceClient{Client: rust}
+	}
 	clients := []Client{rust}
-	if !*gateRustOnly {
+	// Only SaluteJazz has a Go client beside it: the other carriers' pool
+	// rooms are the Go legs' too, and a run of both would be two joins of one
+	// room at once.
+	if !*gateRustOnly && provider == providerSaluteJazz {
 		goFlavour := ownFlavour(leanBuild)
 		if goFlavour == mobileFlavour {
 			phoneSettings(t)
@@ -85,7 +123,7 @@ func TestGateRustLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir = filepath.Join(dir, "live-"+providerSaluteJazz)
+	dir = filepath.Join(dir, "live-"+provider)
 	if err := os.MkdirAll(dir, artifactsPerm); err != nil {
 		t.Fatal(err)
 	}
