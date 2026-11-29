@@ -326,6 +326,8 @@ fn rtp_header(d: &[u8]) -> Option<Seen> {
 #[derive(Debug, Default)]
 pub(crate) struct RxStats {
     wire: Wire,
+    /// The sender and media SSRCs the last transport-wide feedback named.
+    feedback_names: Option<(u32, u32)>,
     started: Option<Instant>,
     next: Option<Instant>,
     since: Option<Instant>,
@@ -476,7 +478,10 @@ impl RxStats {
                     s.now.asked += asked;
                 }
             }
-            Rtcp::Twcc(_) => self.feedback_now += 1,
+            Rtcp::Twcc(t) => {
+                self.feedback_now += 1;
+                self.feedback_names = Some((*t.sender_ssrc, *t.ssrc));
+            }
             _ => {}
         }
     }
@@ -526,8 +531,13 @@ impl RxStats {
             s.sent_said = s.sent_last;
             lines.push(stream_line(name, i, s, c, "in 5 s") + &sent);
         }
+        let named = self
+            .feedback_names
+            .map_or_else(String::new, |(sender, media)| {
+                format!("; the last named sender ssrc {sender}, media ssrc {media}")
+            });
         lines.push(format!(
-            "webrtc: {name} receive: {} transport-wide feedback packets in 5 s, {} in all; path {path}",
+            "webrtc: {name} receive: {} transport-wide feedback packets in 5 s, {} in all; path {path}{named}",
             self.feedback_now,
             self.feedback_all + self.feedback_now
         ));
