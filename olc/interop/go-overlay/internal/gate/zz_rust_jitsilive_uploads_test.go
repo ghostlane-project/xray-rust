@@ -102,6 +102,9 @@ func TestGateRustJitsiLiveUploads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The Rust client's SCTP state every 5 s (cwnd, T3 timeouts, fast
+	// retransmits) is in its log only with the receive statistics on.
+	t.Setenv(rxStatsEnv, "1")
 	netem := os.Getenv("OLC_LAB_NETEM")
 	if netem == "" || os.Getenv("OLC_LAB_WRAP") == "" {
 		t.Fatal("OLC_LAB_NETEM and OLC_LAB_WRAP must be set (lab-netem.sh up writes them)")
@@ -219,6 +222,7 @@ func uploadsRound(t *testing.T, target Target, client Client, origin *liveOrigin
 		}
 		tally.skipped += max(n, 0)
 		t.Logf("uploads: %s: the server's lane: %d records skipped", name, n)
+		uploadsTrimServerLog(filepath.Join(dir, serverLogName))
 	}()
 	before := jvbCounters()
 	began := time.Now()
@@ -299,6 +303,44 @@ func uploadsPush(ctx context.Context, hc *http.Client, url string, size int64) (
 		return got, fmt.Errorf("the origin read %q, %d were sent", body, size)
 	}
 	return got, nil
+}
+
+// uploadsTrimServerLog leaves out the server's per-chunk SCTP lines (each
+// DATA received, each SACK sent, each reassembly signal): at the lab's rates
+// they are gigabytes, and what is read (retransmissions, timers, the lane) is
+// in the rest.
+func uploadsTrimServerLog(path string) {
+	in, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer func() { _ = in.Close() }()
+	tmp := path + ".trim"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return
+	}
+	w := bufio.NewWriterSize(out, 1<<20)
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	left := 0
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.Contains(line, "[sctp] ") && (strings.Contains(line, "] DATA: tsn=") ||
+			strings.Contains(line, "] sending SACK:") || strings.Contains(line, "reassemblyQueue readable") ||
+			strings.Contains(line, "readNotifier.signal")) {
+			left++
+			continue
+		}
+		_, _ = w.WriteString(line)
+		_ = w.WriteByte('\n')
+	}
+	_, _ = fmt.Fprintf(w, "(lab: %d per-chunk SCTP lines left out)\n", left)
+	if w.Flush() != nil || out.Close() != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 // uploadsSkipped is the last "N skipped" the server's lane logged, 0 when it
