@@ -17,6 +17,15 @@
 //! it (an SFU's sender, or the SFU itself), the rest on the way. Per peer:
 //! the transport-wide feedback packets sent, and the path media goes on.
 //!
+//! On the wire, before str0m ([`RxStats::wire`]): each RTP datagram's
+//! SSRC and payload type, whether it carries padding, and whether str0m
+//! took it (handed it up raw, which it does right before it registers its
+//! transport-wide number); and the transport-wide numbers themselves, one
+//! sequence across every stream the remote sends: gaps in it are packets
+//! the remote numbered and sent that never arrived, and a numbered packet
+//! str0m did not take is one its feedback never acknowledges. The
+//! extension's id is learned from the first packet str0m takes with one.
+//!
 //! And the peer's own receive path ([`Local`]): what the kernel dropped of
 //! the UDP socket's datagrams (Linux and Android, off `/proc/net/udp`), how
 //! deep the queue between the socket's reader and the driver got and what
@@ -123,9 +132,200 @@ pub(crate) struct Local {
     pub turns: Turns,
 }
 
+/// One RTP datagram off the wire, as its clear header says.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    ssrc: u32,
+    pt: u8,
+    seq: u16,
+    padded: bool,
+    /// The header extension's two-byte elements, `(id, value)`.
+    elements: Vec<(u8, u16)>,
+    /// Its transport-wide number, once the extension's id is known.
+    number: Option<u16>,
+    taken: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WireCounts {
+    packets: u64,
+    padded: u64,
+    taken: u64,
+}
+
+impl WireCounts {
+    fn add(&mut self, o: WireCounts) {
+        self.packets += o.packets;
+        self.padded += o.padded;
+        self.taken += o.taken;
+    }
+}
+
+#[derive(Debug)]
+struct WireRow {
+    ssrc: u32,
+    pt: u8,
+    now: WireCounts,
+    all: WireCounts,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Numbers {
+    seen: u64,
+    gaps: u64,
+    late: u64,
+    untaken: u64,
+}
+
+impl Numbers {
+    fn add(&mut self, o: Numbers) {
+        self.seen += o.seen;
+        self.gaps += o.gaps;
+        self.late += o.late;
+        self.untaken += o.untaken;
+    }
+}
+
+/// Datagrams kept until str0m has surely seen them (it sees each before
+/// the driver reads the next, but a TURN-over-TCP chunk feeds several).
+const PENDING_KEPT: usize = 64;
+
+/// The wire's counts ([`RxStats::wire`]).
+#[derive(Debug, Default)]
+struct Wire {
+    pending: std::collections::VecDeque<Seen>,
+    twcc_id: Option<u8>,
+    rows: Vec<WireRow>,
+    max: Option<u64>,
+    now: Numbers,
+    all: Numbers,
+}
+
+impl Wire {
+    fn row(&mut self, ssrc: u32, pt: u8) -> Option<&mut WireRow> {
+        let i = match self.rows.iter().position(|r| r.ssrc == ssrc && r.pt == pt) {
+            Some(i) => i,
+            None if self.rows.len() < STREAMS_KEPT => {
+                self.rows.push(WireRow {
+                    ssrc,
+                    pt,
+                    now: WireCounts::default(),
+                    all: WireCounts::default(),
+                });
+                self.rows.len() - 1
+            }
+            None => return None,
+        };
+        Some(&mut self.rows[i])
+    }
+
+    /// A transport-wide number seen: a new highest counts the numbers
+    /// skipped since the last as gaps; a lower one came late (or twice).
+    fn number(&mut self, n: u16) {
+        self.now.seen += 1;
+        let extended = match self.max {
+            Some(max) => extend_u16(max, n),
+            None => u64::from(n) + (1 << 16),
+        };
+        match self.max {
+            Some(max) if extended <= max => self.now.late += 1,
+            Some(max) => {
+                self.now.gaps += extended - max - 1;
+                self.max = Some(extended);
+            }
+            None => self.max = Some(extended),
+        }
+    }
+
+    /// The datagrams kept down to `keep` are settled, oldest first: one
+    /// str0m did not take that is numbered is a number its feedback never
+    /// acknowledges.
+    fn settle(&mut self, keep: usize) {
+        while self.pending.len() > keep {
+            if let Some(seen) = self.pending.pop_front() {
+                if !seen.taken && seen.number.is_some() {
+                    self.now.untaken += 1;
+                }
+            }
+        }
+    }
+}
+
+/// `n`, a 16-bit number, extended next to `max`, the highest so far.
+fn extend_u16(max: u64, n: u16) -> u64 {
+    let base = max & !0xffff;
+    let candidates = [base.wrapping_sub(1 << 16), base, base + (1 << 16)];
+    candidates
+        .iter()
+        .map(|b| b | u64::from(n))
+        .min_by_key(|c| c.abs_diff(max))
+        .unwrap_or(u64::from(n))
+}
+
+/// The clear header of an RTP datagram (SRTP keeps it in the clear): its
+/// SSRC, payload type, sequence number, padding bit and the extension's
+/// two-byte elements; `None` for anything else (RTCP, DTLS, STUN).
+fn rtp_header(d: &[u8]) -> Option<Seen> {
+    if d.len() < 12 || d[0] >> 6 != 2 || (192..=223).contains(&d[1]) {
+        return None;
+    }
+    let padded = d[0] & 0x20 != 0;
+    let pt = d[1] & 0x7f;
+    let seq = u16::from_be_bytes([d[2], d[3]]);
+    let ssrc = u32::from_be_bytes([d[8], d[9], d[10], d[11]]);
+    let mut at = 12 + 4 * usize::from(d[0] & 0x0f);
+    let mut elements = Vec::new();
+    if d[0] & 0x10 != 0 && d.len() >= at + 4 {
+        let profile = u16::from_be_bytes([d[at], d[at + 1]]);
+        let words = usize::from(u16::from_be_bytes([d[at + 2], d[at + 3]]));
+        at += 4;
+        let end = (at + 4 * words).min(d.len());
+        let mut i = at;
+        if profile == 0xbede {
+            while i < end {
+                let id = d[i] >> 4;
+                if id == 0 {
+                    i += 1;
+                    continue;
+                }
+                if id == 15 {
+                    break;
+                }
+                let len = usize::from(d[i] & 0x0f) + 1;
+                if len == 2 && i + 3 <= end {
+                    elements.push((id, u16::from_be_bytes([d[i + 1], d[i + 2]])));
+                }
+                i += 1 + len;
+            }
+        } else if profile & 0xfff0 == 0x1000 {
+            while i + 2 <= end {
+                let (id, len) = (d[i], usize::from(d[i + 1]));
+                if id == 0 {
+                    i += 1;
+                    continue;
+                }
+                if len == 2 && i + 4 <= end {
+                    elements.push((id, u16::from_be_bytes([d[i + 2], d[i + 3]])));
+                }
+                i += 2 + len;
+            }
+        }
+    }
+    Some(Seen {
+        ssrc,
+        pt,
+        seq,
+        padded,
+        elements,
+        number: None,
+        taken: false,
+    })
+}
+
 /// A peer's counts; empty until str0m hands up its first raw packet.
 #[derive(Debug, Default)]
 pub(crate) struct RxStats {
+    wire: Wire,
     started: Option<Instant>,
     next: Option<Instant>,
     since: Option<Instant>,
@@ -167,6 +367,58 @@ impl RxStats {
         Some(s)
     }
 
+    /// One datagram off the wire, before str0m sees it (the driver feeds
+    /// one, then polls str0m to its end, so what str0m hands up raw before
+    /// the next is this one's). Counted once the first raw packet came.
+    pub(crate) fn wire(&mut self, datagram: &[u8]) {
+        if self.started.is_none() {
+            return;
+        }
+        let Some(mut seen) = rtp_header(datagram) else {
+            return;
+        };
+        if let Some(row) = self.wire.row(seen.ssrc, seen.pt) {
+            row.now.packets += 1;
+            row.now.padded += u64::from(seen.padded);
+        }
+        seen.number = self
+            .wire
+            .twcc_id
+            .and_then(|id| seen.elements.iter().find(|e| e.0 == id).map(|e| e.1));
+        if let Some(n) = seen.number {
+            self.wire.number(n);
+        }
+        self.wire.pending.push_back(seen);
+        self.wire.settle(PENDING_KEPT);
+    }
+
+    /// str0m took the datagram with this SSRC, payload type and sequence
+    /// number, `twcc` its transport-wide number as str0m read it.
+    fn took(&mut self, ssrc: u32, pt: u8, seq: u16, twcc: Option<u16>) {
+        let wire = &mut self.wire;
+        let Some(seen) = wire
+            .pending
+            .iter_mut()
+            .find(|s| !s.taken && s.ssrc == ssrc && s.pt == pt && s.seq == seq)
+        else {
+            return;
+        };
+        seen.taken = true;
+        let (ssrc, pt) = (seen.ssrc, seen.pt);
+        if wire.twcc_id.is_none() {
+            if let Some(v) = twcc {
+                wire.twcc_id = seen.elements.iter().find(|e| e.1 == v).map(|e| e.0);
+                if wire.twcc_id.is_some() {
+                    seen.number = Some(v);
+                    wire.number(v);
+                }
+            }
+        }
+        if let Some(row) = wire.row(ssrc, pt) {
+            row.now.taken += 1;
+        }
+    }
+
     /// Takes one raw packet str0m handed up at `now`.
     pub(crate) fn take(&mut self, raw: &RawPacket, table: &CodecConfig, now: Instant) {
         if self.started.is_none() {
@@ -181,6 +433,12 @@ impl RxStats {
                 if let Some(s) = self.stream(*header.ssrc, Some(repair)) {
                     s.now.packets += 1;
                 }
+                self.took(
+                    *header.ssrc,
+                    *pt,
+                    header.sequence_number,
+                    header.ext_vals.transport_cc,
+                );
             }
             RawPacket::RtcpTx(rtcp) => self.sent(rtcp),
             RawPacket::RtcpRx(Rtcp::SenderReport(sr)) => {
@@ -275,7 +533,41 @@ impl RxStats {
         ));
         self.feedback_all += self.feedback_now;
         self.feedback_now = 0;
+        self.wire.settle(0);
+        lines.extend(self.wire_lines(name, false));
         lines.push(self.local_line(name, local, span));
+        lines
+    }
+
+    /// The wire's lines: per SSRC and payload type, then the transport-wide
+    /// numbers; for the interval (its counts moved into the totals), or in
+    /// all.
+    fn wire_lines(&mut self, name: &str, in_all: bool) -> Vec<String> {
+        let wire = &mut self.wire;
+        let span = if in_all { "in all" } else { "in 5 s" };
+        let mut lines = Vec::with_capacity(wire.rows.len() + 1);
+        for r in &mut wire.rows {
+            let c = r.now;
+            r.all.add(c);
+            r.now = WireCounts::default();
+            let c = if in_all { r.all } else { c };
+            lines.push(format!(
+                "webrtc: {name} on the wire: ssrc {} pt {}: {} packets {span} ({} with padding), str0m took {}",
+                r.ssrc, r.pt, c.packets, c.padded, c.taken
+            ));
+        }
+        let n = wire.now;
+        wire.all.add(n);
+        wire.now = Numbers::default();
+        let n = if in_all { wire.all } else { n };
+        let id = wire
+            .twcc_id
+            .map_or_else(|| "not learned yet".to_owned(), |id| id.to_string());
+        lines.push(format!(
+            "webrtc: {name} on the wire: {} transport-wide numbers {span}, {} skipped, {} came late or twice; \
+             {} numbered packets str0m did not take; the extension's id {id}",
+            n.seen, n.gaps, n.late, n.untaken
+        ));
         lines
     }
 
@@ -350,6 +642,8 @@ impl RxStats {
             self.feedback_all,
             took.as_secs()
         ));
+        self.wire.settle(0);
+        lines.extend(self.wire_lines(name, true));
         let since = self.since.unwrap_or(started);
         let _ = self.local_line(name, local, now.saturating_duration_since(since));
         let kernel = match self.kernel_last {
@@ -592,6 +886,81 @@ mod tests {
             lines[0].ends_with("; since its first report the sender says it sent 150, 50 received"),
             "{}",
             lines[0]
+        );
+    }
+
+    /// An RTP datagram as SRTP leaves its header: one-byte extension
+    /// elements, the transport-wide number among them under `id` 4.
+    fn datagram(ssrc: u32, pt: u8, seq: u16, number: u16, padded: bool) -> Vec<u8> {
+        let mut d = vec![0x90 | if padded { 0x20 } else { 0 }, pt];
+        d.extend_from_slice(&seq.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&ssrc.to_be_bytes());
+        // abs-send-time (3 bytes, id 3), then transport-cc (2 bytes, id 4).
+        d.extend_from_slice(&[0xbe, 0xde, 0, 2, 0x32, 1, 2, 3, 0x41]);
+        d.extend_from_slice(&number.to_be_bytes());
+        d.push(0);
+        d.extend_from_slice(&[0xaa; 20]);
+        d
+    }
+
+    /// On the wire: per SSRC and payload type what came and what str0m
+    /// took; the transport-wide numbers skipped and late, and the numbered
+    /// packets str0m did not take (its feedback never acknowledges them).
+    #[test]
+    fn the_wire_counts_the_numbers_str0m_never_took() {
+        assert_eq!(
+            rtp_header(&datagram(1, 104, 1, 100, true)),
+            Some(Seen {
+                ssrc: 1,
+                pt: 104,
+                seq: 1,
+                padded: true,
+                elements: vec![(4, 100)],
+                number: None,
+                taken: false,
+            })
+        );
+        assert_eq!(rtp_header(&[0x80, 200, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0]), None);
+        assert_eq!(extend_u16(0x1_fff0, 5), 0x2_0005);
+        assert_eq!(extend_u16(0x2_0005, 0xfff0), 0x1_fff0);
+
+        let mut stats = RxStats::default();
+        stats.wire(&datagram(1, 104, 0, 99, false));
+        assert!(
+            stats.wire.pending.is_empty(),
+            "nothing before str0m's first raw packet"
+        );
+        let t0 = Instant::now();
+        stats.started = Some(t0);
+        stats.since = Some(t0);
+        stats.next = Some(t0 + EVERY);
+        stats.wire(&datagram(1, 104, 1, 100, false));
+        stats.took(1, 104, 1, Some(100));
+        stats.wire(&datagram(1, 104, 2, 101, false));
+        stats.took(1, 104, 2, Some(101));
+        stats.wire(&datagram(1, 104, 3, 105, false));
+        stats.wire(&datagram(2, 105, 9, 103, false));
+        stats.wire(&datagram(2, 105, 10, 106, true));
+        stats.took(2, 105, 10, Some(106));
+        let lines = stats.due("p", "direct udp", &Local::default(), t0 + EVERY);
+        let wire: Vec<&String> = lines.iter().filter(|l| l.contains("on the wire")).collect();
+        assert_eq!(
+            wire,
+            [
+                "webrtc: p on the wire: ssrc 1 pt 104: 3 packets in 5 s (0 with padding), str0m took 2",
+                "webrtc: p on the wire: ssrc 2 pt 105: 2 packets in 5 s (1 with padding), str0m took 1",
+                "webrtc: p on the wire: 5 transport-wide numbers in 5 s, 3 skipped, 1 came late or twice; \
+                 2 numbered packets str0m did not take; the extension's id 4",
+            ]
+        );
+        stats.wire(&datagram(1, 104, 4, 107, false));
+        let lines = stats.ended("p", "direct udp", &Local::default(), t0 + EVERY);
+        assert!(
+            lines.iter().any(|l| l
+                == "webrtc: p on the wire: 6 transport-wide numbers in all, 3 skipped, 1 came late or twice; \
+                    3 numbered packets str0m did not take; the extension's id 4"),
+            "{lines:#?}"
         );
     }
 
