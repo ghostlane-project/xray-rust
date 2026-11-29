@@ -73,6 +73,20 @@ const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-se
 /// Video stays at str0m's (and pion's) 1 s.
 const RECEIVER_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Each line of `sdp` at debug, its ICE credentials and fingerprint left out:
+/// a live run's record of what the SFU offered and what was answered.
+fn log_sdp(what: &str, sdp: &str) {
+    for line in sdp.lines() {
+        let secret = ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:"]
+            .iter()
+            .find(|p| line.starts_with(*p));
+        match secret {
+            Some(p) => olc_net::debug!("vkcalls: {what}| {p}<left out>"),
+            None => olc_net::debug!("vkcalls: {what}| {line}"),
+        }
+    }
+}
+
 const TRANSPORT_CC: &str =
     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
 
@@ -735,9 +749,13 @@ impl Negotiation {
         // rxstats): a diagnostic of the S2 gap, what the live downlink
         // loses, what it asks for again and what it reports.
         let (peer, events) = Peer::start_tuned(config, |c| {
+            // RTCP as pion's default interceptors send it (str0m's XRAY-PATCH
+            // `set_pion_rtcp`): the Go engine's receiver reports, feedback
+            // cadence and sender SSRCs, nothing it does not send.
             with_codecs(c, &codecs)
                 .set_rtcp_report_interval_audio(RECEIVER_REPORT_EVERY)
                 .enable_raw_packets(true)
+                .set_pion_rtcp(true)
         })
         .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
         match Self::settle(&peer, offer, &given, (memo, claims), ids) {
@@ -844,6 +862,8 @@ impl Negotiation {
         };
         let mut shape = ShapeState::new();
         let answer = shape_answer(offer, &native, &mut shape)?;
+        log_sdp("offer", offer);
+        log_sdp("answer", &answer);
         Ok((
             Negotiation {
                 peer: peer.clone(),
@@ -891,6 +911,8 @@ impl Negotiation {
         self.known = section_mids(&given);
         drop(given);
         let answer = shape_answer(offer, &self.native, &mut self.shape)?;
+        log_sdp("offer again", offer);
+        log_sdp("answer again", &answer);
         Ok((answer, native_answer))
     }
 
