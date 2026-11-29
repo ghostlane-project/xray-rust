@@ -119,9 +119,10 @@ func TestGateRustLive(t *testing.T) {
 		}
 		clients = []Client{flavourClient(goFlavour), rust}
 	}
-	// The VK S2 diagnosis's A/B (zz_rust_live_wire_test.go): the Go client
-	// right after the Rust client, in the same room, and the wire counted.
-	if provider == "vkcalls" && liveAB {
+	// The diagnosis's A/B (zz_rust_live_wire_test.go): the Go client right
+	// after the Rust client, in the same room against the same server, and
+	// the wire counted; every carrier of the live step.
+	if liveAB {
 		goFlavour := ownFlavour(leanBuild)
 		if goFlavour == mobileFlavour {
 			phoneSettings(t)
@@ -137,7 +138,7 @@ func TestGateRustLive(t *testing.T) {
 	if err := os.MkdirAll(dir, artifactsPerm); err != nil {
 		t.Fatal(err)
 	}
-	if provider == "vkcalls" && liveAB {
+	if liveAB {
 		defer startWire(dir, t.Logf)()
 	}
 	rec := NewRecorder(Report{Target: target.Name(), Runner: runnerName()})

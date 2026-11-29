@@ -246,11 +246,21 @@ impl Wire for PeerWire {
             loop {
                 match self.peer.write(self.channel, false, text.as_bytes()) {
                     Ok(true) => return Ok(()),
-                    Ok(false) => self
-                        .peer
-                        .wait_buffered(self.channel, SCTP_BUFFERED / 2)
-                        .await
-                        .map_err(|e| WireError(e.to_string()))?,
+                    Ok(false) => {
+                        // XRAY-DIAG (not for landing)
+                        let t = std::time::Instant::now();
+                        let r = self
+                            .peer
+                            .wait_buffered(self.channel, SCTP_BUFFERED / 2)
+                            .await
+                            .map_err(|e| WireError(e.to_string()));
+                        crate::bridge::diag::add(&crate::bridge::diag::WIRE_FULL, 1);
+                        crate::bridge::diag::add(
+                            &crate::bridge::diag::WIRE_FULL_MS,
+                            t.elapsed().as_millis() as u64,
+                        );
+                        r?;
+                    }
                     Err(e) => return Err(WireError(e.to_string())),
                 }
             }

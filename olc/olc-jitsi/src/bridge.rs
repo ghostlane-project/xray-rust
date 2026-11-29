@@ -27,6 +27,64 @@ use crate::frame::{
 use crate::relaywin::{window_frame_bytes, Action, RelayWindow, Room, Timing};
 use crate::xmpp::conn::BoxFut;
 
+/// XRAY-DIAG (not for landing): what the send path did with each frame, and
+/// where a frame waits, said every 5 s while the bridge lives.
+pub(crate) mod diag {
+    use ghostlane_atomic64::AtomicU64;
+    use std::sync::atomic::Ordering;
+    pub static FRAMES_IN: AtomicU64 = AtomicU64::new(0);
+    pub static BYTES_IN: AtomicU64 = AtomicU64::new(0);
+    pub static SENT: AtomicU64 = AtomicU64::new(0);
+    pub static SENT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static DROP_STALE: AtomicU64 = AtomicU64::new(0);
+    pub static DROP_NO_WIRE: AtomicU64 = AtomicU64::new(0);
+    pub static DROP_CLOSED: AtomicU64 = AtomicU64::new(0);
+    pub static DROP_RELAY: AtomicU64 = AtomicU64::new(0);
+    pub static DROP_STALE_AFTER: AtomicU64 = AtomicU64::new(0);
+    pub static SEND_ERR: AtomicU64 = AtomicU64::new(0);
+    pub static BACKLOG_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static BACKLOG_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+    pub static RELAY_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static RELAY_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+    pub static WIRE_FULL: AtomicU64 = AtomicU64::new(0);
+    pub static WIRE_FULL_MS: AtomicU64 = AtomicU64::new(0);
+    pub static MARKS: AtomicU64 = AtomicU64::new(0);
+    pub static PROBES: AtomicU64 = AtomicU64::new(0);
+    /// 0 idle, 1 the wire, 2 the bridge's backlog, 3 the relay window, 4 the
+    /// data channel's write.
+    pub static PHASE: AtomicU64 = AtomicU64::new(0);
+    pub static PHASE_AT_MS: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+    pub fn now_ms() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0)
+    }
+    pub fn phase(p: u64) {
+        PHASE.store(p, Ordering::Relaxed);
+        PHASE_AT_MS.store(now_ms(), Ordering::Relaxed);
+    }
+    pub fn phase_name(p: u64) -> &'static str {
+        match p {
+            0 => "idle",
+            1 => "waiting for the wire",
+            2 => "waiting on the bridge backlog (buffered amount)",
+            3 => "waiting on the relay window",
+            4 => "in the data channel's write (str0m buffer full)",
+            _ => "?",
+        }
+    }
+}
+
 /// What the sender holds in its queue: frames, not bytes
 /// (`defaultSendQueueSize`).
 pub const SEND_QUEUE: usize = 32;
@@ -165,6 +223,7 @@ impl Bridge {
         });
         tokio::spawn(send_loop(sh.clone(), queue_rx));
         tokio::spawn(keepalive_loop(sh.clone()));
+        tokio::spawn(diag_loop(sh.clone()));
         Self { sh }
     }
 
@@ -501,6 +560,7 @@ impl Sh {
             Room::Open => true,
             Room::Held => false,
             Room::Probe(counter) => {
+                diag::add(&diag::PROBES, 1);
                 if let Some(b) = window_frame_bytes(WindowKind::Mark, local, peer, counter) {
                     let to = lock(&self.core)
                         .epochs
@@ -531,38 +591,132 @@ impl Sh {
     }
 
     async fn send_frame(&self, frame: Vec<u8>) {
+        diag::add(&diag::FRAMES_IN, 1);
+        diag::add(&diag::BYTES_IN, frame.len() as u64);
         let to = lock(&self.core)
             .epochs
             .send_target(Instant::now().into_std())
             .to_owned();
         if !self.current(&frame) {
+            diag::add(&diag::DROP_STALE, 1);
+            olc_net::info!("jitsi bridge diag: a frame of {} bytes dropped: not of the current epoch", frame.len());
             return;
         }
+        diag::phase(1);
         let Some(wire) = self.wait_wire().await else {
+            diag::phase(0);
+            diag::add(&diag::DROP_NO_WIRE, 1);
+            olc_net::info!("jitsi bridge diag: a frame of {} bytes dropped: no wire within the wait", frame.len());
             return;
         };
-        if !self.wait_bridge_room(&wire).await
-            || !self.wait_relay_room(&wire, &frame).await
-            || !self.current(&frame)
-        {
+        diag::phase(2);
+        let t = Instant::now();
+        let held = wire.backlog() > BACKLOG_HIGH_WATER;
+        let room = self.wait_bridge_room(&wire).await;
+        if held {
+            diag::add(&diag::BACKLOG_WAITS, 1);
+            diag::add(&diag::BACKLOG_WAIT_MS, t.elapsed().as_millis() as u64);
+        }
+        if !room {
+            diag::phase(0);
+            diag::add(&diag::DROP_CLOSED, 1);
+            olc_net::info!("jitsi bridge diag: a frame of {} bytes dropped: closed while the backlog was full", frame.len());
             return;
         }
+        diag::phase(3);
+        let t = Instant::now();
+        let relay = self.wait_relay_room(&wire, &frame).await;
+        let waited = t.elapsed();
+        if waited >= Duration::from_millis(1) {
+            diag::add(&diag::RELAY_WAITS, 1);
+            diag::add(&diag::RELAY_WAIT_MS, waited.as_millis() as u64);
+        }
+        if !relay {
+            diag::phase(0);
+            diag::add(&diag::DROP_RELAY, 1);
+            olc_net::info!(
+                "jitsi bridge diag: a frame of {} bytes dropped while the relay window held it ({} ms): closed or a new epoch",
+                frame.len(),
+                waited.as_millis()
+            );
+            return;
+        }
+        if !self.current(&frame) {
+            diag::phase(0);
+            diag::add(&diag::DROP_STALE_AFTER, 1);
+            olc_net::info!("jitsi bridge diag: a frame of {} bytes dropped: a new epoch while it waited", frame.len());
+            return;
+        }
+        diag::phase(4);
         if let Err(e) = wire.send(&endpoint_message(&to, &frame)).await {
+            diag::phase(0);
+            diag::add(&diag::SEND_ERR, 1);
+            olc_net::info!("jitsi bridge diag: a frame of {} bytes dropped: the wire refused it: {e}", frame.len());
             if !self.is_closed() {
                 olc_net::debug!("jitsi bridge send: {e}");
             }
             return;
         }
+        diag::phase(0);
+        diag::add(&diag::SENT, 1);
+        diag::add(&diag::SENT_BYTES, frame.len() as u64);
         let (mark, local, peer) = {
             let mut c = lock(&self.core);
             let mark = c.win.sent(frame.len(), Instant::now().into_std());
             (mark, c.epochs.local(), c.epochs.peer_epoch())
         };
         if let Some(counter) = mark {
+            diag::add(&diag::MARKS, 1);
             if let Some(b) = window_frame_bytes(WindowKind::Mark, local, peer, counter) {
                 let _ = wire.try_send(&endpoint_message(&to, &b));
             }
         }
+    }
+}
+
+/// XRAY-DIAG (not for landing): the send path's counts every 5 s.
+async fn diag_loop(sh: Arc<Sh>) {
+    let mut closed = sh.closed.subscribe();
+    loop {
+        tokio::select! {
+            () = wait_closed(&mut closed) => return,
+            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        let (win, backlog) = {
+            let c = lock(&sh.core);
+            (c.win.diag(), c.wire.as_ref().map(|w| w.backlog()))
+        };
+        let p = diag::get(&diag::PHASE);
+        let since = diag::now_ms().saturating_sub(diag::get(&diag::PHASE_AT_MS));
+        olc_net::info!(
+            "jitsi bridge diag: frames in {} ({} B), sent {} ({} B); dropped: stale {}, no wire {}, closed {}, relay {}, stale after wait {}, send error {}; \
+             backlog waits {} ({} ms), relay waits {} ({} ms), channel full {} ({} ms), marks {}, probes {}; now {} for {} ms; \
+             channel buffered {}; relay window {}; send queue free {} of {}",
+            diag::get(&diag::FRAMES_IN),
+            diag::get(&diag::BYTES_IN),
+            diag::get(&diag::SENT),
+            diag::get(&diag::SENT_BYTES),
+            diag::get(&diag::DROP_STALE),
+            diag::get(&diag::DROP_NO_WIRE),
+            diag::get(&diag::DROP_CLOSED),
+            diag::get(&diag::DROP_RELAY),
+            diag::get(&diag::DROP_STALE_AFTER),
+            diag::get(&diag::SEND_ERR),
+            diag::get(&diag::BACKLOG_WAITS),
+            diag::get(&diag::BACKLOG_WAIT_MS),
+            diag::get(&diag::RELAY_WAITS),
+            diag::get(&diag::RELAY_WAIT_MS),
+            diag::get(&diag::WIRE_FULL),
+            diag::get(&diag::WIRE_FULL_MS),
+            diag::get(&diag::MARKS),
+            diag::get(&diag::PROBES),
+            diag::phase_name(p),
+            if p == 0 { 0 } else { since },
+            backlog.map_or_else(|| "no wire".to_owned(), |b| b.to_string()),
+            win,
+            sh.queue.capacity(),
+            SEND_QUEUE,
+        );
     }
 }
 

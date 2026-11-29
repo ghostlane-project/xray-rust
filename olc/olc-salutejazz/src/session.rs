@@ -1111,6 +1111,7 @@ impl Shared {
         };
         tokio::spawn(read_loop(self.clone(), gen.clone(), reader));
         tokio::spawn(ping_loop(self.clone(), gen.clone()));
+        tokio::spawn(diag_loop(self.clone(), gen.clone()));
         tokio::spawn(negotiate(self.clone(), gen.clone()));
         let join_id = uuid4();
         join_id.clone_into(&mut lock(&gen.join_req));
@@ -1194,19 +1195,42 @@ impl Shared {
                 lock(&gen.win).epoch(&key)
             };
             // awaitSendWindow
+            let t = Instant::now();
+            let mut waited = false;
+            diag::phase(1);
             loop {
                 match peer.buffered_amount(chan) {
                     Some(n) if n <= HIGH_WATER => break,
                     Some(_) => {}
-                    None => return Err(Error::NoDataChannel),
+                    None => {
+                        diag::phase(0);
+                        return Err(Error::NoDataChannel);
+                    }
                 }
+                waited = true;
                 tokio::select! {
-                    r = peer.wait_buffered(chan, HIGH_WATER) => if r.is_err() { return Err(Error::SessionClosed) },
-                    () = gen.done.cancelled() => return Err(Error::SessionClosed),
-                    () = self.stop.cancelled() => return Err(Error::SessionClosed),
+                    r = peer.wait_buffered(chan, HIGH_WATER) => if r.is_err() { diag::phase(0); return Err(Error::SessionClosed) },
+                    () = gen.done.cancelled() => { diag::phase(0); return Err(Error::SessionClosed) },
+                    () = self.stop.cancelled() => { diag::phase(0); return Err(Error::SessionClosed) },
                 }
             }
-            self.await_relay_window(&gen, &key, epoch).await?;
+            if waited {
+                diag::add(&diag::SCTP_WAITS, 1);
+                diag::add(&diag::SCTP_WAIT_MS, t.elapsed().as_millis() as u64);
+            }
+            diag::phase(2);
+            let t = Instant::now();
+            let r = self.await_relay_window(&gen, &key, epoch).await;
+            let w = t.elapsed();
+            if w >= Duration::from_millis(1) {
+                diag::add(&diag::RELAY_WAITS, 1);
+                diag::add(&diag::RELAY_WAIT_MS, w.as_millis() as u64);
+            }
+            diag::phase(0);
+            if r.is_err() {
+                diag::add(&diag::ERRORS, 1);
+            }
+            r?;
         } else {
             let over = peer.buffered_amount(chan).is_none_or(|n| n > HIGH_WATER)
                 || (!key.is_empty() && lock(&gen.win).over(&key, DATAGRAM_SLACK, Instant::now()));
@@ -1216,19 +1240,39 @@ impl Shared {
             }
         }
         let frame = lk::encode(payload, topic, &dest, reliable);
+        let t = Instant::now();
+        let mut full = false;
         loop {
             match peer.write(chan, true, &frame) {
                 Ok(true) => break,
                 Ok(false) if !reliable => {
+                    diag::add(&diag::LOSSY_DROPS, 1);
                     gen.drop_lossy();
                     return Ok(());
                 }
-                Ok(false) => tokio::select! {
-                    () = peer.progressed() => {}
-                    () = gen.done.cancelled() => return Err(Error::SessionClosed),
-                },
-                Err(e) => return Err(Error::Other(format!("salutejazz data channel send: {e}"))),
+                Ok(false) => {
+                    full = true;
+                    diag::phase(3);
+                    tokio::select! {
+                        () = peer.progressed() => {}
+                        () = gen.done.cancelled() => { diag::phase(0); return Err(Error::SessionClosed) },
+                    }
+                }
+                Err(e) => {
+                    diag::phase(0);
+                    diag::add(&diag::ERRORS, 1);
+                    return Err(Error::Other(format!("salutejazz data channel send: {e}")));
+                }
             }
+        }
+        diag::phase(0);
+        if full {
+            diag::add(&diag::WRITE_FULL, 1);
+            diag::add(&diag::WRITE_FULL_MS, t.elapsed().as_millis() as u64);
+        }
+        if reliable {
+            diag::add(&diag::FRAMES, 1);
+            diag::add(&diag::BYTES, frame.len() as u64);
         }
         if !key.is_empty() {
             let (due, counter) = lock(&gen.win).sent(&key, frame.len(), Instant::now());
@@ -2037,6 +2081,95 @@ fn handle_window_frame(gen: &Gen, from: &str, by_identity: bool, payload: &[u8])
 }
 
 /// `pingLoop` and `ping`.
+/// XRAY-DIAG (not for landing): what the reliable send path did, and where a
+/// frame waits, said every 5 s.
+mod diag {
+    use ghostlane_atomic64::AtomicU64;
+    use std::sync::atomic::Ordering;
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static SCTP_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static SCTP_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+    pub static RELAY_WAITS: AtomicU64 = AtomicU64::new(0);
+    pub static RELAY_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+    pub static WRITE_FULL: AtomicU64 = AtomicU64::new(0);
+    pub static WRITE_FULL_MS: AtomicU64 = AtomicU64::new(0);
+    pub static LOSSY_DROPS: AtomicU64 = AtomicU64::new(0);
+    pub static ERRORS: AtomicU64 = AtomicU64::new(0);
+    /// 0 idle, 1 the channel's buffered amount, 2 the relay window, 3 the
+    /// channel's write.
+    pub static PHASE: AtomicU64 = AtomicU64::new(0);
+    pub static PHASE_AT_MS: AtomicU64 = AtomicU64::new(0);
+    pub fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+    pub fn now_ms() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0)
+    }
+    pub fn phase(p: u64) {
+        PHASE.store(p, Ordering::Relaxed);
+        PHASE_AT_MS.store(now_ms(), Ordering::Relaxed);
+    }
+    pub fn phase_name(p: u64) -> &'static str {
+        match p {
+            0 => "idle",
+            1 => "waiting on the channel's buffered amount",
+            2 => "waiting on the relay window",
+            3 => "in the channel's write (str0m buffer full)",
+            _ => "?",
+        }
+    }
+}
+
+/// XRAY-DIAG (not for landing): the send path's counts every 5 s.
+async fn diag_loop(sh: Arc<Shared>, gen: Arc<Gen>) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            () = gen.done.cancelled() => return,
+            () = sh.stop.cancelled() => return,
+        }
+        let buffered = gen.publisher().map_or_else(
+            || "no publisher".to_owned(),
+            |(peer, rel, lossy)| {
+                format!(
+                    "reliable {:?}, lossy {:?}",
+                    peer.buffered_amount(rel),
+                    peer.buffered_amount(lossy)
+                )
+            },
+        );
+        let p = diag::get(&diag::PHASE);
+        let since = diag::now_ms().saturating_sub(diag::get(&diag::PHASE_AT_MS));
+        olc_net::info!(
+            "salutejazz diag: reliable frames {} ({} B); buffered-amount waits {} ({} ms), relay window waits {} ({} ms), \
+             channel full {} ({} ms), lossy dropped {}, errors {}; now {} for {} ms; channel buffered: {}",
+            diag::get(&diag::FRAMES),
+            diag::get(&diag::BYTES),
+            diag::get(&diag::SCTP_WAITS),
+            diag::get(&diag::SCTP_WAIT_MS),
+            diag::get(&diag::RELAY_WAITS),
+            diag::get(&diag::RELAY_WAIT_MS),
+            diag::get(&diag::WRITE_FULL),
+            diag::get(&diag::WRITE_FULL_MS),
+            diag::get(&diag::LOSSY_DROPS),
+            diag::get(&diag::ERRORS),
+            diag::phase_name(p),
+            if p == 0 { 0 } else { since },
+            buffered,
+        );
+    }
+}
+
 async fn ping_loop(sh: Arc<Shared>, gen: Arc<Gen>) {
     let mut tick =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);

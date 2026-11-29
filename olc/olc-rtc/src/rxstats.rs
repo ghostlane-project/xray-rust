@@ -396,8 +396,13 @@ impl RxStats {
     /// one, then polls str0m to its end, so what str0m hands up raw before
     /// the next is this one's). Counted once the first raw packet came.
     pub(crate) fn wire(&mut self, datagram: &[u8]) {
+        // XRAY-DIAG (not for landing): every peer's statistics start at its
+        // first datagram, so a data-channel peer says its receive path too.
         if self.started.is_none() {
-            return;
+            let now = Instant::now();
+            self.started = Some(now);
+            self.since = Some(now);
+            self.next = Some(now + EVERY);
         }
         let Some(mut seen) = rtp_header(datagram) else {
             return;

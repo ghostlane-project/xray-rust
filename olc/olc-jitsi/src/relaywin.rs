@@ -155,6 +155,23 @@ impl RelayWindow {
         }
     }
 
+    /// XRAY-DIAG (not for landing): the window's state in words.
+    #[must_use]
+    pub fn diag(&self) -> String {
+        match &self.st {
+            None => "none yet".to_owned(),
+            Some(st) => format!(
+                "active {}, sent {} echoed {} outstanding {} of {}, held {}",
+                st.active,
+                st.sent,
+                st.echoed,
+                st.sent.saturating_sub(st.echoed),
+                WINDOW,
+                st.held_since.map_or_else(|| "no".to_owned(), |h| format!("{} ms", h.elapsed().as_millis()))
+            ),
+        }
+    }
+
     /// The timers.
     #[must_use]
     pub fn timing(&self) -> Timing {

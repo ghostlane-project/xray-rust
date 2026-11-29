@@ -39,7 +39,7 @@ import (
 	"github.com/openlibrecommunity/olcrtc/internal/logger"
 )
 
-// liveAB turns the A/B on for the vkcalls live step (a diagnosis branch).
+// liveAB turns the A/B on for every carrier's live step (a diagnosis branch).
 const liveAB = true
 
 // wireClient logs when each start and stop of its client happens, so the
@@ -200,6 +200,10 @@ type flowCounts struct {
 	twcc                                            ssrcCounts
 	rtcpOut, rtcpIn                                 map[string]int
 	srIn                                            map[uint32]int
+	// DTLS records by direction (0 in, 1 out), direct or inside ChannelData:
+	// application data's count, bytes, largest and those of 1000 bytes or
+	// more; the other content types' count.
+	appRec, appBytes, appMax, appBig, otherRec [2]int
 }
 
 func newFlowCounts() *flowCounts {
@@ -420,6 +424,7 @@ func (w *wireCapture) packet(link uint32, d []byte, at time.Time) {
 				c.dtlsIn++
 			}
 		}
+		dtlsRecords(both, payload, out)
 	case first >= 64 && first <= 79:
 		// TURN ChannelData: a four-byte header before what it relays.
 		for _, c := range both {
@@ -432,12 +437,42 @@ func (w *wireCapture) packet(link uint32, d []byte, at time.Time) {
 		if len(payload) >= 16 && payload[4]>>6 == 2 {
 			fs.media = true
 			w.rtpOrRTCP(fs, key, b, bk, payload[4:], size-4, out)
+		} else if len(payload) >= 17 && payload[4] >= 20 && payload[4] <= 63 {
+			fs.media = true
+			dtlsRecords(both, payload[4:], out)
 		}
 	case first>>6 == 2:
 		if len(payload) >= 8 {
 			fs.media = true
 			w.rtpOrRTCP(fs, key, b, bk, payload, size, out)
 		}
+	}
+}
+
+// dtlsRecords counts the DTLS records of one datagram.
+func dtlsRecords(both []*flowCounts, p []byte, out bool) {
+	dir := 0
+	if out {
+		dir = 1
+	}
+	for len(p) >= 13 {
+		typ, n := p[0], int(binary.BigEndian.Uint16(p[11:13]))
+		for _, c := range both {
+			if typ == 23 {
+				c.appRec[dir]++
+				c.appBytes[dir] += n
+				c.appMax[dir] = max(c.appMax[dir], n)
+				if n >= 1000 {
+					c.appBig[dir]++
+				}
+			} else {
+				c.otherRec[dir]++
+			}
+		}
+		if len(p) < 13+n {
+			return
+		}
+		p = p[13+n:]
 	}
 }
 
@@ -719,7 +754,8 @@ func (w *wireCapture) lines() []string {
 		fs := w.flows[k]
 		host, _, _ := net.SplitHostPort(k.remote)
 		if !mediaIPs[host] {
-			if k.proto == "udp" && !strings.HasSuffix(k.remote, ":53") && fs.all.pktIn+fs.all.pktOut >= 20 {
+			if (k.proto == "udp" && !strings.HasSuffix(k.remote, ":53") && fs.all.pktIn+fs.all.pktOut >= 20) ||
+				(k.proto == "tcp" && fs.all.bytesIn+fs.all.bytesOut >= 100_000) {
 				other = append(other, fmt.Sprintf("other flow %s %s-%s: %s", k,
 					fs.firstAt.UTC().Format("15:04:05"), fs.lastAt.UTC().Format("15:04:05"), describeFlow(fs.all, 0)))
 			}
@@ -785,6 +821,18 @@ func describeFlow(c *flowCounts, secs float64) string {
 	}
 	if c.turnIn+c.turnOut > 0 {
 		parts = append(parts, fmt.Sprintf("TURN ChannelData in %d out %d", c.turnIn, c.turnOut))
+	}
+	for dir, name := range []string{"in", "out"} {
+		if c.appRec[dir]+c.otherRec[dir] == 0 {
+			continue
+		}
+		mean := 0
+		if c.appRec[dir] > 0 {
+			mean = c.appBytes[dir] / c.appRec[dir]
+		}
+		parts = append(parts, fmt.Sprintf("DTLS records %s: %d application data%s, %d bytes%s, mean %d, largest %d, %d of 1000 bytes or more; %d other",
+			name, c.appRec[dir], rate(c.appRec[dir]), c.appBytes[dir], rate(c.appBytes[dir]), mean, c.appMax[dir],
+			c.appBig[dir], c.otherRec[dir]))
 	}
 	ssrcs := make([]uint32, 0, len(c.rx))
 	for s := range c.rx {

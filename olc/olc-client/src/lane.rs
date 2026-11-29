@@ -58,9 +58,103 @@ pub enum LaneError {
     NoBatching,
 }
 
+/// XRAY-DIAG (not for landing): what smux handed the lane and what the lane
+/// handed the link, said every 5 s while the lane lives.
+mod diag {
+    use ghostlane_atomic64::AtomicU64;
+    use std::sync::atomic::Ordering;
+    #[derive(Debug, Default)]
+    pub(super) struct Diag {
+        pub(super) frames: AtomicU64,
+        pub(super) frame_bytes: AtomicU64,
+        pub(super) full: AtomicU64,
+        pub(super) batches: AtomicU64,
+        pub(super) batch_bytes: AtomicU64,
+        pub(super) link_waits: AtomicU64,
+        pub(super) link_wait_ms: AtomicU64,
+        pub(super) send_ms: AtomicU64,
+        pub(super) send_max_ms: AtomicU64,
+        /// 0 idle, 1 the flusher waits for the link, 2 the flusher is in the
+        /// link's send, 3 a write waits for the link.
+        pub(super) phase: AtomicU64,
+        pub(super) phase_at_ms: AtomicU64,
+    }
+    pub(super) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+    pub(super) fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+    pub(super) fn now_ms() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(0)
+    }
+    impl Diag {
+        pub(super) fn phase(&self, p: u64) {
+            self.phase.store(p, Ordering::Relaxed);
+            self.phase_at_ms.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+    pub(super) fn phase_name(p: u64) -> &'static str {
+        match p {
+            0 => "idle",
+            1 => "the flusher waits for the link to take data",
+            2 => "the flusher is in the link's send",
+            3 => "a write waits for the link to take data",
+            _ => "?",
+        }
+    }
+}
+
+/// XRAY-DIAG (not for landing): the lane's counts every 5 s.
+async fn diag_loop(lane: std::sync::Weak<Lane>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Some(lane) = lane.upgrade() else { return };
+        let (closed, pending, rx) = {
+            let st = lane.lock();
+            (st.closed, st.batch.pending_len(), st.rx.buffered())
+        };
+        if closed {
+            return;
+        }
+        let d = &lane.diag;
+        let p = diag::get(&d.phase);
+        let since = diag::now_ms().saturating_sub(diag::get(&d.phase_at_ms));
+        crate::info!(
+            "muxconn diag: smux wrote {} frames ({} B), {} times the batch was full; {} records sent ({} B), \
+             {} waits for the link ({} ms), {} ms in the link's send (longest {} ms); the batch holds {} frames; \
+             now {} for {} ms; link can send {}; {} B in from the peer, {} B of stream payload, {} B unread; stalled {}",
+            diag::get(&d.frames),
+            diag::get(&d.frame_bytes),
+            diag::get(&d.full),
+            diag::get(&d.batches),
+            diag::get(&d.batch_bytes),
+            diag::get(&d.link_waits),
+            diag::get(&d.link_wait_ms),
+            diag::get(&d.send_ms),
+            diag::get(&d.send_max_ms),
+            pending,
+            diag::phase_name(p),
+            if p == 0 { 0 } else { since },
+            lane.link.can_send(),
+            lane.stats.inbound_bytes(),
+            lane.stats.payload_bytes(),
+            rx,
+            lane.stats.send_stalled(),
+        );
+    }
+}
+
 /// One data lane: the half the link pushes into and the flusher sends from.
 #[derive(Debug)]
 pub struct Lane {
+    diag: diag::Diag,
     keys: Arc<KeySet>,
     link: Link,
     stats: Arc<Stats>,
@@ -107,6 +201,7 @@ impl Lane {
         );
         let stats = rx.stats().clone();
         let lane = Arc::new(Lane {
+            diag: diag::Diag::default(),
             keys,
             link,
             stats,
@@ -125,6 +220,7 @@ impl Lane {
             kick: Notify::new(),
         });
         tokio::spawn(flush(lane.clone()));
+        tokio::spawn(diag_loop(Arc::downgrade(&lane)));
         Ok((
             lane.clone(),
             LaneIo {
@@ -314,18 +410,41 @@ async fn flush(lane: Arc<Lane>) {
         // the send. What fails it fails the batcher, and the flusher ends
         // (`flushLoop`, batch.go:240-246).
         let limit = lane.lock().write_timeout;
-        if !lane.link.can_send() && !lane.link.wait_ready(limit).await {
-            lane.stats.note_write_stall();
-            lane.fail(&write_timeout());
-            return;
+        if !lane.link.can_send() {
+            let t = Instant::now();
+            lane.diag.phase(1);
+            let ready = lane.link.wait_ready(limit).await;
+            lane.diag.phase(0);
+            diag::add(&lane.diag.link_waits, 1);
+            diag::add(&lane.diag.link_wait_ms, t.elapsed().as_millis() as u64);
+            if !ready {
+                crate::info!("muxconn diag: the flusher's wait for the link ran out after {} ms", t.elapsed().as_millis());
+                lane.stats.note_write_stall();
+                lane.fail(&write_timeout());
+                return;
+            }
         }
         lane.stats.note_write_ready();
         let sent = match batch.seal(&lane.keys, RecordLane::Data) {
-            Ok(record) => lane
-                .link
-                .send(record)
-                .await
-                .map_err(|e| io::Error::new(e.kind(), format!("send: {e}"))),
+            Ok(record) => {
+                let n = record.len() as u64;
+                let t = Instant::now();
+                lane.diag.phase(2);
+                let r = lane
+                    .link
+                    .send(record)
+                    .await
+                    .map_err(|e| io::Error::new(e.kind(), format!("send: {e}")));
+                lane.diag.phase(0);
+                let ms = t.elapsed().as_millis() as u64;
+                diag::add(&lane.diag.send_ms, ms);
+                lane.diag
+                    .send_max_ms
+                    .fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+                diag::add(&lane.diag.batches, 1);
+                diag::add(&lane.diag.batch_bytes, n);
+                r
+            }
             Err(e) => Err(io::Error::other(format!("encrypt: {e}"))),
         };
         if let Err(e) = sent {
@@ -455,6 +574,9 @@ impl AsyncWrite for LaneIo {
                 st.write_waker = Some(cx.waker().clone());
                 limit = st.write_timeout;
             }
+            if this.link_wait.is_none() {
+                lane.diag.phase(3);
+            }
             let wait = this.link_wait.get_or_insert_with(|| {
                 let link = lane.link.clone();
                 Box::pin(async move { link.wait_ready(limit).await })
@@ -463,6 +585,7 @@ impl AsyncWrite for LaneIo {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(joined) => {
                     this.link_wait = None;
+                    lane.diag.phase(0);
                     if !joined {
                         // `Conn.Write` returns `awaitLink`'s error and fails
                         // nothing (conn.go:724-726): smux's send loop ends on
@@ -478,7 +601,14 @@ impl AsyncWrite for LaneIo {
         if let Some(err) = refused(&st) {
             return Poll::Ready(Err(err));
         }
-        match st.batch.append(frame) {
+        let appended = st.batch.append(frame);
+        if matches!(appended, Ok(Append::Queued | Append::Due(_))) {
+            diag::add(&lane.diag.frames, 1);
+            diag::add(&lane.diag.frame_bytes, frame.len() as u64);
+        } else if matches!(appended, Ok(Append::Full)) {
+            diag::add(&lane.diag.full, 1);
+        }
+        match appended {
             Ok(Append::Queued) => {
                 drop(st);
                 lane.kick.notify_one();

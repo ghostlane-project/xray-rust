@@ -871,6 +871,30 @@ impl Association {
         self.stats
     }
 
+    /// XRAY-DIAG (not for landing): the congestion state in words.
+    pub fn diag_line(&self) -> String {
+        let mut st = self.stats;
+        format!(
+            "cwnd {} rwnd {} ssthresh {} fast recovery {}; in flight {} chunks {} B, pending {} chunks {} B; \
+             rto {} ms srtt {} ms; in all {} DATA in, {} SACK in, {} T3 timeouts, {} ack timeouts, {} fast retransmits",
+            self.cwnd,
+            self.rwnd,
+            self.ssthresh,
+            self.in_fast_recovery,
+            self.outbound_queue.inflight_len(),
+            self.outbound_queue.inflight_bytes(),
+            self.outbound_queue.pending_len(),
+            self.outbound_queue.pending_bytes(),
+            self.rto_mgr.get_rto(),
+            self.rto_mgr.srtt,
+            st.get_num_datas(),
+            st.get_num_sacks(),
+            st.get_num_t3timeouts(),
+            st.get_num_ack_timeouts(),
+            st.get_num_fast_retrans(),
+        )
+    }
+
     /// Whether the Association is in the process of being established
     ///
     /// If this returns `false`, the Association may be either established or closed, signaled by the

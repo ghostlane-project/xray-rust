@@ -1298,7 +1298,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
         let now = Instant::now();
         turns.turn(now.saturating_duration_since(woke));
         woke = now;
-        let said = {
+        let mut said = {
             let mut stats = lock(&sh.rx_stats);
             if stats.is_due(now) {
                 let local = receive_path(&sh, inode, std::mem::take(&mut turns));
@@ -1307,6 +1307,13 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 Vec::new()
             }
         };
+        // XRAY-DIAG (not for landing): the SCTP association beside the
+        // receive path, every 5 s.
+        if !said.is_empty() {
+            if let Some(l) = lock(&sh.rtc).sctp_diag_line() {
+                said.push(format!("webrtc: {} sctp: {l}", sh.name));
+            }
+        }
         for line in said {
             olc_net::info!("{line}");
         }

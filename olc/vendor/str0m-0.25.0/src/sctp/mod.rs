@@ -652,6 +652,18 @@ impl RtcSctp {
         Ok(stream.write_with_ppi(buf, ppi)?)
     }
 
+    /// XRAY-DIAG (not for landing): the association's state and each open
+    /// stream's buffered amount.
+    pub fn diag_line(&mut self) -> Option<String> {
+        let ids: Vec<u16> = self.entries.iter().map(|e| e.id).collect();
+        let assoc = self.assoc.as_ref()?.diag_line();
+        let buffered: Vec<String> = ids
+            .iter()
+            .map(|id| format!("{id}:{}", self.buffered_amount(*id)))
+            .collect();
+        Some(format!("{assoc}; buffered per stream {}", buffered.join(" ")))
+    }
+
     pub fn buffered_amount(&mut self, id: u16) -> usize {
         let Some(assoc) = self.assoc.as_mut() else {
             return 0;

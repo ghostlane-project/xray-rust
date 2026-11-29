@@ -2215,6 +2215,12 @@ impl Rtc {
         Ok(())
     }
 
+    /// XRAY-DIAG (not for landing): the SCTP association's state in words.
+    #[doc(hidden)]
+    pub fn sctp_diag_line(&mut self) -> Option<String> {
+        self.sctp.diag_line()
+    }
+
     /// Obtain handle for writing to a data channel.
     ///
     /// This is first available when a [`ChannelId`] is advertised via [`Event::ChannelOpen`].

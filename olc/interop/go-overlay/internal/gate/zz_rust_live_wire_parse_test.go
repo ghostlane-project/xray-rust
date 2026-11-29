@@ -92,6 +92,22 @@ func TestWireCountsFlowsSTUNAndSSRCs(t *testing.T) {
 	w.packet(1, wireFrame("10.0.0.1", "1.2.3.4", 6, 40000, 443, make([]byte, 50)), at)
 	w.packet(1, wireFrame("2001:db8::9", "2001:db8::1", 17, 3478, 6000, wireRTPPacket(8, 1, 0, 1)), at)
 	w.packet(1, wireFrame("10.0.0.1", "8.8.8.8", 17, 7000, 53, []byte{1, 2, 3}), at)
+	// Two DTLS records in one datagram out, one inside ChannelData in.
+	rec := func(typ byte, n int) []byte {
+		h := make([]byte, 13, 13+n)
+		h[0], h[1], h[2] = typ, 0xfe, 0xfd
+		binary.BigEndian.PutUint16(h[11:13], uint16(n))
+		return append(h, make([]byte, n)...)
+	}
+	w.packet(1, wireFrame("10.0.0.1", "5.6.7.8", 17, 5100, 3478, append(rec(23, 1100), rec(21, 2)...)), at)
+	cd := []byte{0x40, 0x00, 0, 0}
+	binary.BigEndian.PutUint16(cd[2:4], 13+300)
+	w.packet(1, wireFrame("5.6.7.8", "10.0.0.1", 17, 3478, 5100, append(cd, rec(23, 300)...)), at)
+	w.packet(1, wireFrame("10.0.0.1", "9.9.9.9", 6, 40001, 443, make([]byte, 1400)), at)
+	big := make([]byte, 1400)
+	for range 80 {
+		w.packet(1, wireFrame("9.9.9.9", "10.0.0.1", 6, 443, 40001, big), at)
+	}
 	got := strings.Join(w.lines(), "\n")
 	for _, want := range []string{
 		"08:00:00 udp :5000 <-> 1.2.3.4:3478 in 6 packets 536 bytes (54/s), out 2 packets 80 bytes (8/s)",
@@ -102,6 +118,9 @@ func TestWireCountsFlowsSTUNAndSSRCs(t *testing.T) {
 		"08:00:00 tcp :40000 <-> 1.2.3.4:443 in 0 packets 0 bytes (0/s), out 1 packets 50 bytes (5/s)",
 		"udp :6000 <-> [2001:db8::9]:3478",
 		"ssrc 7 on 2 flows (udp :5000 <-> 1.2.3.4:3478 4, udp :5001 <-> 1.2.3.4:3478 1): 5 packets together, numbers advanced 5",
+		"DTLS records in: 1 application data (0/s), 300 bytes (30/s), mean 300, largest 300, 0 of 1000 bytes or more; 0 other",
+		"DTLS records out: 1 application data (0/s), 1100 bytes (110/s), mean 1100, largest 1100, 1 of 1000 bytes or more; 1 other",
+		"other flow tcp :40001 <-> 9.9.9.9:443",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
