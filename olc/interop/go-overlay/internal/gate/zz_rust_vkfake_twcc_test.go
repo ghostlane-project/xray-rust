@@ -27,6 +27,7 @@ type vkTWCC struct {
 	FbGap       []int `json:"fb_gap"`
 	Received    int   `json:"received"`
 	Missing     int   `json:"missing"`
+	Unnamed     int   `json:"unnamed"`
 	Pairs       int   `json:"pairs"`
 	AbsSumUS    int64 `json:"abs_sum_us"`
 	SignedSumUS int64 `json:"signed_sum_us"`
@@ -133,6 +134,7 @@ func logTWCCFidelity(logf func(string, ...any), ended []vkFakeEnd, spans *vkCell
 						sum.FbGapSumUS += b.FbGapSumUS
 						sum.Received += b.Received
 						sum.Missing += b.Missing
+						sum.Unnamed += b.Unnamed
 						sum.Pairs += b.Pairs
 						sum.AbsSumUS += b.AbsSumUS
 						sum.SignedSumUS += b.SignedSumUS
@@ -175,9 +177,9 @@ func describeTWCC(s vkTWCC, took time.Duration) string {
 	}
 	return fmt.Sprintf("|arrival delta - send delta| mean %.2f ms, p95 %s ms; signed mean %+.3f ms; "+
 		"zero arrival deltas %.1f%% of %d pairs; %d feedback packets in %s, interval mean %.1f ms, p95 %s ms; "+
-		"%d reported received, %d reported missing",
+		"%d reported received, %d reported missing, %d between two feedbacks never named",
 		float64(s.AbsSumUS)/float64(s.Pairs)/1000, histP95(s.Abs, vkTWCCStepUS, 1000),
 		float64(s.SignedSumUS)/float64(s.Pairs)/1000,
 		100*float64(s.Zero)/float64(s.Pairs), s.Pairs, s.Feedback, took.Round(time.Second),
-		gapMean, histP95(s.FbGap, vkFbStepMS, 1), s.Received, s.Missing) + probes
+		gapMean, histP95(s.FbGap, vkFbStepMS, 1), s.Received, s.Missing, s.Unnamed) + probes
 }
