@@ -72,6 +72,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -206,6 +207,26 @@ func fakeVKLoss() int {
 	return n
 }
 
+// fakeVKProbe is how many padding-only packets a second the fake sends a
+// leg on each receive slot it forwards in (OLC_FAKE_VK_PROBE, 0 by
+// default), each with the leg's next transport-wide number, as an SFU's
+// pacer probes a consumer's downlink with padding on the RTX SSRC
+// (libwebrtc's): the probe's answer is the leg's transport-wide feedback,
+// which zz_fake_twcc_test.go reads for the probes' numbers.
+// OLC_FAKE_VK_PROBE_SSRC=unannounced sends them on an SSRC the offer does
+// not name instead.
+func fakeVKProbe() (int, bool) {
+	n, err := strconv.Atoi(os.Getenv("OLC_FAKE_VK_PROBE"))
+	if err != nil || n <= 0 || n > 1000 {
+		return 0, false
+	}
+	return n, os.Getenv("OLC_FAKE_VK_PROBE_SSRC") == "unannounced"
+}
+
+// fakeVKProbePad is a probe's padding, in bytes (libwebrtc's pacer pads up
+// to 255 bytes a packet).
+const fakeVKProbePad = 224
+
 func newFakeVKSlot(mid string) *fakeVKSlot {
 	return &fakeVKSlot{mid: mid, ssrc: fakeVKSSRC(), rtx: fakeVKSSRC(), sent: make(map[uint16]fakeVKSent)}
 }
@@ -244,6 +265,9 @@ type fakeVKLeg struct {
 	stalled     int
 	pongs       int
 	twccSeq     uint16
+	probes      int
+	probeSeq    uint16
+	rtcpTypes   map[string]int
 	feedback    int
 	nacks       int
 	nacked      int
@@ -337,6 +361,10 @@ type FakeVKLeg struct {
 	// the cameras forwarded to the leg: what the SFU reads of the
 	// receiver's loss and jitter on what it forwards.
 	CamBlocks int `json:"cam_blocks"`
+	// Probes is the padding-only packets sent to the leg (OLC_FAKE_VK_PROBE);
+	// RTCP every RTCP packet the leg sent, by its pion type.
+	Probes int            `json:"probes"`
+	RTCP   map[string]int `json:"rtcp"`
 	// TWCC is how the leg's transport-wide feedback reported what it was
 	// sent, in buckets of fakeVKTWCCBucket (zz_fake_twcc_test.go).
 	TWCC []FakeVKTWCC `json:"twcc"`
@@ -469,12 +497,20 @@ func (r *FakeVKRoom) State() FakeVKState {
 			LastLayout: append([]string{}, l.lastLayout...), Packets: l.packets, AfterReport: l.afterRR,
 			Reports: l.reports, Sources: len(l.sources), RTX: l.rtx, OtherPT: l.otherPT,
 			Lost: l.lost, Forwarded: l.forwarded, Stalled: l.stalled, Pongs: l.pongs,
-			Feedback: l.feedback, NACKs: l.nacks, RRs: l.rrs,
+			Feedback: l.feedback, NACKs: l.nacks, RRs: l.rrs, Probes: l.probes, RTCP: copyCounts(l.rtcpTypes),
 			Dropped: l.dropped, Nacked: l.nacked, Resent: l.resent, CamBlocks: l.camBlocks,
 			TWCC: l.twcc.record(),
 		})
 	}
 	return st
+}
+
+func copyCounts(m map[string]int) map[string]int {
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
 // Drop closes every socket without a close frame and every media leg, the
@@ -825,6 +861,13 @@ func (l *fakeVKLeg) onFrame(data []byte) {
 		l.shapeID = id
 		r.mu.Unlock()
 		first = answers == 1
+		// OLC_FAKE_VK_SDP_DIR: each offer and the answer to it, as files,
+		// for a line-by-line look at two clients' answers.
+		if dir := os.Getenv("OLC_FAKE_VK_SDP_DIR"); dir != "" {
+			name := filepath.Join(dir, fmt.Sprintf("%s-%s-%d", l.guest.role, l.guest.id, answers))
+			_ = os.WriteFile(name+".offer.sdp", []byte(offer), 0o600)
+			_ = os.WriteFile(name+".answer.sdp", []byte(head.Description), 0o600)
+		}
 	}
 	l.write(map[string]any{"type": "response", "response": head.Command, fieldSequence: head.Sequence})
 
@@ -1134,6 +1177,9 @@ func (l *fakeVKLeg) media(ufrag, pwd, sum string) {
 	l.mediaMu.Unlock()
 	go l.read(conn, end.in)
 	go l.reportLoop()
+	if pps, unannounced := fakeVKProbe(); pps > 0 {
+		go l.probeLoop(pps, unannounced)
+	}
 
 	dconn, err := dtls.Server(dtlsnet.PacketConnFromConn(end), conn.RemoteAddr(), &dtls.Config{
 		Certificates: []tls.Certificate{r.sfu.cert},
@@ -1273,6 +1319,10 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 	var resends [][]byte
 	l.room.mu.Lock()
 	for _, p := range packets {
+		if l.rtcpTypes == nil {
+			l.rtcpTypes = map[string]int{}
+		}
+		l.rtcpTypes[strings.TrimPrefix(fmt.Sprintf("%T", p), "*rtcp.")]++
 		switch p := p.(type) {
 		case *rtcp.TransportLayerCC:
 			l.feedback++
@@ -1490,6 +1540,54 @@ func (r *FakeVKRoom) published(l *fakeVKLeg, header *rtp.Header, payload []byte)
 			continue
 		}
 		t.to.sendRTP(raw)
+	}
+}
+
+// probeLoop sends the leg pps padding-only packets a second on each
+// receive slot it is forwarded in (fakeVKProbe): on the slot's RTX SSRC,
+// or on one the offer does not name, each with the leg's next
+// transport-wide number.
+func (l *fakeVKLeg) probeLoop(pps int, unannounced bool) {
+	tick := time.NewTicker(time.Second / time.Duration(pps))
+	defer tick.Stop()
+	for {
+		select {
+		case <-l.done:
+			return
+		case <-tick.C:
+		}
+		var out [][]byte
+		l.room.mu.Lock()
+		for _, s := range l.slots {
+			if !s.started || s.rtx == 0 {
+				continue
+			}
+			ssrc, seq := s.rtx, s.rtxSeq
+			if unannounced {
+				ssrc, seq = s.rtx^0x5a5a5a5a, l.probeSeq
+				l.probeSeq++
+			} else {
+				s.rtxSeq++
+			}
+			l.twccSeq++
+			h := rtp.Header{Version: 2, PayloadType: fakeVKRedRTX, SequenceNumber: seq, SSRC: ssrc}
+			_ = h.SetExtension(fakeVKExtTWCC, []byte{byte(l.twccSeq >> 8), byte(l.twccSeq)})
+			raw, err := h.Marshal()
+			if err != nil {
+				continue
+			}
+			// The padding bit, then padding only (RFC 3550 5.1: its last
+			// byte counts it), whatever pion's version does with padding.
+			raw[0] |= 0x20
+			raw = append(raw, make([]byte, fakeVKProbePad-1)...)
+			raw = append(raw, fakeVKProbePad)
+			l.probes++
+			out = append(out, raw)
+		}
+		l.room.mu.Unlock()
+		for _, raw := range out {
+			l.sendRTP(raw)
+		}
 	}
 }
 

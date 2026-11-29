@@ -35,6 +35,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,31 +60,33 @@ const (
 
 // vkFakeLeg is one socket of a room as the fake saw it (FakeVKLeg).
 type vkFakeLeg struct {
-	Role        string   `json:"role"`
-	Commands    []string `json:"commands"`
-	Answers     int      `json:"answers"`
-	Hangup      bool     `json:"hangup"`
-	Up          bool     `json:"up"`
-	Simulcast   int      `json:"simulcast"`
-	Layouts     int      `json:"layouts"`
-	KeyAsks     int      `json:"key_asks"`
-	Perf        int      `json:"perf"`
-	Packets     int      `json:"packets"`
-	AfterReport int      `json:"after_report"`
-	Reports     int      `json:"reports"`
-	RTX         int      `json:"rtx"`
-	Lost        int      `json:"lost"`
-	Forwarded   int      `json:"forwarded"`
-	Stalled     int      `json:"stalled"`
-	Pongs       int      `json:"pongs"`
-	Feedback    int      `json:"feedback"`
-	NACKs       int      `json:"nacks"`
-	RRs         int      `json:"rrs"`
-	Dropped     int      `json:"dropped"`
-	Nacked      int      `json:"nacked"`
-	Resent      int      `json:"resent"`
-	CamBlocks   int      `json:"cam_blocks"`
-	TWCC        []vkTWCC `json:"twcc"`
+	Role        string         `json:"role"`
+	Commands    []string       `json:"commands"`
+	Answers     int            `json:"answers"`
+	Hangup      bool           `json:"hangup"`
+	Up          bool           `json:"up"`
+	Simulcast   int            `json:"simulcast"`
+	Layouts     int            `json:"layouts"`
+	KeyAsks     int            `json:"key_asks"`
+	Perf        int            `json:"perf"`
+	Packets     int            `json:"packets"`
+	AfterReport int            `json:"after_report"`
+	Reports     int            `json:"reports"`
+	RTX         int            `json:"rtx"`
+	Lost        int            `json:"lost"`
+	Forwarded   int            `json:"forwarded"`
+	Stalled     int            `json:"stalled"`
+	Pongs       int            `json:"pongs"`
+	Feedback    int            `json:"feedback"`
+	NACKs       int            `json:"nacks"`
+	RRs         int            `json:"rrs"`
+	Dropped     int            `json:"dropped"`
+	Nacked      int            `json:"nacked"`
+	Resent      int            `json:"resent"`
+	CamBlocks   int            `json:"cam_blocks"`
+	Probes      int            `json:"probes"`
+	RTCP        map[string]int `json:"rtcp"`
+	TWCC        []vkTWCC       `json:"twcc"`
 }
 
 // vkFakeState is a room as the fake saw it.
@@ -612,6 +615,13 @@ func TestGateRustVKFake(t *testing.T) {
 			sum.Nacked += leg.Nacked
 			sum.Resent += leg.Resent
 			sum.CamBlocks += leg.CamBlocks
+			sum.Probes += leg.Probes
+			if sum.RTCP == nil {
+				sum.RTCP = map[string]int{}
+			}
+			for k, v := range leg.RTCP {
+				sum.RTCP[k] += v
+			}
 			sum.Answers += leg.Answers
 			if leg.Hangup {
 				sum.Commands = append(sum.Commands, "hangup")
@@ -631,6 +641,19 @@ func TestGateRustVKFake(t *testing.T) {
 			role, joined[role], len(ended), len(sum.Commands), sum.Simulcast, sum.Layouts, sum.KeyAsks, sum.Perf,
 			sum.Packets, sum.AfterReport, sum.Reports, sum.RTX, sum.Lost, sum.Forwarded, sum.Stalled, sum.Pongs,
 			sum.Feedback, sum.NACKs, sum.RRs, sum.Dropped, sum.Nacked, sum.Resent, sum.CamBlocks)
+	}
+	for role, sum := range total {
+		kinds := make([]string, 0, len(sum.RTCP))
+		for k := range sum.RTCP {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		var said []string
+		for _, k := range kinds {
+			said = append(said, fmt.Sprintf("%s %d", k, sum.RTCP[k]))
+		}
+		t.Logf("%s RTCP to the fake, by type over the run: %s; %d padding probes sent to it", role,
+			strings.Join(said, ", "), sum.Probes)
 	}
 	logTWCCFidelity(t.Logf, ended, &spans, splitList(*gateFlavours))
 	for _, name := range splitList(*gateFlavours) {
