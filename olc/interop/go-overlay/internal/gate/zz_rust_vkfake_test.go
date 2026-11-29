@@ -83,6 +83,7 @@ type vkFakeLeg struct {
 	Nacked      int      `json:"nacked"`
 	Resent      int      `json:"resent"`
 	CamBlocks   int      `json:"cam_blocks"`
+	TWCC        []vkTWCC `json:"twcc"`
 }
 
 // vkFakeState is a room as the fake saw it.
@@ -543,9 +544,10 @@ func TestGateRustVKFake(t *testing.T) {
 		Target: target, Clients: clients, Thresholds: Local, Dir: dir, Recorder: rec, Capture: capture,
 		Secrets: &secrets, Logf: t.Logf, ReportPath: filepath.Join(dir, reportName),
 	}
+	var spans vkCellSpans
 	RunPlan(runContext(t), opt, func(name string, cell func() error) {
 		t.Run(name, func(t *testing.T) {
-			if err := cell(); err != nil {
+			if err := spans.run(name, cell); err != nil {
 				t.Error(err)
 			}
 		})
@@ -630,6 +632,7 @@ func TestGateRustVKFake(t *testing.T) {
 			sum.Packets, sum.AfterReport, sum.Reports, sum.RTX, sum.Lost, sum.Forwarded, sum.Stalled, sum.Pongs,
 			sum.Feedback, sum.NACKs, sum.RRs, sum.Dropped, sum.Nacked, sum.Resent, sum.CamBlocks)
 	}
+	logTWCCFidelity(t.Logf, ended, &spans, splitList(*gateFlavours))
 	for _, name := range splitList(*gateFlavours) {
 		sum := total[name]
 		if sum == nil {
