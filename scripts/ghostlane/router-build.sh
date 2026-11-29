@@ -20,9 +20,9 @@
 #                               OpenWrt). Tier 3: a pinned nightly with
 #                               -Zbuild-std. Soft-float o32, as Rust's target
 #                               is, so the C of BoringSSL, AWS-LC and ring is
-#                               built by musl.cc's mipsel-linux-muslsf-cross
-#                               (its hard-float mipsel-linux-musl-cross
-#                               compiles but does not link).
+#                               built by a soft-float cross compiler
+#                               (mipsel-unknown-linux-muslsf; a hard-float
+#                               compiler's objects do not link).
 #   aarch64-unknown-linux-musl  ARM routers. Tier 2; built with the same
 #                               nightly so both legs share one toolchain.
 #
@@ -39,8 +39,7 @@
 # Environment:
 #   ROUTER_TOOLCHAINS   where the cross compilers live or are unpacked
 #                       (default ${RUNNER_TEMP:-/tmp}/router-toolchains); a
-#                       directory that already holds <name>/bin/<prefix>-gcc
-#                       is used as it is.
+#                       toolchain already unpacked there is used as it is.
 #   ROUTER_NIGHTLY      the nightly (default below; the spike's).
 #   ROUTER_JOBS         cargo's -j (default: cargo's own).
 #   ROUTER_TARGET_DIR   cargo's target directory (default <checkout>/target).
@@ -67,70 +66,72 @@ usage() {
     exit 2
 }
 
-# toolchain_of <target>: "<dir name> <prefix>"
+# The cross compilers are musl-cross-make builds published as GitHub release
+# assets by cross-tools/musl-cross (gcc 16.2, musl 1.2.5), checksum-pinned to
+# the digests of release 20261001. GitHub's runners reach them; musl.cc,
+# whose compilers the spike used, refuses those runners, and OpenWrt's
+# release toolchain does not link a static C++ program (no _Unwind_Resume
+# from libgcc_eh under -static), which BoringSSL's configure needs.
+# mipsel-unknown-linux-muslsf is soft-float, as Rust's
+# mipsel-unknown-linux-musl is (a hard-float compiler's objects do not link).
+MUSL_CROSS_RELEASE=20261001
+
+# toolchain_of <target>: "<toolchain name, also its prefix>"
 toolchain_of() {
     case "$1" in
-    mipsel-unknown-linux-musl) echo "mipsel-linux-muslsf-cross mipsel-linux-muslsf" ;;
-    aarch64-unknown-linux-musl) echo "aarch64-linux-musl-cross aarch64-linux-musl" ;;
+    mipsel-unknown-linux-musl) echo "mipsel-unknown-linux-muslsf" ;;
+    aarch64-unknown-linux-musl) echo "aarch64-unknown-linux-musl" ;;
     *) echo "router-build.sh: no router target $1 (mipsel-unknown-linux-musl, aarch64-unknown-linux-musl)" >&2; return 2 ;;
     esac
 }
 
-# The archives, each with the checksum of the file that URL serves (musl.cc
-# and its mirror serve different builds of the same gcc 11.2.1).
-sources_of() {
+# sum_of <toolchain name>: the sha256 of its archive in the release.
+sum_of() {
     case "$1" in
-    mipsel-linux-muslsf-cross)
-        echo "https://musl.cc/mipsel-linux-muslsf-cross.tgz a61c3bbf9fbb0be80fe2abdb4ea8b6f5afdf664b5b4104a3784a326270905216"
-        echo "https://more.musl.cc/11.2.1/x86_64-linux-musl/mipsel-linux-muslsf-cross.tgz 69b3bc7971c1ae3a57cf4ce071b7415fb5a5b6831b929cf2cc02f43efc22df83"
-        ;;
-    aarch64-linux-musl-cross)
-        echo "https://musl.cc/aarch64-linux-musl-cross.tgz c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38"
-        echo "https://more.musl.cc/11.2.1/x86_64-linux-musl/aarch64-linux-musl-cross.tgz ef7257105c568e0e52e7f0bbcdd3819d9372774252483618d5066e47252431e5"
-        ;;
+    mipsel-unknown-linux-muslsf) echo 93fcfc5e8d28096941df04c3c5bc56b653d8aa81f8634671f236e0f443a451b6 ;;
+    aarch64-unknown-linux-musl) echo 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad ;;
     esac
 }
 
-# fetch_toolchain <target>: unpacks the cross compiler once; prints its directory.
+# fetch_toolchain <target>: unpacks the cross compiler once; prints its
+# directory (its sysroot is <dir>/<name>/sysroot).
 fetch_toolchain() {
-    local name prefix dir url sum tmp
-    read -r name prefix < <(toolchain_of "$1")
+    local name dir url tmp
+    name="$(toolchain_of "$1")"
     dir="$TC/$name"
-    if [ -x "$dir/bin/$prefix-gcc" ]; then
+    if [ -x "$dir/bin/$name-gcc" ]; then
         echo "$dir"
         return 0
     fi
     mkdir -p "$TC"
     tmp="$(mktemp -d "$TC/.fetch.XXXXXX")"
-    while read -r url sum; do
-        if curl -fsSL --retry 3 --max-time 900 -o "$tmp/$name.tgz" "$url" &&
-            echo "$sum  $tmp/$name.tgz" | sha256sum -c --quiet - >&2; then
-            tar -C "$tmp" -xzf "$tmp/$name.tgz"
-            rm -rf "$dir"
-            mv "$tmp/$name" "$dir"
-            rm -rf "$tmp"
-            echo "$dir"
-            return 0
-        fi
-        echo "router-build.sh: $url failed or did not match its checksum" >&2
-    done < <(sources_of "$name")
+    url="https://github.com/cross-tools/musl-cross/releases/download/$MUSL_CROSS_RELEASE/$name.tar.xz"
+    if curl -fsSL --retry 3 --max-time 900 -o "$tmp/t.tar.xz" "$url" &&
+        echo "$(sum_of "$name")  $tmp/t.tar.xz" | sha256sum -c --quiet - >&2; then
+        tar -C "$tmp" -xJf "$tmp/t.tar.xz"
+        rm -rf "$dir"
+        mv "$tmp/$name" "$dir"
+        rm -rf "$tmp"
+        echo "$dir"
+        return 0
+    fi
     rm -rf "$tmp"
-    echo "router-build.sh: no source of $name worked" >&2
+    echo "router-build.sh: $url failed or did not match its checksum" >&2
     return 1
 }
 
 # target_env <target>: the cross compiler, bindgen's sysroot, BoringSSL's C++
 # runtime and the link flags, exported for cargo.
 target_env() {
-    local target="$1" name prefix dir low up shim
-    read -r name prefix < <(toolchain_of "$target")
+    local target="$1" prefix dir low up shim
+    prefix="$(toolchain_of "$target")"
     dir="$(fetch_toolchain "$target")"
     export PATH="$dir/bin:$PATH"
     low="$(echo "$target" | tr - _)"
     up="$(echo "$low" | tr a-z A-Z)"
     export "CC_$low=$prefix-gcc" "CXX_$low=$prefix-g++" "AR_$low=$prefix-ar"
     export "CARGO_TARGET_${up}_LINKER=$prefix-gcc"
-    export "BINDGEN_EXTRA_CLANG_ARGS_$low=--sysroot=$dir/$prefix"
+    export "BINDGEN_EXTRA_CLANG_ARGS_$low=--sysroot=$dir/$prefix/sysroot"
     export "BORING_BSSL_RUST_CPPLIB_$low=static:-bundle=stdc++"
     STRIP_PROGRAM="$prefix-strip"
     BUILD_STD=""
@@ -138,7 +139,7 @@ target_env() {
     mipsel-*)
         shim="$TC/shim-$target"
         mkdir -p "$shim"
-        cp -f "$(ls "$dir"/lib/gcc/"$prefix"/*/libgcc_eh.a | head -n 1)" "$shim/libunwind.a"
+        cp -f "$(find "$dir/lib/gcc/$prefix" -name libgcc_eh.a | head -n 1)" "$shim/libunwind.a"
         export RUST_LIBC_UNSTABLE_MUSL_V1_2_3=1
         export RUSTFLAGS="-C link-self-contained=no -C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C link-arg=-no-pie -L native=$shim"
         BUILD_STD="-Zbuild-std=std,panic_unwind"
