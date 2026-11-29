@@ -379,6 +379,10 @@ name = "twcc"
 path = "tests/twcc.rs"
 
 [[test]]
+name = "twcc-unmapped"
+path = "tests/twcc-unmapped.rs"
+
+[[test]]
 name = "unidirectional"
 path = "tests/unidirectional.rs"
 

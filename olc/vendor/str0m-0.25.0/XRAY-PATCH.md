@@ -1,4 +1,4 @@
-# str0m 0.25.0: six patches for the olcRTC engine
+# str0m 0.25.0: seven patches for the olcRTC engine
 
 1. A NACK is answered when no RTX is negotiated.
 2. Video RED is a payload type of its own.
@@ -6,13 +6,14 @@
 4. A send stream says how many written packets it still holds.
 5. A close inside SCTP's handshake still says DTLS's goodbye.
 6. An offer numbers its lines as browsers do.
+7. A packet that reaches no stream still has its transport-wide number acknowledged.
 
 Source: the complete unchanged-version crates.io `str0m` **0.25.0** archive,
 SHA256 `357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f`.
 Upstream licenses and the published lockfile remain intact. `XRAY-PATCH.diff`
 reconstructs the local source from that archive with zero fuzz. Run
 `scripts/check-vendored-sources.sh` to verify the archive, exact reconstruction,
-and the crate's library tests and the integration tests of the six patches
+and the crate's library tests and the integration tests of the seven patches
 from an isolated copy. The olcRTC
 engine (`olc/olc-rtc`) uses it through the workspace's `[patch.crates-io]`.
 
@@ -219,3 +220,45 @@ keeps its own Mid; only the lines this side adds are numbered.
 
 `src/change/sdp.rs` `offered_lines_have_decimal_mids` offers a video line, an
 audio line and a data channel and expects the Mids `0`, `1` and `2`.
+
+## A packet that reaches no stream still has its transport-wide number acknowledged
+
+Upstream registers a packet's transport-wide number (draft-holmer-rmcat
+transport-wide-cc) only once the packet has a receive stream: one on an SSRC
+the SDP does not name and that carries no Mid to discover a stream by, or one
+at a payload type that has no parameters, is dropped first
+(`No mid/SSRC for header`, `No payload params`). Its number never appears in
+the transport-wide feedback, so the sender reads it as lost.
+
+A sender-side estimator raises what it sends a receiver by probing: libwebrtc's
+pacer, and the SFUs built on it, send padding-only packets with transport-wide
+numbers and read the answer from the feedback. pion's feedback names every
+packet that carries the number (its TWCC interceptor reads each SRTP stream,
+declared or not). On the VK fake SFU (`olc/interop`, `OLC_FAKE_VK_PROBE=50
+OLC_FAKE_VK_PROBE_SSRC=unannounced`) the Go engine's feedback named 1300 of
+1300 probes on an unannounced SSRC received; the Rust client's named none
+(1167 reported missing, the rest never named). On the slot's RTX SSRC both
+named every probe.
+
+The patch, `session.rs` `register_twcc_only`, at both drops: a packet with a
+transport-wide number is authenticated (SRTP, with its SSRC's highest sequence
+number for the rollover counter, which is kept), handed up raw as the packets
+that reach the register are, and its number registered; a replay is left out,
+and a forged packet registers nothing and moves no rollover counter. Those
+sequence numbers are kept apart from the streams' (at most 32 SSRCs), so such a
+packet takes no place in the replay window of a stream discovered later
+(`tests/early-rtx-padding.rs` `invalid_or_nonpadding_packets_do_not_create_receive_history`,
+whose first block now expects the first of its authenticated packets reported
+received and the rest left out as its replays). Nothing else of such a packet
+changes: no stream, no media event, no NACK.
+
+`tests/twcc-unmapped.rs`: padding and media on an unannounced SSRC, across the
+RTP rollover, reordered and replayed, in frame and RTP mode, are reported
+received and handed up raw once each, and none as media
+(`an_unannounced_ssrcs_numbers_are_reported_received`); a named SSRC's packet
+at a payload type with no parameters is reported received
+(`a_known_ssrcs_packet_at_a_payload_type_without_parameters_is_reported_received`);
+a forged packet is not, and does not move the rollover counter
+(`a_forged_packet_is_not_reported_and_keeps_the_rollover`, whose valid packets
+after the forged one are reported). Before the patch all three failed: no
+number of a packet that reaches no stream was reported.

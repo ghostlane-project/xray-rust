@@ -96,6 +96,9 @@ pub(crate) struct Session {
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
     max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
+    // XRAY-PATCH: the highest sequence numbers of the SSRCs whose packets
+    // only reach the transport-wide register (`register_twcc_only`).
+    twcc_only_rx_seq: HashMap<Ssrc, SeqNoWindow>,
 
     bwe: Option<Bwe>,
     bwe_last_event: Option<(Bitrate, bool)>,
@@ -202,6 +205,7 @@ impl Session {
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: HashMap::new(),
+            twcc_only_rx_seq: HashMap::new(),
             bwe,
             bwe_last_event: None,
             enable_twcc_feedback: false,
@@ -622,6 +626,18 @@ impl Session {
         let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
         if !can_receive {
             trace!("No mid/SSRC for header: {:?}", header);
+            // XRAY-PATCH: its transport-wide number is acknowledged all the same.
+            if let Some(srtp) = self.srtp_rx.as_mut() {
+                register_twcc_only(
+                    srtp,
+                    &mut self.twcc_only_rx_seq,
+                    &mut self.twcc_rx_register,
+                    self.raw_packets.as_mut(),
+                    now,
+                    &header,
+                    buf,
+                );
+            }
             return;
         }
 
@@ -646,6 +662,16 @@ impl Session {
                 trace!(
                     "No payload params could be found (main or RTX) for {:?}",
                     header.payload_type
+                );
+                // XRAY-PATCH: its transport-wide number is acknowledged all the same.
+                register_twcc_only(
+                    srtp,
+                    &mut self.twcc_only_rx_seq,
+                    &mut self.twcc_rx_register,
+                    self.raw_packets.as_mut(),
+                    now,
+                    &header,
+                    buf,
                 );
                 return;
             }
@@ -1605,6 +1631,64 @@ fn un_red<'a>(header: &mut RtpHeader, data: &'a [u8], pt: Pt) -> Option<UnRed<'a
         redundant,
     })
 }
+
+/// XRAY-PATCH: an RTP packet str0m hands up to no stream (its SSRC is not
+/// mapped and cannot be: the SDP does not name it, and it has no mid to
+/// discover it by; or its payload type has no parameters) still carries
+/// the sender's transport-wide number, and a sender-side estimator counts
+/// every number the feedback does not name as lost. An SFU's pacer probes a
+/// consumer's downlink with padding on SSRCs of its own; pion's feedback
+/// names every packet with the number (its TWCC interceptor reads each
+/// SRTP stream, declared or not). Authenticated first (SRTP, with the SSRC's
+/// own highest sequence number for the rollover counter, which is kept),
+/// handed up raw as other packets that reach the register are, and a
+/// duplicate is left out. The sequence numbers are kept apart from the
+/// streams' (`max_rx_seq_lookup`): such a packet takes no place a stream
+/// discovered later would want (`tests/early-rtx-padding.rs`).
+fn register_twcc_only(
+    srtp: &mut SrtpContext,
+    seqs: &mut HashMap<Ssrc, SeqNoWindow>,
+    twcc_rx_register: &mut TwccRecvRegister,
+    raw_packets: Option<&mut VecDeque<Box<RawPacket>>>,
+    now: Instant,
+    header: &RtpHeader,
+    buf: &[u8],
+) {
+    let Some(transport_cc) = header.ext_vals.transport_cc else {
+        return;
+    };
+    let history = seqs.get(&header.ssrc);
+    let seq_no = header.sequence_number(history.map(|s| s.max_seq()));
+    if !history.is_none_or(|h| h.accepts(seq_no)) {
+        return;
+    }
+    let Some(data) = srtp.unprotect_rtp(buf, header, *seq_no) else {
+        trace!(
+            "Failed to unprotect SRTP for unmapped SSRC: {}",
+            header.ssrc
+        );
+        return;
+    };
+    if let Some(raw_packets) = raw_packets {
+        let data = if header.has_padding {
+            RtpHeader::unpad_payload(data).unwrap_or_default()
+        } else {
+            data
+        };
+        raw_packets.push_back(Box::new(RawPacket::RtpRx(header.clone(), data.to_vec())));
+    }
+    let prev = twcc_rx_register.max_seq();
+    let extended = extend_u16(prev.map(|s| *s), transport_cc);
+    twcc_rx_register.update_seq(extended.into(), now);
+    if seqs.len() >= TWCC_ONLY_SSRCS && !seqs.contains_key(&header.ssrc) {
+        seqs.clear();
+    }
+    update_max_seq(seqs, header.ssrc, seq_no);
+}
+
+/// XRAY-PATCH: how many SSRCs `register_twcc_only` keeps sequence numbers
+/// for (an authenticated sender's own; it starts over past this).
+const TWCC_ONLY_SSRCS: usize = 32;
 
 fn make_max_seq_lookup(map: &HashMap<Ssrc, SeqNoWindow>) -> impl Fn(Ssrc) -> Option<SeqNo> + '_ {
     |ssrc| map.get(&ssrc).map(|s| s.max_seq())
