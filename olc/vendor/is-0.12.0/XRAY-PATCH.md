@@ -1,4 +1,4 @@
-# is 0.12.0: two changes for the olcRTC engine
+# is 0.12.0: three changes for the olcRTC engine
 
 `is` is str0m's ICE crate. The olcRTC engine's connectivity checks are
 written as a browser's (port plan section 8).
@@ -15,6 +15,23 @@ written as a browser's (port plan section 8).
    transport to the server, and the type preference follows it as libwebrtc's
    does (UDP 2, TCP 1, TLS 0); upstream keys it on the relayed address's
    protocol, which is UDP whatever the path. `Candidate::relayed` is unchanged.
+3. A controlling agent nominates one pair at a time. Upstream's
+   `evaluate_nomination` nominates the best succeeded pair and leaves every
+   pair it nominated before nominated, and each check on a nominated pair
+   carries USE-CANDIDATE: once a relayed pair answers first and a direct one
+   later, both are checked with it for the rest of the session. An ice-lite
+   peer sends on the pair of the last request with USE-CANDIDATE. On VK Calls
+   (live, 2026-11-29) the SFU then sent the Rust client's media over the
+   direct path and the TURN relay in turn, about 60 % and 40 %, and delivered
+   about 40 % of the packets it numbered; the Go engine (pion) nominated one
+   pair, sent USE-CANDIDATE twice, and got every numbered packet on the direct
+   path. The patch, `src/agent.rs` `evaluate_nomination` and
+   `src/pair.rs` `CandidatePair::unnominate`: a controlling agent (not
+   ice-lite) that nominates a pair un-nominates every other, whose checks go
+   on without USE-CANDIDATE, as libwebrtc's (USE-CANDIDATE on the selected
+   connection only) and pion's (one nominated pair). Test:
+   `agent::test::controlling_nominates_one_pair_at_a_time`, which failed
+   before the patch (both pairs' checks carried USE-CANDIDATE).
 
 Source: the unchanged-version crates.io `is` **0.12.0** archive, SHA256
 `72dd0494853a6c3769c87adc610e8b228fd8c65c41cc4d2717ff6151ee2d6c73`. The

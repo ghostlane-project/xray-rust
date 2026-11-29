@@ -1959,12 +1959,27 @@ impl IceAgent {
 
             let local = best_prio.local_candidate(&self.local_candidates);
             let remote = best_prio.remote_candidate(&self.remote_candidates);
+            let (proto, source, destination) = (local.proto(), local.base(), remote.addr());
+            let best_id = best_prio.id();
 
-            self.nominated_send = Some(best_prio.id());
+            // XRAY-PATCH: a controlling agent nominates one pair at a time, as
+            // libwebrtc and pion do: the pair it nominated before carries no
+            // USE-CANDIDATE any more. An ice-lite peer sends on the pair of the last
+            // request with USE-CANDIDATE; two nominated pairs, each checked with it,
+            // move its media from one to the other with every check.
+            if self.controlling && !self.ice_lite {
+                for p in &mut self.candidate_pairs {
+                    if p.id() != best_id && p.is_nominated() {
+                        p.unnominate();
+                    }
+                }
+            }
+
+            self.nominated_send = Some(best_id);
             self.emit_event(IceAgentEvent::NominatedSend {
-                proto: local.proto(),
-                source: local.base(),
-                destination: remote.addr(),
+                proto,
+                source,
+                destination,
             })
         }
     }
@@ -3045,6 +3060,105 @@ mod test {
             agent.handle_timeout(now);
         }
         assert_eq!(nominated_sends(&mut agent), vec![ipv4_4()]);
+    }
+
+    /// XRAY-PATCH: a controlling agent that nominates a better pair stops sending
+    /// USE-CANDIDATE on the pair it nominated before (an ice-lite peer follows the
+    /// last request that carries it).
+    #[test]
+    fn controlling_nominates_one_pair_at_a_time() {
+        let mut agent = new_test_agent();
+        agent.set_controlling(true);
+        agent
+            .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+            .unwrap();
+
+        let remote_creds = IceCreds::new();
+        agent.set_remote_credentials(remote_creds.clone());
+
+        // A path of a lower priority answers first; the better one later.
+        let mut low =
+            Candidate::from_sdp_string("candidate:1 1 udp 1694498815 3.4.5.6 5000 typ host")
+                .unwrap();
+        low.set_ufrag(&remote_creds.ufrag);
+        let mut high =
+            Candidate::from_sdp_string("candidate:2 1 udp 2130706431 4.5.6.7 5000 typ host")
+                .unwrap();
+        high.set_ufrag(&remote_creds.ufrag);
+        agent.add_remote_candidate(low);
+        agent.add_remote_candidate(high);
+
+        // Answers the checks toward `answered` and says, per destination, how many
+        // requests went out and how many carried USE-CANDIDATE.
+        let step = |agent: &mut IceAgent, now: Instant, answered: &[SocketAddr]| {
+            let mut replies = vec![];
+            let mut seen: Vec<(SocketAddr, bool)> = vec![];
+            while let Some(t) = agent.poll_transmit() {
+                let msg = StunMessage::parse(&t.contents).unwrap();
+                if !msg.is_binding_request() {
+                    continue;
+                }
+                seen.push((t.destination, msg.use_candidate()));
+                if answered.contains(&t.destination) {
+                    replies.push((
+                        t.destination,
+                        make_authenticated_stun_reply(msg.trans_id(), ipv4_1(), &remote_creds.pass),
+                    ));
+                }
+            }
+            for (from, reply) in replies {
+                agent.handle_packet(
+                    now,
+                    StunPacket {
+                        message: StunMessage::parse(&reply).unwrap(),
+                        source: from,
+                        destination: ipv4_1(),
+                        proto: Protocol::Udp,
+                    },
+                );
+            }
+            seen
+        };
+
+        let mut now = Instant::now();
+        agent.handle_timeout(now);
+        let mut first = vec![];
+        for _ in 0..20 {
+            first.extend(step(&mut agent, now, &[ipv4_3()]));
+            now += Duration::from_millis(50);
+            agent.handle_timeout(now);
+        }
+        assert!(
+            first.iter().any(|&(to, uc)| to == ipv4_3() && uc),
+            "the only answered pair is nominated: {first:?}"
+        );
+
+        let mut both = vec![];
+        for _ in 0..20 {
+            both.extend(step(&mut agent, now, &[ipv4_3(), ipv4_4()]));
+            now += Duration::from_millis(50);
+            agent.handle_timeout(now);
+        }
+        assert!(
+            both.iter().any(|&(to, uc)| to == ipv4_4() && uc),
+            "the better pair is nominated once it answers: {both:?}"
+        );
+
+        // From here on only the better pair carries USE-CANDIDATE.
+        let mut later = vec![];
+        for _ in 0..200 {
+            later.extend(step(&mut agent, now, &[ipv4_3(), ipv4_4()]));
+            now += Duration::from_millis(50);
+            agent.handle_timeout(now);
+        }
+        assert!(
+            later.iter().any(|&(to, _)| to == ipv4_3()),
+            "the pair nominated before is still checked: {later:?}"
+        );
+        assert!(
+            !later.iter().any(|&(to, uc)| to == ipv4_3() && uc),
+            "the pair nominated before carries no USE-CANDIDATE: {later:?}"
+        );
     }
 
     fn make_serialized_binding_request(

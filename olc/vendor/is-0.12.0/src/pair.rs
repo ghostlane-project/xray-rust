@@ -236,6 +236,15 @@ impl CandidatePair {
         !matches!(self.nomination_state, NominationState::None)
     }
 
+    /// XRAY-PATCH: the pair is no longer the controlling agent's nominated pair (it
+    /// nominated a better one): its checks carry no USE-CANDIDATE from now on.
+    pub fn unnominate(&mut self) {
+        if self.nomination_state != NominationState::None {
+            debug!("Unnominated pair: {:?}", Pii(&self));
+        }
+        self.nomination_state = NominationState::None;
+    }
+
     pub fn nominate(&mut self, force_success: bool) {
         assert!(self.nomination_state == NominationState::None);
         if force_success {
