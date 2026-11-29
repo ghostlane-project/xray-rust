@@ -4,7 +4,12 @@
 # lab-netem.sh up <dir>             the cgroup, the mark and the netem class on
 #                                   the deployment's bridge; writes <dir>/lab-netem.env
 #                                   (OLC_LAB_WRAP, OLC_LAB_NETEM) and checks the sensor
-# lab-netem.sh set <delay> <loss>   the netem class's delay and loss
+# lab-netem.sh set <delay> <loss> [<cpus>]
+#                                   the netem class's delay and loss (loss is
+#                                   netem's words: "0.002%" or "gemodel 0.01% 10%
+#                                   100% 0%"); with <cpus> the videobridge
+#                                   container is capped at that many CPUs (0 or
+#                                   none: no cap)
 # lab-netem.sh show                 the counters
 #
 # The clients (Rust and Go) run through lab-wrap.sh, which moves the process
@@ -72,11 +77,18 @@ up)
 	} >"$dir/lab-netem.env"
 	;;
 set)
-	delay=${2:?usage: lab-netem.sh set <delay> <loss>}
-	loss=${3:?usage: lab-netem.sh set <delay> <loss>}
+	delay=${2:?usage: lab-netem.sh set <delay> <loss> [<cpus>]}
+	loss=${3:?usage: lab-netem.sh set <delay> <loss> [<cpus>]}
+	cpus=${4:-0}
+	# docker update reads --cpus 0 as "leave it", so no cap is all the host's CPUs.
+	[ "$cpus" != 0 ] || cpus=$(nproc)
 	br=$(dev)
-	sudo tc qdisc change dev "$br" parent 1:3 handle 30: netem delay "$delay" loss "$loss" limit 100000
+	# shellcheck disable=SC2086 # the loss is netem's words
+	sudo tc qdisc change dev "$br" parent 1:3 handle 30: netem delay "$delay" loss $loss limit 100000
 	sudo tc qdisc show dev "$br" | grep netem
+	jvbc=$(docker compose -p olc-jitsi-live ps -q jvb)
+	docker update --cpus "$cpus" "$jvbc" >/dev/null
+	echo "lab-netem: the videobridge's CPU cap: $(docker inspect -f '{{.HostConfig.NanoCpus}}' "$jvbc") nano-CPUs (0: none), host CPUs $(nproc)"
 	;;
 show)
 	br=$(dev)
@@ -84,6 +96,6 @@ show)
 	sudo iptables -t mangle -L OUTPUT -v -n
 	;;
 *)
-	die "usage: lab-netem.sh up <dir> | set <delay> <loss> | show"
+	die "usage: lab-netem.sh up <dir> | set <delay> <loss> [<cpus>] | show"
 	;;
 esac

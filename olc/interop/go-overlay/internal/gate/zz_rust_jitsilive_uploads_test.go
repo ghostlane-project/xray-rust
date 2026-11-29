@@ -17,8 +17,9 @@
 // (/debug?full=true): what dcsctp delivered for each endpoint, what the
 // bridge's message transport handled, and the queue drops.
 //
-//	-olcrtc.gate-uploads-plan  phases, comma separated: <delay>:<loss>:<length>
-//	                           (lab-netem.sh set <delay> <loss> before each)
+//	-olcrtc.gate-uploads-plan  phases, comma separated: <delay>:<loss>:<length>[:<cpus>]
+//	                           (lab-netem.sh set <delay> <loss> <cpus> before each;
+//	                           <cpus> caps the videobridge's container, 0: none)
 
 package gate
 
@@ -40,8 +41,13 @@ import (
 	"time"
 )
 
-var gateUploadsPlan = flag.String("olcrtc.gate-uploads-plan", "40ms:0.5%:10m,80ms:1%:10m",
-	"TestGateRustJitsiLiveUploads: phases <delay>:<loss>:<length>, comma separated")
+// The default plan is shaped like the live path: so little loss that the
+// relay window fills (a hole then holds the whole window at the bridge), the
+// same with the videobridge short of CPU (a busy bridge drains its queues
+// slower), and loss in bursts (T3 timeouts).
+var gateUploadsPlan = flag.String("olcrtc.gate-uploads-plan",
+	"80ms:0.002%:7m,80ms:0.002%:7m:0.25,80ms:gemodel 0.01% 10% 100% 0%:7m",
+	"TestGateRustJitsiLiveUploads: phases <delay>:<loss>:<length>[:<cpus>], comma separated")
 
 const (
 	// uploadsPushBytes is one push, S0's.
@@ -56,22 +62,26 @@ const (
 )
 
 type uploadsPhase struct {
-	delay, loss string
-	length      time.Duration
+	delay, loss, cpus string
+	length            time.Duration
 }
 
 func parseUploadsPlan(s string) ([]uploadsPhase, error) {
 	var out []uploadsPhase
 	for _, part := range strings.Split(s, ",") {
 		f := strings.Split(strings.TrimSpace(part), ":")
-		if len(f) != 3 {
-			return nil, fmt.Errorf("phase %q: want <delay>:<loss>:<length>", part)
+		if len(f) != 3 && len(f) != 4 {
+			return nil, fmt.Errorf("phase %q: want <delay>:<loss>:<length>[:<cpus>]", part)
+		}
+		cpus := "0"
+		if len(f) == 4 {
+			cpus = f[3]
 		}
 		d, err := time.ParseDuration(f[2])
 		if err != nil {
 			return nil, fmt.Errorf("phase %q: %w", part, err)
 		}
-		out = append(out, uploadsPhase{delay: f[0], loss: f[1], length: d})
+		out = append(out, uploadsPhase{delay: f[0], loss: f[1], cpus: cpus, length: d})
 	}
 	return out, nil
 }
@@ -143,14 +153,16 @@ func TestGateRustJitsiLiveUploads(t *testing.T) {
 	secrets := []string{}
 	tallies := map[string]*uploadsTally{}
 	for pi, ph := range phases {
-		if out, err := exec.Command("bash", netem, "set", ph.delay, ph.loss).CombinedOutput(); err != nil {
-			t.Fatalf("netem %s %s: %v\n%s", ph.delay, ph.loss, err, out)
+		out, err := exec.Command("bash", netem, "set", ph.delay, ph.loss, ph.cpus).CombinedOutput()
+		if err != nil {
+			t.Fatalf("netem %s %s %s: %v\n%s", ph.delay, ph.loss, ph.cpus, err, out)
 		}
-		t.Logf("uploads: phase %d: netem delay %s loss %s on the clients' uplink, %s", pi+1, ph.delay, ph.loss, ph.length)
+		t.Logf("uploads: phase %d: netem delay %s loss %s on the clients' uplink, bridge CPUs %s, %s\n%s",
+			pi+1, ph.delay, ph.loss, ph.cpus, ph.length, out)
 		end := time.Now().Add(ph.length)
 		for round := 1; time.Now().Before(end); round++ {
 			for _, c := range clients {
-				key := fmt.Sprintf("phase %d (%s, %s) %s", pi+1, ph.delay, ph.loss, c.Name())
+				key := fmt.Sprintf("phase %d (%s, %s, cpus %s) %s", pi+1, ph.delay, ph.loss, ph.cpus, c.Name())
 				if tallies[key] == nil {
 					tallies[key] = &uploadsTally{}
 				}
@@ -317,7 +329,13 @@ func uploadsSkipped(path string) int {
 
 func jvbGet(path string) ([]byte, error) {
 	c := http.Client{Timeout: 10 * time.Second}
-	resp, err := c.Get(uploadsJVB + path)
+	req, err := http.NewRequest(http.MethodGet, uploadsJVB+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	// The bridge's /metrics throws on a request without Accept.
+	req.Header.Set("Accept", "text/plain")
+	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
 	}
