@@ -261,6 +261,10 @@ type fakeVKLeg struct {
 	shapeID     int64
 	audioSSRC   uint32
 
+	// twcc is when each transport-wide number went out and what the
+	// leg's feedback said of it (zz_fake_twcc_test.go); its own lock.
+	twcc fakeVKFeedbackRecord
+
 	// The media leg.
 	agent      *ice.Agent
 	ufrag, pwd string
@@ -333,6 +337,9 @@ type FakeVKLeg struct {
 	// the cameras forwarded to the leg: what the SFU reads of the
 	// receiver's loss and jitter on what it forwards.
 	CamBlocks int `json:"cam_blocks"`
+	// TWCC is how the leg's transport-wide feedback reported what it was
+	// sent, in buckets of fakeVKTWCCBucket (zz_fake_twcc_test.go).
+	TWCC []FakeVKTWCC `json:"twcc"`
 }
 
 // FakeVKState is a room as the fake saw it.
@@ -464,6 +471,7 @@ func (r *FakeVKRoom) State() FakeVKState {
 			Lost: l.lost, Forwarded: l.forwarded, Stalled: l.stalled, Pongs: l.pongs,
 			Feedback: l.feedback, NACKs: l.nacks, RRs: l.rrs,
 			Dropped: l.dropped, Nacked: l.nacked, Resent: l.resent, CamBlocks: l.camBlocks,
+			TWCC: l.twcc.record(),
 		})
 	}
 	return st
@@ -1247,6 +1255,7 @@ func (l *fakeVKLeg) read(conn *ice.Conn, dtlsIn *packetio.Buffer) {
 
 // onRTCP counts the feedback in one compound RTCP packet of the client's.
 func (l *fakeVKLeg) onRTCP(raw []byte) {
+	at := time.Now()
 	l.mediaMu.Lock()
 	in := l.in
 	l.mediaMu.Unlock()
@@ -1267,6 +1276,7 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 		switch p := p.(type) {
 		case *rtcp.TransportLayerCC:
 			l.feedback++
+			l.twcc.read(p, at)
 		case *rtcp.TransportLayerNack:
 			l.nacks++
 			resends = append(resends, l.resendLocked(p)...)
@@ -1279,7 +1289,7 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 	}
 	l.room.mu.Unlock()
 	for _, raw := range resends {
-		l.send(func(out *srtp.Context) ([]byte, error) { return out.EncryptRTP(nil, raw, nil) })
+		l.sendRTP(raw)
 	}
 }
 
@@ -1479,7 +1489,7 @@ func (r *FakeVKRoom) published(l *fakeVKLeg, header *rtp.Header, payload []byte)
 		if err != nil {
 			continue
 		}
-		t.to.send(func(out *srtp.Context) ([]byte, error) { return out.EncryptRTP(nil, raw, nil) })
+		t.to.sendRTP(raw)
 	}
 }
 
