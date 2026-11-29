@@ -138,6 +138,8 @@ struct Seen {
     ssrc: u32,
     pt: u8,
     seq: u16,
+    /// Its RTP timestamp.
+    ts: u32,
     padded: bool,
     /// The header extension's two-byte elements, `(id, value)`.
     elements: Vec<(u8, u16)>,
@@ -151,6 +153,12 @@ struct WireCounts {
     packets: u64,
     padded: u64,
     taken: u64,
+    /// Packets whose RTP timestamp moved more than [`TS_STEP`] from the
+    /// last packet's on the SSRC, either way: a new timestamp base.
+    ts_steps: u64,
+    /// Packets whose sequence number moved more than [`SEQ_STEP`] from the
+    /// last packet's, either way.
+    seq_steps: u64,
 }
 
 impl WireCounts {
@@ -158,8 +166,15 @@ impl WireCounts {
         self.packets += o.packets;
         self.padded += o.padded;
         self.taken += o.taken;
+        self.ts_steps += o.ts_steps;
+        self.seq_steps += o.seq_steps;
     }
 }
+
+/// A timestamp step counted as a new base: ten seconds at 90 kHz.
+const TS_STEP: u32 = 900_000;
+/// A sequence step counted: a thousand packets.
+const SEQ_STEP: u16 = 1000;
 
 #[derive(Debug)]
 struct WireRow {
@@ -167,6 +182,10 @@ struct WireRow {
     pt: u8,
     now: WireCounts,
     all: WireCounts,
+    /// The last packet's sequence number and timestamp.
+    last: Option<(u16, u32)>,
+    /// The last step seen: `(seq, ts)` before and after.
+    step: Option<((u16, u32), (u16, u32))>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -211,6 +230,8 @@ impl Wire {
                     pt,
                     now: WireCounts::default(),
                     all: WireCounts::default(),
+                    last: None,
+                    step: None,
                 });
                 self.rows.len() - 1
             }
@@ -272,6 +293,7 @@ fn rtp_header(d: &[u8]) -> Option<Seen> {
     let padded = d[0] & 0x20 != 0;
     let pt = d[1] & 0x7f;
     let seq = u16::from_be_bytes([d[2], d[3]]);
+    let ts = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
     let ssrc = u32::from_be_bytes([d[8], d[9], d[10], d[11]]);
     let mut at = 12 + 4 * usize::from(d[0] & 0x0f);
     let mut elements = Vec::new();
@@ -315,6 +337,7 @@ fn rtp_header(d: &[u8]) -> Option<Seen> {
         ssrc,
         pt,
         seq,
+        ts,
         padded,
         elements,
         number: None,
@@ -382,6 +405,24 @@ impl RxStats {
         if let Some(row) = self.wire.row(seen.ssrc, seen.pt) {
             row.now.packets += 1;
             row.now.padded += u64::from(seen.padded);
+            let here = (seen.seq, seen.ts);
+            if let Some(last) = row.last.replace(here) {
+                let ts_step = seen
+                    .ts
+                    .wrapping_sub(last.1)
+                    .min(last.1.wrapping_sub(seen.ts))
+                    > TS_STEP;
+                let seq_step = seen
+                    .seq
+                    .wrapping_sub(last.0)
+                    .min(last.0.wrapping_sub(seen.seq))
+                    > SEQ_STEP;
+                row.now.ts_steps += u64::from(ts_step);
+                row.now.seq_steps += u64::from(seq_step);
+                if ts_step || seq_step {
+                    row.step = Some((last, here));
+                }
+            }
         }
         seen.number = self
             .wire
@@ -561,8 +602,19 @@ impl RxStats {
             r.all.add(c);
             r.now = WireCounts::default();
             let c = if in_all { r.all } else { c };
+            let steps = if c.ts_steps + c.seq_steps == 0 {
+                String::new()
+            } else {
+                let last = r.step.map_or_else(String::new, |((s0, t0), (s1, t1))| {
+                    format!(", the last from seq {s0} ts {t0} to seq {s1} ts {t1}")
+                });
+                format!(
+                    "; {} timestamp steps over 10 s and {} sequence steps over 1000{last}",
+                    c.ts_steps, c.seq_steps
+                )
+            };
             lines.push(format!(
-                "webrtc: {name} on the wire: ssrc {} pt {}: {} packets {span} ({} with padding), str0m took {}",
+                "webrtc: {name} on the wire: ssrc {} pt {}: {} packets {span} ({} with padding), str0m took {}{steps}",
                 r.ssrc, r.pt, c.packets, c.padded, c.taken
             ));
         }
@@ -925,6 +977,7 @@ mod tests {
                 ssrc: 1,
                 pt: 104,
                 seq: 1,
+                ts: 0,
                 padded: true,
                 elements: vec![(4, 100)],
                 number: None,
@@ -970,6 +1023,37 @@ mod tests {
             lines.iter().any(|l| l
                 == "webrtc: p on the wire: 6 transport-wide numbers in all, 3 skipped, 1 came late or twice; \
                     3 numbered packets str0m did not take; the extension's id 4"),
+            "{lines:#?}"
+        );
+    }
+
+    /// A timestamp base switched on one SSRC, and a sequence number that
+    /// jumps, are counted on the row with the last step.
+    #[test]
+    fn the_wire_counts_timestamp_and_sequence_steps() {
+        let t0 = Instant::now();
+        let mut stats = RxStats {
+            started: Some(t0),
+            since: Some(t0),
+            next: Some(t0 + EVERY),
+            ..RxStats::default()
+        };
+        let at = |seq: u16, ts: u32| {
+            let mut d = datagram(1, 104, seq, seq, false);
+            d[4..8].copy_from_slice(&ts.to_be_bytes());
+            d
+        };
+        stats.wire(&at(1, 3000));
+        stats.wire(&at(2, 6000));
+        stats.wire(&at(3, 1_000_000_000));
+        stats.wire(&at(4, 1_000_003_000));
+        stats.wire(&at(5000, 1_000_006_000));
+        let lines = stats.due("p", "direct udp", &Local::default(), t0 + EVERY);
+        assert!(
+            lines.iter().any(|l| l
+                == "webrtc: p on the wire: ssrc 1 pt 104: 5 packets in 5 s (0 with padding), str0m took 0; \
+                    1 timestamp steps over 10 s and 1 sequence steps over 1000, the last from seq 4 ts 1000003000 \
+                    to seq 5000 ts 1000006000"),
             "{lines:#?}"
         );
     }
