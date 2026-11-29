@@ -918,8 +918,9 @@ mod tests {
         };
         r.bridge
             .deliver(gen, Some(&window_from(&echo(first.counter), "ep-b")));
-        // Now send past the window: it holds.
-        let n = crate::relaywin::WINDOW / 8012 + 8;
+        // Now send past the window (frames of this size fill its messages
+        // first): it holds.
+        let n = crate::relaywin::MESSAGES + 8;
         for _ in 0..n {
             r.bridge.send(Some(&chunk)).await.unwrap();
         }
