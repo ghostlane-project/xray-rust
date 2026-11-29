@@ -23,7 +23,9 @@
 //!
 //! # Memory
 //!
-//! Per peer connection: one receive buffer ([`peer::RECV_BUF`]), the event
+//! Per peer connection: one receive buffer ([`peer::RECV_BUF`]), the read
+//! queue (at most [`peer::READ_QUEUE`] datagrams at their own sizes, held
+//! only while the driver is behind), the event
 //! queue's bytes ([`peer::INBOUND_BYTES`]), str0m's SCTP send buffer
 //! (the caller's `sctp_max_buffered`) and its receive storage (at least
 //! 1 MiB per association, str0m's floor, allocated as data arrives). With

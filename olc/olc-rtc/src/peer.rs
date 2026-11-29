@@ -3,7 +3,10 @@
 
 //! One peer connection: a str0m `Rtc` on one protected UDP socket, driven by
 //! a task of its own (pion's `PeerConnection` with its agent and SCTP
-//! goroutines, in one place).
+//! goroutines, in one place). A second task only reads the socket, into a
+//! queue the driver takes from (`read_socket`), as pion's candidate read
+//! loop fills its agent's buffer: a driver at work on one packet leaves the
+//! next ones to that queue, not to the kernel's buffer.
 //!
 //! # ICE over TCP
 //!
@@ -31,9 +34,10 @@
 //!   unacknowledged bytes fall under a mark, as the carriers wait on
 //!   `BufferedAmount` (salutejazz/data.go `awaitSendWindow`);
 //! - in: a data event holds permits of [`INBOUND_BYTES`] until the owner
-//!   drops it. With none left the driver stops reading its socket, so a
-//!   slow owner slows the sender through SCTP's own flow control, as a
-//!   blocking `OnMessage` does under pion.
+//!   drops it. With none left the driver stops taking from its read queue,
+//!   so a slow owner slows the sender through SCTP's own flow control, as a
+//!   blocking `OnMessage` does under pion (whose agent buffer, like the
+//!   queue, drops what overflows it).
 //!
 //! # Media
 //!
@@ -66,11 +70,23 @@ use crate::icetcp::{Conns, MAX_DIALS};
 use crate::turn::{Arrival, RelayEvent, Relays, Resolved, StreamChunk, TurnServer, TurnTransport};
 use crate::{CryptoProvider, DtlsVersion};
 
-/// The driver's one receive buffer: the largest datagram it reads. An SFU
+/// The socket reader's one receive buffer: the largest datagram it reads
+/// (`read_socket`; each datagram is then queued at its own size). An SFU
 /// sends at most an Ethernet MTU (1500); DTLS records here are at most the
 /// 1200-byte MTU str0m and Chrome use; 2048 leaves room for an IPv6 path's
 /// larger packets without a second size class.
 pub const RECV_BUF: usize = 2048;
+
+/// The datagrams read off the socket that may wait for the driver
+/// (`read_socket`): about the 1 MB pion's agent buffers (`maxBufferSize`)
+/// at a call's packet sizes, held only while the driver is behind. One more
+/// is dropped and counted.
+pub const READ_QUEUE: usize = 1024;
+
+/// What a peer asks of the kernel for its UDP socket's receive buffer. The
+/// kernel gives at most its limit (Linux: `net.core.rmem_max`); the peer
+/// says what it got.
+pub const SOCKET_RECV_BUFFER: usize = 4 << 20;
 
 /// What the data events waiting for the owner may hold at once, in bytes:
 /// one message at str0m's largest receivable size (`max-message-size`
@@ -262,8 +278,8 @@ struct Shared {
     udp_out: AtomicU64,
     /// The path media last went on ([`note_path`]), said once per change.
     path: Mutex<Option<(&'static str, SocketAddr)>>,
-    /// Datagrams read off the UDP socket ([`Peer::udp_in`]).
-    udp_in: AtomicU64,
+    /// What the socket's reader counted ([`read_socket`]).
+    reads: Arc<ReadCounts>,
     /// Packets ICE-TCP dropped ([`Peer::tcp_dropped`]).
     tcp_dropped: AtomicU64,
     /// Times an ICE-TCP socket held the peer back ([`Peer::tcp_stalls`]).
@@ -364,6 +380,19 @@ impl Peer {
         let std_sock = std::net::UdpSocket::bind(SocketAddr::new(cfg.host_ip, 0))?;
         olc_net::net::protect(crate::ice::raw_handle(&std_sock))?;
         std_sock.set_nonblocking(true)?;
+        match receive_buffer(&std_sock) {
+            Some(gave) => olc_net::info!(
+                "webrtc: {} UDP receive buffer: asked {} KiB, the kernel gave {} KiB",
+                cfg.name,
+                SOCKET_RECV_BUFFER / 1024,
+                gave / 1024
+            ),
+            None => olc_net::info!(
+                "webrtc: {} UDP receive buffer: asked {} KiB, the kernel would not say what it gave",
+                cfg.name,
+                SOCKET_RECV_BUFFER / 1024
+            ),
+        }
         let local = std_sock.local_addr()?;
         let sock = UdpSocket::from_std(std_sock)?;
         let creds = crate::ice::chrome_creds();
@@ -388,7 +417,7 @@ impl Peer {
             ice_mode: cfg.ice_mode,
             udp_out: AtomicU64::new(0),
             path: Mutex::new(None),
-            udp_in: AtomicU64::new(0),
+            reads: Arc::new(ReadCounts::default()),
             tcp_dropped: AtomicU64::new(0),
             tcp_stalls: AtomicU64::new(0),
             rtp_refused: AtomicU64::new(0),
@@ -621,7 +650,7 @@ impl Peer {
     /// whose ICE is TCP alone reads them and drops them.
     #[must_use]
     pub fn udp_in(&self) -> u64 {
-        self.sh.udp_in.load(Ordering::Relaxed)
+        self.sh.reads.read.load(Ordering::Relaxed)
     }
 
     /// Packets ICE-TCP dropped so far: for a pair of candidates no
@@ -1096,7 +1125,18 @@ fn path_failed(
 
 async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     let inbound = Arc::new(Semaphore::new(INBOUND_BYTES));
-    let mut buf = vec![0u8; RECV_BUF];
+    let sock = Arc::new(sock);
+    let inode = crate::rxstats::socket_inode(&*sock);
+    let (read_tx, mut reads) = mpsc::channel(READ_QUEUE);
+    tokio::spawn(read_socket(
+        Arc::clone(&sock),
+        Arc::clone(&sh.reads),
+        read_tx,
+    ));
+    // The driver's time at work since the last statistics, by part; a turn
+    // runs from a wake to the next wait.
+    let mut turns = crate::rxstats::Turns::default();
+    let mut woke = Instant::now();
     let mut events = Vec::new();
     let mut lines = Vec::new();
     // What the relays' TCP connections read; the driver keeps a sender, so
@@ -1128,10 +1168,12 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
         // New relayed candidates reach str0m before it polls, so its checks
         // from them start now.
         run_relays(&sh, &sock, &mut relays, &mut lines);
+        let pumped = Instant::now();
         let wake = match pump(&sh, &sock, &mut relays, &mut conns, &mut events) {
             Ok(t) => t,
             Err(e) => break 'run e,
         };
+        turns.pump += pumped.elapsed();
         // A transmit through a relay may have queued a request (a
         // permission, a channel): out with it now, not at the next wake.
         let relay_wake = run_relays(&sh, &sock, &mut relays, &mut lines);
@@ -1170,6 +1212,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                     continue;
                 }
                 Event::RtpPacket(p) => {
+                    let sank = Instant::now();
                     if let Some(sink) = sh
                         .rtp
                         .lock()
@@ -1178,6 +1221,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                     {
                         sink(&p);
                     }
+                    turns.sink += sank.elapsed();
                     continue;
                 }
                 _ => continue,
@@ -1215,7 +1259,18 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
             *lock(&sh.tcp_counts) = (conns.len(), conns.heard());
         }
         let now = Instant::now();
-        for line in lock(&sh.rx_stats).due(sh.name, path_kind(&sh), now) {
+        turns.turn(now.saturating_duration_since(woke));
+        woke = now;
+        let said = {
+            let mut stats = lock(&sh.rx_stats);
+            if stats.is_due(now) {
+                let local = receive_path(&sh, inode, std::mem::take(&mut turns));
+                stats.due(sh.name, path_kind(&sh), &local, now)
+            } else {
+                Vec::new()
+            }
+        };
+        for line in said {
             olc_net::info!("{line}");
         }
         if sh.closing.load(Ordering::Acquire) && drain_until.is_none() {
@@ -1249,41 +1304,46 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 }
                 () = tokio::time::sleep(crate::icetcp::STALL_POLL) => {}
             }
+            woke = Instant::now();
             continue;
         }
         held = false;
         tokio::select! {
-            got = recv(&sh, &sock, &mut buf) => match got {
+            Some(read) = reads.recv() => match read {
                 // A peer whose ICE is TCP alone has no UDP candidate:
                 // whatever reaches its socket is nobody's, and is dropped
                 // before str0m sees it.
-                Ok(_) if !sh.ice_mode.udp() => {}
-                Ok((n, src)) => {
+                Read::Datagram { .. } if !sh.ice_mode.udp() => woke = Instant::now(),
+                // Stamped when the reader read it: the arrival str0m keeps
+                // (and reports in its transport-wide feedback), as pion
+                // stamps at its read. An older stamp than str0m's last input
+                // moves none of its timers back (`do_handle_timeout`).
+                Read::Datagram { data, from: src, at } => {
                     let now = Instant::now();
-                    let fed = match relays.recv(src, &buf[..n], now) {
-                        Arrival::Direct => feed_udp(&sh, now, Receive::new(Protocol::Udp, src, sh.local, &buf[..n])),
+                    woke = now;
+                    let fed = match relays.recv(src, &data, now) {
+                        Arrival::Direct => feed_udp(&sh, at, Receive::new(Protocol::Udp, src, sh.local, &data)),
                         // The TURN server's own words are no packet of the
                         // peer's.
                         Arrival::Handled => Ok(false),
                         Arrival::Relayed { relayed, data } => feed_udp(
                             &sh,
-                            now,
+                            at,
                             Receive::new(Protocol::Udp, data.peer, relayed, data.data()),
                         ),
                     };
+                    turns.feed += now.elapsed();
                     match fed {
-                        Ok(true) => udp_heard = Some(now),
+                        Ok(true) => udp_heard = Some(at),
                         Ok(false) => {}
                         Err(e) => break 'run e,
                     }
                 }
-                Err(e) if matches!(e.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
-                Err(e) => break 'run format!("recv: {e}"),
+                Read::Failed(e) => break 'run format!("recv: {e}"),
             },
             Some(chunk) = stream_rx.recv() => {
                 let now = Instant::now();
+                woke = now;
                 let mut fed = Ok(false);
                 relays.recv_stream(&chunk, now, |relayed, peer, data| {
                     if let Ok(heard) = fed {
@@ -1299,6 +1359,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
             }
             (i, what) = conns.ready(true) => {
                 let now = Instant::now();
+                woke = now;
                 let fed = conns.turn(i, what, |from, to, packet| {
                     feed(&sh, now, Receive::new(Protocol::Tcp, from, to, packet)).map(|_| ())
                 });
@@ -1307,12 +1368,13 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 }
             }
             () = tokio::time::sleep_until(wake.into()) => {
+                woke = Instant::now();
                 let mut rtc = sh.rtc.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Err(e) = rtc.handle_input(Input::Timeout(Instant::now())) {
                     break 'run format!("timeout: {e}");
                 }
             }
-            () = sh.kick.notified() => {}
+            () = sh.kick.notified() => woke = Instant::now(),
         }
     };
     for relayed in relays.close(&sock, Instant::now()) {
@@ -1320,7 +1382,9 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     }
     sh.ended.store(true, Ordering::Release);
     sh.progressed.notify_waiters();
-    for line in lock(&sh.rx_stats).ended(sh.name, path_kind(&sh), Instant::now()) {
+    let local = receive_path(&sh, inode, turns);
+    let said = lock(&sh.rx_stats).ended(sh.name, path_kind(&sh), &local, Instant::now());
+    for line in said {
         olc_net::info!("{line}");
     }
     olc_net::info!("webrtc: {} peer connection ended: {reason}", sh.name);
@@ -1338,13 +1402,105 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     let _ = tx.send(PeerEvent::Closed(reason)).await;
 }
 
-/// One datagram off the peer's UDP socket, counted ([`Peer::udp_in`]).
-async fn recv(sh: &Shared, sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-    let got = sock.recv_from(buf).await;
-    if got.is_ok() {
-        sh.udp_in.fetch_add(1, Ordering::Relaxed);
+/// What the socket's reader hands the driver ([`read_socket`]).
+#[derive(Debug)]
+enum Read {
+    /// A datagram, and when it was read.
+    Datagram {
+        data: Vec<u8>,
+        from: SocketAddr,
+        at: Instant,
+    },
+    /// A read error that ends the peer.
+    Failed(io::Error),
+}
+
+/// What the socket's reader counts.
+#[derive(Debug, Default)]
+struct ReadCounts {
+    /// Datagrams read off the socket ([`Peer::udp_in`]).
+    read: AtomicU64,
+    /// The deepest the queue got since the driver last asked, in datagrams.
+    high: AtomicUsize,
+    /// Datagrams dropped at a full queue, in all.
+    dropped: AtomicU64,
+}
+
+/// Reads the peer's UDP socket and does nothing else: each datagram is
+/// stamped as it is read and put in `queue`, the driver's; at a full queue
+/// it is dropped and counted (pion's agent buffer does the same at its
+/// limit). Errors a UDP socket reports for an earlier send (a refused or
+/// reset port) and interruptions are skipped, as the driver skipped them;
+/// any other ends the peer. Ends when the driver lets go of the queue.
+async fn read_socket(sock: Arc<UdpSocket>, counts: Arc<ReadCounts>, queue: mpsc::Sender<Read>) {
+    let mut buf = vec![0u8; RECV_BUF];
+    loop {
+        let got = tokio::select! {
+            got = sock.recv_from(&mut buf) => got,
+            () = queue.closed() => return,
+        };
+        let read = match got {
+            Ok((n, from)) => {
+                let at = Instant::now();
+                counts.read.fetch_add(1, Ordering::Relaxed);
+                Read::Datagram {
+                    data: buf[..n].to_vec(),
+                    from,
+                    at,
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => {
+                let _ = queue.send(Read::Failed(e)).await;
+                return;
+            }
+        };
+        match queue.try_send(read) {
+            Ok(()) => {
+                let depth = queue.max_capacity() - queue.capacity();
+                counts.high.fetch_max(depth, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                counts.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
     }
-    got
+}
+
+/// Asks the kernel for [`SOCKET_RECV_BUFFER`] on `sock` and returns what
+/// it gave as the system reports it (Linux reports twice what it keeps for
+/// data, the rest its bookkeeping), or `None` if it would not say.
+fn receive_buffer(sock: &std::net::UdpSocket) -> Option<usize> {
+    let sock = socket2::SockRef::from(sock);
+    let _ = sock.set_recv_buffer_size(SOCKET_RECV_BUFFER);
+    sock.recv_buffer_size().ok()
+}
+
+/// The receive path's counts for the statistics: the kernel's drops for the
+/// socket with `inode`, the read queue's depth since the last call (reset)
+/// and its drops, and the driver's `turns`.
+fn receive_path(
+    sh: &Shared,
+    inode: Option<u64>,
+    turns: crate::rxstats::Turns,
+) -> crate::rxstats::Local {
+    crate::rxstats::Local {
+        kernel_drops: crate::rxstats::kernel_drops(inode),
+        queue_high: sh.reads.high.swap(0, Ordering::Relaxed),
+        queue_dropped: sh.reads.dropped.load(Ordering::Relaxed),
+        turns,
+    }
 }
 
 /// [`feed`] for a datagram that came over UDP, off the peer's socket or
@@ -2782,6 +2938,172 @@ mod tests {
             b.close();
         })
         .await;
+    }
+
+    /// A peer whose link turned raw packets on counts what it receives in
+    /// its receive statistics (rxstats): str0m hands them up in RTP mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_packets_feed_the_receive_statistics() {
+        use str0m::format::Codec;
+        use str0m::media::{Direction, MediaKind};
+        use str0m::rtp::{RtpWrite, SeqNo};
+
+        bounded(async {
+            crate::init();
+            let (a, mut a_rx) = Peer::start(&config("a", 1 << 20)).unwrap();
+            let (b, mut b_rx) =
+                Peer::start_tuned(&config("b", 1 << 20), |c| c.enable_raw_packets(true)).unwrap();
+            let (got_tx, mut got) = mpsc::unbounded_channel();
+            b.set_rtp_sink(Some(Box::new(move |p: &RtpPacket| {
+                let _ = got_tx.send(p.header.sequence_number);
+            })));
+            let (offer, pending, mid) = a.with_rtc(|rtc| {
+                let mut api = rtc.sdp_api();
+                let mid = api.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+                let (offer, pending) = api.apply().unwrap();
+                (offer, pending, mid)
+            });
+            let offer = SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap();
+            let answer = b.with_rtc(|rtc| rtc.sdp_api().accept_offer(offer)).unwrap();
+            a.with_rtc(|rtc| rtc.sdp_api().accept_answer(pending, answer))
+                .unwrap();
+            let ca = Candidate::from_sdp_string(&a.add_host_candidate().unwrap()).unwrap();
+            let cb = Candidate::from_sdp_string(&b.add_host_candidate().unwrap()).unwrap();
+            a.add_remote_candidate(cb);
+            b.add_remote_candidate(ca);
+            let mut up = (false, false);
+            while !(up.0 && up.1) {
+                tokio::select! {
+                    Some(e) = a_rx.recv() => if let PeerEvent::Connected = e { up.0 = true },
+                    Some(e) = b_rx.recv() => if let PeerEvent::Connected = e { up.1 = true },
+                }
+            }
+            let pt = a.with_rtc(|rtc| {
+                rtc.codec_config()
+                    .find(|p| p.spec().codec == Codec::Vp8)
+                    .unwrap()
+                    .pt()
+            });
+            for i in 0..20u16 {
+                a.with_rtc(|rtc| {
+                    let mut api = rtc.direct_api();
+                    let tx = api.stream_tx_by_mid(mid, None).unwrap();
+                    tx.write_rtp(RtpWrite::new(
+                        pt,
+                        SeqNo::from(u64::from(i) + 1),
+                        3000 * u32::from(i),
+                        Instant::now(),
+                        vec![0x90, 0x80, u8::try_from(i).unwrap(), 7, 7],
+                    ));
+                });
+            }
+            for _ in 0..20 {
+                got.recv().await.unwrap();
+            }
+            assert_eq!(lock(&b.sh.rx_stats).packets(), 20);
+            // The driver says the counts once the interval passed.
+            let said = Arc::new(Mutex::new(Vec::<String>::new()));
+            let keep = Arc::clone(&said);
+            olc_net::log::set_sink(Some(Arc::new(move |l: &str| {
+                if l.contains("webrtc: b receive") {
+                    lock(&keep).push(l.to_owned());
+                }
+            })));
+            let until = Instant::now() + crate::rxstats::EVERY + Duration::from_secs(2);
+            while Instant::now() < until && lock(&said).is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            olc_net::log::set_sink(None);
+            let said = lock(&said).clone();
+            assert!(
+                said.iter()
+                    .any(|l| l.contains("receive stream 0 (main): 20 packets in 5 s")),
+                "{said:?}"
+            );
+            assert!(
+                said.iter()
+                    .any(|l| l.contains("transport-wide feedback packets in 5 s")),
+                "{said:?}"
+            );
+            // The receive path, its kernel count where there is one.
+            let path = said
+                .iter()
+                .find(|l| l.contains("webrtc: b receive path: "))
+                .expect("no receive path line");
+            if cfg!(target_os = "linux") {
+                assert!(
+                    path.contains("the kernel dropped 0 of the socket's datagrams in 5 s"),
+                    "{path}"
+                );
+            }
+            assert!(
+                path.contains("dropped 0 in 5 s (0 in all); the driver was busy"),
+                "{path}"
+            );
+            b.set_rtp_sink(None);
+            a.close();
+            b.close();
+        })
+        .await;
+    }
+
+    /// The reader takes each datagram off the socket as it comes and stamps
+    /// it then, whether or not the driver takes it: a full queue drops the
+    /// rest and counts them, and says how deep it got. It ends, letting go
+    /// of the socket, when the driver lets go of the queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reader_stamps_at_the_read_and_counts_a_full_queue() {
+        bounded(async {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let to = sock.local_addr().unwrap();
+            let counts = Arc::new(ReadCounts::default());
+            let (queue, mut taken) = mpsc::channel(4);
+            let reader = tokio::spawn(read_socket(Arc::clone(&sock), Arc::clone(&counts), queue));
+            let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sent = Instant::now();
+            for i in 0..10u8 {
+                out.send_to(&[i; 3], to).unwrap();
+            }
+            while counts.read.load(Ordering::Relaxed) < 10 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let wait = Duration::from_millis(50);
+            tokio::time::sleep(wait).await;
+            let took = Instant::now();
+            assert_eq!(counts.dropped.load(Ordering::Relaxed), 6);
+            assert_eq!(counts.high.load(Ordering::Relaxed), 4);
+            for i in 0..4u8 {
+                let Some(Read::Datagram { data, from, at }) = taken.recv().await else {
+                    panic!("no datagram {i}");
+                };
+                assert_eq!(data, vec![i; 3]);
+                assert_eq!(from, out.local_addr().unwrap());
+                assert!(
+                    at >= sent && at + wait <= took,
+                    "stamped when taken, not when read"
+                );
+            }
+            drop(taken);
+            tokio::time::timeout(Duration::from_secs(1), reader)
+                .await
+                .expect("the reader outlived its queue")
+                .unwrap();
+            assert_eq!(Arc::strong_count(&sock), 1);
+        })
+        .await;
+    }
+
+    /// The socket's receive buffer is asked for [`SOCKET_RECV_BUFFER`]: the
+    /// kernel gives no less than it had.
+    #[test]
+    fn the_receive_buffer_is_asked_to_grow() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let before = socket2::SockRef::from(&sock).recv_buffer_size().unwrap();
+        let gave = receive_buffer(&sock).unwrap();
+        assert!(
+            gave >= before,
+            "asked {SOCKET_RECV_BUFFER}, had {before}, now {gave}"
+        );
     }
 
     /// A keyframe request from the remote (PLI, then FIR) reaches the owner
