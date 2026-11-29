@@ -49,6 +49,8 @@ const NACK_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Delay between reports of TWCC. This is deliberately very low.
 const TWCC_INTERVAL: Duration = Duration::from_millis(50);
+/// XRAY-PATCH: pion's transport-wide feedback interval (`RtcConfig::set_pion_rtcp`).
+const PION_TWCC_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Maximum number of pending RRTR entries before oldest are dropped.
 const MAX_PENDING_RRTRS: usize = 300;
@@ -99,6 +101,12 @@ pub(crate) struct Session {
     // XRAY-PATCH: the highest sequence numbers of the SSRCs whose packets
     // only reach the transport-wide register (`register_twcc_only`).
     twcc_only_rx_seq: HashMap<Ssrc, SeqNoWindow>,
+    // XRAY-PATCH: RTCP as pion's interceptors send it (`RtcConfig::set_pion_rtcp`), and
+    // the transport-wide feedback's sender SSRC then: one drawn for the session, as pion's
+    // `twcc.SenderInterceptor` draws one.
+    pion_rtcp: bool,
+    pion_twcc_ssrc: Ssrc,
+
     // XRAY-PATCH: the SSRC of the last packet whose transport-wide number was
     // registered, which the feedback names (`create_twcc_feedback`).
     twcc_media_ssrc: Option<Ssrc>,
@@ -210,6 +218,14 @@ impl Session {
             max_rx_seq_lookup: HashMap::new(),
             twcc_only_rx_seq: HashMap::new(),
             twcc_media_ssrc: None,
+            pion_rtcp: config.pion_rtcp,
+            // Drawn only when used: a draw moves the random sequence other
+            // values come from.
+            pion_twcc_ssrc: if config.pion_rtcp {
+                Ssrc::new()
+            } else {
+                0.into()
+            },
             bwe,
             bwe_last_event: None,
             enable_twcc_feedback: false,
@@ -307,6 +323,7 @@ impl Session {
             StreamTimeoutConfig {
                 codecs: &self.codec_config,
                 intervals: self.intervals,
+                pion_rtcp: self.pion_rtcp,
             },
             &mut self.feedback_tx,
         );
@@ -315,6 +332,10 @@ impl Session {
         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
         // RTCP traffic that could perturb bandwidth estimation.
         // Consume at most 50 entries per report; the rest remain for subsequent SRs.
+        // XRAY-PATCH: pion answers no RRTR.
+        if self.pion_rtcp {
+            self.pending_rrtrs.clear();
+        }
         if !self.pending_rrtrs.is_empty()
             && self
                 .feedback_tx
@@ -457,6 +478,10 @@ impl Session {
         // These SSRC are on media level, but twcc is on session level,
         // we fill in the first discovered media SSRC in each direction.
         twcc.sender_ssrc = sender_ssrc;
+        // XRAY-PATCH: as pion, under the session's drawn SSRC.
+        if self.pion_rtcp {
+            twcc.sender_ssrc = self.pion_twcc_ssrc;
+        }
         // XRAY-PATCH: the media SSRC is the last packet's that was registered, as
         // libwebrtc's RemoteEstimatorProxy and pion's Recorder name it, not whichever
         // receive stream a HashMap gives first (an SFU may find its estimate by it).
@@ -1254,7 +1279,12 @@ impl Session {
             }
         };
 
-        let len = Rtcp::write_packet(&mut self.feedback_tx, &mut data, output);
+        // XRAY-PATCH: as pion, one RTCP packet a datagram.
+        let len = if self.pion_rtcp {
+            Rtcp::write_one_packet(&mut self.feedback_tx, &mut data, output)
+        } else {
+            Rtcp::write_packet(&mut self.feedback_tx, &mut data, output)
+        };
 
         if len == 0 {
             return None;
@@ -1416,7 +1446,13 @@ impl Session {
         // Early RTX padding can create transport receipts before any receive stream exists.
         // Scheduling by pending receipts ensures that padding still receives timely feedback.
         if self.enable_twcc_feedback && self.twcc_rx_register.has_unreported() {
-            Some(self.last_twcc + TWCC_INTERVAL)
+            // XRAY-PATCH: pion's interval when RTCP goes as pion sends it.
+            let interval = if self.pion_rtcp {
+                PION_TWCC_INTERVAL
+            } else {
+                TWCC_INTERVAL
+            };
+            Some(self.last_twcc + interval)
         } else {
             None
         }

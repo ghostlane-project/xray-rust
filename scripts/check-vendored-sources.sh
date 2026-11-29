@@ -143,8 +143,9 @@ diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
 # NACK, RTX and padding; RED (audio's, and video's as a payload type of its
 # own); the Mid and Rid on a stream's packets and the count of the packets a
 # stream still holds (both in rtp-direct-mid-rid), SDP negotiation, the close
-# inside SCTP's handshake (dtls-close), and the transport-wide number of a
-# packet that reaches no stream (twcc-unmapped).
+# inside SCTP's handshake (dtls-close), the transport-wide number of a
+# packet that reaches no stream (twcc-unmapped); the feedback's numbering,
+# RTCP as pion sends it and the jitter's timestamp bases are library tests.
 # Upstream's tests reach internals through `_internal_test_exports`, which
 # its workspace turns on with a dev-dependency the published crate drops.
 cargo test --locked --manifest-path "$temporary/str0m-0.25.0/Cargo.toml" \

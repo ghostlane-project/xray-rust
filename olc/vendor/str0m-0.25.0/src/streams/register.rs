@@ -30,6 +30,10 @@ pub struct ReceiverRegister {
     jitter: f32,
 }
 
+/// XRAY-PATCH: the largest difference, in microseconds, between two packets' arrival
+/// gap and their RTP timestamps' gap that is taken as jitter (10 s).
+const MAX_JITTER_STEP_US: f32 = 10_000_000.0;
+
 #[derive(Debug, Clone, Copy)]
 struct TimePoint {
     arrival: Instant,
@@ -227,6 +231,14 @@ impl ReceiverRegister {
 
             // update jitter.
             let d = tp.delta(prior);
+
+            // XRAY-PATCH: a step this far from the arrival gap is a new timestamp base on
+            // the same SSRC (a relay that switches what it forwards), not network jitter:
+            // the next packet is measured from this one, and the jitter keeps its value.
+            if d > MAX_JITTER_STEP_US {
+                self.time_point_prior = Some(tp);
+                return;
+            }
 
             self.jitter += (1.0 / 16.0) * (d - self.jitter);
         }
@@ -476,5 +488,29 @@ mod test {
 
         // Same result as jitter_same_frequency_three_packets.
         assert_eq!(r.jitter_in_rtp_ts(), 29);
+    }
+
+    /// XRAY-PATCH: a timestamp base switched on the same SSRC is not jitter.
+    #[test]
+    fn a_new_timestamp_base_is_not_jitter() {
+        let mut r = ReceiverRegister::new(None);
+        let start = Instant::now();
+        let frame = Duration::from_millis(10);
+        for i in 0..20_u32 {
+            r.update(
+                u64::from(i).into(),
+                start + frame * i,
+                1234 + i * 900,
+                90_000,
+            );
+        }
+        assert_eq!(r.jitter_in_rtp_ts(), 0);
+        // A relay forwards another source's packets on the same SSRC: its timestamps are
+        // a billion away, and move as steadily.
+        for i in 20..40_u32 {
+            let ts = 1_000_000_000_u32.wrapping_add(i * 900);
+            r.update(u64::from(i).into(), start + frame * i, ts, 90_000);
+        }
+        assert_eq!(r.jitter_in_rtp_ts(), 0);
     }
 }

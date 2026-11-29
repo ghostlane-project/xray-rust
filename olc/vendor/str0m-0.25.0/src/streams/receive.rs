@@ -100,6 +100,11 @@ pub struct StreamRx {
     /// Last time we produced regular feedback RR.
     last_receiver_report: Instant,
 
+    /// XRAY-PATCH: the sender SSRC of this stream's receiver reports when RTCP goes as
+    /// pion sends it: one drawn for the stream, as pion's `receiverStream` draws one (on
+    /// first use: a draw moves the random sequence other values come from).
+    pion_rr_ssrc: Option<Ssrc>,
+
     /// Statistics of incoming data.
     stats: StreamRxStats,
 
@@ -181,6 +186,7 @@ impl StreamRx {
             pending_request_remb: None,
             fir_seq_no: 0,
             last_receiver_report: already_happened(),
+            pion_rr_ssrc: None,
             stats: StreamRxStats::default(),
             check_paused_at: None,
             paused: true,
@@ -719,10 +725,26 @@ impl StreamRx {
         &mut self,
         now: Instant,
         sender_ssrc: Ssrc,
+        pion_rtcp: bool,
         feedback: &mut VecDeque<Rtcp>,
     ) {
         let mut rr = self.create_receiver_report(now);
         rr.sender_ssrc = sender_ssrc;
+
+        // XRAY-PATCH: as pion: a receiver report of the stream's own, under the stream's
+        // drawn SSRC, with no RRTR beside it; and none before the first packet.
+        if pion_rtcp {
+            rr.sender_ssrc = *self.pion_rr_ssrc.get_or_insert_with(Ssrc::new);
+            if !rr.reports.is_empty() {
+                let report = &rr.reports[rr.reports.len() - 1];
+                self.stats.update_loss(report.fraction_lost);
+                self.stats.jitter = report.jitter;
+                trace!("Created feedback RR ({:?}): {:?}", self.midrid, rr);
+                feedback.push_back(Rtcp::ReceiverReport(rr));
+            }
+            self.last_receiver_report = now;
+            return;
+        }
 
         if !rr.reports.is_empty() {
             let report = &rr.reports[rr.reports.len() - 1];

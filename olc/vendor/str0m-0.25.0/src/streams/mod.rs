@@ -35,6 +35,8 @@ pub(crate) use send::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP};
 pub(crate) struct StreamTimeoutConfig<'a> {
     pub(crate) codecs: &'a CodecConfig,
     pub(crate) intervals: RtcpReportIntervals,
+    /// XRAY-PATCH: RTCP as pion sends it (`RtcConfig::set_pion_rtcp`).
+    pub(crate) pion_rtcp: bool,
 }
 
 /// Packet of RTP data.
@@ -437,7 +439,11 @@ impl Streams {
         config: StreamTimeoutConfig<'_>,
         feedback: &mut VecDeque<Rtcp>,
     ) {
-        let StreamTimeoutConfig { codecs, intervals } = config;
+        let StreamTimeoutConfig {
+            codecs,
+            intervals,
+            pion_rtcp,
+        } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
         for stream in self.streams_rx.values() {
@@ -452,7 +458,7 @@ impl Streams {
 
             // All StreamRx belonging to the same Mid are reported together.
             if self.mids_to_report.contains(&stream.mid()) {
-                stream.create_rr_and_update(now, sender_ssrc, feedback);
+                stream.create_rr_and_update(now, sender_ssrc, pion_rtcp, feedback);
             }
 
             if do_nack {
@@ -474,7 +480,7 @@ impl Streams {
 
             // All StreamTx belonging to the same Mid are reported together.
             if self.mids_to_report.contains(&mid) {
-                stream.create_sr_and_update(now, feedback);
+                stream.create_sr_and_update(now, pion_rtcp, feedback);
             }
 
             // Finding the first (main) PT that also has RTX for the Media is expensive,

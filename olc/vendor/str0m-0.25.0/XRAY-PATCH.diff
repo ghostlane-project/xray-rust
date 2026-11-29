@@ -74,6 +74,45 @@
      // The indices assigned to Media objects by as_new_medias() must be contiguous starting
      // from index_start.  Only entries that produce m-lines (AddMedia / AddApp) should
      // consume an index slot – non-media entries (AddChannel, Direction, IceRestart) must
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -54,6 +54,8 @@
+     pub(crate) sctp_max_message_size: u32,
+     pub(crate) rtp_mode: bool,
+     pub(crate) enable_raw_packets: bool,
++    /// XRAY-PATCH: RTCP as pion's interceptors send it (`set_pion_rtcp`).
++    pub(crate) pion_rtcp: bool,
+     pub(crate) dtls_version: DtlsVersion,
+     pub(crate) vp9_packetizer_mode: Vp9PacketizerMode,
+     pub(crate) snap_enabled: bool,
+@@ -725,6 +727,19 @@
+         self.sctp_max_message_size
+     }
+ 
++    /// XRAY-PATCH: send RTCP as pion's default interceptors do (interceptor 0.1.45,
++    /// `pkg/report` and `pkg/twcc`): every receive stream's report in a receiver report of
++    /// its own, under a sender SSRC drawn for that stream, never inside a sender report;
++    /// no extended report (RRTR or DLRR) and no source description; the transport-wide
++    /// feedback every 100 ms under a sender SSRC drawn for the session; and one RTCP
++    /// packet a datagram, as each of pion's writes is.
++    ///
++    /// Defaults to false.
++    pub fn set_pion_rtcp(mut self, enabled: bool) -> Self {
++        self.pion_rtcp = enabled;
++        self
++    }
++
+     /// Make the entire Rtc be in RTP mode.
+     ///
+     /// This means all media, read from [`RtpPacket`][crate::rtp::RtpPacket] and written to
+@@ -906,6 +921,7 @@
+             sctp_max_message_size: crate::sctp::LOCAL_MAX_MESSAGE_SIZE,
+             rtp_mode: false,
+             enable_raw_packets: false,
++            pion_rtcp: false,
+             dtls_version: DtlsVersion::Dtls12,
+             vp9_packetizer_mode: Vp9PacketizerMode::default(),
+             snap_enabled: false,
 --- a/src/format/codec_config.rs
 +++ b/src/format/codec_config.rs
 @@ -575,7 +575,9 @@
@@ -115,6 +154,230 @@
              self.state = RtcState::Closing;
          }
  
+--- a/src/rtp/rtcp/mod.rs
++++ b/src/rtp/rtcp/mod.rs
+@@ -186,6 +186,31 @@
+         offset
+     }
+ 
++    /// XRAY-PATCH: write the first RTCP packet of `feedback` that is not empty, alone, as
++    /// each of pion's interceptor writes is (`RtcConfig::set_pion_rtcp`). Nothing is
++    /// merged; a packet that does not fit stays queued.
++    pub(crate) fn write_one_packet(
++        feedback: &mut VecDeque<Rtcp>,
++        buf: &mut [u8],
++        mut output: impl FnMut(Rtcp),
++    ) -> usize {
++        while feedback.front().is_some_and(|fb| fb.is_empty()) {
++            feedback.pop_front();
++        }
++        let Some(fb) = feedback.front() else {
++            return 0;
++        };
++        let item_len = fb.length_words() * 4;
++        if buf.len() < item_len {
++            return 0;
++        }
++        let fb = feedback.pop_front().expect("a packet");
++        let written = fb.write_to(buf);
++        assert_eq!(written, item_len, "length_words equals write_to length");
++        output(fb);
++        written
++    }
++
+     fn merge(&mut self, other: &mut Rtcp, words_left: usize) -> bool {
+         match (self, other) {
+             // Stack receiver reports into sender reports.
+@@ -555,6 +580,29 @@
+         assert_eq!(iter.next().unwrap(), &report(5));
+     }
+ 
++    /// XRAY-PATCH: one packet a datagram, nothing merged, empty ones dropped.
++    #[test]
++    fn write_one_packet_writes_one_unmerged() {
++        let now = SystemTime::now();
++        let mut queue = VecDeque::new();
++        queue.push_back(Rtcp::ReceiverReport(ReceiverReport {
++            sender_ssrc: 9.into(),
++            reports: ReportList::new(),
++        }));
++        queue.push_back(sr(1, now));
++        queue.push_back(rr(3));
++        let mut buf = vec![0_u8; 1200];
++        let mut written = vec![];
++        let n = Rtcp::write_one_packet(&mut queue, &mut buf, |fb| written.push(fb));
++        assert!(matches!(&written[..], [Rtcp::SenderReport(sr)] if sr.reports.len() == 1));
++        assert_eq!(n, written[0].length_words() * 4);
++        let n = Rtcp::write_one_packet(&mut queue, &mut buf, |fb| written.push(fb));
++        assert!(matches!(&written[1], Rtcp::ReceiverReport(rr) if rr.reports.len() == 1));
++        assert_eq!(n, written[1].length_words() * 4);
++        assert_eq!(Rtcp::write_one_packet(&mut queue, &mut buf, |_| {}), 0);
++        assert!(queue.is_empty());
++    }
++
+     #[test]
+     fn pack_4_rr() {
+         let mut queue = VecDeque::new();
+--- a/src/rtp/rtcp/twcc.rs
++++ b/src/rtp/rtcp/twcc.rs
+@@ -254,8 +254,17 @@
+ 
+     /// Data to calculate received loss.
+     receive_window: ReceiveWindow,
++
++    /// XRAY-PATCH: one past the highest number a report has named. The next report starts
++    /// here, so a loss that falls between two reports is named missing, as libwebrtc's
++    /// `RemoteEstimatorProxy` and pion's `twcc.Recorder` name it, instead of never.
++    next_report: Option<TwccSeq>,
+ }
+ 
++/// XRAY-PATCH: the most numbers before its first arrival a report names missing (pion's
++/// `maxMissingSequenceNumbers`).
++const MAX_LEADING_MISSING: u64 = 0x7ffe;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ struct Receipt {
+     seq: TwccSeq,
+@@ -272,6 +281,7 @@
+             time_start: None,
+             generated_reports: 0,
+             receive_window: ReceiveWindow::default(),
++            next_report: None,
+         }
+     }
+ 
+@@ -324,7 +334,15 @@
+             self.time_start = Some(first.time);
+         }
+ 
+-        let (base_seq, first_time) = (first.seq, first.time);
++        let (first_seq, first_time) = (first.seq, first.time);
++        // XRAY-PATCH: start where the last report ended when that is before the first
++        // unreported arrival; a late arrival before it is reported from itself, as upstream.
++        let base_seq = match self.next_report {
++            Some(next) if next < first_seq => next.max(TwccSeq::from(
++                *first_seq - MAX_LEADING_MISSING.min(*first_seq),
++            )),
++            _ => first_seq,
++        };
+         let time_start = self.time_start.expect("a start time");
+ 
+         // The difference between our Twcc reference time and the first ever report start time.
+@@ -465,6 +483,12 @@
+ 
+         self.generated_reports += 1;
+ 
++        // XRAY-PATCH: the next report starts after the last number this one named.
++        let end = TwccSeq::from(*base_seq + u64::from(twcc.status_count));
++        if self.next_report.is_none_or(|next| next < end) {
++            self.next_report = Some(end);
++        }
++
+         // clean up
+         if self.report_from > self.keep_reported {
+             let to_remove = self.report_from - self.keep_reported;
+@@ -516,12 +540,15 @@
+     let report_from = queue.iter().skip(report_from);
+ 
+     let mut prev = (base_seq, base_time);
++    // XRAY-PATCH: the next number the report names; the report may start before its first
++    // arrival (`TwccRecvRegister::next_report`), and those numbers are missing.
++    let mut next_seq = *base_seq;
+ 
+     for r in report_from {
+-        let diff_seq = *r.seq - *prev.0;
++        let missing = (*r.seq).saturating_sub(next_seq);
+ 
+-        if diff_seq > 1 {
+-            let mut todo = diff_seq - 1;
++        if missing > 0 {
++            let mut todo = missing;
+             while todo > 0 {
+                 // max 2^13 run length in each missing chunk
+                 let n = todo.min(8192);
+@@ -566,6 +593,7 @@
+             prev.1 + reported
+         };
+         prev = (r.seq, reported_time);
++        next_seq = *r.seq + 1;
+     }
+ }
+ 
+@@ -2482,4 +2510,74 @@
+             );
+         }
+     }
++
++    /// XRAY-PATCH: a report names the numbers lost between the last report and its first
++    /// arrival, as libwebrtc and pion do; a late arrival is reported from itself.
++    #[test]
++    fn a_loss_between_two_reports_is_named_missing() {
++        let mut reg = TwccRecvRegister::new(100);
++        let now = Instant::now();
++        let statuses = |report: Twcc| -> Vec<(u64, bool)> {
++            report
++                .into_iter(now, 0.into())
++                .map(|(seq, _, at)| (*seq, at.is_some()))
++                .collect()
++        };
++
++        for (seq, ms) in [(10, 0), (11, 5), (12, 10)] {
++            reg.update_seq(seq.into(), now + Duration::from_millis(ms));
++        }
++        let first = reg.build_report(1000).unwrap();
++        assert_eq!(statuses(first), [(10, true), (11, true), (12, true)]);
++
++        // 13, 14 and 15 never come.
++        for (seq, ms) in [(16, 40), (17, 45)] {
++            reg.update_seq(seq.into(), now + Duration::from_millis(ms));
++        }
++        let second = reg.build_report(1000).unwrap();
++        assert_eq!(second.base_seq, 13);
++        assert_eq!(
++            statuses(second),
++            [
++                (13, false),
++                (14, false),
++                (15, false),
++                (16, true),
++                (17, true)
++            ]
++        );
++
++        // 14 comes late: reported from itself, and the rest as it stands.
++        reg.update_seq(14.into(), now + Duration::from_millis(50));
++        let third = reg.build_report(1000).unwrap();
++        assert_eq!(third.base_seq, 14);
++        assert_eq!(
++            statuses(third),
++            [(14, true), (15, false), (16, true), (17, true)]
++        );
++
++        // The next report starts after the highest number named so far.
++        reg.update_seq(19.into(), now + Duration::from_millis(60));
++        let fourth = reg.build_report(1000).unwrap();
++        assert_eq!(fourth.base_seq, 18);
++        assert_eq!(statuses(fourth), [(18, false), (19, true)]);
++    }
++
++    /// XRAY-PATCH: a report names at most `MAX_LEADING_MISSING` numbers before its first
++    /// arrival.
++    #[test]
++    fn a_long_loss_between_two_reports_is_named_up_to_a_bound() {
++        let mut reg = TwccRecvRegister::new(100);
++        let now = Instant::now();
++        reg.update_seq(10.into(), now);
++        reg.build_report(1000).unwrap();
++        let far = 11 + MAX_LEADING_MISSING + 100;
++        reg.update_seq(far.into(), now + Duration::from_millis(10));
++        let report = reg.build_report(1000).unwrap();
++        assert_eq!(
++            u64::from(report.base_seq),
++            (far - MAX_LEADING_MISSING) & 0xffff
++        );
++        assert_eq!(u64::from(report.status_count), MAX_LEADING_MISSING + 1);
++    }
+ }
 --- a/src/sdp/data.rs
 +++ b/src/sdp/data.rs
 @@ -404,6 +404,11 @@
@@ -131,33 +394,79 @@
                  let mut p = PayloadParams::new(*pt, None, (*c).into());
 --- a/src/session.rs
 +++ b/src/session.rs
-@@ -96,6 +96,12 @@
+@@ -49,6 +49,8 @@
+ 
+ /// Delay between reports of TWCC. This is deliberately very low.
+ const TWCC_INTERVAL: Duration = Duration::from_millis(50);
++/// XRAY-PATCH: pion's transport-wide feedback interval (`RtcConfig::set_pion_rtcp`).
++const PION_TWCC_INTERVAL: Duration = Duration::from_millis(100);
+ 
+ /// Maximum number of pending RRTR entries before oldest are dropped.
+ const MAX_PENDING_RRTRS: usize = 300;
+@@ -96,6 +98,18 @@
      twcc_rx_register: TwccRecvRegister,
      twcc_tx_register: TwccSendRegister,
      max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
 +    // XRAY-PATCH: the highest sequence numbers of the SSRCs whose packets
 +    // only reach the transport-wide register (`register_twcc_only`).
 +    twcc_only_rx_seq: HashMap<Ssrc, SeqNoWindow>,
++    // XRAY-PATCH: RTCP as pion's interceptors send it (`RtcConfig::set_pion_rtcp`), and
++    // the transport-wide feedback's sender SSRC then: one drawn for the session, as pion's
++    // `twcc.SenderInterceptor` draws one.
++    pion_rtcp: bool,
++    pion_twcc_ssrc: Ssrc,
++
 +    // XRAY-PATCH: the SSRC of the last packet whose transport-wide number was
 +    // registered, which the feedback names (`create_twcc_feedback`).
 +    twcc_media_ssrc: Option<Ssrc>,
  
      bwe: Option<Bwe>,
      bwe_last_event: Option<(Bitrate, bool)>,
-@@ -202,6 +208,8 @@
+@@ -202,6 +216,16 @@
              twcc_rx_register: TwccRecvRegister::new(100),
              twcc_tx_register: TwccSendRegister::new(1000),
              max_rx_seq_lookup: HashMap::new(),
 +            twcc_only_rx_seq: HashMap::new(),
 +            twcc_media_ssrc: None,
++            pion_rtcp: config.pion_rtcp,
++            // Drawn only when used: a draw moves the random sequence other
++            // values come from.
++            pion_twcc_ssrc: if config.pion_rtcp {
++                Ssrc::new()
++            } else {
++                0.into()
++            },
              bwe,
              bwe_last_event: None,
              enable_twcc_feedback: false,
-@@ -449,7 +457,12 @@
+@@ -299,6 +323,7 @@
+             StreamTimeoutConfig {
+                 codecs: &self.codec_config,
+                 intervals: self.intervals,
++                pion_rtcp: self.pion_rtcp,
+             },
+             &mut self.feedback_tx,
+         );
+@@ -307,6 +332,10 @@
+         // We piggyback on the SR cadence so the DLRR doesn't generate extra standalone
+         // RTCP traffic that could perturb bandwidth estimation.
+         // Consume at most 50 entries per report; the rest remain for subsequent SRs.
++        // XRAY-PATCH: pion answers no RRTR.
++        if self.pion_rtcp {
++            self.pending_rrtrs.clear();
++        }
+         if !self.pending_rrtrs.is_empty()
+             && self
+                 .feedback_tx
+@@ -449,7 +478,16 @@
          // These SSRC are on media level, but twcc is on session level,
          // we fill in the first discovered media SSRC in each direction.
          twcc.sender_ssrc = sender_ssrc;
 -        twcc.ssrc = self.streams.first_ssrc_remote();
++        // XRAY-PATCH: as pion, under the session's drawn SSRC.
++        if self.pion_rtcp {
++            twcc.sender_ssrc = self.pion_twcc_ssrc;
++        }
 +        // XRAY-PATCH: the media SSRC is the last packet's that was registered, as
 +        // libwebrtc's RemoteEstimatorProxy and pion's Recorder name it, not whichever
 +        // receive stream a HashMap gives first (an SFU may find its estimate by it).
@@ -167,7 +476,7 @@
  
          trace!("Created feedback TWCC: {:?}", twcc);
          self.feedback_tx.push_front(Rtcp::Twcc(twcc));
-@@ -622,6 +635,19 @@
+@@ -622,6 +660,19 @@
          let can_receive = mapped.is_some() || self.is_early_rtx_padding(&header);
          if !can_receive {
              trace!("No mid/SSRC for header: {:?}", header);
@@ -187,7 +496,7 @@
              return;
          }
  
-@@ -647,9 +673,27 @@
+@@ -647,9 +698,27 @@
                      "No payload params could be found (main or RTX) for {:?}",
                      header.payload_type
                  );
@@ -215,7 +524,7 @@
          let clock_rate = params.spec().rtp_clock_rate();
          let pt = params.pt();
          let is_red = params.red() == Some(header.payload_type);
-@@ -730,6 +774,7 @@
+@@ -730,6 +799,7 @@
              let prev = self.twcc_rx_register.max_seq();
              let extended = extend_u16(prev.map(|s| *s), transport_cc);
              self.twcc_rx_register.update_seq(extended.into(), now);
@@ -223,7 +532,21 @@
          }
  
          // Store largest seen seq_no for the SSRC. This is used in case we get SSRC changes
-@@ -1276,7 +1321,9 @@
+@@ -1209,7 +1279,12 @@
+             }
+         };
+ 
+-        let len = Rtcp::write_packet(&mut self.feedback_tx, &mut data, output);
++        // XRAY-PATCH: as pion, one RTCP packet a datagram.
++        let len = if self.pion_rtcp {
++            Rtcp::write_one_packet(&mut self.feedback_tx, &mut data, output)
++        } else {
++            Rtcp::write_packet(&mut self.feedback_tx, &mut data, output)
++        };
+ 
+         if len == 0 {
+             return None;
+@@ -1276,7 +1351,9 @@
  
          let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
  
@@ -234,7 +557,22 @@
              let packet_id = if let Some(cluster) = cluster_id {
                  TwccPacketId::with_cluster(twcc_seq, cluster)
              } else {
-@@ -1597,6 +1644,67 @@
+@@ -1369,7 +1446,13 @@
+         // Early RTX padding can create transport receipts before any receive stream exists.
+         // Scheduling by pending receipts ensures that padding still receives timely feedback.
+         if self.enable_twcc_feedback && self.twcc_rx_register.has_unreported() {
+-            Some(self.last_twcc + TWCC_INTERVAL)
++            // XRAY-PATCH: pion's interval when RTCP goes as pion sends it.
++            let interval = if self.pion_rtcp {
++                PION_TWCC_INTERVAL
++            } else {
++                TWCC_INTERVAL
++            };
++            Some(self.last_twcc + interval)
+         } else {
+             None
+         }
+@@ -1597,6 +1680,67 @@
      })
  }
  
@@ -304,7 +642,16 @@
  }
 --- a/src/streams/mod.rs
 +++ b/src/streams/mod.rs
-@@ -293,7 +293,9 @@
+@@ -35,6 +35,8 @@
+ pub(crate) struct StreamTimeoutConfig<'a> {
+     pub(crate) codecs: &'a CodecConfig,
+     pub(crate) intervals: RtcpReportIntervals,
++    /// XRAY-PATCH: RTCP as pion sends it (`RtcConfig::set_pion_rtcp`).
++    pub(crate) pion_rtcp: bool,
+ }
+ 
+ /// Packet of RTP data.
+@@ -293,7 +295,9 @@
          }
  
          // If we don't have an RTX PT configured, we don't want NACK.
@@ -315,6 +662,144 @@
  
          // If stream already exists, this might only "fill in" the RTX.
          self.expect_stream_rx(ssrc_main, rtx, midrid, suppress_nack);
+@@ -435,7 +439,11 @@
+         config: StreamTimeoutConfig<'_>,
+         feedback: &mut VecDeque<Rtcp>,
+     ) {
+-        let StreamTimeoutConfig { codecs, intervals } = config;
++        let StreamTimeoutConfig {
++            codecs,
++            intervals,
++            pion_rtcp,
++        } = config;
+ 
+         self.mids_to_report.clear(); // Clear for checking StreamRx.
+         for stream in self.streams_rx.values() {
+@@ -450,7 +458,7 @@
+ 
+             // All StreamRx belonging to the same Mid are reported together.
+             if self.mids_to_report.contains(&stream.mid()) {
+-                stream.create_rr_and_update(now, sender_ssrc, feedback);
++                stream.create_rr_and_update(now, sender_ssrc, pion_rtcp, feedback);
+             }
+ 
+             if do_nack {
+@@ -472,7 +480,7 @@
+ 
+             // All StreamTx belonging to the same Mid are reported together.
+             if self.mids_to_report.contains(&mid) {
+-                stream.create_sr_and_update(now, feedback);
++                stream.create_sr_and_update(now, pion_rtcp, feedback);
+             }
+ 
+             // Finding the first (main) PT that also has RTX for the Media is expensive,
+--- a/src/streams/receive.rs
++++ b/src/streams/receive.rs
+@@ -100,6 +100,11 @@
+     /// Last time we produced regular feedback RR.
+     last_receiver_report: Instant,
+ 
++    /// XRAY-PATCH: the sender SSRC of this stream's receiver reports when RTCP goes as
++    /// pion sends it: one drawn for the stream, as pion's `receiverStream` draws one (on
++    /// first use: a draw moves the random sequence other values come from).
++    pion_rr_ssrc: Option<Ssrc>,
++
+     /// Statistics of incoming data.
+     stats: StreamRxStats,
+ 
+@@ -181,6 +186,7 @@
+             pending_request_remb: None,
+             fir_seq_no: 0,
+             last_receiver_report: already_happened(),
++            pion_rr_ssrc: None,
+             stats: StreamRxStats::default(),
+             check_paused_at: None,
+             paused: true,
+@@ -719,11 +725,27 @@
+         &mut self,
+         now: Instant,
+         sender_ssrc: Ssrc,
++        pion_rtcp: bool,
+         feedback: &mut VecDeque<Rtcp>,
+     ) {
+         let mut rr = self.create_receiver_report(now);
+         rr.sender_ssrc = sender_ssrc;
+ 
++        // XRAY-PATCH: as pion: a receiver report of the stream's own, under the stream's
++        // drawn SSRC, with no RRTR beside it; and none before the first packet.
++        if pion_rtcp {
++            rr.sender_ssrc = *self.pion_rr_ssrc.get_or_insert_with(Ssrc::new);
++            if !rr.reports.is_empty() {
++                let report = &rr.reports[rr.reports.len() - 1];
++                self.stats.update_loss(report.fraction_lost);
++                self.stats.jitter = report.jitter;
++                trace!("Created feedback RR ({:?}): {:?}", self.midrid, rr);
++                feedback.push_back(Rtcp::ReceiverReport(rr));
++            }
++            self.last_receiver_report = now;
++            return;
++        }
++
+         if !rr.reports.is_empty() {
+             let report = &rr.reports[rr.reports.len() - 1];
+             self.stats.update_loss(report.fraction_lost);
+--- a/src/streams/register.rs
++++ b/src/streams/register.rs
+@@ -30,6 +30,10 @@
+     jitter: f32,
+ }
+ 
++/// XRAY-PATCH: the largest difference, in microseconds, between two packets' arrival
++/// gap and their RTP timestamps' gap that is taken as jitter (10 s).
++const MAX_JITTER_STEP_US: f32 = 10_000_000.0;
++
+ #[derive(Debug, Clone, Copy)]
+ struct TimePoint {
+     arrival: Instant,
+@@ -228,6 +232,14 @@
+             // update jitter.
+             let d = tp.delta(prior);
+ 
++            // XRAY-PATCH: a step this far from the arrival gap is a new timestamp base on
++            // the same SSRC (a relay that switches what it forwards), not network jitter:
++            // the next packet is measured from this one, and the jitter keeps its value.
++            if d > MAX_JITTER_STEP_US {
++                self.time_point_prior = Some(tp);
++                return;
++            }
++
+             self.jitter += (1.0 / 16.0) * (d - self.jitter);
+         }
+ 
+@@ -477,4 +489,28 @@
+         // Same result as jitter_same_frequency_three_packets.
+         assert_eq!(r.jitter_in_rtp_ts(), 29);
+     }
++
++    /// XRAY-PATCH: a timestamp base switched on the same SSRC is not jitter.
++    #[test]
++    fn a_new_timestamp_base_is_not_jitter() {
++        let mut r = ReceiverRegister::new(None);
++        let start = Instant::now();
++        let frame = Duration::from_millis(10);
++        for i in 0..20_u32 {
++            r.update(
++                u64::from(i).into(),
++                start + frame * i,
++                1234 + i * 900,
++                90_000,
++            );
++        }
++        assert_eq!(r.jitter_in_rtp_ts(), 0);
++        // A relay forwards another source's packets on the same SSRC: its timestamps are
++        // a billion away, and move as steadily.
++        for i in 20..40_u32 {
++            let ts = 1_000_000_000_u32.wrapping_add(i * 900);
++            r.update(u64::from(i).into(), start + frame * i, ts, 90_000);
++        }
++        assert_eq!(r.jitter_in_rtp_ts(), 0);
++    }
+ }
 --- a/src/streams/send_queue.rs
 +++ b/src/streams/send_queue.rs
 @@ -82,6 +82,11 @@
@@ -546,7 +1031,33 @@
                  let orig_seq_no = pkt.seq_no;
                  let seq_no = self.seq_no_rtx.inc();
  
-@@ -1377,6 +1467,9 @@
+@@ -1084,14 +1174,22 @@
+         now >= self.sender_report_at(intervals)
+     }
+ 
+-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
++    pub(crate) fn create_sr_and_update(
++        &mut self,
++        now: Instant,
++        pion_rtcp: bool,
++        feedback: &mut VecDeque<Rtcp>,
++    ) {
+         let sr = self.create_sender_report(now);
+ 
+         trace!("Created feedback SR: {:?}", sr);
+         feedback.push_back(Rtcp::SenderReport(sr));
+ 
+-        if let Some(ds) = self.create_sdes() {
+-            feedback.push_back(Rtcp::SourceDescription(ds));
++        // XRAY-PATCH: pion sends no source description.
++        if !pion_rtcp {
++            if let Some(ds) = self.create_sdes() {
++                feedback.push_back(Rtcp::SourceDescription(ds));
++            }
+         }
+ 
+         // Update timestamp to move time when next is created.
+@@ -1377,6 +1475,9 @@
  enum NextPacketKind {
      Regular,
      Resend(SeqNo),

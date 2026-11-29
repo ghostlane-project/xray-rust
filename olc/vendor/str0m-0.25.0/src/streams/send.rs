@@ -1174,14 +1174,22 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
+    pub(crate) fn create_sr_and_update(
+        &mut self,
+        now: Instant,
+        pion_rtcp: bool,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
         let sr = self.create_sender_report(now);
 
         trace!("Created feedback SR: {:?}", sr);
         feedback.push_back(Rtcp::SenderReport(sr));
 
-        if let Some(ds) = self.create_sdes() {
-            feedback.push_back(Rtcp::SourceDescription(ds));
+        // XRAY-PATCH: pion sends no source description.
+        if !pion_rtcp {
+            if let Some(ds) = self.create_sdes() {
+                feedback.push_back(Rtcp::SourceDescription(ds));
+            }
         }
 
         // Update timestamp to move time when next is created.
