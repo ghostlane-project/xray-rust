@@ -73,6 +73,8 @@ impl NetworkResets {
         // network. Its memory is the process's, not one core's, so any
         // core's reset empties it.
         crate::reality_hello_fallback::forget_all();
+        // So is what `httpupgrade_key_fallback` learnt of the keyless form.
+        crate::httpupgrade_key_fallback::forget_all();
         self.0
             .send_modify(|generation| *generation = generation.wrapping_add(1));
         self.0.receiver_count() as u64

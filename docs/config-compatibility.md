@@ -1874,12 +1874,20 @@ in the header map override those defaults; arbitrary header key casing keeps
 the existing Go-map compatibility behavior. This still carries a raw upgraded
 stream, without WebSocket data-frame encoding.
 
-The pinned independent sing-box 1.13.20 server rejects a nonempty WebSocket key
-with HTTP 404. For that server, set
-`httpupgradeSettings.headers: {"Sec-Websocket-Key": ""}` explicitly (including
-that spelling). The independent Trojan/VMess matrix uses this override; a
-separate negative check verifies rejection of the new default. Xray-core
-v26.10.21 interop retains the default nonempty key.
+The pinned independent sing-box 1.13.20 server rejects any request that has a
+`Sec-WebSocket-Key` with HTTP 404, and Xray-core up to v26.4.25 sent none. When
+the keyed upgrade is refused (a status other than 101, or a close before a
+response head), the dial opens one more connection (a new TCP connection and,
+with TLS, a new handshake) and sends the upgrade without
+`Sec-Websocket-Key` and `Sec-Websocket-Version`, as v26.4.25 did; where that
+gets its 101 the line is remembered for 600 s (address, port, `Host` and path)
+and later dials start keyless. A config that sets either header itself, in any
+case, is sent as written, once, as is an explicit empty
+`httpupgradeSettings.headers: {"Sec-Websocket-Key": ""}`, which the independent
+Trojan/VMess matrix still uses. A server that stays silent, a connect or TLS
+error and a failure after a 101 are not retried. `reset_network` forgets what
+was remembered. Debug lines: `httpUpgradeKeyFallback` (see
+`xray_transport::httpupgrade_key_fallback`).
 
 #### The masqueraded browser version is redrawn on every start
 

@@ -43,6 +43,7 @@ pub mod xmc;
 pub fn validate_tls_server_name(server_name: &str) -> Result<(), TransportError> {
     tls::parse_tls_server_name(server_name).map(|_| ())
 }
+pub mod httpupgrade_key_fallback;
 mod penetrating_tls;
 mod quic_congestion;
 mod quic_receive_batch;
@@ -72,6 +73,7 @@ pub use dns::{
 };
 pub use ghostlane_runtime::{memory_class, set_memory_class, MemoryClass};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
+pub use httpupgrade_key_fallback::{HttpUpgradeKeyEvent, HttpUpgradeKeyReport, Refusal};
 pub use memory_budget::{
     byte_budget, byte_budget_usage, reset_byte_budget_peak, set_byte_budget, ByteBudgetSettings,
     ByteBudgetUsage,

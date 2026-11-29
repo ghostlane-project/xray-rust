@@ -64,6 +64,7 @@ enum Mode {
 
 struct Server {
     addr: SocketAddr,
+    mode: Arc<Mutex<Mode>>,
     /// Each connection's request head, in the order they came; empty for a
     /// connection that sent none.
     requests: Arc<Mutex<Vec<String>>>,
@@ -77,6 +78,8 @@ impl Server {
         let addr = listener.local_addr().expect("the server's address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        let current = Arc::new(Mutex::new(mode));
+        let served_by = current.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let index = {
@@ -84,10 +87,19 @@ impl Server {
                     seen.push(String::new());
                     seen.len() - 1
                 };
+                let mode = *served_by.lock().expect("the server's mode");
                 tokio::spawn(serve(stream, mode, seen.clone(), index));
             }
         });
-        Self { addr, requests }
+        Self {
+            addr,
+            mode: current,
+            requests,
+        }
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().expect("the server's mode") = mode;
     }
 
     fn target(&self) -> Target {
@@ -139,6 +151,8 @@ async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>, 
             return;
         }
         Mode::Resets => {
+            // A zero linger makes the close a reset, which is the point.
+            #[allow(deprecated)]
             let _ = stream.set_linger(Some(Duration::ZERO));
             return;
         }
@@ -259,12 +273,21 @@ async fn a_refused_keyed_upgrade_is_retried_once_on_a_new_connection_without_the
     forget_everything();
     let server = Server::spawn(Mode::SingBox).await;
 
-    assert_carries(dial(&server, &config(&[])).await.expect("the retry gets its 101")).await;
+    assert_carries(
+        dial(&server, &config(&[]))
+            .await
+            .expect("the retry gets its 101"),
+    )
+    .await;
 
     let requests = server.requests();
     assert_eq!(requests.len(), 2, "one refused attempt and one retry");
     assert!(has_key(&requests[0]) && has_version(&requests[0]));
-    assert!(requests[0].contains("Sec-Websocket-Key: "), "{}", requests[0]);
+    assert!(
+        requests[0].contains("Sec-Websocket-Key: "),
+        "{}",
+        requests[0]
+    );
     assert!(!has_key(&requests[1]) && !has_version(&requests[1]));
     assert_eq!(
         requests[1],
@@ -279,7 +302,12 @@ async fn a_close_before_any_response_head_is_a_refusal_too() {
     forget_everything();
     let server = Server::spawn(Mode::SingBoxClosing).await;
 
-    assert_carries(dial(&server, &config(&[])).await.expect("the retry gets its 101")).await;
+    assert_carries(
+        dial(&server, &config(&[]))
+            .await
+            .expect("the retry gets its 101"),
+    )
+    .await;
 
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
@@ -313,7 +341,10 @@ async fn a_network_reset_makes_the_next_dial_start_keyed_again() {
 
     let requests = server.requests();
     assert_eq!(requests.len(), 4, "keyed and keyless again after the reset");
-    assert!(has_key(&requests[2]), "the dial after the reset starts keyed");
+    assert!(
+        has_key(&requests[2]),
+        "the dial after the reset starts keyed"
+    );
     assert!(!has_key(&requests[3]));
 }
 
@@ -370,7 +401,8 @@ async fn a_config_that_sets_the_key_or_the_version_is_sent_as_written_once() {
 }
 
 #[tokio::test]
-async fn when_both_attempts_are_refused_the_first_ones_error_comes_back_and_nothing_is_remembered() {
+async fn when_both_attempts_are_refused_the_first_ones_error_comes_back_and_nothing_is_remembered()
+{
     let _turn = TURN.lock().await;
     forget_everything();
     let server = Server::spawn(Mode::RefusesBoth).await;
@@ -406,6 +438,7 @@ async fn a_reset_or_a_connect_failure_is_not_a_refusal() {
     };
     let gone = Server {
         addr: closed,
+        mode: Arc::new(Mutex::new(Mode::Silent)),
         requests: Arc::default(),
     };
     assert!(dial(&gone, &config(&[])).await.is_err());
@@ -416,14 +449,8 @@ async fn a_server_that_never_answers_gets_no_second_connection() {
     let _turn = TURN.lock().await;
     forget_everything();
     let server = Server::spawn(Mode::Silent).await;
-    let dialer = TransportDialer::system().expect("the system dialer");
-    let attempt = dialer.connect_stream(
-        &ConnectorConfig::Tcp,
-        &TransportLayer::HttpUpgrade(config(&[])),
-        &server.target(),
-        &[server.addr],
-        None,
-    );
+    let silent = config(&[]);
+    let attempt = dial(&server, &silent);
     assert!(
         timeout(Duration::from_millis(800), attempt).await.is_err(),
         "the dial waits for the answer"
@@ -438,4 +465,86 @@ async fn a_failure_after_a_101_is_not_retried() {
     let server = Server::spawn(Mode::BadSwitch).await;
     expect_rejected(dial(&server, &config(&[])).await, "Connection header");
     assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn the_dialer_reports_the_retry_and_what_it_remembered() {
+    use xray_transport::{
+        httpupgrade_key_fallback::{remembered_lines, HTTPUPGRADE_KEY_MEMORY_TTL},
+        HttpUpgradeKeyEvent, Refusal,
+    };
+    let _turn = TURN.lock().await;
+    forget_everything();
+    assert_eq!(remembered_lines(), 0);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let dialer = TransportDialer::system()
+        .expect("the system dialer")
+        .with_httpupgrade_key_report(Arc::new(move |_, event| {
+            sink.lock().expect("the events").push(event);
+        }));
+    let dial_with = |server: &Server| {
+        let layer = TransportLayer::HttpUpgrade(config(&[]));
+        let target = server.target();
+        let addr = server.addr;
+        let dialer = dialer.clone();
+        async move {
+            dialer
+                .connect_stream(&ConnectorConfig::Tcp, &layer, &target, &[addr], None)
+                .await
+        }
+    };
+
+    let works = Server::spawn(Mode::SingBox).await;
+    dial_with(&works).await.expect("the retry gets its 101");
+    assert_eq!(remembered_lines(), 1);
+    dial_with(&works).await.expect("the second dial");
+    assert_eq!(
+        *events.lock().expect("the events"),
+        vec![
+            HttpUpgradeKeyEvent::KeylessTried {
+                refused: Refusal::Status(404)
+            },
+            HttpUpgradeKeyEvent::Remembered {
+                ttl: HTTPUPGRADE_KEY_MEMORY_TTL
+            },
+        ],
+        "the dial that starts keyless says nothing"
+    );
+
+    events.lock().expect("the events").clear();
+    let refuses = Server::spawn(Mode::RefusesBoth).await;
+    assert!(dial_with(&refuses).await.is_err());
+    assert_eq!(
+        *events.lock().expect("the events"),
+        vec![
+            HttpUpgradeKeyEvent::KeylessTried {
+                refused: Refusal::Status(404)
+            },
+            HttpUpgradeKeyEvent::KeylessFailed {
+                refused: Some(Refusal::Status(403))
+            },
+        ]
+    );
+    assert_eq!(remembered_lines(), 1, "the refused line is not remembered");
+
+    forget_everything();
+    assert_eq!(remembered_lines(), 0, "a reset empties the memory");
+}
+
+#[tokio::test]
+async fn a_keyless_first_dial_that_fails_takes_the_line_out_of_the_memory() {
+    let _turn = TURN.lock().await;
+    forget_everything();
+    // A server that took the keyless form once and then wants the key.
+    let server = Server::spawn(Mode::SingBox).await;
+    assert_carries(dial(&server, &config(&[])).await.expect("first dial")).await;
+    server.set_mode(Mode::RefusesBoth);
+
+    expect_rejected(dial(&server, &config(&[])).await, "403");
+    let before = server.requests().len();
+    expect_rejected(dial(&server, &config(&[])).await, "404");
+    let requests = server.requests();
+    assert!(!has_key(&requests[before - 1]), "that dial started keyless");
+    assert!(has_key(&requests[before]), "the next one starts keyed");
 }

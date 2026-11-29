@@ -57,6 +57,7 @@ pub use grpc::test_only as grpc_test_only;
 pub use grpc::{resolve_user_agent, Authority, GrpcConfig, GrpcTransport, HeaderValue};
 pub use http2_connect::{Http2ConnectClient, Http2ConnectError};
 pub use http_headers::{serialize_request, HeaderMap};
+pub(crate) use httpupgrade::upgrade_attempt;
 pub use httpupgrade::{connect_httpupgrade, HttpUpgradeConfig, PrefixedStream};
 pub use masquerade::{
     apply_masquerade, apply_masquerade_with_versions, BrowserVersions, VersionOffsets,

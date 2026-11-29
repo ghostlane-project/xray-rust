@@ -978,6 +978,8 @@ impl Core {
         // A REALITY dial that fell back to the short hello, and what it
         // remembered of the server, at debug with the other dial events.
         let hello_logger = runtime_logger.clone();
+        // An HTTPUpgrade dial that retried without the WebSocket key, the same.
+        let upgrade_logger = runtime_logger.clone();
         self.transport_dialer = Arc::new(
             self.transport_dialer
                 .as_ref()
@@ -989,6 +991,12 @@ impl Core {
                     move |server: &xray_routing::Target,
                           event: xray_transport::RealityHelloEvent| {
                         hello_logger.debug(|| debug_log::reality_hello_message(server, event));
+                    },
+                ))
+                .with_httpupgrade_key_report(Arc::new(
+                    move |server: &xray_routing::Target,
+                          event: xray_transport::HttpUpgradeKeyEvent| {
+                        upgrade_logger.debug(|| debug_log::httpupgrade_key_message(server, event));
                     },
                 )),
         );
@@ -1097,6 +1105,9 @@ impl Core {
     /// - what REALITY dials remembered of each server's answer to the short
     ///   ClientHello (`xray_transport::reality_hello_fallback`) is forgotten,
     ///   so the next dial starts with the configured hello;
+    /// - what HTTPUpgrade dials remembered of a line's answer to the upgrade
+    ///   without `Sec-WebSocket-Key` (`xray_transport::httpupgrade_key_fallback`)
+    ///   is forgotten, so the next dial starts keyed;
     /// - QUIC carriers and WireGuard take a fresh socket, as
     ///   [`Self::rebind_hysteria`], [`Self::rebind_quic`] and
     ///   [`Self::rebind_wireguard`] do: XHTTP over HTTP/3 is moved, not let go;

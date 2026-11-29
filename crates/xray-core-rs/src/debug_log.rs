@@ -127,6 +127,44 @@ pub(crate) fn reality_hello_message(
     }
 }
 
+/// One line for what the HTTPUpgrade keyless fallback did on a dial to
+/// `server`: what the keyed upgrade was refused with and that the retry
+/// without `Sec-WebSocket-Key` follows, how the retry ended when it did not
+/// get its 101, or what is remembered. Only the server's port, a status code
+/// and fixed words: no host, no path, no header value.
+pub(crate) fn httpupgrade_key_message(
+    server: &Target,
+    event: xray_transport::HttpUpgradeKeyEvent,
+) -> String {
+    use xray_transport::HttpUpgradeKeyEvent;
+    match event {
+        HttpUpgradeKeyEvent::KeylessTried { refused } => format!(
+            "Debug httpUpgradeKeyFallback server={} refused={} retry=noWebSocketKey",
+            target_label(server),
+            refusal_label(Some(refused))
+        ),
+        HttpUpgradeKeyEvent::Remembered { ttl } => format!(
+            "Debug httpUpgradeKeyFallback server={} remembered=keylessWorks forSecs={}",
+            target_label(server),
+            ttl.as_secs()
+        ),
+        HttpUpgradeKeyEvent::KeylessFailed { refused } => format!(
+            "Debug httpUpgradeKeyFallback server={} retry=noWebSocketKey ended={}",
+            target_label(server),
+            refusal_label(refused)
+        ),
+    }
+}
+
+fn refusal_label(refusal: Option<xray_transport::Refusal>) -> String {
+    use xray_transport::Refusal;
+    match refusal {
+        Some(Refusal::Status(code)) => format!("status{code}"),
+        Some(Refusal::ClosedBeforeResponse) => "closedBeforeResponse".to_owned(),
+        None => "error".to_owned(),
+    }
+}
+
 pub(crate) fn configured_tag_label(tag: Option<&str>) -> &'static str {
     if tag.is_some() {
         "<configured>"
@@ -254,6 +292,63 @@ mod tests {
                 }
             ),
             "Debug realityHelloFallback server=<redacted-domain>:443 remembered=shortHelloDoesNotHelp forSecs=600"
+        );
+    }
+
+    #[test]
+    fn httpupgrade_key_lines_name_the_server_by_its_port_alone() {
+        use std::time::Duration;
+        use xray_transport::{HttpUpgradeKeyEvent, Refusal};
+
+        let by_name = Target::new(
+            TargetAddr::Domain("exit.example".to_owned()),
+            443,
+            Network::Tcp,
+        );
+        let by_address = Target::new(
+            TargetAddr::Ip("192.0.2.10".parse().unwrap()),
+            8443,
+            Network::Tcp,
+        );
+        assert_eq!(
+            httpupgrade_key_message(
+                &by_name,
+                HttpUpgradeKeyEvent::KeylessTried {
+                    refused: Refusal::Status(404)
+                }
+            ),
+            "Debug httpUpgradeKeyFallback server=<redacted-domain>:443 refused=status404 retry=noWebSocketKey"
+        );
+        assert_eq!(
+            httpupgrade_key_message(
+                &by_address,
+                HttpUpgradeKeyEvent::KeylessTried {
+                    refused: Refusal::ClosedBeforeResponse
+                }
+            ),
+            "Debug httpUpgradeKeyFallback server=<redacted-ip>:8443 refused=closedBeforeResponse retry=noWebSocketKey"
+        );
+        assert_eq!(
+            httpupgrade_key_message(
+                &by_address,
+                HttpUpgradeKeyEvent::Remembered {
+                    ttl: Duration::from_secs(600)
+                }
+            ),
+            "Debug httpUpgradeKeyFallback server=<redacted-ip>:8443 remembered=keylessWorks forSecs=600"
+        );
+        assert_eq!(
+            httpupgrade_key_message(
+                &by_name,
+                HttpUpgradeKeyEvent::KeylessFailed {
+                    refused: Some(Refusal::Status(403))
+                }
+            ),
+            "Debug httpUpgradeKeyFallback server=<redacted-domain>:443 retry=noWebSocketKey ended=status403"
+        );
+        assert_eq!(
+            httpupgrade_key_message(&by_name, HttpUpgradeKeyEvent::KeylessFailed { refused: None }),
+            "Debug httpUpgradeKeyFallback server=<redacted-domain>:443 retry=noWebSocketKey ended=error"
         );
     }
 

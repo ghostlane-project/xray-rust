@@ -5,11 +5,16 @@ use tokio::io::AsyncWriteExt;
 use crate::happy_eyeballs::{
     connect_tcp_dual_stack_with_peer, connect_tcp_happy_eyeballs_with_peer,
 };
+use crate::httpupgrade_key_fallback::{
+    self, HttpUpgradeKeyEvent, HttpUpgradeKeyReport, KeyPlan, Refusal, HTTPUPGRADE_KEY_MEMORY_TTL,
+};
 use crate::reality_hello_fallback::{
     self, HelloPlan, RealityHelloEvent, RealityHelloReport, ShortHelloVerdict,
     REALITY_HELLO_MEMORY_TTL, REALITY_HELLO_STALL_WINDOW,
 };
-use crate::stream::{connect_httpupgrade, connect_websocket, TransportLayer};
+use crate::stream::{
+    connect_httpupgrade, connect_websocket, upgrade_attempt, HttpUpgradeConfig, TransportLayer,
+};
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::{
     canonicalize_socket_addr, connect_tcp_stream, connect_tcp_target, BoxedTransportStream,
@@ -55,7 +60,8 @@ struct NetworkSignals {
 /// [`TransportDialer::with_record_resolver`],
 /// [`TransportDialer::with_tcp_header_custom`],
 /// [`TransportDialer::with_tcp_sudoku`], [`TransportDialer::with_tcp_xmc`],
-/// [`TransportDialer::with_reality_hello_report`] and
+/// [`TransportDialer::with_reality_hello_report`],
+/// [`TransportDialer::with_httpupgrade_key_report`] and
 /// [`TransportDialer::with_reality_hello_stall_window`] set.
 #[derive(Clone, Default)]
 struct Replaced {
@@ -66,6 +72,7 @@ struct Replaced {
     tcp_xmc: Option<Arc<crate::xmc::XmcConfig>>,
     realm_resolver: Option<Arc<dyn crate::DnsResolver>>,
     reality_hello_report: Option<RealityHelloReport>,
+    httpupgrade_key_report: Option<HttpUpgradeKeyReport>,
     reality_hello_stall_window: Option<Duration>,
 }
 
@@ -232,6 +239,15 @@ impl TransportDialer {
         self
     }
 
+    /// Receives what [`crate::httpupgrade_key_fallback`] does on this
+    /// dialer's HTTPUpgrade dials: the retry without the key, and what it
+    /// remembers.
+    pub fn with_httpupgrade_key_report(mut self, report: HttpUpgradeKeyReport) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).httpupgrade_key_report =
+            Some(report);
+        self
+    }
+
     /// Watches a REALITY hello for `window` instead of
     /// [`REALITY_HELLO_STALL_WINDOW`]. For tests, which cannot wait that
     /// long: sockets are real, so their clock cannot be paused.
@@ -254,6 +270,16 @@ impl TransportDialer {
             .replaced
             .as_ref()
             .and_then(|replaced| replaced.reality_hello_report.as_ref())
+        {
+            report(server, event);
+        }
+    }
+
+    fn report_httpupgrade_key(&self, server: &Target, event: HttpUpgradeKeyEvent) {
+        if let Some(report) = self
+            .replaced
+            .as_ref()
+            .and_then(|replaced| replaced.httpupgrade_key_report.as_ref())
         {
             report(server, event);
         }
@@ -526,18 +552,16 @@ impl TransportDialer {
                 )
                 .await
             }
+            // Boxed: the two attempts and their carrier dials would otherwise
+            // sit in every caller's future, whatever its transport.
             TransportLayer::HttpUpgrade(upgrade) => {
-                connect_httpupgrade(
-                    self.connect_resolved_with_alpn_policy(
-                        config,
-                        original_target,
-                        candidates,
-                        happy_eyeballs,
-                        TlsAlpnPolicy::Http1Upgrade,
-                    )
-                    .await?,
+                Box::pin(self.connect_httpupgrade_with_key_plan(
+                    config,
                     upgrade,
-                )
+                    original_target,
+                    candidates,
+                    happy_eyeballs,
+                ))
                 .await
             }
             TransportLayer::Grpc(grpc) => {
@@ -553,6 +577,96 @@ impl TransportDialer {
                     .await
             }
             TransportLayer::Xdrive(xdrive) => xdrive.open_stream(self).await,
+        }
+    }
+
+    /// An HTTPUpgrade dial under [`httpupgrade_key_fallback`]: the line's
+    /// carrier is dialed here, so a retry is a whole new one (a new TCP
+    /// connection and, with TLS, a new handshake).
+    ///
+    /// `KeyedFirst`: the keyed upgrade. When the server refuses it, the retry
+    /// goes out without `Sec-Websocket-Key` and `Sec-Websocket-Version`. A 101
+    /// remembers the line and reports it; any other end of the retry (a
+    /// refusal again, a connect or read error) is reported and the dial fails
+    /// with the first attempt's error. Any other failure of the first attempt
+    /// is returned as it is.
+    ///
+    /// `KeylessFirst`: the memory says the keyless form works on this line, so
+    /// it goes out at once. An upgrade that fails takes the line out of the
+    /// memory, and the next dial starts keyed.
+    ///
+    /// No plan (the config sets the key or the version itself): one dial, the
+    /// request as written.
+    async fn connect_httpupgrade_with_key_plan(
+        &self,
+        config: &ConnectorConfig,
+        upgrade: &HttpUpgradeConfig,
+        original_target: &Target,
+        candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        let carrier = || {
+            self.connect_resolved_with_alpn_policy(
+                config,
+                original_target,
+                candidates,
+                happy_eyeballs,
+                TlsAlpnPolicy::Http1Upgrade,
+            )
+        };
+        let line = match httpupgrade_key_fallback::plan(upgrade, original_target) {
+            None => return connect_httpupgrade(carrier().await?, upgrade).await,
+            Some(KeyPlan::KeylessFirst(line)) => {
+                let stream = carrier().await?;
+                return match upgrade_attempt(stream, upgrade, false).await {
+                    Ok(stream) => Ok(stream),
+                    Err(failure) => {
+                        httpupgrade_key_fallback::forget(&line);
+                        Err(failure.error)
+                    }
+                };
+            }
+            Some(KeyPlan::KeyedFirst(line)) => line,
+        };
+
+        let refused = match upgrade_attempt(carrier().await?, upgrade, true).await {
+            Ok(stream) => return Ok(stream),
+            Err(failure) => match failure.refusal {
+                Some(refusal) => (failure.error, refusal),
+                None => return Err(failure.error),
+            },
+        };
+        let (first_error, refusal): (TransportError, Refusal) = refused;
+        self.report_httpupgrade_key(
+            original_target,
+            HttpUpgradeKeyEvent::KeylessTried { refused: refusal },
+        );
+
+        let retry = match carrier().await {
+            Ok(stream) => upgrade_attempt(stream, upgrade, false)
+                .await
+                .map_err(|failure| failure.refusal),
+            Err(_) => Err(None),
+        };
+        match retry {
+            Ok(stream) => {
+                if httpupgrade_key_fallback::remember(line) {
+                    self.report_httpupgrade_key(
+                        original_target,
+                        HttpUpgradeKeyEvent::Remembered {
+                            ttl: HTTPUPGRADE_KEY_MEMORY_TTL,
+                        },
+                    );
+                }
+                Ok(stream)
+            }
+            Err(refused) => {
+                self.report_httpupgrade_key(
+                    original_target,
+                    HttpUpgradeKeyEvent::KeylessFailed { refused },
+                );
+                Err(first_error)
+            }
         }
     }
 

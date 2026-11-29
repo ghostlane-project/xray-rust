@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::http_headers::escape_decoded_path;
 use super::{apply_masquerade, serialize_request, HeaderMap};
+use crate::httpupgrade_key_fallback::Refusal;
 use crate::{BoxedTransportStream, TransportError, TransportStream};
 
 /// Everything the dial needs, already resolved from config plus the security
@@ -42,10 +43,52 @@ pub struct HttpUpgradeConfig {
 const EXPECTED_STATUS: &str = "HTTP/1.1 101 Switching Protocols";
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 
+/// The upgrade as Xray-core's current client sends it: with a fresh
+/// `Sec-Websocket-Key` and `Sec-Websocket-Version: 13` unless the config set
+/// them. The dialer's keyless retry (`crate::httpupgrade_key_fallback`) goes
+/// through [`upgrade_attempt`] instead.
 pub async fn connect_httpupgrade(
-    mut stream: BoxedTransportStream,
+    stream: BoxedTransportStream,
     config: &HttpUpgradeConfig,
 ) -> Result<BoxedTransportStream, TransportError> {
+    upgrade_attempt(stream, config, true)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// How an upgrade attempt failed, and whether the server refused the upgrade
+/// itself.
+pub(crate) struct UpgradeFailure {
+    pub(crate) error: TransportError,
+    /// Set when the server answered with a status other than 101 or closed
+    /// the connection before a response head was complete; `None` for every
+    /// other failure: a write or read error, a head that is too long, a 101
+    /// with the wrong headers.
+    pub(crate) refusal: Option<Refusal>,
+}
+
+impl From<TransportError> for UpgradeFailure {
+    fn from(error: TransportError) -> Self {
+        Self {
+            error,
+            refusal: None,
+        }
+    }
+}
+
+/// One upgrade on an established stream. `with_key` says whether the
+/// `Sec-Websocket-Key` and `Sec-Websocket-Version` headers the config did not
+/// set are added: Xray-core's current client does, and up to v26.4.25 it did
+/// not. Everything else of the request is the same either way, and the config's
+/// own headers are sent as written.
+///
+/// `ed` has no payload in this transport (see the module's third point), so
+/// there is no early data to differ between the two forms.
+pub(crate) async fn upgrade_attempt(
+    mut stream: BoxedTransportStream,
+    config: &HttpUpgradeConfig,
+    with_key: bool,
+) -> Result<BoxedTransportStream, UpgradeFailure> {
     let mut headers = HeaderMap::new();
     for (key, value) in &config.headers {
         headers.set(key, value);
@@ -56,11 +99,13 @@ pub async fn connect_httpupgrade(
 
     // Go Header.Values/Set canonicalize WebSocket to Websocket. Config keys
     // retain their literal spelling, matching upstream AddHeader semantics.
-    if headers.get("Sec-Websocket-Key").is_none() {
-        headers.set("Sec-Websocket-Key", &super::websocket::client_key());
-    }
-    if headers.get("Sec-Websocket-Version").is_none() {
-        headers.set("Sec-Websocket-Version", "13");
+    if with_key {
+        if headers.get("Sec-Websocket-Key").is_none() {
+            headers.set("Sec-Websocket-Key", &super::websocket::client_key());
+        }
+        if headers.get("Sec-Websocket-Version").is_none() {
+            headers.set("Sec-Websocket-Version", "13");
+        }
     }
 
     let request = serialize_request(
@@ -85,15 +130,18 @@ pub async fn connect_httpupgrade(
 /// data-corruption bug waiting for a server that speaks first.
 async fn read_and_validate_response(
     stream: &mut BoxedTransportStream,
-) -> Result<Vec<u8>, TransportError> {
+) -> Result<Vec<u8>, UpgradeFailure> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
     let header_end = loop {
         let read = stream.read(&mut chunk).await.map_err(TransportError::Tcp)?;
         if read == 0 {
-            return Err(TransportError::HttpUpgradeRejected(
-                "connection closed before the response headers".to_owned(),
-            ));
+            return Err(UpgradeFailure {
+                error: TransportError::HttpUpgradeRejected(
+                    "connection closed before the response headers".to_owned(),
+                ),
+                refusal: Some(Refusal::ClosedBeforeResponse),
+            });
         }
         buffer.extend_from_slice(&chunk[..read]);
         if let Some(position) = find_header_end(&buffer) {
@@ -102,14 +150,32 @@ async fn read_and_validate_response(
         if buffer.len() > MAX_RESPONSE_HEAD {
             return Err(TransportError::HttpUpgradeRejected(
                 "response headers exceeded 64 KiB".to_owned(),
-            ));
+            )
+            .into());
         }
     };
 
     let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
-    validate_response_head(&head)?;
+    validate_response_head(&head).map_err(|error| UpgradeFailure {
+        refusal: status_refusal(&head),
+        error,
+    })?;
 
     Ok(buffer[header_end + 4..].to_vec())
+}
+
+/// The refusal a response head's status line is, when it names a status code
+/// other than 101. A 101 that fails the stricter checks (its reason phrase,
+/// its `Connection` and `Upgrade` headers) is not a refusal of the upgrade,
+/// and neither is a line that is no status line.
+fn status_refusal(head: &str) -> Option<Refusal> {
+    let status = head.split("\r\n").next()?;
+    let mut parts = status.split(' ');
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    let code: u16 = parts.next()?.parse().ok()?;
+    (code != 101).then_some(Refusal::Status(code))
 }
 
 /// Checks the status line and the two upgrade headers.
