@@ -14,10 +14,23 @@
 //! A build without the window drops the frames unread, and a sender only
 //! holds back once an echo has come.
 //!
+//! Bytes are not all the bridge counts. Between a sender's SCTP and their
+//! forwarding the videobridge holds the sender's messages in a queue of 50
+//! (`AbstractEndpointMessageTransport`'s `incomingMessageQueue`), which drops
+//! its oldest when one more comes and logs nothing. When a packet of the
+//! sender's is lost on its way, the bridge's SCTP holds every message behind
+//! it until the retransmission and then hands them all to that queue at
+//! once: past 50, a record is gone and the lane above stalls on it. So the
+//! window also bounds the messages it lets out, frames and marks, to
+//! [`MESSAGES`], and marks at least every [`MARK_MESSAGES`] frames, so that
+//! small frames are echoed in time. This bound is the port's own: the Go engine's
+//! window counts bytes alone.
+//!
 //! This is the state alone: no clock of its own, no I/O. The caller sends
 //! what [`RelayWindow::sent`], [`RelayWindow::room`] and
 //! [`RelayWindow::on_frame`] ask for, and waits as [`Room::Held`] says.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::epoch::Epochs;
@@ -28,6 +41,19 @@ use crate::frame::{WindowFrame, WindowKind, WINDOW_FRAME_LEN};
 pub const WINDOW: usize = 512 << 10;
 /// A mark every eighth of the window (`relayMarkEvery`).
 pub const MARK_EVERY: usize = WINDOW / 8;
+/// Messages let out and not yet echoed, frames and marks, at most: under the
+/// bridge's queue of 50 by what else of the session's can be in it (its
+/// echoes of the peer's marks, at most the peer's eight and a probe, and the
+/// keepalive). Full frames of 12 KiB, marked every [`MARK_EVERY`], reach it
+/// at about 34 frames, 408 KiB: where the window binds at all, it binds a
+/// fifth sooner than the bytes alone would.
+pub const MESSAGES: usize = 40;
+/// A mark at least every this many frames: with small frames an echo still
+/// comes back every fifth of [`MESSAGES`] or so.
+pub const MARK_MESSAGES: usize = MESSAGES / 5;
+/// The most messages the window keeps a count of before an echo has turned
+/// it on (a peer that never echoes must not grow it without end).
+const UNECHOED_KEPT: usize = 4 * MESSAGES;
 
 /// The window's timers (`relayTiming`); [`Default`] is the constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +143,7 @@ pub fn window_frame_bytes(
 }
 
 /// The window toward one destination (`relayState`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct State {
     /// Bytes handed to the bridge for the destination.
     sent: u64,
@@ -131,6 +157,30 @@ struct State {
     marked_at: Option<Instant>,
     /// When the window filled; reset by every echo.
     held_since: Option<Instant>,
+    /// The count at the end of each message let out and not yet echoed, a
+    /// mark's being the count it carries.
+    messages: VecDeque<u64>,
+    /// Frames since the last mark.
+    since_mark: usize,
+}
+
+impl State {
+    /// A message let out, the count at its end.
+    fn let_out(&mut self, end: u64) {
+        self.messages.push_back(end);
+        if !self.active && self.messages.len() > UNECHOED_KEPT {
+            self.messages.pop_front();
+        }
+    }
+
+    /// A mark of the count so far went out at `now`.
+    fn mark(&mut self, now: Instant) -> u64 {
+        self.marked = self.sent;
+        self.marked_at = Some(now);
+        self.since_mark = 0;
+        self.let_out(self.sent);
+        self.sent
+    }
 }
 
 /// The window of a single-peer session.
@@ -188,13 +238,13 @@ impl RelayWindow {
     /// An echo has turned the window on.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.st.is_some_and(|s| s.active)
+        self.st.as_ref().is_some_and(|s| s.active)
     }
 
     /// The window filled and still holds the sender.
     #[must_use]
     pub fn is_held(&self) -> bool {
-        self.st.is_some_and(|s| s.held_since.is_some())
+        self.st.as_ref().is_some_and(|s| s.held_since.is_some())
     }
 
     /// Whether a frame may go now; a held window that is due a probe hands
@@ -204,7 +254,7 @@ impl RelayWindow {
         let Some(st) = self.st.as_mut() else {
             return Room::Open;
         };
-        if !st.active || st.sent - st.echoed < WINDOW as u64 {
+        if !st.active || (st.sent - st.echoed < WINDOW as u64 && st.messages.len() < MESSAGES) {
             st.held_since = None;
             return Room::Open;
         }
@@ -218,16 +268,15 @@ impl RelayWindow {
             .marked_at
             .is_none_or(|m| now.saturating_duration_since(m) >= timing.probe)
         {
-            st.marked = st.sent;
-            st.marked_at = Some(now);
-            return Room::Probe(st.sent);
+            return Room::Probe(st.mark(now));
         }
         Room::Held
     }
 
     /// Counts a frame of `n` bytes that went on the bridge; the count to
-    /// mark when a mark is due: every [`MARK_EVERY`] bytes, and once a probe
-    /// interval while the destination has not echoed yet (`relaySent`).
+    /// mark when a mark is due: every [`MARK_EVERY`] bytes, every
+    /// [`MARK_MESSAGES`] frames once the destination has echoed, and once a
+    /// probe interval while it has not yet (`relaySent`).
     pub fn sent(&mut self, n: usize, now: Instant) -> Option<u64> {
         let timing = self.timing;
         let count = self.count;
@@ -238,21 +287,22 @@ impl RelayWindow {
             active: false,
             marked_at: None,
             held_since: None,
+            messages: VecDeque::new(),
+            since_mark: 0,
         });
         let add = n as u64;
         st.sent += add;
         self.count += add;
+        let end = st.sent;
+        st.let_out(end);
+        st.since_mark += 1;
         let due = st.sent - st.marked >= MARK_EVERY as u64
+            || (st.active && st.since_mark >= MARK_MESSAGES)
             || (!st.active
                 && st
                     .marked_at
                     .is_none_or(|m| now.saturating_duration_since(m) >= timing.probe));
-        if due {
-            st.marked = st.sent;
-            st.marked_at = Some(now);
-            return Some(st.sent);
-        }
-        None
+        due.then(|| st.mark(now))
     }
 
     /// Takes an echo for `counter`: it moves the window only for a count past
@@ -273,6 +323,11 @@ impl RelayWindow {
         st.active = true;
         st.echoed = counter;
         st.held_since = None;
+        // The channel is ordered: the echo of a mark means every message
+        // before it has left the bridge.
+        while st.messages.front().is_some_and(|&end| end <= counter) {
+            st.messages.pop_front();
+        }
         EchoResult {
             moved: true,
             turned_on,
@@ -343,6 +398,8 @@ mod tests {
     fn the_constants() {
         assert_eq!(WINDOW, 512 << 10);
         assert_eq!(MARK_EVERY, 64 << 10);
+        assert_eq!(MESSAGES, 40);
+        assert_eq!(MARK_MESSAGES, 8);
         assert_eq!(Timing::default().probe, secs(1));
         assert_eq!(Timing::default().dead, secs(30));
         assert_eq!(Timing::default().retry, Duration::from_millis(250));
@@ -407,6 +464,8 @@ mod tests {
         assert!(!w.echo(1500).moved, "behind a later echo");
     }
 
+    /// The bytes: frames of a mark's worth each, so that the messages do
+    /// not bind first (16 of them fill the window).
     #[test]
     fn a_full_window_holds_and_an_echo_makes_room() {
         let t0 = Instant::now();
@@ -415,16 +474,57 @@ mod tests {
         let mut sent = FRAME;
         while sent - FRAME < WINDOW {
             assert_eq!(w.room(t0), Room::Open);
-            if let Some(m) = w.sent(FRAME, t0) {
+            if let Some(m) = w.sent(MARK_EVERY, t0) {
                 counter = m;
             }
-            sent += FRAME;
+            sent += MARK_EVERY;
         }
         assert!(w.is_held() || w.room(t0) != Room::Open);
         assert_ne!(w.room(t0), Room::Open);
         // The echo of a mark lets some through.
         assert!(w.echo(counter).moved);
         assert_eq!(w.room(t0), Room::Open);
+    }
+
+    /// The messages: small frames fill `MESSAGES` long before the bytes do,
+    /// a mark goes every `MARK_MESSAGES` frames, and the echo of one makes
+    /// room for what it covers.
+    #[test]
+    fn small_frames_hold_at_the_message_bound_and_are_marked_by_count() {
+        let t0 = Instant::now();
+        let mut w = active(t0);
+        let mut marks = Vec::new();
+        let mut frames = 0;
+        while w.room(t0) == Room::Open {
+            if let Some(m) = w.sent(100, t0) {
+                marks.push(m);
+            }
+            frames += 1;
+            assert!(
+                frames <= MESSAGES,
+                "{frames} frames and the window is still open"
+            );
+        }
+        // Every MARK_MESSAGES frames a mark; frames and marks fill MESSAGES.
+        assert_eq!(marks.len(), frames / MARK_MESSAGES);
+        assert_eq!(frames + marks.len(), MESSAGES);
+        assert!(
+            marks
+                .windows(2)
+                .all(|p| p[1] - p[0] == 100 * MARK_MESSAGES as u64),
+            "{marks:?}"
+        );
+        // An echo of the first mark lets out as many as it covered.
+        assert!(w.echo(marks[0]).moved);
+        for _ in 0..MARK_MESSAGES {
+            assert_eq!(w.room(t0), Room::Open);
+            w.sent(100, t0);
+        }
+        assert_ne!(
+            w.room(t0),
+            Room::Open,
+            "a mark's worth and its mark, no more"
+        );
     }
 
     /// `TestALostEchoIsRepairedByAProbe`: a held sender marks again once a
@@ -600,7 +700,22 @@ mod tests {
     /// in order only while the receiver's leg is up.
     const BUFFER: usize = 2_000_000;
     /// What one 12 KiB frame costs at the bridge: base64 and the wrapper.
-    const WIRE: usize = (FRAME + 13 + 8 + 4) * 4 / 3 + 80;
+    const WIRE: usize = wire(FRAME);
+    /// What a frame of `n` bytes costs at the bridge.
+    const fn wire(n: usize) -> usize {
+        (n + 13 + 8 + 4) * 4 / 3 + 80
+    }
+    /// What the videobridge holds of one sender's messages between its SCTP
+    /// and their forwarding (`AbstractEndpointMessageTransport`'s
+    /// `incomingMessageQueue`, jitsi-videobridge): 50, the oldest dropped
+    /// when one more comes, nothing logged. Its SCTP hands that queue at once
+    /// every message it held behind a lost packet, when the retransmission
+    /// fills the hole.
+    const BRIDGE_MESSAGES: usize = 50;
+    /// What else of the sender's can be in that queue with its frames and
+    /// marks: its echoes of the peer's marks (the peer's window holds after
+    /// eight marks, and a probe), the keepalive.
+    const OTHER_MESSAGES: usize = 10;
 
     #[derive(Default)]
     struct Relay {
@@ -624,6 +739,8 @@ mod tests {
         a_epoch: u32,
         b_epoch: u32,
         lose_echoes: bool,
+        /// The size of A's data frames.
+        frame: usize,
     }
 
     impl Pair {
@@ -647,6 +764,7 @@ mod tests {
                 a_epoch,
                 b_epoch,
                 lose_echoes: false,
+                frame: FRAME,
             }
         }
 
@@ -669,12 +787,12 @@ mod tests {
                     return false;
                 }
             }
-            let mut data = vec![0u8; FRAME];
+            let mut data = vec![0u8; self.frame];
             data[..8].copy_from_slice(&self.next_seq.to_be_bytes());
             self.next_seq += 1;
             let f = crate::frame::encode_frame(&data, self.a_epoch, self.b_epoch).unwrap();
-            self.put(f, WIRE);
-            if let Some(c) = self.a.sent(FRAME + 12, self.now) {
+            self.put(f, wire(self.frame));
+            if let Some(c) = self.a.sent(self.frame + 12, self.now) {
                 self.send_window(WindowKind::Mark, c);
             }
             true
@@ -843,5 +961,52 @@ mod tests {
             "the sender stayed held after the echoes came back"
         );
         assert_eq!(p.relay.dropped, 0);
+    }
+
+    /// A packet of the sender's lost on its way to the bridge holds every
+    /// message behind it there until the retransmission, then the bridge's
+    /// SCTP releases them all at once into a queue of `BRIDGE_MESSAGES`. The
+    /// window keeps what it lets out under that however small the frames
+    /// are: bytes alone do not (512 KiB of 1 KiB frames is 512 messages,
+    /// and even of 12 KiB frames it is 43 and their marks). The live runs
+    /// lost a record of a 5 MiB push this way after an SCTP timeout; the Go
+    /// client, whose records were twice as large, none.
+    #[test]
+    fn a_hole_at_the_bridge_never_holds_more_messages_than_its_queue() {
+        for frame in [FRAME, 8 * 1024, 4 * 1024, 1024, 100] {
+            let mut p = Pair::new(Timing::default());
+            p.frame = frame;
+            // The handshake, then the hole: nothing reaches B.
+            p.pump(1);
+            assert!(p.a.is_active(), "{frame} B frames: the first echo");
+            p.relay.stalled = true;
+            p.pump(1 << 20);
+            assert!(
+                p.a.is_held(),
+                "{frame} B frames: the window held the sender"
+            );
+            let held = p.relay.to_b.len();
+            assert!(
+                held + OTHER_MESSAGES <= BRIDGE_MESSAGES,
+                "{frame} B frames: {held} messages behind the hole, and the bridge's queue holds {BRIDGE_MESSAGES}"
+            );
+            // The retransmission: all of it goes on, in order, nothing lost.
+            let n = p.next_seq as usize + 200;
+            p.relay.stalled = false;
+            for _ in 0..100_000 {
+                p.deliver();
+                p.pump(n);
+                if p.got.len() == n {
+                    break;
+                }
+                p.now += Duration::from_millis(5);
+            }
+            assert_eq!(p.relay.dropped, 0, "{frame} B frames");
+            assert_eq!(
+                p.got,
+                (0..n as u64).collect::<Vec<_>>(),
+                "{frame} B frames: in order, every one"
+            );
+        }
     }
 }
