@@ -32,6 +32,11 @@ type vkTWCC struct {
 	SignedSumUS int64 `json:"signed_sum_us"`
 	Zero        int   `json:"zero"`
 	Abs         []int `json:"abs"`
+	// The fake's padding-only probes (OLC_FAKE_VK_PROBE): sent, and what
+	// the feedback said of them.
+	Probes       int `json:"probes"`
+	ProbeAcked   int `json:"probe_acked"`
+	ProbeMissing int `json:"probe_missing"`
 }
 
 const (
@@ -132,6 +137,9 @@ func logTWCCFidelity(logf func(string, ...any), ended []vkFakeEnd, spans *vkCell
 						sum.AbsSumUS += b.AbsSumUS
 						sum.SignedSumUS += b.SignedSumUS
 						sum.Zero += b.Zero
+						sum.Probes += b.Probes
+						sum.ProbeAcked += b.ProbeAcked
+						sum.ProbeMissing += b.ProbeMissing
 						sum.FbGap = addHist(sum.FbGap, b.FbGap)
 						sum.Abs = addHist(sum.Abs, b.Abs)
 					}
@@ -153,8 +161,13 @@ func addHist(into, from []int) []int {
 }
 
 func describeTWCC(s vkTWCC, took time.Duration) string {
+	probes := ""
+	if s.Probes > 0 {
+		probes = fmt.Sprintf("; padding probes: %d sent, the feedback said %d received and %d missing, %d it never named",
+			s.Probes, s.ProbeAcked, s.ProbeMissing, max(0, s.Probes-s.ProbeAcked-s.ProbeMissing))
+	}
 	if s.Pairs == 0 {
-		return fmt.Sprintf("no packet pairs reported in %s (%d feedback packets)", took.Round(time.Second), s.Feedback)
+		return fmt.Sprintf("no packet pairs reported in %s (%d feedback packets)%s", took.Round(time.Second), s.Feedback, probes)
 	}
 	gapMean := 0.0
 	if s.FbGaps > 0 {
@@ -166,5 +179,5 @@ func describeTWCC(s vkTWCC, took time.Duration) string {
 		float64(s.AbsSumUS)/float64(s.Pairs)/1000, histP95(s.Abs, vkTWCCStepUS, 1000),
 		float64(s.SignedSumUS)/float64(s.Pairs)/1000,
 		100*float64(s.Zero)/float64(s.Pairs), s.Pairs, s.Feedback, took.Round(time.Second),
-		gapMean, histP95(s.FbGap, vkFbStepMS, 1), s.Received, s.Missing)
+		gapMean, histP95(s.FbGap, vkFbStepMS, 1), s.Received, s.Missing) + probes
 }

@@ -66,6 +66,12 @@ type FakeVKTWCC struct {
 	SignedSumUS int64 `json:"signed_sum_us"`
 	Zero        int   `json:"zero"`
 	Abs         []int `json:"abs"`
+	// Probes is the padding-only probes sent in the bucket (fakeVKProbe);
+	// ProbeAcked and ProbeMissing what the feedback said of probes, as it
+	// came in the bucket.
+	Probes       int `json:"probes"`
+	ProbeAcked   int `json:"probe_acked"`
+	ProbeMissing int `json:"probe_missing"`
 }
 
 // fakeVKFeedbackRecord is a leg's: when it sent each transport-wide
@@ -73,14 +79,20 @@ type FakeVKTWCC struct {
 type fakeVKFeedbackRecord struct {
 	mu      sync.Mutex
 	sent    [1 << 16]int64 // unix nanoseconds after the write, by number
+	probe   [1 << 16]bool  // the number went on a padding-only probe
 	lastFb  time.Time
 	buckets []*FakeVKTWCC
 }
 
-// stamp keeps when the packet with transport-wide number seq went out.
-func (f *fakeVKFeedbackRecord) stamp(seq uint16, at time.Time) {
+// stamp keeps when the packet with transport-wide number seq went out,
+// and whether it was a padding-only probe.
+func (f *fakeVKFeedbackRecord) stamp(seq uint16, at time.Time, probe bool) {
 	f.mu.Lock()
 	f.sent[seq] = at.UnixNano()
+	f.probe[seq] = probe
+	if probe {
+		f.bucketLocked(at).Probes++
+	}
 	f.mu.Unlock()
 }
 
@@ -138,6 +150,9 @@ func (f *fakeVKFeedbackRecord) read(fb *rtcp.TransportLayerCC, at time.Time) {
 		switch s {
 		case rtcp.TypeTCCPacketNotReceived:
 			b.Missing++
+			if f.probe[number] {
+				b.ProbeMissing++
+			}
 			continue
 		case rtcp.TypeTCCPacketReceivedSmallDelta, rtcp.TypeTCCPacketReceivedLargeDelta:
 		default:
@@ -150,6 +165,9 @@ func (f *fakeVKFeedbackRecord) read(fb *rtcp.TransportLayerCC, at time.Time) {
 		arrival += fb.RecvDeltas[next].Delta
 		next++
 		b.Received++
+		if f.probe[number] {
+			b.ProbeAcked++
+		}
 		sent := f.sent[number]
 		if sent == 0 {
 			havePrev = false
@@ -200,6 +218,6 @@ func (l *fakeVKLeg) sendRTP(raw []byte) {
 		return
 	}
 	if ext := h.GetExtension(fakeVKExtTWCC); len(ext) == 2 {
-		l.twcc.stamp(uint16(ext[0])<<8|uint16(ext[1]), time.Now())
+		l.twcc.stamp(uint16(ext[0])<<8|uint16(ext[1]), time.Now(), h.Padding)
 	}
 }
