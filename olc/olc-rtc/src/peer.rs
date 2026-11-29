@@ -1323,15 +1323,21 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                     let now = Instant::now();
                     woke = now;
                     let fed = match relays.recv(src, &data, now) {
-                        Arrival::Direct => feed_udp(&sh, at, Receive::new(Protocol::Udp, src, sh.local, &data)),
+                        Arrival::Direct => {
+                            lock(&sh.rx_stats).wire(&data);
+                            feed_udp(&sh, at, Receive::new(Protocol::Udp, src, sh.local, &data))
+                        }
                         // The TURN server's own words are no packet of the
                         // peer's.
                         Arrival::Handled => Ok(false),
-                        Arrival::Relayed { relayed, data } => feed_udp(
-                            &sh,
-                            at,
-                            Receive::new(Protocol::Udp, data.peer, relayed, data.data()),
-                        ),
+                        Arrival::Relayed { relayed, data } => {
+                            lock(&sh.rx_stats).wire(data.data());
+                            feed_udp(
+                                &sh,
+                                at,
+                                Receive::new(Protocol::Udp, data.peer, relayed, data.data()),
+                            )
+                        }
                     };
                     turns.feed += now.elapsed();
                     match fed {
@@ -1348,6 +1354,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 let mut fed = Ok(false);
                 relays.recv_stream(&chunk, now, |relayed, peer, data| {
                     if let Ok(heard) = fed {
+                        lock(&sh.rx_stats).wire(data);
                         fed = feed_udp(&sh, now, Receive::new(Protocol::Udp, peer, relayed, data))
                             .map(|took| took || heard);
                     }
@@ -1362,6 +1369,7 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
                 let now = Instant::now();
                 woke = now;
                 let fed = conns.turn(i, what, |from, to, packet| {
+                    lock(&sh.rx_stats).wire(packet);
                     feed(&sh, now, Receive::new(Protocol::Tcp, from, to, packet)).map(|_| ())
                 });
                 if let Err(e) = fed {
