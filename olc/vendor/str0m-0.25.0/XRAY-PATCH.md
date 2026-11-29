@@ -21,6 +21,26 @@ and the crate's library tests and the integration tests of the eleven patches
 from an isolated copy. The olcRTC
 engine (`olc/olc-rtc`) uses it through the workspace's `[patch.crates-io]`.
 
+## Before the feedback patches: is the media on one path?
+
+A carrier that is slow for the Rust client only is not necessarily a feedback
+problem. On VK Calls (live, 2026-11-29) the Rust client moved 2.4 Mbps with a
+p95 of 12 s in S2, while the Go engine in the same room minutes later moved
+19.9 Mbps, and patches 7 to 11 changed nothing there. The cause was ICE:
+str0m's ICE crate nominated the TURN relay pair first and the direct pair a
+moment later, and went on checking both with USE-CANDIDATE
+(`olc/vendor/is-0.12.0`, its patch 3). VK's SFU is ice-lite and sends on the
+pair of the last request that carried USE-CANDIDATE, so it moved our media
+between the direct path and the relay with every check. Of the transport-wide
+numbers it stamped, about a third reached us on either path. To see it in a
+capture, take every UDP and TCP flow between the client and the SFU's and the
+TURN servers' addresses, not only the selected port. The signs are ChannelData
+from a TURN server (first byte 0x40 to 0x7f) carrying the same SSRCs as the
+direct RTP on the same local socket, and binding requests with USE-CANDIDATE
+(STUN attribute 0x0025) on more than one pair; pion sends it twice, on one
+pair. The client's log shows it too: `ICE nominated pair: relay` followed by
+`direct udp (moved)`.
+
 ## A NACK is answered when no RTX is negotiated
 
 Upstream resends a NACKed packet only on an RTX stream: a packet whose payload

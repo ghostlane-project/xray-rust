@@ -32,6 +32,11 @@ written as a browser's (port plan section 8).
    connection only) and pion's (one nominated pair). Test:
    `agent::test::controlling_nominates_one_pair_at_a_time`, which failed
    before the patch (both pairs' checks carried USE-CANDIDATE).
+   In a capture the fault shows as ChannelData from a TURN server (first
+   byte 0x40 to 0x7f) carrying the same SSRCs as the direct RTP on the same
+   local socket, and binding requests with USE-CANDIDATE (attribute 0x0025)
+   on more than one pair; in the engine's log, `ICE nominated pair: relay`
+   followed by `direct udp (moved)`.
 
 Source: the unchanged-version crates.io `is` **0.12.0** archive, SHA256
 `72dd0494853a6c3769c87adc610e8b228fd8c65c41cc4d2717ff6151ee2d6c73`. The
