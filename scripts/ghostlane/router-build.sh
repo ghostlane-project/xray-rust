@@ -106,17 +106,24 @@ fetch_toolchain() {
     mkdir -p "$TC"
     tmp="$(mktemp -d "$TC/.fetch.XXXXXX")"
     url="https://github.com/cross-tools/musl-cross/releases/download/$MUSL_CROSS_RELEASE/$name.tar.xz"
+    # The archive's directories are read-only: a directory is moved to
+    # another parent, and removed, only once its owner may write it (root
+    # never notices; a runner's user does). Every step is checked by hand:
+    # this runs inside $(...), where set -e does not stop it.
     if curl -fsSL --retry 3 --max-time 900 -o "$tmp/t.tar.xz" "$url" &&
-        echo "$(sum_of "$name")  $tmp/t.tar.xz" | sha256sum -c --quiet - >&2; then
-        tar -C "$tmp" -xJf "$tmp/t.tar.xz"
-        rm -rf "$dir"
-        mv "$tmp/$name" "$dir"
+        echo "$(sum_of "$name")  $tmp/t.tar.xz" | sha256sum -c --quiet - >&2 &&
+        tar -C "$tmp" -xJf "$tmp/t.tar.xz" &&
+        chmod -R u+w "$tmp" &&
+        rm -rf "$dir" &&
+        mv "$tmp/$name" "$dir" &&
+        [ -x "$dir/bin/$name-gcc" ]; then
         rm -rf "$tmp"
         echo "$dir"
         return 0
     fi
+    chmod -R u+w "$tmp" 2>/dev/null || true
     rm -rf "$tmp"
-    echo "router-build.sh: $url failed or did not match its checksum" >&2
+    echo "router-build.sh: $url: the download, its checksum or the unpacking failed" >&2
     return 1
 }
 
@@ -125,7 +132,7 @@ fetch_toolchain() {
 target_env() {
     local target="$1" prefix dir low up shim
     prefix="$(toolchain_of "$target")"
-    dir="$(fetch_toolchain "$target")"
+    dir="$(fetch_toolchain "$target")" || exit 1
     export PATH="$dir/bin:$PATH"
     low="$(echo "$target" | tr - _)"
     up="$(echo "$low" | tr a-z A-Z)"
