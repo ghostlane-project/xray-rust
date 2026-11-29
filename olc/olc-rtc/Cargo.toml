@@ -14,6 +14,8 @@ olc-net = { path = "../olc-net" }
 rand.workspace = true
 str0m = { version = "=0.25.0", default-features = false, features = ["aws-lc-rs"] }
 str0m-aws-lc-rs = "=0.7.0"
+# The UDP socket's receive buffer (peer::SOCKET_RECV_BUFFER).
+socket2 = "0.6"
 thiserror.workspace = true
 tokio.workspace = true
 turn-client-proto = { version = "=0.8.0", default-features = false, features = ["std"] }
