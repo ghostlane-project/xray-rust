@@ -13,8 +13,8 @@
 //! owns the underlying stream and so can open another):
 //!
 //! 1. The upgrade goes out as `connect_httpupgrade` writes it, keyed.
-//! 2. When the server REFUSES the upgrade ([`Refusal`]: a status other than
-//!    101, or a close before a response head), that connection is dropped and
+//! 2. When the server REFUSES the upgrade ([`Refusal`]: a 4xx other than
+//!    429, or a close before a response head), that connection is dropped and
 //!    one more is made, a new TCP connection and, where the line has TLS, a
 //!    new handshake, and the upgrade is sent without the two headers, as
 //!    Xray v26.4.25 sent it. Nothing else of the request changes.

@@ -41,6 +41,9 @@ const SWITCHING: &[u8] =
     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
 const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
 const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+const BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+const TOO_MANY: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+const FOUND: &[u8] = b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\n\r\n";
 
 /// How a server answers an upgrade.
 #[derive(Clone, Copy)]
@@ -60,6 +63,10 @@ enum Mode {
     Silent,
     /// 101 with a `Connection` header the client's validation refuses.
     BadSwitch,
+    /// Answers every upgrade with these bytes and closes: a status that is no
+    /// refusal of the upgrade by the server (a gateway's 502, a 429, a
+    /// redirect).
+    Answers(&'static [u8]),
 }
 
 struct Server {
@@ -158,6 +165,10 @@ async fn serve(mut stream: TcpStream, mode: Mode, log: Arc<Mutex<Vec<String>>>, 
         }
         Mode::Silent => {
             tokio::time::sleep(DEADLINE).await;
+            return;
+        }
+        Mode::Answers(bytes) => {
+            let _ = stream.write_all(bytes).await;
             return;
         }
         Mode::BadSwitch => {
@@ -442,6 +453,30 @@ async fn a_reset_or_a_connect_failure_is_not_a_refusal() {
         requests: Arc::default(),
     };
     assert!(dial(&gone, &config(&[])).await.is_err());
+}
+
+#[tokio::test]
+async fn a_status_that_is_not_the_servers_no_to_the_request_is_not_a_refusal() {
+    // A gateway that cannot reach its origin, a server that asks for fewer
+    // requests and a redirect say nothing about the key: a second connection
+    // would only double the load on a line that is failing.
+    let _turn = TURN.lock().await;
+    for (answer, status_line) in [
+        (BAD_GATEWAY, "502 Bad Gateway"),
+        (TOO_MANY, "429 Too Many Requests"),
+        (FOUND, "302 Found"),
+    ] {
+        forget_everything();
+        let server = Server::spawn(Mode::Answers(answer)).await;
+        expect_rejected(dial(&server, &config(&[])).await, status_line);
+        expect_rejected(dial(&server, &config(&[])).await, status_line);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{status_line}: one connection a dial");
+        assert!(
+            requests.iter().all(|request| has_key(request)),
+            "{status_line}: nothing was remembered, both dials start keyed"
+        );
+    }
 }
 
 #[tokio::test]

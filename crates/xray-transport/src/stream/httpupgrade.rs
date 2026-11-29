@@ -60,7 +60,7 @@ pub async fn connect_httpupgrade(
 /// itself.
 pub(crate) struct UpgradeFailure {
     pub(crate) error: TransportError,
-    /// Set when the server answered with a status other than 101 or closed
+    /// Set when the server answered with a 4xx other than 429 or closed
     /// the connection before a response head was complete; `None` for every
     /// other failure: a write or read error, a head that is too long, a 101
     /// with the wrong headers.
@@ -164,10 +164,15 @@ async fn read_and_validate_response(
     Ok(buffer[header_end + 4..].to_vec())
 }
 
-/// The refusal a response head's status line is, when it names a status code
-/// other than 101. A 101 that fails the stricter checks (its reason phrase,
-/// its `Connection` and `Upgrade` headers) is not a refusal of the upgrade,
-/// and neither is a line that is no status line.
+/// The refusal a response head's status line is: the server's own "no" to the
+/// request, a 4xx other than 429. sing-box answers a keyed upgrade with 404.
+///
+/// Not a refusal, so never retried: a 5xx (a gateway that cannot reach its
+/// origin says nothing about the key, and a second connection would double the
+/// load on a line that is failing), a 429 (the server asked for fewer
+/// requests), any 1xx, 2xx or 3xx, a 101 that fails the stricter checks (its
+/// reason phrase, its `Connection` and `Upgrade` headers), and a line that is
+/// no status line.
 fn status_refusal(head: &str) -> Option<Refusal> {
     let status = head.split("\r\n").next()?;
     let mut parts = status.split(' ');
@@ -175,7 +180,7 @@ fn status_refusal(head: &str) -> Option<Refusal> {
         return None;
     }
     let code: u16 = parts.next()?.parse().ok()?;
-    (code != 101).then_some(Refusal::Status(code))
+    ((400..500).contains(&code) && code != 429).then_some(Refusal::Status(code))
 }
 
 /// Checks the status line and the two upgrade headers.

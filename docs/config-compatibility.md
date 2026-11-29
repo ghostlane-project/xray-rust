@@ -1876,8 +1876,8 @@ stream, without WebSocket data-frame encoding.
 
 The pinned independent sing-box 1.13.20 server rejects any request that has a
 `Sec-WebSocket-Key` with HTTP 404, and Xray-core up to v26.4.25 sent none. When
-the keyed upgrade is refused (a status other than 101, or a close before a
-response head), the dial opens one more connection (a new TCP connection and,
+the keyed upgrade is refused (a 4xx status other than 429, or a close before a
+response head; a 5xx, a 429 and a redirect are not retried), the dial opens one more connection (a new TCP connection and,
 with TLS, a new handshake) and sends the upgrade without
 `Sec-Websocket-Key` and `Sec-Websocket-Version`, as v26.4.25 did; where that
 gets its 101 the line is remembered for 600 s (address, port, `Host` and path)
