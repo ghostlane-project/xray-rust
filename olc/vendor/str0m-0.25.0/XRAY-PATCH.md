@@ -1,4 +1,4 @@
-# str0m 0.25.0: eight patches for the olcRTC engine
+# str0m 0.25.0: eleven patches for the olcRTC engine
 
 1. A NACK is answered when no RTX is negotiated.
 2. Video RED is a payload type of its own.
@@ -8,13 +8,16 @@
 6. An offer numbers its lines as browsers do.
 7. A packet that reaches no stream still has its transport-wide number acknowledged.
 8. The transport-wide feedback names the SSRC of the last packet it registered.
+9. A transport-wide feedback starts where the last one ended.
+10. RTCP can go as pion's interceptors send it.
+11. A new timestamp base on one SSRC is not jitter.
 
 Source: the complete unchanged-version crates.io `str0m` **0.25.0** archive,
 SHA256 `357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f`.
 Upstream licenses and the published lockfile remain intact. `XRAY-PATCH.diff`
 reconstructs the local source from that archive with zero fuzz. Run
 `scripts/check-vendored-sources.sh` to verify the archive, exact reconstruction,
-and the crate's library tests and the integration tests of the eight patches
+and the crate's library tests and the integration tests of the eleven patches
 from an isolated copy. The olcRTC
 engine (`olc/olc-rtc`) uses it through the workspace's `[patch.crates-io]`.
 
@@ -289,3 +292,82 @@ for a feedback before any packet. The sender SSRC is unchanged.
 packet on the stream the offer names, then one on an SSRC it does not name;
 each next feedback names that packet's SSRC. Before the patch the second still
 named the first stream.
+
+## A transport-wide feedback starts where the last one ended
+
+Upstream starts each transport-wide feedback packet at its first unreported
+arrival. A number lost after the last arrival one feedback names and before
+the first the next one names is named by neither: not received, not lost.
+libwebrtc's `RemoteEstimatorProxy` and pion's `twcc.Recorder` (interceptor
+0.1.45, `pkg/twcc/twcc.go` `maybeBuildFeedbackPacket`) start the next
+feedback where the last one ended, so that number is reported lost; pion
+names at most `maxMissingSequenceNumbers` (0x7ffe) numbers before the first
+arrival.
+
+On the VK fake SFU (`olc/interop`, `OLC_FAKE_VK_FORWARD_LOSS=20`, S2) the Go
+engine's feedback left 0 numbers unnamed between two feedbacks; the Rust
+client's left 307.
+
+The patch, `rtp/rtcp/twcc.rs`: `TwccRecvRegister` keeps one past the highest
+number a report has named (`next_report`), and `build_report` starts a report
+there when that is before the first unreported arrival (at most
+`MAX_LEADING_MISSING`, 0x7ffe, numbers before it), naming the numbers between
+missing; a late arrival before it is reported from itself, as upstream.
+
+`rtp/rtcp/twcc.rs` tests `a_loss_between_two_reports_is_named_missing` (a
+loss between two reports is named missing, a late arrival reported from
+itself, the next report starting after the highest number named) and
+`a_long_loss_between_two_reports_is_named_up_to_a_bound`. Before the patch
+both failed: the second report started at its first arrival.
+
+## RTCP can go as pion's interceptors send it
+
+`RtcConfig::set_pion_rtcp(true)` (default false) sends RTCP as pion's default
+interceptors do (interceptor 0.1.45): every receive stream's report in a
+receiver report of its own, once a second, under a sender SSRC drawn for that
+stream (`pkg/report` `receiverStream`), never stacked into a sender report;
+a sender report alone, with no source description; no extended report (no
+RRTR, so no DLRR either); the transport-wide feedback every 100 ms
+(`pkg/twcc` `SenderInterceptor`'s interval) under a sender SSRC drawn for the
+session; and one RTCP packet a datagram, as each of pion's writes is.
+Upstream stacks receivers' blocks into its sender reports, sends a source
+description with each and an RRTR with each receiver report, names the
+feedback's sender by a send stream's SSRC and sends it every 50 ms.
+
+On the VK fake SFU the Go engine sent receiver reports, sender reports and
+transport-wide feedback alone, the feedback under an SSRC of no stream; the
+Rust client sent RRTRs (411 over S2), source descriptions (137) and its
+receivers' blocks inside sender reports (1 receiver report), its feedback
+under its own stream's SSRC. A live SFU (VK Calls) answered the two
+differently from the first seconds.
+
+The patch: `config.rs` (the switch), `streams/receive.rs`
+`create_rr_and_update` (the stream's own receiver report, under an SSRC drawn
+on first use, none before the stream's first packet, no RRTR),
+`streams/send.rs` `create_sr_and_update` (no source description),
+`session.rs` (no DLRR, the feedback's sender SSRC drawn once, its 100 ms
+interval, `Rtcp::write_one_packet` in place of `write_packet`) and
+`rtp/rtcp/mod.rs` `write_one_packet` (the first packet of the queue that is
+not empty, alone, unmerged). The SSRCs are drawn only with the switch on:
+a draw moves the random sequence other values come from.
+
+`rtp/rtcp/mod.rs` test `write_one_packet_writes_one_unmerged`.
+
+## A new timestamp base on one SSRC is not jitter
+
+Upstream's interarrival jitter (RFC 3550 A.8) takes every pair of packets of
+a stream. A relay that switches what it forwards on one SSRC (an SFU's audio
+mix, one source then another) moves the RTP timestamps by up to 2^31 between
+two packets; the difference to the arrival gap, thousands of seconds, enters
+the jitter, and the receiver reports jitter of about 10^8 for a stream with
+none. pion's `receiverStream` takes the same pairs, with no wrap handling.
+
+The patch, `streams/register.rs` `ReceiverRegister::update_time`: a
+difference over `MAX_JITTER_STEP_US` (10 s) between the arrival gap and the
+timestamps' gap is taken as a new timestamp base: the next packet is measured
+from this one and the jitter keeps its value.
+
+`streams/register.rs` test `a_new_timestamp_base_is_not_jitter`: 20 packets
+at a steady pace, then 20 more a billion timestamps away at the same pace;
+the jitter stays 0. Before the patch it was about 1.8 * 10^7 (an RFC 3550 jitter
+in RTP units).

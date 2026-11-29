@@ -54,6 +54,8 @@ pub struct RtcConfig {
     pub(crate) sctp_max_message_size: u32,
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
+    /// XRAY-PATCH: RTCP as pion's interceptors send it (`set_pion_rtcp`).
+    pub(crate) pion_rtcp: bool,
     pub(crate) dtls_version: DtlsVersion,
     pub(crate) vp9_packetizer_mode: Vp9PacketizerMode,
     pub(crate) snap_enabled: bool,
@@ -725,6 +727,19 @@ impl RtcConfig {
         self.sctp_max_message_size
     }
 
+    /// XRAY-PATCH: send RTCP as pion's default interceptors do (interceptor 0.1.45,
+    /// `pkg/report` and `pkg/twcc`): every receive stream's report in a receiver report of
+    /// its own, under a sender SSRC drawn for that stream, never inside a sender report;
+    /// no extended report (RRTR or DLRR) and no source description; the transport-wide
+    /// feedback every 100 ms under a sender SSRC drawn for the session; and one RTCP
+    /// packet a datagram, as each of pion's writes is.
+    ///
+    /// Defaults to false.
+    pub fn set_pion_rtcp(mut self, enabled: bool) -> Self {
+        self.pion_rtcp = enabled;
+        self
+    }
+
     /// Make the entire Rtc be in RTP mode.
     ///
     /// This means all media, read from [`RtpPacket`][crate::rtp::RtpPacket] and written to
@@ -906,6 +921,7 @@ impl Default for RtcConfig {
             sctp_max_message_size: crate::sctp::LOCAL_MAX_MESSAGE_SIZE,
             rtp_mode: false,
             enable_raw_packets: false,
+            pion_rtcp: false,
             dtls_version: DtlsVersion::Dtls12,
             vp9_packetizer_mode: Vp9PacketizerMode::default(),
             snap_enabled: false,

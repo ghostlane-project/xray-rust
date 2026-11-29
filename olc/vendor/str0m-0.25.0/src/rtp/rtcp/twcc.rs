@@ -254,7 +254,16 @@ pub struct TwccRecvRegister {
 
     /// Data to calculate received loss.
     receive_window: ReceiveWindow,
+
+    /// XRAY-PATCH: one past the highest number a report has named. The next report starts
+    /// here, so a loss that falls between two reports is named missing, as libwebrtc's
+    /// `RemoteEstimatorProxy` and pion's `twcc.Recorder` name it, instead of never.
+    next_report: Option<TwccSeq>,
 }
+
+/// XRAY-PATCH: the most numbers before its first arrival a report names missing (pion's
+/// `maxMissingSequenceNumbers`).
+const MAX_LEADING_MISSING: u64 = 0x7ffe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Receipt {
@@ -272,6 +281,7 @@ impl TwccRecvRegister {
             time_start: None,
             generated_reports: 0,
             receive_window: ReceiveWindow::default(),
+            next_report: None,
         }
     }
 
@@ -324,7 +334,15 @@ impl TwccRecvRegister {
             self.time_start = Some(first.time);
         }
 
-        let (base_seq, first_time) = (first.seq, first.time);
+        let (first_seq, first_time) = (first.seq, first.time);
+        // XRAY-PATCH: start where the last report ended when that is before the first
+        // unreported arrival; a late arrival before it is reported from itself, as upstream.
+        let base_seq = match self.next_report {
+            Some(next) if next < first_seq => next.max(TwccSeq::from(
+                *first_seq - MAX_LEADING_MISSING.min(*first_seq),
+            )),
+            _ => first_seq,
+        };
         let time_start = self.time_start.expect("a start time");
 
         // The difference between our Twcc reference time and the first ever report start time.
@@ -465,6 +483,12 @@ impl TwccRecvRegister {
 
         self.generated_reports += 1;
 
+        // XRAY-PATCH: the next report starts after the last number this one named.
+        let end = TwccSeq::from(*base_seq + u64::from(twcc.status_count));
+        if self.next_report.is_none_or(|next| next < end) {
+            self.next_report = Some(end);
+        }
+
         // clean up
         if self.report_from > self.keep_reported {
             let to_remove = self.report_from - self.keep_reported;
@@ -516,12 +540,15 @@ fn build_interims(
     let report_from = queue.iter().skip(report_from);
 
     let mut prev = (base_seq, base_time);
+    // XRAY-PATCH: the next number the report names; the report may start before its first
+    // arrival (`TwccRecvRegister::next_report`), and those numbers are missing.
+    let mut next_seq = *base_seq;
 
     for r in report_from {
-        let diff_seq = *r.seq - *prev.0;
+        let missing = (*r.seq).saturating_sub(next_seq);
 
-        if diff_seq > 1 {
-            let mut todo = diff_seq - 1;
+        if missing > 0 {
+            let mut todo = missing;
             while todo > 0 {
                 // max 2^13 run length in each missing chunk
                 let n = todo.min(8192);
@@ -566,6 +593,7 @@ fn build_interims(
             prev.1 + reported
         };
         prev = (r.seq, reported_time);
+        next_seq = *r.seq + 1;
     }
 }
 
@@ -2481,5 +2509,75 @@ mod test {
                 description
             );
         }
+    }
+
+    /// XRAY-PATCH: a report names the numbers lost between the last report and its first
+    /// arrival, as libwebrtc and pion do; a late arrival is reported from itself.
+    #[test]
+    fn a_loss_between_two_reports_is_named_missing() {
+        let mut reg = TwccRecvRegister::new(100);
+        let now = Instant::now();
+        let statuses = |report: Twcc| -> Vec<(u64, bool)> {
+            report
+                .into_iter(now, 0.into())
+                .map(|(seq, _, at)| (*seq, at.is_some()))
+                .collect()
+        };
+
+        for (seq, ms) in [(10, 0), (11, 5), (12, 10)] {
+            reg.update_seq(seq.into(), now + Duration::from_millis(ms));
+        }
+        let first = reg.build_report(1000).unwrap();
+        assert_eq!(statuses(first), [(10, true), (11, true), (12, true)]);
+
+        // 13, 14 and 15 never come.
+        for (seq, ms) in [(16, 40), (17, 45)] {
+            reg.update_seq(seq.into(), now + Duration::from_millis(ms));
+        }
+        let second = reg.build_report(1000).unwrap();
+        assert_eq!(second.base_seq, 13);
+        assert_eq!(
+            statuses(second),
+            [
+                (13, false),
+                (14, false),
+                (15, false),
+                (16, true),
+                (17, true)
+            ]
+        );
+
+        // 14 comes late: reported from itself, and the rest as it stands.
+        reg.update_seq(14.into(), now + Duration::from_millis(50));
+        let third = reg.build_report(1000).unwrap();
+        assert_eq!(third.base_seq, 14);
+        assert_eq!(
+            statuses(third),
+            [(14, true), (15, false), (16, true), (17, true)]
+        );
+
+        // The next report starts after the highest number named so far.
+        reg.update_seq(19.into(), now + Duration::from_millis(60));
+        let fourth = reg.build_report(1000).unwrap();
+        assert_eq!(fourth.base_seq, 18);
+        assert_eq!(statuses(fourth), [(18, false), (19, true)]);
+    }
+
+    /// XRAY-PATCH: a report names at most `MAX_LEADING_MISSING` numbers before its first
+    /// arrival.
+    #[test]
+    fn a_long_loss_between_two_reports_is_named_up_to_a_bound() {
+        let mut reg = TwccRecvRegister::new(100);
+        let now = Instant::now();
+        reg.update_seq(10.into(), now);
+        reg.build_report(1000).unwrap();
+        let far = 11 + MAX_LEADING_MISSING + 100;
+        reg.update_seq(far.into(), now + Duration::from_millis(10));
+        let report = reg.build_report(1000).unwrap();
+        assert_eq!(
+            u64::from(report.base_seq),
+            (far - MAX_LEADING_MISSING) & 0xffff
+        );
+        assert_eq!(u64::from(report.status_count), MAX_LEADING_MISSING + 1);
     }
 }

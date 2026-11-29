@@ -186,6 +186,31 @@ impl Rtcp {
         offset
     }
 
+    /// XRAY-PATCH: write the first RTCP packet of `feedback` that is not empty, alone, as
+    /// each of pion's interceptor writes is (`RtcConfig::set_pion_rtcp`). Nothing is
+    /// merged; a packet that does not fit stays queued.
+    pub(crate) fn write_one_packet(
+        feedback: &mut VecDeque<Rtcp>,
+        buf: &mut [u8],
+        mut output: impl FnMut(Rtcp),
+    ) -> usize {
+        while feedback.front().is_some_and(|fb| fb.is_empty()) {
+            feedback.pop_front();
+        }
+        let Some(fb) = feedback.front() else {
+            return 0;
+        };
+        let item_len = fb.length_words() * 4;
+        if buf.len() < item_len {
+            return 0;
+        }
+        let fb = feedback.pop_front().expect("a packet");
+        let written = fb.write_to(buf);
+        assert_eq!(written, item_len, "length_words equals write_to length");
+        output(fb);
+        written
+    }
+
     fn merge(&mut self, other: &mut Rtcp, words_left: usize) -> bool {
         match (self, other) {
             // Stack receiver reports into sender reports.
@@ -553,6 +578,29 @@ mod test {
         assert_eq!(iter.next().unwrap(), &report(3));
         assert_eq!(iter.next().unwrap(), &report(4));
         assert_eq!(iter.next().unwrap(), &report(5));
+    }
+
+    /// XRAY-PATCH: one packet a datagram, nothing merged, empty ones dropped.
+    #[test]
+    fn write_one_packet_writes_one_unmerged() {
+        let now = SystemTime::now();
+        let mut queue = VecDeque::new();
+        queue.push_back(Rtcp::ReceiverReport(ReceiverReport {
+            sender_ssrc: 9.into(),
+            reports: ReportList::new(),
+        }));
+        queue.push_back(sr(1, now));
+        queue.push_back(rr(3));
+        let mut buf = vec![0_u8; 1200];
+        let mut written = vec![];
+        let n = Rtcp::write_one_packet(&mut queue, &mut buf, |fb| written.push(fb));
+        assert!(matches!(&written[..], [Rtcp::SenderReport(sr)] if sr.reports.len() == 1));
+        assert_eq!(n, written[0].length_words() * 4);
+        let n = Rtcp::write_one_packet(&mut queue, &mut buf, |fb| written.push(fb));
+        assert!(matches!(&written[1], Rtcp::ReceiverReport(rr) if rr.reports.len() == 1));
+        assert_eq!(n, written[1].length_words() * 4);
+        assert_eq!(Rtcp::write_one_packet(&mut queue, &mut buf, |_| {}), 0);
+        assert!(queue.is_empty());
     }
 
     #[test]
