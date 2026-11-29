@@ -271,6 +271,9 @@ struct Shared {
     tcp_stalls: AtomicU64,
     /// RTP packets a send line refused ([`Peer::rtp_refused`]).
     rtp_refused: AtomicU64,
+    /// Receive statistics off str0m's raw packets, when the link turned
+    /// them on ([`crate::rxstats`]).
+    rx_stats: Mutex<crate::rxstats::RxStats>,
     /// The remote passive candidates dialled so far, [`MAX_DIALS`] at most.
     tcp_asked: Mutex<Vec<SocketAddr>>,
     /// Dials on their way. A dial that connected queues its stream in
@@ -390,6 +393,7 @@ impl Peer {
             tcp_dropped: AtomicU64::new(0),
             tcp_stalls: AtomicU64::new(0),
             rtp_refused: AtomicU64::new(0),
+            rx_stats: Mutex::new(crate::rxstats::RxStats::default()),
             tcp_asked: Mutex::new(Vec::new()),
             tcp_dialing: AtomicUsize::new(0),
             tcp_dial_failed: Mutex::new(None),
@@ -928,6 +932,9 @@ fn pump(
                     }
                 }
             }
+            Output::Event(Event::RawPacket(raw)) => {
+                lock(&sh.rx_stats).take(&raw, rtc.codec_config(), now);
+            }
             Output::Event(e) => {
                 if let Event::RtpPacket(p) = &e {
                     if crate::media::is_video(rtc.codec_config(), p.header.payload_type) {
@@ -1209,6 +1216,9 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
             *lock(&sh.tcp_counts) = (conns.len(), conns.heard());
         }
         let now = Instant::now();
+        for line in lock(&sh.rx_stats).due(sh.name, path_kind(&sh), now) {
+            olc_net::info!("{line}");
+        }
         if sh.closing.load(Ordering::Acquire) && drain_until.is_none() {
             let _ = lock(&sh.rtc).close();
             drain_until = Some(now + CLOSE_DRAIN);
@@ -1311,6 +1321,9 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
     }
     sh.ended.store(true, Ordering::Release);
     sh.progressed.notify_waiters();
+    for line in lock(&sh.rx_stats).ended(sh.name, path_kind(&sh), Instant::now()) {
+        olc_net::info!("{line}");
+    }
     olc_net::info!("webrtc: {} peer connection ended: {reason}", sh.name);
     if sh.ice_mode.tcp() {
         olc_net::debug!(
@@ -1341,6 +1354,11 @@ fn feed_udp<E>(sh: &Shared, now: Instant, r: Result<Receive<'_>, E>) -> Result<b
     #[cfg(test)]
     sh.udp_fed.fetch_add(1, Ordering::Relaxed);
     feed(sh, now, r)
+}
+
+/// The kind of path media went on last ([`note_path`]), or `none yet`.
+fn path_kind(sh: &Shared) -> &'static str {
+    lock(&sh.path).map_or("none yet", |(kind, _)| kind)
 }
 
 /// Says, at info, the path media goes on once it starts and whenever it
