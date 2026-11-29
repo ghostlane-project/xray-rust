@@ -1327,6 +1327,10 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 		case *rtcp.TransportLayerCC:
 			l.feedback++
 			l.twcc.read(p, at)
+			// Which SSRCs the feedback names: an SFU that keeps an
+			// estimate per forwarded stream finds it by them.
+			l.rtcpTypes["TransportLayerCC media "+l.ssrcKindLocked(p.MediaSSRC)]++
+			l.rtcpTypes["TransportLayerCC sender "+l.ssrcKindLocked(p.SenderSSRC)]++
 		case *rtcp.TransportLayerNack:
 			l.nacks++
 			resends = append(resends, l.resendLocked(p)...)
@@ -1341,6 +1345,29 @@ func (l *fakeVKLeg) onRTCP(raw []byte) {
 	for _, raw := range resends {
 		l.sendRTP(raw)
 	}
+}
+
+// ssrcKindLocked says what an SSRC the leg's client names is to the fake:
+// a receive slot's camera or its RTX, the audio mix, what the client
+// publishes, zero, or none of these; the caller holds room.mu.
+func (l *fakeVKLeg) ssrcKindLocked(ssrc uint32) string {
+	switch {
+	case ssrc == 0:
+		return "zero"
+	case ssrc == l.audioSSRC:
+		return "audio"
+	case l.sources[ssrc]:
+		return "own"
+	}
+	for _, s := range l.slots {
+		switch ssrc {
+		case s.ssrc:
+			return "camera"
+		case s.rtx:
+			return "camera-rtx"
+		}
+	}
+	return "other"
 }
 
 // countBlocksLocked counts the reception report blocks, in an RR or an
