@@ -267,7 +267,7 @@ func uploadsRound(t *testing.T, target Target, client Client, origin *liveOrigin
 	after := jvbCounters()
 	for _, line := range jvbDelta(before, after) {
 		t.Logf("uploads: %s: bridge counter %s", name, line)
-		if strings.Contains(line, "endpoint_receive_message_queue_dropped") {
+		if strings.Contains(line, "endpoint_receive_message_queue_dropped_packets_total") {
 			if f := strings.Fields(line); len(f) > 0 {
 				if v, err := strconv.ParseFloat(strings.TrimPrefix(f[len(f)-1], "+"), 64); err == nil {
 					tally.jvbDrops += v
@@ -375,8 +375,13 @@ func jvbGet(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The bridge's /metrics throws on a request without Accept.
-	req.Header.Set("Accept", "text/plain")
+	// The bridge's /metrics throws on a request without Accept; /debug
+	// answers JSON alone.
+	accept := "application/json"
+	if strings.HasPrefix(path, "/metrics") {
+		accept = "text/plain"
+	}
+	req.Header.Set("Accept", accept)
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
