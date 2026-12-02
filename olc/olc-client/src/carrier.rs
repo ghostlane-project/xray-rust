@@ -1,7 +1,7 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The carriers whose engines carry video (MTS Link, VK Calls), as the
+//! The carriers whose engines carry video (MTS Link, VK Calls, DION), as the
 //! link reaches them: what a join is given ([`CarrierJoin`], Go's
 //! `builtin.Config` as far as `resolveCredentials` and `engineConfig` read
 //! it) and who makes the engine ([`VideoCarriers`]).
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use olc_vp8channel::engine::Joined;
 
-use crate::config::{Config, ConfigError, DEFAULT_ICE, ENGINE_MTSLINK, PROVIDER_NONE};
+use crate::config::{Config, ConfigError, DEFAULT_ICE, ENGINE_DION, ENGINE_MTSLINK, PROVIDER_NONE};
 
 /// Why a carrier's engine did not come up: the carrier crate's own error.
 pub type CarrierError = Box<dyn std::error::Error + Send + Sync>;
@@ -41,8 +41,8 @@ pub enum JoinError {
 /// token nor the credentials' values, and they are wiped when it goes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CarrierJoin {
-    /// The engine: [`crate::config::ENGINE_MTSLINK`] or
-    /// [`crate::config::ENGINE_VKCALLS`].
+    /// The engine: [`crate::config::ENGINE_MTSLINK`],
+    /// [`crate::config::ENGINE_VKCALLS`] or [`crate::config::ENGINE_DION`].
     pub engine: String,
     /// The room goes through the carrier's auth provider (`Provider.Issue`,
     /// again before each rejoin): `room` is the room's join link as given,
@@ -141,7 +141,7 @@ pub trait VideoCarriers: Send + Sync {
     fn join(&self, join: CarrierJoin) -> JoinFuture<'_>;
 }
 
-/// The carriers this build has: MTS Link and VK Calls.
+/// The carriers this build has: MTS Link, VK Calls and DION.
 ///
 /// MTS Link's session is [`olc_mtslink::session`] (M6.4), VK Calls' is
 /// [`olc_vkcalls::engine`] (M7.8). A carrier adds its crate to this one's
@@ -169,10 +169,32 @@ impl VideoCarriers for BuiltIn {
                 .await
                 .map_err(|e| JoinError::Carrier(Box::new(e))),
                 crate::config::ENGINE_VKCALLS => vkcalls(&join).await,
+                ENGINE_DION => dion(&join).await,
                 _ => Err(JoinError::NotBuilt(join.engine.clone())),
             }
         })
     }
+}
+
+/// DION: the guest's registration when the room goes through the provider
+/// (and again for every rejoin), else the credentials as given (`token`, and
+/// `extra` for the event id, the slug and the API base); then the session.
+/// The ICE mode and the relay-only switch are not DION's: its call hands out
+/// its own servers.
+async fn dion(join: &CarrierJoin) -> Result<Joined, JoinError> {
+    olc_dion::session::join(olc_dion::session::Join {
+        via_provider: join.via_provider,
+        room: &join.room,
+        token: &join.token,
+        extra: &join.extra,
+        provider_base: join.provider_base.as_deref(),
+        name: &join.name,
+        host_ip: join.host_ip,
+        frame_interval: join.frame_interval,
+        max_joins: join.max_joins,
+    })
+    .await
+    .map_err(|e| JoinError::Carrier(Box::new(e)))
 }
 
 /// VK Calls: the guest's chain when the room goes through the provider
@@ -306,6 +328,57 @@ mod tests {
             match BuiltIn.join(j).await {
                 Err(JoinError::Carrier(e)) => {
                     assert_eq!(e.to_string(), "mtslink: room join URL missing");
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .await;
+    }
+
+    /// The DION join is what the link asked: the room as given, the name,
+    /// the provider's base, the host address, the frame interval and the
+    /// join limit reach the carrier crate's `Join`, and the join goes
+    /// through the provider. A direct engine's credentials come as given.
+    #[test]
+    fn the_dion_join_is_what_the_link_asked() {
+        let j = join(
+            r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"vp8channel","provider":"dion","name":"Anna K","max_joins":3,"ice_local_ip":"192.0.2.7","provider_base":"http://127.0.0.1:9"}"#,
+        );
+        assert_eq!(j.engine, ENGINE_DION);
+        assert!(j.via_provider);
+        assert_eq!(j.room, "https://dion.vc/event/abc-def-ghi");
+        assert_eq!((j.name.as_str(), j.max_joins), ("Anna K", 3));
+        assert_eq!(j.host_ip, Some("192.0.2.7".parse().unwrap()));
+        assert_eq!(j.provider_base.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(j.frame_interval, Duration::from_nanos(16_666_666));
+        assert!(j.extra.is_empty());
+        let direct = join(
+            r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"vp8channel","engine":"dion","token":"tok-1","engine_extra":{"event_id":"ev-0001"}}"#,
+        );
+        assert!(!direct.via_provider);
+        assert_eq!(direct.token, "tok-1");
+        assert_eq!(
+            direct.extra.get("event_id").map(String::as_str),
+            Some("ev-0001")
+        );
+        let shown = format!("{j:?} {direct:?}");
+        for secret in ["abc-def-ghi", "tok-1", "ev-0001"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// A DION join reaches `olc-dion`: a link that is no call's is refused by
+    /// the provider before any request, and the refusal names no room.
+    #[tokio::test]
+    async fn a_dion_join_reaches_its_crate() {
+        crate::testing::bounded_for(Duration::from_secs(5), async {
+            let j = join(
+                r#"{"url":"https://example.org/not-dion/abc-def-ghi","key":"k","transport":"vp8channel","provider":"dion","provider_base":"http://127.0.0.1:1"}"#,
+            );
+            match BuiltIn.join(j).await {
+                Err(JoinError::Carrier(e)) => {
+                    let text = e.to_string();
+                    assert!(!text.contains("abc-def-ghi"), "{text}");
                 }
                 other => panic!("{other:?}"),
             }

@@ -186,7 +186,7 @@ def main():
     engine = cfg.get("engine") or ""
     room = {
         "provider": cfg.get("provider") or "none",
-        "transport": cfg.get("transport") or ("vp8channel" if engine in ("vkcalls", "mtslink") else "datachannel"),
+        "transport": cfg.get("transport") or ("vp8channel" if engine in ("vkcalls", "mtslink", "dion") else "datachannel"),
         "rooms": [cfg["url"]] + list(cfg.get("rooms") or []),
         "key": cfg["key"],
     }

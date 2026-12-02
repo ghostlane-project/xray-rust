@@ -30,6 +30,9 @@ pub const ENGINE_INTEROP_P2P: &str = "interop-p2p";
 pub const ENGINE_MTSLINK: &str = "mtslink";
 /// The VK Calls carrier's engine: a video track its SFU forwards as VP8.
 pub const ENGINE_VKCALLS: &str = "vkcalls";
+/// The DION carrier's engine (dion.vc): a video track carrying the transport
+/// over the call's screen-share line.
+pub const ENGINE_DION: &str = "dion";
 /// The Jitsi engine: XMPP signalling, the bridge's data channel; datachannel
 /// transport alone (no video track, no vp8channel).
 pub const ENGINE_JITSI: &str = "jitsi";
@@ -47,6 +50,10 @@ pub const PROVIDER_MTSLINK: &str = "mtslink";
 /// VK Calls' auth provider: `url` is the call's join link
 /// (`https://vk.com/call/join/<id>`).
 pub const PROVIDER_VKCALLS: &str = "vkcalls";
+/// DION's auth provider: `url` is the event link
+/// `https://dion.vc/event/<slug>` (also a bare slug or `dion://<slug>`), and a
+/// guest's join comes from the service's guest registration.
+pub const PROVIDER_DION: &str = "dion";
 /// Jitsi's auth provider: `url` is the room link (`https://host/room`).
 pub const PROVIDER_JITSI: &str = "jitsi";
 
@@ -72,13 +79,13 @@ pub struct Config {
     pub url: String,
     /// The engine (`engine.name`): [`ENGINE_INTEROP_PIPE`] when empty, or
     /// [`ENGINE_SALUTEJAZZ`], [`ENGINE_INTEROP_P2P`], [`ENGINE_MTSLINK`],
-    /// [`ENGINE_VKCALLS`], [`ENGINE_JITSI`]; a provider's own engine when it
+    /// [`ENGINE_VKCALLS`], [`ENGINE_DION`], [`ENGINE_JITSI`]; a provider's own engine when it
     /// names one.
     #[serde(default)]
     pub engine: String,
     /// The auth provider (`auth.provider`): [`PROVIDER_NONE`] when empty, or
     /// [`PROVIDER_SALUTEJAZZ`], [`PROVIDER_MTSLINK`], [`PROVIDER_VKCALLS`],
-    /// [`PROVIDER_JITSI`].
+    /// [`PROVIDER_DION`], [`PROVIDER_JITSI`].
     #[serde(default)]
     pub provider: String,
     /// `engine.Credentials.Extra` for a carrier's engine joined without its
@@ -257,13 +264,13 @@ pub enum ConfigError {
     Rule(String),
     /// An engine the port does not carry.
     #[error(
-        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz and jitsi (datachannel) and interop-p2p, mtslink and vkcalls (vp8channel)"
+        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz and jitsi (datachannel) and interop-p2p, mtslink, vkcalls and dion (vp8channel)"
     )]
     Engine(String),
     /// A provider the port does not carry, or one whose engine is not the
     /// one named.
     #[error(
-        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls and jitsi"
+        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, dion and jitsi"
     )]
     Provider(String),
     /// `ice_local_ip` is not an address.
@@ -374,13 +381,19 @@ impl Config {
         }
     }
 
-    /// Whether the settings name MTS Link, VK Calls or Jitsi, by provider or
-    /// by engine (it reads both, so settings that would be refused still
-    /// hide their room). A Jitsi room's name is its whole secret.
+    /// Whether the settings name MTS Link, VK Calls, DION or Jitsi, by
+    /// provider or by engine (it reads both, so settings that would be
+    /// refused still hide their room). A Jitsi room's name is its whole
+    /// secret, and so is a DION link's slug.
     fn is_video_carrier(&self) -> bool {
         [self.provider.as_str(), self.engine.as_str()]
             .iter()
-            .any(|n| matches!(*n, ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_JITSI))
+            .any(|n| {
+                matches!(
+                    *n,
+                    ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION | ENGINE_JITSI
+                )
+            })
     }
 
     /// Reads the JSON form.
@@ -410,6 +423,9 @@ impl Config {
             PROVIDER_VKCALLS if self.engine.is_empty() || self.engine == ENGINE_VKCALLS => {
                 Ok(ENGINE_VKCALLS)
             }
+            PROVIDER_DION if self.engine.is_empty() || self.engine == ENGINE_DION => {
+                Ok(ENGINE_DION)
+            }
             PROVIDER_JITSI if self.engine.is_empty() || self.engine == ENGINE_JITSI => {
                 Ok(ENGINE_JITSI)
             }
@@ -419,11 +435,15 @@ impl Config {
 
     /// Whether `engine` carries video and so runs vp8channel and nothing
     /// else: MTS Link's SFU relays no data between guests
-    /// (`TestMTSLinkCarriesVP8ChannelAlone`), VK Calls' other transport
+    /// (`TestMTSLinkCarriesVP8ChannelAlone`), DION's call has a video line
+    /// alone, VK Calls' other transport
     /// (videochannel) is not ported, interop-p2p has a video line alone.
     #[must_use]
     pub fn engine_carries_video(engine: &str) -> bool {
-        matches!(engine, ENGINE_INTEROP_P2P | ENGINE_MTSLINK | ENGINE_VKCALLS)
+        matches!(
+            engine,
+            ENGINE_INTEROP_P2P | ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION
+        )
     }
 
     /// The display name the engine joins with.
@@ -501,6 +521,11 @@ fn link_host(room: &str) -> Option<&str> {
     let (scheme, rest) = room.trim().split_once("://")?;
     if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
+    }
+    // A `dion://<slug>` link has the call's slug where a host stands: the
+    // service's own name is what a label shows.
+    if scheme.eq_ignore_ascii_case("dion") {
+        return Some("dion.vc");
     }
     let host = rest.split(['/', '?', '#']).next()?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':');
@@ -634,6 +659,7 @@ mod tests {
         for (provider, engine) in [
             (PROVIDER_MTSLINK, ENGINE_MTSLINK),
             (PROVIDER_VKCALLS, ENGINE_VKCALLS),
+            (PROVIDER_DION, ENGINE_DION),
         ] {
             let by_provider = cfg(&format!(
                 r#"{{"url":"u","key":"k","provider":"{provider}"}}"#
@@ -664,6 +690,88 @@ mod tests {
         }
         // The client side's default (`TestTheClientSideAsksForTCPWhereTheLinkSaysNothing`).
         assert_eq!(DEFAULT_ICE, "tcp");
+    }
+
+    /// DION's provider and engine are known by either name (the carriers'
+    /// test above holds the rest), and the engine carries video.
+    #[test]
+    fn the_dion_provider_and_engine_are_known() {
+        let cfg = |raw: &str| Config::from_json(raw.as_bytes()).unwrap();
+        assert_eq!((PROVIDER_DION, ENGINE_DION), ("dion", "dion"));
+        assert_eq!(
+            cfg(r#"{"url":"abc-def-ghi","key":"k","provider":"dion"}"#).engine_name(),
+            Ok("dion")
+        );
+        assert_eq!(
+            cfg(r#"{"url":"abc-def-ghi","key":"k","engine":"dion"}"#).engine_name(),
+            Ok("dion")
+        );
+        assert!(Config::engine_carries_video("dion"));
+    }
+
+    /// DION's call has a video line and no data channel between guests: the
+    /// engine runs vp8channel alone, so datachannel is refused as it is for
+    /// VK Calls and MTS Link (the link's own test holds the refusal; here
+    /// the rule it reads).
+    #[test]
+    fn dion_runs_vp8channel_alone() {
+        assert!(Config::engine_carries_video(ENGINE_DION));
+        let cfg = Config::from_json(
+            br#"{"url":"abc-def-ghi","key":"k","transport":"datachannel","provider":"dion"}"#,
+        )
+        .unwrap();
+        let engine = cfg.engine_name().unwrap();
+        assert_ne!(
+            cfg.transport == TRANSPORT_VP8CHANNEL,
+            Config::engine_carries_video(engine),
+            "a datachannel run of dion is the mismatch the link refuses"
+        );
+    }
+
+    /// A DION room is a secret (its slug is the call): neither the label nor
+    /// the settings' `Debug` shows it, in any form it is given.
+    #[test]
+    fn a_dion_room_is_hidden() {
+        for room in [
+            "abc-def-ghi",
+            "dion://abc-def-ghi",
+            "https://dion.vc/event/abc-def-ghi?x=1",
+        ] {
+            for who in [r#""provider":"dion""#, r#""engine":"dion""#] {
+                let cfg = Config::from_json(
+                    format!(
+                        r#"{{"url":"{room}","rooms":["{room}"],"key":"k","transport":"vp8channel",{who}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let shown = format!("{cfg:?}");
+                assert!(!shown.contains("abc-def-ghi"), "{room}: {shown}");
+                assert!(
+                    !cfg.room_label(room).contains("abc-def-ghi"),
+                    "{room}: {}",
+                    cfg.room_label(room)
+                );
+            }
+        }
+    }
+
+    /// The client takes canonical names; the apps normalise. A spelling it
+    /// does not know is no carrier, never another one.
+    #[test]
+    fn an_unknown_dion_spelling_is_no_carrier() {
+        for name in ["Dion ", "DION", "dion.vc", " dion"] {
+            let cfg = Config::from_json(
+                format!(r#"{{"url":"abc-def-ghi","key":"k","provider":"{name}"}}"#).as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.engine_name(),
+                Err(ConfigError::Provider(name.to_owned())),
+                "{name:?}"
+            );
+            assert!(!Config::engine_carries_video(name));
+        }
     }
 
     /// PJ5: Jitsi's provider and engine are known by either name, and a

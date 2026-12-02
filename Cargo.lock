@@ -2144,6 +2144,7 @@ dependencies = [
  "ghostlane-atomic64",
  "ghostlane-runtime",
  "libc",
+ "olc-dion",
  "olc-jitsi",
  "olc-mtslink",
  "olc-muxconn",

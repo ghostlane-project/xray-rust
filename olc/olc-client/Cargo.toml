@@ -11,6 +11,7 @@ publish = false
 ghostlane-atomic64.workspace = true
 ghostlane-runtime = { path = "../../crates/ghostlane-runtime" }
 libc.workspace = true
+olc-dion = { path = "../olc-dion" }
 olc-jitsi = { path = "../olc-jitsi" }
 olc-mtslink = { path = "../olc-mtslink" }
 olc-muxconn = { path = "../olc-muxconn" }
