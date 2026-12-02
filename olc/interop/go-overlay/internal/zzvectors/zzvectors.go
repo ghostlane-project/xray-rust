@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 )
 
@@ -33,11 +34,16 @@ type File struct {
 // variable is unset, so a plain `go test -tags olcrtc_interop` is unaffected.
 func Write(t testing.TB, name, generator string, sources []string, cases any) {
 	t.Helper()
-	dir := os.Getenv("OLC_VECTORS_OUT")
-	if dir == "" {
+	if os.Getenv("OLC_VECTORS_OUT") == "" {
 		t.Skip("OLC_VECTORS_OUT is not set")
 	}
-	body, err := json.MarshalIndent(File{Pin: Pin, Generator: generator, Sources: sources, Cases: cases}, "", " ")
+	writeFile(t, name, File{Pin: Pin, Generator: generator, Sources: sources, Cases: cases})
+}
+
+func writeFile(t testing.TB, name string, file File) {
+	t.Helper()
+	dir := os.Getenv("OLC_VECTORS_OUT")
+	body, err := json.MarshalIndent(file, "", " ")
 	if err != nil {
 		t.Fatalf("marshal %s: %v", name, err)
 	}
@@ -49,6 +55,21 @@ func Write(t testing.TB, name, generator string, sources []string, cases any) {
 	if err := os.WriteFile(path, body, 0o644); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
+}
+
+// WriteEngine is Write for the packages that exist only at the engine pin
+// (OLC_PIN), not at the port pin: the envelope's pin is $OLC_VECTORS_PIN,
+// which regen.sh sets to OLC_PIN, and must be 40 lowercase hex digits.
+func WriteEngine(t testing.TB, name, generator string, sources []string, cases any) {
+	t.Helper()
+	if os.Getenv("OLC_VECTORS_OUT") == "" {
+		t.Skip("OLC_VECTORS_OUT is not set")
+	}
+	pin := os.Getenv("OLC_VECTORS_PIN")
+	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(pin) {
+		t.Fatalf("OLC_VECTORS_PIN is not 40 lowercase hex digits: %q", pin)
+	}
+	writeFile(t, name, File{Pin: pin, Generator: generator, Sources: sources, Cases: cases})
 }
 
 // Hex is lowercase hex.

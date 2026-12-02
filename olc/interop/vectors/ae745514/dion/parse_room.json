@@ -1,0 +1,309 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/auth/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/dion/dion.go:77-113 (ParseRoom, validSlug)"
+ ],
+ "cases": [
+  {
+   "name": "a bare slug",
+   "input": "abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "spaces around a slug",
+   "input": "  abc-def-ghi  ",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "a line end around a slug",
+   "input": "\tabc-def-ghi\n",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link",
+   "input": "https://dion.vc/event/abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with a query",
+   "input": "https://dion.vc/event/abc-def-ghi?showWeb=true",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with a trailing slash",
+   "input": "https://dion.vc/event/abc-def-ghi/",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with a slash and a query",
+   "input": "https://dion.vc/event/abc-def-ghi/?x=1",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with a fragment",
+   "input": "https://dion.vc/event/abc-def-ghi#top",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with an empty query",
+   "input": "https://dion.vc/event/abc-def-ghi?",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the link with spaces around it",
+   "input": "  https://dion.vc/event/abc-def-ghi \n",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the dion scheme",
+   "input": "dion://abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the dion scheme with a slash",
+   "input": "dion://abc-def-ghi/",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the dion scheme with a path",
+   "input": "dion://abc-def-ghi/more",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the dion scheme with a query",
+   "input": "dion://abc-def-ghi?x=1",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the dion scheme in capitals",
+   "input": "DION://abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "the https scheme in capitals",
+   "input": "HTTPS://dion.vc/event/abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "a userinfo before the dion slug",
+   "input": "dion://user@abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "a userinfo before the host",
+   "input": "https://user:pw@dion.vc/event/abc-def-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "a bad userinfo",
+   "input": "https://us er@dion.vc/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a bad escape in a userinfo",
+   "input": "https://u%zz@dion.vc/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "an escaped dash in the path",
+   "input": "https://dion.vc/event/abc%2Ddef-ghi",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "an escaped slash in the path",
+   "input": "https://dion.vc/event/abc%2Fdef",
+   "slug": ""
+  },
+  {
+   "name": "a bad escape in the path",
+   "input": "https://dion.vc/event/abc-def-ghi%zz",
+   "slug": ""
+  },
+  {
+   "name": "a bad escape in the dion path",
+   "input": "dion://abc-def-ghi/%zz",
+   "slug": ""
+  },
+  {
+   "name": "a bad escape in the fragment",
+   "input": "https://dion.vc/event/abc-def-ghi#%zz",
+   "slug": ""
+  },
+  {
+   "name": "a control byte in the fragment",
+   "input": "https://dion.vc/event/abc-def-ghi#\u0001",
+   "slug": "abc-def-ghi"
+  },
+  {
+   "name": "a control byte in the path",
+   "input": "https://dion.vc/event/abc\u0001def",
+   "slug": ""
+  },
+  {
+   "name": "underscore and capitals",
+   "input": "Abc_Def-9",
+   "slug": "Abc_Def-9"
+  },
+  {
+   "name": "the empty string",
+   "input": "",
+   "slug": ""
+  },
+  {
+   "name": "only spaces",
+   "input": "   ",
+   "slug": ""
+  },
+  {
+   "name": "another host",
+   "input": "https://example.com/x",
+   "slug": ""
+  },
+  {
+   "name": "another host with the event path",
+   "input": "https://example.com/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a subdomain of the host",
+   "input": "https://www.dion.vc/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "the host in capitals",
+   "input": "https://DION.vc/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "the host with a port",
+   "input": "https://dion.vc:443/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "the host with an empty port",
+   "input": "https://dion.vc:/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "plain http",
+   "input": "http://dion.vc/event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "no slug after the event path",
+   "input": "https://dion.vc/event/",
+   "slug": ""
+  },
+  {
+   "name": "no event path",
+   "input": "https://dion.vc/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "no path",
+   "input": "https://dion.vc",
+   "slug": ""
+  },
+  {
+   "name": "no host",
+   "input": "https:///event/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "an event path without its first slash",
+   "input": "https://dion.vc/events/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "two trailing slashes",
+   "input": "https://dion.vc/event/abc-def-ghi//",
+   "slug": ""
+  },
+  {
+   "name": "a slash inside",
+   "input": "https://dion.vc/event/abc/def",
+   "slug": ""
+  },
+  {
+   "name": "the dion scheme without a slug",
+   "input": "dion://",
+   "slug": ""
+  },
+  {
+   "name": "the dion scheme with a port",
+   "input": "dion://abc-def-ghi:80",
+   "slug": ""
+  },
+  {
+   "name": "the dion scheme with one slash",
+   "input": "dion:/abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "the dion scheme opaque",
+   "input": "dion:abc://x",
+   "slug": ""
+  },
+  {
+   "name": "the dion scheme with an escape in the host",
+   "input": "dion://%61bc",
+   "slug": ""
+  },
+  {
+   "name": "another scheme",
+   "input": "ftp://abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a scheme with a bad character",
+   "input": "ab c://abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a scheme that starts with a digit",
+   "input": "1dion://abc-def-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a space inside",
+   "input": "abc def",
+   "slug": ""
+  },
+  {
+   "name": "a slash inside a bare slug",
+   "input": "abc/def",
+   "slug": ""
+  },
+  {
+   "name": "a dot inside",
+   "input": "abc.def",
+   "slug": ""
+  },
+  {
+   "name": "a non-ASCII letter",
+   "input": "abc-dé-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a non-ASCII digit",
+   "input": "abc-٣-ghi",
+   "slug": ""
+  },
+  {
+   "name": "a colon",
+   "input": "abc:def",
+   "slug": ""
+  },
+  {
+   "name": "a query on a bare slug",
+   "input": "abc-def-ghi?x=1",
+   "slug": ""
+  },
+  {
+   "name": "a control byte in a bare slug",
+   "input": "abc\u0000def",
+   "slug": ""
+  }
+ ]
+}

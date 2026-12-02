@@ -1,0 +1,35 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/dion.go:51-79 (the limits, the payload types and the waits)",
+  "internal/engine/dion/signal.go:56-82 (the versions, the buffer and the signalling waits)",
+  "internal/engine/dion/zip.go:15 (the decoded body's bound)"
+ ],
+ "cases": {
+  "join_wait_ms": 15000,
+  "answer_wait_ms": 20000,
+  "ice_wait_ms": 30000,
+  "speakers_after_ice_ms": 500,
+  "stat_first_ms": 1500,
+  "stat_every_ms": 10000,
+  "screen_retry_ms": 2000,
+  "stall_after_ms": 4000,
+  "stale_expiry_ms": 60000,
+  "connected_wait_ms": 15000,
+  "read_idle_ms": 60000,
+  "handshake_wait_ms": 10000,
+  "write_wait_ms": 10000,
+  "close_frame_wait_ms": 300,
+  "leave_wait_ms": 1000,
+  "max_reconnects": 10,
+  "video_pt": 96,
+  "audio_pt": 111,
+  "body_limit": 1048576,
+  "zip_limit": 8388608,
+  "error_limit": 512,
+  "events_buffer": 64,
+  "product_version": "6.14.0",
+  "subscription_version": "2.0"
+ }
+}

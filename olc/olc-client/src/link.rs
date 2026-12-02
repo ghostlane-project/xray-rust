@@ -21,8 +21,9 @@ use tokio::sync::mpsc;
 
 use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarriers};
 use crate::config::{
-    Config, ConfigError, ENGINE_INTEROP_P2P, ENGINE_INTEROP_PIPE, ENGINE_JITSI, ENGINE_MTSLINK,
-    ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI, PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
+    Config, ConfigError, ENGINE_DION, ENGINE_INTEROP_P2P, ENGINE_INTEROP_PIPE, ENGINE_JITSI,
+    ENGINE_MTSLINK, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI, PROVIDER_SALUTEJAZZ,
+    TRANSPORT_VP8CHANNEL,
 };
 use crate::lane::Lane;
 use crate::pipe::PipeLink;
@@ -167,7 +168,7 @@ impl Link {
                         .await?;
                 Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
             }
-            ENGINE_MTSLINK | ENGINE_VKCALLS => {
+            ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION => {
                 let join = CarrierJoin::from_config(cfg, engine)?;
                 let joined = carriers.join(join).await.map_err(|e| match e {
                     JoinError::NotBuilt(engine) => LinkError::NotBuilt(engine),
@@ -456,6 +457,8 @@ mod tests {
                 r#"{"url":"https://my.mts-link.ru/j/1/2","key":"k","transport":"datachannel","engine":"mtslink"}"#,
                 r#"{"url":"https://vk.com/call/join/x","key":"k","provider":"vkcalls"}"#,
                 r#"{"url":"https://vk.com/call/join/x","key":"k","transport":"datachannel","engine":"vkcalls"}"#,
+                r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","provider":"dion"}"#,
+                r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"datachannel","engine":"dion"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","provider":"jitsi"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","engine":"jitsi"}"#,
             ] {
@@ -602,6 +605,40 @@ mod tests {
                 assert_eq!(asked[0].default_ice, "tcp");
                 let vp8 = link.vp8().expect("a vp8channel link");
                 assert_eq!(vp8.carrier(), carrier, "{json}");
+                link.close().await;
+            }
+        })
+        .await;
+    }
+
+    /// A DION link rides VP8 over its call's video line: the join gets the
+    /// room as given (a bare slug, a link or `dion://`), through the
+    /// provider, and the link is a vp8channel one.
+    #[tokio::test]
+    async fn a_dion_link_rides_vp8() {
+        crate::testing::bounded_for(Duration::from_secs(5), async {
+            for room in [
+                "abc-def-ghi",
+                "https://dion.vc/event/abc-def-ghi",
+                "dion://abc-def-ghi",
+            ] {
+                let json = format!(
+                    r#"{{"url":"{room}","key":"k","transport":"vp8channel","provider":"dion"}}"#
+                );
+                let cfg = Config::from_json(json.as_bytes()).unwrap();
+                let carriers = Fakes::default();
+                let (tx, _rx) = mpsc::channel(4);
+                let link = match Link::connect_with(&cfg, tx, &carriers).await {
+                    Ok(link) => link,
+                    Err(err) => panic!("{room}: {err}"),
+                };
+                let asked = carriers.asked();
+                assert_eq!(asked.len(), 1, "{room}");
+                assert_eq!(asked[0].engine, ENGINE_DION);
+                assert!(asked[0].via_provider);
+                assert_eq!(asked[0].room, room);
+                let vp8 = link.vp8().expect("a vp8channel link");
+                assert_eq!(vp8.carrier(), Carrier::Vp8, "{room}");
                 link.close().await;
             }
         })

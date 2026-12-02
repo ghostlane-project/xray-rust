@@ -1,0 +1,244 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/auth/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/dion/api.go:44-85 (call), 88-113 (lookup, registerGuest)",
+  "internal/protect/protect.go:231-248 (StatusError, redactSensitive)"
+ ],
+ "cases": [
+  {
+   "name": "the lookup answers 404",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 404,
+    "body": "{\"code\":404}"
+   },
+   "register": {
+    "status": 201,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": "status 404: dion: room gone"
+  },
+  {
+   "name": "the register answers 401",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 401,
+    "body": "{\"message\":\"browser not supported\"}"
+   },
+   "error": "status: dion: api error: status 401: {\"message\":\"browser not supported\"}"
+  },
+  {
+   "name": "the register answers 500",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 500,
+    "body": "x"
+   },
+   "error": "status: dion: api error: status 500: x"
+  },
+  {
+   "name": "the register answers 403 with no body",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 403,
+    "body": ""
+   },
+   "error": "status: dion: api error: status 403"
+  },
+  {
+   "name": "the lookup answers 500",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 500,
+    "body": "down"
+   },
+   "register": {
+    "status": 201,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": "status: dion: api error: status 500: down"
+  },
+  {
+   "name": "a refusal that holds a token",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 403,
+    "body": "{\"code\":403,\"access_token\":\"secret-tok\"}"
+   },
+   "error": "status: dion: api error: status 403: {\"code\":403,\"access_token\":\"\u003credacted\u003e\"}"
+  },
+  {
+   "name": "a refusal that holds a bearer",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 401,
+    "body": "Bearer abc.def-ghi_jkl== nope"
+   },
+   "error": "status: dion: api error: status 401: Bearer \u003credacted\u003e nope"
+  },
+  {
+   "name": "a refusal that holds a room token and a credentials field",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 401,
+    "body": "room-token = \"r1\", Credentials: c2, token:t3 }"
+   },
+   "error": "status: dion: api error: status 401: room-token = \"\u003credacted\u003e\", Credentials: \u003credacted\u003e, token:\u003credacted\u003e }"
+  },
+  {
+   "name": "a refusal that holds an access token field in capitals",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 401,
+    "body": "{\"ACCESS_TOKEN\" : \"k9\", \"Token\"=\"m\", \"tokens\": \"n\"}"
+   },
+   "error": "status: dion: api error: status 401: {\"ACCESS_TOKEN\" : \"\u003credacted\u003e\", \"Token\"=\"\u003credacted\u003e\", \"tokens\": \"n\"}"
+  },
+  {
+   "name": "a refusal with spaces around it",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 400,
+    "body": "  \n busy \t\n"
+   },
+   "error": "status: dion: api error: status 400: busy"
+  },
+  {
+   "name": "a refusal longer than the limit",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 400,
+    "body": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "error": "status: dion: api error: status 400: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "name": "a refusal cut inside a token",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 400,
+    "body": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa token: abcdefghij"
+   },
+   "error": "status: dion: api error: status 400: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa token: \u003credacted\u003e"
+  },
+  {
+   "name": "the lookup finds no event id",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 201,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": "lookup: no event id: dion: api error"
+  },
+  {
+   "name": "the lookup answers null",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "null"
+   },
+   "register": {
+    "status": 201,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": "lookup: no event id: dion: api error"
+  },
+  {
+   "name": "the register gives no token",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 201,
+    "body": "{}"
+   },
+   "error": "register: no access token: dion: api error"
+  },
+  {
+   "name": "the register answers 200",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 200,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": ""
+  },
+  {
+   "name": "the register answers 200 with trailing words",
+   "room": "abc-def-ghi",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 200,
+    "body": "{\"access_token\":\"tok-1\"} trailing"
+   },
+   "error": ""
+  },
+  {
+   "name": "no room",
+   "room": "https://example.com/x",
+   "lookup": {
+    "status": 200,
+    "body": "{\"id\":\"ev-0001\",\"slug\":\"abc-def-ghi\"}"
+   },
+   "register": {
+    "status": 201,
+    "body": "{\"access_token\":\"tok-1\"}"
+   },
+   "error": "room ID required"
+  }
+ ]
+}

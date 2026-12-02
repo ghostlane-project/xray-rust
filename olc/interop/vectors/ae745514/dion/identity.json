@@ -1,0 +1,86 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/auth/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/dion/identity.go:12-52 (the web client's identity)"
+ ],
+ "cases": {
+  "web_origin": "https://dion.vc",
+  "api_base": "https://api.dion.vc",
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+  "identity": [
+   [
+    "User-Agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+   ],
+   [
+    "Accept",
+    "*/*"
+   ],
+   [
+    "Accept-Language",
+    "en"
+   ],
+   [
+    "Origin",
+    "https://dion.vc"
+   ],
+   [
+    "Referer",
+    "https://dion.vc/"
+   ],
+   [
+    "Sec-Fetch-Dest",
+    "empty"
+   ],
+   [
+    "Sec-Fetch-Mode",
+    "cors"
+   ],
+   [
+    "Sec-Fetch-Site",
+    "same-site"
+   ],
+   [
+    "d-platform",
+    "web"
+   ],
+   [
+    "d-browser-type",
+    "Chrome"
+   ],
+   [
+    "d-browser-version",
+    "147.0.0.0"
+   ],
+   [
+    "d-device-type",
+    "pc"
+   ],
+   [
+    "d-device-brand",
+    "Dell"
+   ],
+   [
+    "d-device-model",
+    "PC"
+   ],
+   [
+    "d-os",
+    "Windows"
+   ],
+   [
+    "d-os-version",
+    "10"
+   ],
+   [
+    "d-screen-width",
+    "1920"
+   ],
+   [
+    "d-screen-height",
+    "1080"
+   ]
+  ]
+ }
+}

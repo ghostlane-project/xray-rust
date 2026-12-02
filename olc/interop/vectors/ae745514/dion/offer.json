@@ -1,0 +1,189 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/offer.go:20-175 (the layout, the channels, the offer)",
+  "internal/engine/dion/dion.go:205-255 (the codecs)",
+  "github.com/pion/webrtc/v4"
+ ],
+ "cases": {
+  "note": "offer.sdp is the offer the engine posts at a join (CreateOffer's text, before any candidate) with the camera track (stream olcrtc, track video) added. Every field that differs between two offers is replaced by a name in angle brackets; the rest is byte for byte what pion wrote. frame_params is the sdp_offer frame's params.",
+  "samples": 8,
+  "line_order": "the a=extmap lines of a section change order from offer to offer; offer.sdp holds each run of them sorted bytewise",
+  "line_end": "CRLF, the last line included",
+  "sections": [
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "audio recvonly",
+   "audio sendonly",
+   "audio sendonly",
+   "video sendonly",
+   "video sendonly",
+   "video recvonly",
+   "video recvonly",
+   "video recvonly",
+   "application sendrecv"
+  ],
+  "placeholders": [
+   "\u003csession-id-0\u003e",
+   "\u003csession-version-0\u003e",
+   "\u003cfingerprint-0\u003e",
+   "\u003cice-ufrag-0\u003e",
+   "\u003cice-pwd-0\u003e",
+   "\u003cssrc-0\u003e",
+   "\u003cid-0\u003e",
+   "\u003cid-1\u003e",
+   "\u003cssrc-1\u003e",
+   "\u003cid-2\u003e",
+   "\u003cid-3\u003e",
+   "\u003cssrc-2\u003e",
+   "\u003cssrc-3\u003e",
+   "\u003cid-4\u003e",
+   "\u003cid-5\u003e"
+  ],
+  "frame_params": {
+   "cam_state": false,
+   "datachannels": [
+    {
+     "id": 0,
+     "label": "vad"
+    },
+    {
+     "id": 1,
+     "label": "stats"
+    },
+    {
+     "id": 2,
+     "label": "speed"
+    },
+    {
+     "id": 3,
+     "label": "video_quality"
+    },
+    {
+     "id": 4,
+     "label": "media_messages"
+    }
+   ],
+   "mic_state": false,
+   "noise_suppression_state": true,
+   "offer": {
+    "sdp": "\u003coffer.sdp\u003e",
+    "type": "offer"
+   },
+   "screen_sharing_quality": "default",
+   "transceivers": [
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "0"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "1"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "2"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "3"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "4"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "5"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "6"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "7"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "8"
+    },
+    {
+     "ctype": "Audio",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "9"
+    },
+    {
+     "ctype": "Audio",
+     "direction": "SendOnly",
+     "session_id": "",
+     "transceiver_id": "10"
+    },
+    {
+     "ctype": "AudioScreenSharing",
+     "direction": "SendOnly",
+     "session_id": "",
+     "transceiver_id": "11"
+    },
+    {
+     "ctype": "Video",
+     "direction": "SendOnly",
+     "session_id": "",
+     "transceiver_id": "12"
+    },
+    {
+     "ctype": "ScreenSharing",
+     "direction": "SendOnly",
+     "session_id": "",
+     "transceiver_id": "13"
+    },
+    {
+     "ctype": "ScreenSharing",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "14"
+    },
+    {
+     "ctype": "Video",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "15"
+    },
+    {
+     "ctype": "Padding",
+     "direction": "RecvOnly",
+     "session_id": "",
+     "transceiver_id": "16"
+    }
+   ],
+   "video_quality": null
+  }
+ }
+}

@@ -134,6 +134,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     });
     rows.extend(mtslink_rows());
     rows.extend(vkcalls_rows());
+    rows.extend(dion_rows());
     rows.extend(jitsi_rows());
     #[cfg(feature = "boring")]
     rows.extend(turns_rows());
@@ -283,6 +284,49 @@ fn mtslink_rows() -> [Row; 6] {
             burst: REFRESH_HELD,
             formula: "MAX_ROOM_LINK (2 KiB) + MAX_NAME (256) + 64, kept for the session; \
                       the supervisor itself holds a flag and two counters",
+        },
+    ]
+}
+
+/// DION's rows: what a session of `olc-dion` holds beside its peer
+/// connection ([`olc_dion::session`]). The caps are the crate's bounds.
+fn dion_rows() -> [Row; 3] {
+    use olc_dion::auth::CREDENTIALS_HELD;
+    use olc_dion::session::{GENERATION_HELD, RESEND_HELD};
+    use olc_dion::signal::SIGNAL_HELD;
+    use olc_vp8channel::rtp_reader::{MAX_ASSEMBLED_FRAME, REORDER_IDLE};
+    [
+        Row {
+            layer: "DION signalling socket",
+            cap: SIGNAL_HELD,
+            // The service's frames are a few KiB (the largest seen live,
+            // 5.5 KB): one being read and one waiting.
+            burst: 16 << 10,
+            formula: "SIGNAL_HELD: (EVENTS_BUFFER + 1) x EVENT_MAX (256 KiB, the frame limit; a \
+                      zip body inflates to the same ZIP_LIMIT and the speakers and ICE lists \
+                      are cut at their bounds), the frame being read and the events waiting \
+                      for the session",
+        },
+        Row {
+            layer: "DION generation (resend cache, screen reader, held candidates)",
+            cap: GENERATION_HELD,
+            // The published stream's cache full and one frame being
+            // assembled from the sharer's stream.
+            burst: RESEND_HELD + REORDER_IDLE + MAX_ASSEMBLED_FRAME,
+            formula: "GENERATION_HELD: RESEND_HELD (RESEND_PACKETS (257) x RTP_OUTBOUND_MTU \
+                      (1200)) + one track reader (olc_vp8channel's READER_HELD: the call \
+                      forwards the sharer on one mid) + MAX_HELD_CANDIDATES (16) x \
+                      MAX_CANDIDATE (512); one generation at a time, a rejoin after the old \
+                      one is gone",
+        },
+        Row {
+            layer: "DION guest credentials (kept for the rejoin)",
+            cap: CREDENTIALS_HELD,
+            // The service's: a link, a slug, an event id and a JWT.
+            burst: 2 << 10,
+            formula: "CREDENTIALS_HELD: the link (origin, /event/ and the slug), the slug, \
+                      the event id and the token, MAX_SLUG (256) and MAX_FIELD (16 KiB) at \
+                      most; a longer one makes no session",
         },
     ]
 }
@@ -555,6 +599,33 @@ mod tests {
         assert_eq!((SEND_BACKLOG_PACKETS, SEND_PACKET_MAX), (256, 1200));
         assert!(row.cap <= 512 << 10, "{}", row.cap);
         assert_eq!(row.burst, READ_BUF);
+    }
+
+    /// DION's rows are the crate's constants, and each burst is under its cap.
+    #[test]
+    fn dion_rows_fit_the_budget() {
+        use olc_dion::session::{GENERATION_HELD, RESEND_HELD};
+        let rows = budget();
+        let dion: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("DION"))
+            .collect();
+        assert_eq!(dion.len(), 3);
+        let row = |name: &str| *dion.iter().find(|r| r.layer.starts_with(name)).unwrap();
+        assert_eq!(row("DION signalling").cap, olc_dion::signal::SIGNAL_HELD);
+        assert_eq!(row("DION generation").cap, GENERATION_HELD);
+        assert_eq!(RESEND_HELD, 257 * 1200);
+        assert_eq!(row("DION guest").cap, olc_dion::auth::CREDENTIALS_HELD);
+        for r in &dion {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
+        // The call as it runs fits the engine's 12 MiB at the burst; the
+        // caps together are held to the same figure VK Calls' are.
+        let burst: usize = dion.iter().map(|r| r.burst).sum();
+        assert!(burst <= 9 << 18, "{burst}");
+        let cap: usize = dion.iter().map(|r| r.cap).sum();
+        assert!(cap <= 20 << 20, "{cap}");
     }
 
     /// VK Calls' rows are the crate's constants multiplied (task M7.10):

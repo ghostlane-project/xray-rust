@@ -19,8 +19,8 @@
 // the rust cells as they do to Go's. olc/interop/live.sh runs it with the
 // phones' build tags (the Go client is then the mobile flavour).
 //
-// The app's release gate runs the same test for Jitsi, MTS Link and VK Calls
-// too, in the gate's pool rooms (the OLCRTC_GATE_* of the leg) with the Rust
+// The app's release gate runs the same test for Jitsi, MTS Link, VK Calls and
+// DION too (dion-live.sh runs it for DION from the build box), in the gate's pool rooms (the OLCRTC_GATE_* of the leg) with the Rust
 // client alone and -olcrtc.gate-rust-live-scenarios=S0,S1,S2,S3: the cells of
 // the Go legs, under the client rust (scripts/gate-rust-live.sh of the app).
 
@@ -74,9 +74,9 @@ func TestGateRustLive(t *testing.T) {
 			t.Fatalf("the live rust step runs SaluteJazz over datachannel alone: -olcrtc.gate-providers=%s "+
 				"-olcrtc.gate-transports=%s", providerSaluteJazz, transportData)
 		}
-	case "jitsi", "mtslink", "vkcalls":
+	case "jitsi", "mtslink", "vkcalls", "dion":
 	default:
-		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink or vkcalls: -olcrtc.gate-providers=%s", provider)
+		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls or dion: -olcrtc.gate-providers=%s", provider)
 	}
 	root := moduleRoot(t)
 	local, thresholds, secrets := gateTarget(t, root, "", false)

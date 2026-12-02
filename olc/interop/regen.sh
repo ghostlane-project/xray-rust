@@ -43,6 +43,9 @@ pkgs=(
 	./internal/engine/mtslink
 	./internal/auth/vkcalls
 	./internal/engine/vkcalls
+	# DION: the room link and the guest's calls, and the engine's constants.
+	./internal/auth/dion
+	./internal/engine/dion
 	# Jitsi: the room link, and the engine's pure parts.
 	./internal/auth/jitsi
 	./internal/engine/jitsi
@@ -82,6 +85,17 @@ expected=(
 	jitsi/live.json
 	# The rejoin supervisor's (internal/engine: olc-net's reconnect.rs).
 	reconnect/backoff.json
+	# DION (engine pin only: the dion packages are not at the port pin).
+	dion/constants.json
+	# DION's auth provider (internal/auth/dion): the room link in every form,
+	# the web identity, the guest's requests and the refusals' texts.
+	dion/parse_room.json dion/identity.json dion/requests_api.json dion/refusal_text.json
+	# DION's signalling (internal/engine/dion): the zip body, the client frames, the
+	# server frames and their events, the connect/wss call and the socket's handshake.
+	dion/zip.json dion/frames_client.json dion/frames_server.json dion/requests_wss.json
+	dion/refusal_wss.json
+	# The offer (a text of its own, and the frame's params).
+	dion/offer.json dion/offer.sdp
 )
 # internal/zzvectors' own generator (olc-net: Go's form encoding and its
 # Set-Cookie rules) writes net/; its files are expected once it is there.
@@ -101,7 +115,7 @@ for run in 1 2; do
 	out=$OLC_WORK/run$run
 	rm -rf "$out"
 	mkdir -p "$out"
-	OLC_VECTORS_OUT=$out GOFLAGS=-mod=readonly \
+	OLC_VECTORS_OUT=$out OLC_VECTORS_PIN=$OLC_PIN GOFLAGS=-mod=readonly \
 		go test -count=1 -tags "$OLC_GO_TAGS" -run '^TestZZVectors$' "${pkgs[@]}"
 done
 cd "$OLC_INTEROP"

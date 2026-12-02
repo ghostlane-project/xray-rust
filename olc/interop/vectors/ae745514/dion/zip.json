@@ -1,0 +1,43 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/zip.go:1-53 (zipEncode, zipDecode)",
+  "internal/engine/dion/signal_test.go:15 (their sample)"
+ ],
+ "cases": {
+  "note": "zip is the gzip of the JSON, then standard base64. json is the decoded body compacted by Go's json.Marshal; the compressed bytes are Go's and a port need not reproduce them, only decode them and write a body Go decodes.",
+  "cases": [
+   {
+    "name": "an empty object",
+    "json": "{}",
+    "zip": "H4sIAAAAAAAA/6quBQQAAP//Q7+mowIAAAA="
+   },
+   {
+    "name": "a small object",
+    "json": "{\"a\":[\"x\",\"y\"],\"n\":3}",
+    "zip": "H4sIAAAAAAAA/6pWSlSyilaqUNJRqlSK1VHKU7IyrgUEAAD///qDMIYVAAAA"
+   },
+   {
+    "name": "a session list",
+    "json": "[{\"name\":\"n\",\"session_id\":\"s1\"}]",
+    "zip": "H4sIAAAAAAAA/4quVspLzE1VslLKU9JRKk4tLs7Mz4vPTFGyUio2VKqNBQQAAP//GqHfAyAAAAA="
+   },
+   {
+    "name": "text with markup characters",
+    "json": "{\"sdp\":\"v=0 \\u003c\\u0026\\u003e\"}",
+    "zip": "H4sIAAAAAAAA/6pWKk4pULJSKrM1UIgpNTAwTgaRRmZgdqpSLSAAAP//16YdBiAAAAA="
+   },
+   {
+    "name": "a long repeated text",
+    "json": "{\"sdp\":\"a=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\na=rtcp-mux\\r\\n\"}",
+    "zip": "H4sIAAAAAAAA/6pWKk4pULJSSrQtKkku0M0trYgpiskb5Y3yRnmjvFHeKG+UN8ob5Y3yhhdPqRYQAAD//3j1nYP6CgAA"
+   },
+   {
+    "name": "their sample",
+    "json": "[{\"name\":\"n\",\"session_id\":\"s1\"}]",
+    "zip": "H4sIAAAAAAAA/4quVspLzE1VslLKU9JRKk4tLs7Mz4vPTFGyUio2VKqNBQQAAP//GqHfAyAAAAA="
+   }
+  ]
+ }
+}

@@ -1,0 +1,76 @@
+{
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/dion.go:171-203 (connectWSS)",
+  "internal/protect/protect.go:231-248 (StatusError, redactSensitive)"
+ ],
+ "cases": [
+  {
+   "name": "403 with a short body",
+   "status": 403,
+   "body": "x",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 403: x"
+  },
+  {
+   "name": "401 with no body",
+   "status": 401,
+   "body": "",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 401"
+  },
+  {
+   "name": "500 with spaces around the body",
+   "status": 500,
+   "body": "  \n busy \t\n",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 500: busy"
+  },
+  {
+   "name": "403 with a token in the body",
+   "status": 403,
+   "body": "{\"code\":403,\"access_token\":\"secret-tok\"}",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 403: {\"code\":403,\"access_token\":\"\u003credacted\u003e\"}"
+  },
+  {
+   "name": "403 with a bearer in the body",
+   "status": 403,
+   "body": "Bearer abc.def-ghi_jkl== nope",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 403: Bearer \u003credacted\u003e nope"
+  },
+  {
+   "name": "403 with a body past the limit",
+   "status": 403,
+   "body": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 403: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "name": "201 is not a success",
+   "status": 201,
+   "body": "{\"url\":\"wss://signal.example/ws\"}",
+   "error": "dion: connect/wss: dion: connect/wss refused: status 201: {\"url\":\"wss://signal.example/ws\"}"
+  },
+  {
+   "name": "200 with no url",
+   "status": 200,
+   "body": "{}",
+   "error": "dion: connect/wss gave no url"
+  },
+  {
+   "name": "200 with an empty url",
+   "status": 200,
+   "body": "{\"url\":\"\"}",
+   "error": "dion: connect/wss gave no url"
+  },
+  {
+   "name": "200 with a null url",
+   "status": 200,
+   "body": "{\"url\":null}",
+   "error": "dion: connect/wss gave no url"
+  },
+  {
+   "name": "200 with a url",
+   "status": 200,
+   "body": "{\"url\":\"wss://signal.example/ws?token=x\"}",
+   "error": ""
+  }
+ ]
+}
