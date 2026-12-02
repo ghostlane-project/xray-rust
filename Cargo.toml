@@ -28,6 +28,7 @@ members = [
     "olc/olc-client",
     "olc/olc-ffi",
     "olc/interop/oracle-client",
+    "olc/lab/dion-slice",
     "crates/ghostlane-atomic64",
     "crates/ghostlane-runtime",
     "crates/ghostlane-core",

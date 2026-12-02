@@ -1,0 +1,20 @@
+[package]
+name = "dion-slice"
+description = "Lab spike (not merged): a str0m guest in a DION call, video both ways against the Go server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+base64.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+olc-net = { path = "../../olc-net" }
+olc-rtc = { path = "../../olc-rtc" }
+rand.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[features]
+shaped-tls = ["olc-net/shaped-tls"]
