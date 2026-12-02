@@ -25,7 +25,7 @@
 //!    remembered.
 //!
 //! Never when the config sets `Sec-WebSocket-Key` or `Sec-WebSocket-Version`
-//! itself, under any spelling of the name ([`config_sets_key`]): the request
+//! itself, under any spelling of the name (`config_sets_key`): the request
 //! is the user's and goes out once, as written.
 //!
 //! Not a refusal, so no second attempt: a connect or TLS error, a read or

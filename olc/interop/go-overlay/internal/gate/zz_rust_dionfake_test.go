@@ -40,7 +40,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -301,7 +303,9 @@ type dionFakeRun struct {
 // scenarios `keep` names (all of S0-S5 for a nil one). It fails the test for
 // a flavour or a room it cannot serve, and for a cell that fails unless
 // `failing` says the run expects one (it is logged then, and the caller reads
-// the report).
+// the report). A run that expects a failing cell is not the gate's: it keeps
+// its logs in a directory of its own beside the gate's and writes no report
+// file, so the report in the gate's directory stays the gate's.
 func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, failing bool) dionFakeRun {
 	t.Helper()
 	root := moduleRoot(t)
@@ -310,6 +314,11 @@ func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, fail
 		t.Fatal(err)
 	}
 	dir = filepath.Join(dir, targetDionFake)
+	reportPath := filepath.Join(dir, reportName)
+	if failing {
+		dir += "-expected-failure"
+		reportPath = ""
+	}
 	if err := os.MkdirAll(dir, artifactsPerm); err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +362,7 @@ func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, fail
 	secrets := []string{}
 	opt := Options{
 		Target: target, Clients: clients, Thresholds: Local, Dir: dir, Recorder: rec, Capture: capture,
-		Secrets: &secrets, Logf: t.Logf, ReportPath: filepath.Join(dir, reportName),
+		Secrets: &secrets, Logf: t.Logf, ReportPath: reportPath,
 	}
 	RunPlan(runContext(t), opt, func(name string, cell func() error) {
 		t.Run(name, func(t *testing.T) {
@@ -429,6 +438,38 @@ func TestGateRustDionFake(t *testing.T) {
 	}
 }
 
+// gateReports is every report under the gate's directory, by path, as it
+// reads now.
+func gateReports(t *testing.T) map[string]string {
+	t.Helper()
+	dir, err := resolveDir(moduleRoot(t), *gateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(map[string]string)
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || d.Name() != reportName {
+			return nil
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		found[path] = string(body)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
 // TestGateRustDionFakeWithoutHeartbeat holds the client's idle rule to a
 // call that goes quiet: the real call sends a heartbeat every 5 s, which is
 // what keeps the client (like the engine's, a 60 s read idle limit) from
@@ -452,7 +493,15 @@ func TestGateRustDionFakeWithoutHeartbeat(t *testing.T) {
 	saved := quietAfterLoad
 	quietAfterLoad = 90 * time.Second
 	t.Cleanup(func() { quietAfterLoad = saved })
+	before := gateReports(t)
 	run := runDionFake(t, hub, func(s Scenario) bool { return s.ID == "S4" }, true)
+	// The gate's report is read from its directory by whoever ran the set
+	// (the app's release gate counts its cells): a run whose cell is meant
+	// to fail may leave no report there, nor change the gate's own.
+	if after := gateReports(t); !maps.Equal(before, after) {
+		t.Errorf("the run that expects a failing cell changed the reports in the gate's directory: %d before, %d after, or one rewritten",
+			len(before), len(after))
+	}
 
 	cells := 0
 	for _, c := range run.rep.Cells {

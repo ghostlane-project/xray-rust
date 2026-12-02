@@ -10,7 +10,7 @@
 //! of mid 14 to the transport and drains the rest (`roles.go` `watch`).
 //! Here the RTP sink gets every packet, so a packet is told apart by its
 //! SSRC: the stream str0m holds for mid 14 names the one that counts
-//! ([`ScreenFeed`]'s `resolve`). Each SSRC is judged once, on its first
+//! (`ScreenFeed`'s `resolve`). Each SSRC is judged once, on its first
 //! packet; the SSRCs that are not the screen's are remembered, at most
 //! [`OTHERS_HELD`] of them.
 //!
