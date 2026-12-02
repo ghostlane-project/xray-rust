@@ -46,7 +46,7 @@ const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// The upgrade as Xray-core's current client sends it: with a fresh
 /// `Sec-Websocket-Key` and `Sec-Websocket-Version: 13` unless the config set
 /// them. The dialer's keyless retry (`crate::httpupgrade_key_fallback`) goes
-/// through [`upgrade_attempt`] instead.
+/// through `upgrade_attempt` instead.
 pub async fn connect_httpupgrade(
     stream: BoxedTransportStream,
     config: &HttpUpgradeConfig,
