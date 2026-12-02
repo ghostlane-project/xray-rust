@@ -38,6 +38,7 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -104,6 +105,35 @@ func (t *DionFakeTarget) guest(url, name string) (dionfake.Guest, bool) {
 	g := r.room.Guest(name)
 	t.watch.know(g.Secrets...)
 	return g, true
+}
+
+// point aims the client's config at the guest the target registered for the
+// room its URL names. A URL that names no room of the target is an error,
+// and the config is left as it was: a cell opens its room before its client
+// starts, and a client left on a made-up slug would dial the real service.
+func (t *DionFakeTarget) point(cfg *rustConfig) error {
+	g, ok := t.guest(cfg.URL, rustFlavour)
+	if !ok {
+		return errors.New("the dionfake target holds no room for the client's URL: the client is not started")
+	}
+	cfg.URL, cfg.Engine, cfg.Token = g.URL, engineDion, g.Token
+	cfg.IceLocalIP, cfg.Debug = "127.0.0.1", true
+	cfg.EngineExtra = g.Extra
+	return nil
+}
+
+// dionFlavours checks the flavours the run names: the rust client alone, and
+// at least one (an empty list would make the log check vacuous).
+func dionFlavours(flavours []string) error {
+	if len(flavours) == 0 {
+		return errors.New("-olcrtc.gate-flavours names no flavour: the dionfake gate has no client to run")
+	}
+	for _, name := range flavours {
+		if name != rustFlavour {
+			return fmt.Errorf("flavour %q: the dionfake target runs the rust client alone (the engine has no direct-credentials client for DION)", name)
+		}
+	}
+	return nil
 }
 
 // Open implements Target: a fresh room, channel and key, the server joined.
@@ -232,6 +262,30 @@ func TestDionRoomFailuresNameWhatARoomSawWrong(t *testing.T) {
 	bad(func(st *dionfake.State) { st.Joins = st.Joins[:1] }, "no client")
 }
 
+// TestDionFakeRefusesWhatItCannotServe holds the two guards that keep a run
+// from going quiet or going out to the real service: a client whose URL
+// names no room of the target is refused and left as it was, and a flavour
+// list that is empty or names another client fails.
+func TestDionFakeRefusesWhatItCannotServe(t *testing.T) {
+	target := &DionFakeTarget{rooms: make(map[string]*dionRoom)}
+	cfg := rustConfig{URL: "https://dion.vc/event/abc-def-ghi", Engine: "x"}
+	before := cfg
+	if err := target.point(&cfg); err == nil {
+		t.Error("a client with no room was pointed")
+	}
+	if cfg.URL != before.URL || cfg.Engine != before.Engine || cfg.Token != "" || cfg.EngineExtra != nil {
+		t.Errorf("a refused client's config changed: %+v", cfg)
+	}
+	for _, bad := range [][]string{nil, {}, {"go"}, {rustFlavour, "go"}} {
+		if err := dionFlavours(bad); err == nil {
+			t.Errorf("flavours %q were accepted", bad)
+		}
+	}
+	if err := dionFlavours([]string{rustFlavour}); err != nil {
+		t.Errorf("the rust flavour was refused: %v", err)
+	}
+}
+
 // TestGateRustDionFake is the gate on the dionfake target.
 func TestGateRustDionFake(t *testing.T) {
 	if *gateTargetName != targetDionFake {
@@ -271,21 +325,17 @@ func TestGateRustDionFake(t *testing.T) {
 	})
 
 	flavours := splitList(*gateFlavours)
+	if err := dionFlavours(flavours); err != nil {
+		t.Fatal(err)
+	}
 	var clients []Client
-	for _, name := range flavours {
-		if name != rustFlavour {
-			t.Fatalf("flavour %q: the dionfake target runs the rust client alone (the engine has no direct-credentials client for DION)", name)
-		}
+	for range flavours {
 		clients = append(clients, mtsWatched{watch: watch, Client: rustClient{
 			bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
 			extra: func(cfg *rustConfig) {
-				g, ok := target.guest(cfg.URL, rustFlavour)
-				if !ok {
-					return
+				if err := target.point(cfg); err != nil {
+					t.Fatal(err)
 				}
-				cfg.URL, cfg.Engine, cfg.Token = g.URL, engineDion, g.Token
-				cfg.IceLocalIP, cfg.Debug = "127.0.0.1", true
-				cfg.EngineExtra = g.Extra
 			}}})
 	}
 	rec := NewRecorder(Report{Target: targetDionFake, Runner: runnerName()})
