@@ -27,7 +27,7 @@
 //! counts ([`RxClock`]): the call also sends padding and probing streams
 //! that say nothing about the sharer.
 //!
-//! The rules themselves are in [`crate::session::client::SharerChoice`],
+//! The rules themselves are in `crate::session::client::SharerChoice`,
 //! which calls the pieces here; every duration is in [`crate::Waits`].
 
 use std::collections::HashMap;

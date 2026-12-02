@@ -15,7 +15,7 @@
 //! the call's, the 17-line offer ([`crate::offer`]), the wait for the
 //! answer ([`Waits::answer`]), the answer applied, the held candidates
 //! trickled, the wait for ICE and DTLS ([`Waits::ice`]), `cam_state_change`.
-//! One generation ([`Generation`]) owns everything of one join, so
+//! One generation (`Generation`) owns everything of one join, so
 //! tearing it down takes the whole attempt and nothing crosses attempts.
 //!
 //! # The client's part
@@ -24,9 +24,9 @@
 //! share of the sharer the call names, every [`Waits::screen_retry`] until
 //! the call confirms; whatever the call answers (a 105 while the exit's
 //! share is not on yet, any other code, nothing) the asking goes on
-//! ([`Generation::keep_asking`]). The decisions are in
-//! [`client::SharerChoice`]. The client reports its stats like the web
-//! client ([`client::report`]).
+//! (`Generation::keep_asking`). The decisions are in
+//! `client::SharerChoice`. The client reports its stats like the web
+//! client (`client::report`).
 //!
 //! # Memory
 //!

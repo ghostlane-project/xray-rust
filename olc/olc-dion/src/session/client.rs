@@ -6,7 +6,7 @@
 //! screen it receives, whether DION confirmed the subscription, when the
 //! request was last made, and the stats the web client reports.
 //!
-//! [`SharerChoice`] is pure: it holds no clock, no task and no socket, so
+//! `SharerChoice` is pure: it holds no clock, no task and no socket, so
 //! every rule about the sharer is read and tested in one place, with every
 //! duration in [`crate::Waits`].
 
