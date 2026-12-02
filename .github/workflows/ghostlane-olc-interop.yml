@@ -2,13 +2,13 @@ name: Ghostlane olc interop
 
 # Fork only (ghostlane-project/xray-rust). The exits' engine (OLC_PIN in
 # olc/interop/lib.sh) is the Go server and the harness; the client under test
-# is the shipped `ghostlane-engine`, driven through the gate's three fake
-# carriers (SaluteJazz, VK Calls, MTS Link) by a shim that turns the gate's
+# is the shipped `ghostlane-engine`, driven through the gate's four fake
+# carriers (SaluteJazz, VK Calls, MTS Link, DION) by a shim that turns the gate's
 # client.json into the engine's session file. No carrier service is reached.
 #
 # This is K4 (the gate's Rust leg). It runs on the program's branches, like
 # ghostlane-p6.yml, and never on main. A pin move must leave the vectors and
-# all three fakes green here. The room half's interop seam has no default:
+# all four fakes green here. The room half's interop seam has no default:
 # a session that names none of it takes exactly the shipped path.
 on:
   push:
@@ -118,6 +118,11 @@ jobs:
           set -o pipefail
           bash olc/interop/mtslink.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee mtslink.log
 
+      - name: DION fake call, S0-S5
+        run: |
+          set -o pipefail
+          bash olc/interop/dion.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee dion.log
+
       - name: Build the Rust client for the DION cross-language tests
         run: cargo build --locked --release -p olc-client --bin olc-client --features shaped-tls
 
@@ -135,6 +140,7 @@ jobs:
             vkcalls.log
             mtslink.log
             dion-rust.log
+            dion.log
             olc/interop/.work/gate-artifacts
           retention-days: 7
           if-no-files-found: warn

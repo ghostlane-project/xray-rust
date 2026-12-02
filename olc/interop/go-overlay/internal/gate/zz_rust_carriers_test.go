@@ -3,8 +3,8 @@
 // An overlay file (olc/interop in the xray-rust fork): what the Rust client's
 // config (rustConfig, zz_rust_flavour_test.go) carries for the MTS Link and
 // VK Calls carriers, and the names their gate targets go by. The targets
-// themselves (TestGateRustMTSFake, TestGateRustVKFake) come with the carriers;
-// mtslink.sh and vkcalls.sh run them under these names.
+// themselves (TestGateRustMTSFake, TestGateRustVKFake, TestGateRustDionFake) come with
+// the carriers; mtslink.sh, vkcalls.sh and dion.sh run them under these names.
 
 package gate
 
@@ -22,6 +22,9 @@ const (
 	// targetVKFake is the gate target of the fake VK Calls SFU (vkcalls.sh
 	// gate).
 	targetVKFake = "vkfake"
+	// targetDionFake is the gate target of the forwarding fake DION call
+	// (dion.sh gate).
+	targetDionFake = "dionfake"
 )
 
 // carrierKeys are the config keys only a carrier's fake sets, as olc-client's
@@ -91,7 +94,12 @@ func TestRustConfigNamesNoCarrierFieldUnasked(t *testing.T) {
 			t.Errorf("an unset %s is written: %v", k, got[k])
 		}
 	}
-	if targetMTSFake == targetVKFake || targetMTSFake == targetFakeRoom || targetVKFake == targetFakeRoom {
-		t.Errorf("gate target names clash: %s, %s, %s", targetMTSFake, targetVKFake, targetFakeRoom)
+	names := []string{targetMTSFake, targetVKFake, targetFakeRoom, targetDionFake}
+	for i, a := range names {
+		for _, b := range names[i+1:] {
+			if a == b {
+				t.Errorf("gate target names clash: %v", names)
+			}
+		}
 	}
 }

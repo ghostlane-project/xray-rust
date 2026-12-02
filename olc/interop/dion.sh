@@ -14,16 +14,17 @@
 #         needs no client;
 #   gate  TestGateRustDionFake (internal/gate/zz_rust_dionfake_test.go): S0-S5
 #         over VP8 on the dionfake target, the Go server (engine dion on
-#         direct credentials) and the client in one forwarding fake call
-#         (internal/engine/dionfake); with it run the test that holds the
-#         fake's hooks to the Go engine;
+#         the overlay's dionfake provider: the engine has no direct
+#         credentials for DION) and the client in one forwarding fake call
+#         (internal/engine/dionfake); with it runs the test that holds the
+#         room's checks to what they name;
 #   rust  the TestRustDion* tests (internal/engine/dion): the Rust client
 #         against the engine's own fake call, one guest: the identity, the
 #         join and the subscription to the sharer, the retry after a refusal,
 #         and the rejoin after a kick and after the call closes the media;
-#   go    the engine's own tests of internal/auth/dion,
-#         internal/engine/dion and the forwarding fake's own test ("-" for
-#         the binary).
+#   go    the engine's own tests of internal/engine/dion and the forwarding
+#         fake's own tests with the Go engine in both roles ("-" for the
+#         binary).
 # A set whose tests the overlay does not hold yet fails, it does not pass
 # empty. Extra flags go to go test; -run=<re> replaces the set's own.
 set -euo pipefail
@@ -32,8 +33,8 @@ set -euo pipefail
 
 OLC_CARRIER=dion
 OLC_GATE_TARGET=dionfake
-OLC_GATE_RUN='^TestGateRustDionFake$'
+OLC_GATE_RUN='^(TestGateRustDionFake|TestDionRoomFailuresNameWhatARoomSawWrong)$'
 OLC_RUST_PKG=./internal/engine/dion
 OLC_RUST_RUN='^TestRustDion'
-OLC_GO_PKGS=(./internal/engine/dion)
+OLC_GO_PKGS=(./internal/engine/dion ./internal/engine/dionfake)
 olc_carrier_main "$@"
