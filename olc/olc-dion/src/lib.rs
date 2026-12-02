@@ -21,6 +21,10 @@
 
 use std::time::Duration;
 
+pub mod auth;
+pub mod identity;
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod vectors;
 
@@ -157,6 +161,9 @@ pub enum Error {
     /// `ErrNoEventID`.
     #[error("dion: no event_id in the credentials")]
     NoEventId,
+    /// The guest was not issued ([`auth::AuthError`]).
+    #[error(transparent)]
+    Auth(#[from] auth::AuthError),
     /// A signalling failure, in words that name no room.
     #[error("{0}")]
     Signal(String),

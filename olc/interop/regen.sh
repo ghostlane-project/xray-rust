@@ -87,6 +87,9 @@ expected=(
 	reconnect/backoff.json
 	# DION (engine pin only: the dion packages are not at the port pin).
 	dion/constants.json
+	# DION's auth provider (internal/auth/dion): the room link in every form,
+	# the web identity, the guest's requests and the refusals' texts.
+	dion/parse_room.json dion/identity.json dion/requests_api.json dion/refusal_text.json
 )
 # internal/zzvectors' own generator (olc-net: Go's form encoding and its
 # Set-Cookie rules) writes net/; its files are expected once it is there.

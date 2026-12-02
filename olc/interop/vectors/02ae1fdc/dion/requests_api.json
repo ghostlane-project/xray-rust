@@ -1,0 +1,190 @@
+{
+ "pin": "02ae1fdc12431f0e57c2ed4384afd7fd68296406",
+ "generator": "internal/auth/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/dion/api.go:44-85 (call: the headers the code sets)",
+  "internal/auth/dion/dion.go:41-72 (Issue: the calls and their order)",
+  "internal/auth/dion/dion_test.go:48-85 (the API fake)",
+  "internal/protect/protect.go:93-113 (the HTTP client)"
+ ],
+ "cases": {
+  "note": "Every request of Provider.Issue as Go's net/http wrote it on a plain-HTTP loopback connection, read by a TCP listener in front of the API fake: header lines in wire order, HTTP/1.1. Over TLS the client offers h2 too, and h2 keeps no header order between requests; that wire is not here.",
+  "masked": {
+   "\u003capi-url\u003e": "the listener's http:// URL (Extra's api)",
+   "\u003capi\u003e": "the listener's host:port (the Host header)",
+   "\u003cuuid4\u003e": "a random version-4 uuid, new on every request"
+  },
+  "flows": [
+   {
+    "flow": "issue",
+    "room": "abc-def-ghi",
+    "name": "n",
+    "error": "",
+    "credentials": {
+     "url": "https://dion.vc/event/abc-def-ghi",
+     "token": "tok-1",
+     "extra": {
+      "api": "\u003capi-url\u003e",
+      "event_id": "ev-0001",
+      "slug": "abc-def-ghi"
+     }
+    },
+    "requests": [
+     {
+      "flow": "issue",
+      "seq": 0,
+      "server": "api",
+      "connection": 0,
+      "method": "GET",
+      "target": "/conference/v1/events/slug/abc-def-ghi",
+      "proto": "HTTP/1.1",
+      "headers": [
+       "Host: \u003capi\u003e",
+       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+       "Accept: */*",
+       "Accept-Language: en",
+       "D-Browser-Type: Chrome",
+       "D-Browser-Version: 147.0.0.0",
+       "D-Device-Brand: Dell",
+       "D-Device-Model: PC",
+       "D-Device-Type: pc",
+       "D-Os: Windows",
+       "D-Os-Version: 10",
+       "D-Platform: web",
+       "D-Screen-Height: 1080",
+       "D-Screen-Width: 1920",
+       "Origin: https://dion.vc",
+       "Referer: https://dion.vc/",
+       "Sec-Fetch-Dest: empty",
+       "Sec-Fetch-Mode: cors",
+       "Sec-Fetch-Site: same-site",
+       "X-Request-Id: \u003cuuid4\u003e",
+       "Accept-Encoding: gzip"
+      ],
+      "body": ""
+     },
+     {
+      "flow": "issue",
+      "seq": 1,
+      "server": "api",
+      "connection": 0,
+      "method": "POST",
+      "target": "/platform/v1/users/register/guest",
+      "proto": "HTTP/1.1",
+      "headers": [
+       "Host: \u003capi\u003e",
+       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+       "Content-Length: 33",
+       "Accept: */*",
+       "Accept-Language: en",
+       "Content-Type: application/json",
+       "D-Browser-Type: Chrome",
+       "D-Browser-Version: 147.0.0.0",
+       "D-Device-Brand: Dell",
+       "D-Device-Model: PC",
+       "D-Device-Type: pc",
+       "D-Os: Windows",
+       "D-Os-Version: 10",
+       "D-Platform: web",
+       "D-Screen-Height: 1080",
+       "D-Screen-Width: 1920",
+       "Origin: https://dion.vc",
+       "Referer: https://dion.vc/",
+       "Sec-Fetch-Dest: empty",
+       "Sec-Fetch-Mode: cors",
+       "Sec-Fetch-Site: same-site",
+       "X-Request-Id: \u003cuuid4\u003e",
+       "Accept-Encoding: gzip"
+      ],
+      "body": "{\"event_id\":\"ev-0001\",\"name\":\"n\"}"
+     }
+    ]
+   },
+   {
+    "flow": "issue_nameless",
+    "room": "https://dion.vc/event/abc-def-ghi?showWeb=true",
+    "name": "",
+    "error": "",
+    "credentials": {
+     "url": "https://dion.vc/event/abc-def-ghi",
+     "token": "tok-1",
+     "extra": {
+      "api": "\u003capi-url\u003e",
+      "event_id": "ev-0001",
+      "slug": "abc-def-ghi"
+     }
+    },
+    "requests": [
+     {
+      "flow": "issue_nameless",
+      "seq": 0,
+      "server": "api",
+      "connection": 0,
+      "method": "GET",
+      "target": "/conference/v1/events/slug/abc-def-ghi",
+      "proto": "HTTP/1.1",
+      "headers": [
+       "Host: \u003capi\u003e",
+       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+       "Accept: */*",
+       "Accept-Language: en",
+       "D-Browser-Type: Chrome",
+       "D-Browser-Version: 147.0.0.0",
+       "D-Device-Brand: Dell",
+       "D-Device-Model: PC",
+       "D-Device-Type: pc",
+       "D-Os: Windows",
+       "D-Os-Version: 10",
+       "D-Platform: web",
+       "D-Screen-Height: 1080",
+       "D-Screen-Width: 1920",
+       "Origin: https://dion.vc",
+       "Referer: https://dion.vc/",
+       "Sec-Fetch-Dest: empty",
+       "Sec-Fetch-Mode: cors",
+       "Sec-Fetch-Site: same-site",
+       "X-Request-Id: \u003cuuid4\u003e",
+       "Accept-Encoding: gzip"
+      ],
+      "body": ""
+     },
+     {
+      "flow": "issue_nameless",
+      "seq": 1,
+      "server": "api",
+      "connection": 0,
+      "method": "POST",
+      "target": "/platform/v1/users/register/guest",
+      "proto": "HTTP/1.1",
+      "headers": [
+       "Host: \u003capi\u003e",
+       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+       "Content-Length: 37",
+       "Accept: */*",
+       "Accept-Language: en",
+       "Content-Type: application/json",
+       "D-Browser-Type: Chrome",
+       "D-Browser-Version: 147.0.0.0",
+       "D-Device-Brand: Dell",
+       "D-Device-Model: PC",
+       "D-Device-Type: pc",
+       "D-Os: Windows",
+       "D-Os-Version: 10",
+       "D-Platform: web",
+       "D-Screen-Height: 1080",
+       "D-Screen-Width: 1920",
+       "Origin: https://dion.vc",
+       "Referer: https://dion.vc/",
+       "Sec-Fetch-Dest: empty",
+       "Sec-Fetch-Mode: cors",
+       "Sec-Fetch-Site: same-site",
+       "X-Request-Id: \u003cuuid4\u003e",
+       "Accept-Encoding: gzip"
+      ],
+      "body": "{\"event_id\":\"ev-0001\",\"name\":\"Guest\"}"
+     }
+    ]
+   }
+  ]
+ }
+}
