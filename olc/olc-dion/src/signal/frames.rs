@@ -193,6 +193,11 @@ pub struct Candidate {
     /// The index of that line.
     #[serde(rename = "sdpMLineIndex")]
     pub sdp_mline_index: u16,
+    /// The ICE username fragment of the peer connection the candidate was
+    /// gathered by (pion's `ToJSON` names it; Go's `omitempty` leaves an
+    /// empty one out).
+    #[serde(rename = "usernameFragment", skip_serializing_if = "Option::is_none")]
+    pub username_fragment: Option<String>,
 }
 
 /// `sendCandidates`: each candidate's JSON in base64, the list zipped.
@@ -539,10 +544,17 @@ pub enum Event {
     Speakers {
         /// Who shares the screen.
         sharer: Option<Sharer>,
+        /// The sessions the call lists (`speakers.List`), the sharer's
+        /// among them when it lists it: a stale mark outlives an answer
+        /// that still names its session.
+        listed: Vec<String>,
     },
     /// The call's answer to the screen-share request: the code and words
     /// of its error, none for a yes.
     ScreenShare {
+        /// The session the answer is about, empty when it names none
+        /// (an error frame carries no params).
+        session_id: String,
         /// The error, as (code, message).
         error: Option<(i64, String)>,
     },
@@ -578,6 +590,7 @@ struct SpeakerRaw {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct SpeakersRaw {
+    speakers: Vec<SpeakerRaw>,
     screensharing: Option<SpeakerRaw>,
 }
 
@@ -675,6 +688,7 @@ pub fn decode(text: &str) -> Result<Event, FrameError> {
             let body = zip::decode(enc).map_err(|_| FrameError::Params)?;
             let p: SpeakersRaw = serde_json::from_slice(&body).map_err(|_| FrameError::Params)?;
             Ok(Event::Speakers {
+                listed: p.speakers.into_iter().map(|s| s.session_id).collect(),
                 sharer: p
                     .screensharing
                     .filter(|s| !s.session_id.is_empty())
@@ -692,7 +706,12 @@ pub fn decode(text: &str) -> Result<Event, FrameError> {
                     Some((e.code, e.message))
                 }
             };
-            Ok(Event::ScreenShare { error })
+            // Go ignores params that do not decode: no session then.
+            let named: SpeakerRaw = params_of(params).unwrap_or_default();
+            Ok(Event::ScreenShare {
+                session_id: named.session_id,
+                error,
+            })
         }
         YOU_KICKED => Ok(Event::YouKicked),
         _ => Ok(Event::Other),
@@ -713,6 +732,7 @@ mod tests {
             candidate: "candidate:1 1 udp 2130706431 192.0.2.1 50000 typ host".to_owned(),
             sdp_mid: "0".to_owned(),
             sdp_mline_index: 0,
+            username_fragment: None,
         };
         vec![
             subscribe_conference("ev-0001", "s-0001"),
@@ -839,7 +859,8 @@ mod tests {
                 sharer: Some(Sharer {
                     session_id: "s2".to_owned(),
                     user_id: "u2".to_owned()
-                })
+                }),
+                listed: vec!["s1".to_owned()],
             }
         );
         let refused = json!({"jsonrpc": "2.0", "method": SCREEN_ANSWER,
@@ -848,12 +869,16 @@ mod tests {
         assert_eq!(
             one(refused),
             Event::ScreenShare {
+                session_id: String::new(),
                 error: Some((105, "Screen sharing not switched on".to_owned()))
             }
         );
         assert_eq!(
             one(frame(SCREEN_ANSWER, json!({"session_id": "s2"}))),
-            Event::ScreenShare { error: None }
+            Event::ScreenShare {
+                session_id: "s2".to_owned(),
+                error: None
+            }
         );
         assert_eq!(one(frame(YOU_KICKED, Value::Null)), Event::YouKicked);
     }
@@ -867,7 +892,10 @@ mod tests {
             json!({"speakers": [], "screensharing": {"user_id": "u"}}),
         ] {
             let text = json!({"method": SPEAKERS_STATE, "params": zipped_json(&body)}).to_string();
-            assert_eq!(decode(&text).unwrap(), Event::Speakers { sharer: None });
+            assert!(matches!(
+                decode(&text).unwrap(),
+                Event::Speakers { sharer: None, .. }
+            ));
         }
     }
 

@@ -24,6 +24,7 @@ use std::time::Duration;
 pub mod auth;
 pub mod identity;
 pub mod offer;
+pub mod session;
 pub mod signal;
 #[cfg(test)]
 mod testing;
@@ -166,6 +167,10 @@ pub enum Error {
     /// The guest was not issued ([`auth::AuthError`]).
     #[error(transparent)]
     Auth(#[from] auth::AuthError),
+    /// The provider was asked again before a rejoin and refused
+    /// (`refresh credentials`).
+    #[error("refresh credentials: {0}")]
+    Refresh(auth::AuthError),
     /// A signalling failure, in words that name no room.
     #[error("{0}")]
     Signal(String),

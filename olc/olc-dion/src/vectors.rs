@@ -289,6 +289,7 @@ fn signal_client_frames_are_gos() {
         candidate: "candidate:1 1 udp 2130706431 192.0.2.1 50000 typ host".to_owned(),
         sdp_mid: "0".to_owned(),
         sdp_mline_index: 0,
+        username_fragment: None,
     };
     let transceivers = [
         Transceiver {
@@ -354,11 +355,11 @@ fn described(event: Result<Event, frames::FrameError>) -> Value {
         Ok(Event::SpeakerDisconnected { session_id }) => {
             json!({"kind": "speaker_disconnected", "session_id": session_id})
         }
-        Ok(Event::Speakers { sharer }) => json!({
+        Ok(Event::Speakers { sharer, .. }) => json!({
             "kind": "speakers",
             "sharer": sharer.map(|s| json!({"session_id": s.session_id, "user_id": s.user_id})),
         }),
-        Ok(Event::ScreenShare { error }) => json!({
+        Ok(Event::ScreenShare { error, .. }) => json!({
             "kind": "screen_share",
             "error": error.map(|(code, message)| json!({"code": code, "message": message})),
         }),
