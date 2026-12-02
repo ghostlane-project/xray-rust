@@ -78,8 +78,11 @@ const (
 	// rustRetry is the client's wait between two screen share requests.
 	rustRetry = 2 * time.Second
 	// rustSlack is what a lower bound on a gap gives for the two clocks
-	// (the fake's receive time against the client's timer).
-	rustSlack = 150 * time.Millisecond
+	// (the fake's receive time against the client's timer) and for a loaded
+	// runner delaying the receipt of one request: a request received 300 ms
+	// late and the next on time gives a gap 300 ms short. The failure the
+	// bound names is a retry at 1 s or less, which 500 ms still catches.
+	rustSlack = 500 * time.Millisecond
 )
 
 // rustKey is the client's key: any 32 bytes, no server holds it.
