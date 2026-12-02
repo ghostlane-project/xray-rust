@@ -18,6 +18,7 @@
 # the FIRST room (run number 0), so a hand run takes the SECOND by default
 # (-olcrtc.gate-run-number=1); DION_LIVE_RUN_NUMBER=<n> picks another. Two
 # parties in one room break both runs: look at the release gate before a run.
+# The file must be mode 600 (refused otherwise).
 #
 # <rooms-file> is read here, into OLCRTC_GATE_DION_ROOMS, and never echoed. ALL
 # output goes through a scrub that replaces each line of the file, each slug in
@@ -25,29 +26,39 @@
 # failing one ends the script before any room is touched.
 # DION_LIVE_SELFTEST_ONLY=1 runs the self-test and nothing else.
 # DION_LIVE_RUN overrides the -run pattern; extra arguments go to go test.
+# TMPDIR points inside the script's own work directory while go test runs, so
+# what a timed-out test leaves behind (its slug and key files) is removed by
+# the script's trap.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
 # dion_scrub_script <rooms-file> <out>: writes a sed script (mode 600) that
-# hides every room named in <rooms-file>.
+# hides every room named in <rooms-file>, in any letter case (the rules carry
+# sed's I flag, and the link is split on /event/ in any case).
 dion_scrub_script() {
-	local file=$1 out=$2 line slug n=0
+	local file=$1 out=$2 line slug lower prefix n=0
 	: >"$out"
 	chmod 600 "$out"
 	while IFS= read -r line || [ -n "$line" ]; do
 		line=${line%$'\r'}
 		[ -n "$line" ] || continue
 		n=$((n + 1))
-		slug=${line##*/event/}
+		slug=$line
+		lower=${line,,}
+		if [[ $lower == */event/* ]]; then
+			# The last /event/, whatever its case.
+			prefix=${lower%/event/*}
+			slug=${line:$((${#prefix} + 7))}
+		fi
 		slug=${slug%%[?#]*}
 		slug=${slug%/}
-		slug=${slug#dion://}
+		[[ ${slug,,} != dion://* ]] || slug=${slug:7}
 		# Longest forms first: the line, then dion://<slug>, then the bare slug.
-		printf 's|%s|<room-%d>|g\n' "$(dion_sed_escape "$line")" "$n" >>"$out"
+		printf 's|%s|<room-%d>|gI\n' "$(dion_sed_escape "$line")" "$n" >>"$out"
 		if [ -n "$slug" ]; then
-			printf 's|dion://%s|<room-%d>|g\n' "$(dion_sed_escape "$slug")" "$n" >>"$out"
-			printf 's|%s|<room-%d>|g\n' "$(dion_sed_escape "$slug")" "$n" >>"$out"
+			printf 's|dion://%s|<room-%d>|gI\n' "$(dion_sed_escape "$slug")" "$n" >>"$out"
+			printf 's|%s|<room-%d>|gI\n' "$(dion_sed_escape "$slug")" "$n" >>"$out"
 		fi
 	done <"$file"
 }
@@ -71,13 +82,21 @@ dion_scrub_selftest() {
 	chmod 700 "$dir"
 	fake=$dir/rooms
 	script=$dir/scrub.sed
-	printf '%s\n%s\n' 'https://dion.vc/event/abc-def-ghi' 'zzz-yyy-xxx' >"$fake"
+	# Entries as a person writes them: a plain link, a bare slug, a link with
+	# a query, one with a trailing slash, one in capitals.
+	printf '%s\n' 'https://dion.vc/event/abc-def-ghi' 'zzz-yyy-xxx' \
+		'https://dion.vc/event/ppp-qqq-rrr?utm=1' 'https://dion.vc/event/ttt-uuu-vvv/' \
+		'HTTPS://DION.VC/Event/WWW-XXX-YYY' >"$fake"
 	dion_scrub_script "$fake" "$script"
-	out=$(printf '%s\n' 'joined https://dion.vc/event/abc-def-ghi ok' 'slug abc-def-ghi again dion://abc-def-ghi' 'second zzz-yyy-xxx' | sed -f "$script")
+	out=$(printf '%s\n' 'joined https://dion.vc/event/abc-def-ghi ok' 'slug abc-def-ghi again dion://abc-def-ghi' 'second zzz-yyy-xxx' \
+		'q https://dion.vc/event/ppp-qqq-rrr?utm=1 and ppp-qqq-rrr' 't https://dion.vc/event/ttt-uuu-vvv/ and ttt-uuu-vvv' \
+		'c https://DION.vc/EVENT/Www-Xxx-Yyy and WWW-XXX-YYY and dion://Www-Xxx-Yyy and www-xxx-yyy' | sed -f "$script")
 	/bin/rm -rf "$dir"
-	case $out in *abc-def-ghi* | *zzz-yyy-xxx*) olc_die "dion-live: the scrub's self-test failed: a slug got through" ;; esac
-	case $out in *'<room-1>'*) ;; *) olc_die "dion-live: the scrub's self-test failed: no <room-1>" ;; esac
-	case $out in *'<room-2>'*) ;; *) olc_die "dion-live: the scrub's self-test failed: no <room-2>" ;; esac
+	case ${out,,} in *abc-def-ghi* | *zzz-yyy-xxx* | *ppp-qqq-rrr* | *ttt-uuu-vvv* | *www-xxx-yyy*) olc_die "dion-live: the scrub's self-test failed: a slug got through" ;; esac
+	local k
+	for k in 1 2 3 4 5; do
+		case $out in *"<room-$k>"*) ;; *) olc_die "dion-live: the scrub's self-test failed: no <room-$k>" ;; esac
+	done
 }
 
 # The hand run takes the second room unless told otherwise.
@@ -95,6 +114,7 @@ bin=${1:?usage: dion-live.sh <ghostlane-engine-bin> <rooms-file>}
 rooms=${2:?usage: dion-live.sh <ghostlane-engine-bin> <rooms-file>}
 shift 2
 [ -r "$rooms" ] || olc_die "dion-live: no rooms file"
+[ "$(stat -c %a "$rooms")" = 600 ] || olc_die "dion-live: the rooms file must be mode 600"
 
 work=$(mktemp -d)
 chmod 700 "$work"
@@ -111,6 +131,9 @@ cd "$engine"
 
 OLCRTC_GATE_DION_ROOMS=$(paste -sd, "$rooms")
 export OLCRTC_GATE_DION_ROOMS
+# What a test that times out leaves in its temp directory is removed by the
+# trap above, with the rest of $work.
+export TMPDIR=$work
 set +e
 env -u OLCRTC_GATE_LINK -u OLCRTC_GATE_TELEMOST_ROOMS -u OLCRTC_GATE_WBSTREAM_ROOMS \
 	-u OLCRTC_GATE_VKCALLS_ROOMS -u OLCRTC_GATE_MTSLINK_ROOMS -u OLCRTC_GATE_MAX_ROOMS \
