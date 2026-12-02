@@ -53,6 +53,55 @@ pub fn load(name: &str) -> Value {
     file["cases"].clone()
 }
 
+/// The engine commit the DION vectors are made from: `OLC_PIN` in
+/// `olc/interop/lib.sh`, read at build time. The `dion` packages do not
+/// exist at [`PIN`], so their vectors carry this pin in their envelope.
+///
+/// # Panics
+/// When `lib.sh` names no `OLC_PIN` or it is not 40 lowercase hex digits.
+#[must_use]
+pub fn engine_pin() -> &'static str {
+    const LIB: &str = include_str!("../../lib.sh");
+    let pin = LIB
+        .lines()
+        .find_map(|l| l.strip_prefix("OLC_PIN="))
+        .expect("olc/interop/lib.sh has no OLC_PIN");
+    assert!(
+        pin.len() == 40 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "OLC_PIN is not 40 lowercase hex digits"
+    );
+    pin
+}
+
+/// The directory of the vectors for [`engine_pin`].
+#[must_use]
+pub fn engine_vectors_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("vectors")
+        .join(&engine_pin()[..8])
+}
+
+/// [`load`] for a vector file made at [`engine_pin`]: `cases`, after
+/// checking the envelope's pin is it.
+///
+/// # Panics
+/// When the file is missing, is not JSON, or names another pin.
+#[must_use]
+pub fn load_engine(name: &str) -> Value {
+    let path = engine_vectors_dir().join(name);
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let file: Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    assert_eq!(
+        file["pin"],
+        engine_pin(),
+        "{name} was generated at another pin"
+    );
+    file["cases"].clone()
+}
+
 /// Lowercase hex.
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {

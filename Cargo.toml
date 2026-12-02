@@ -25,6 +25,7 @@ members = [
     "olc/olc-jitsi",
     "olc/olc-mtslink",
     "olc/olc-vkcalls",
+    "olc/olc-dion",
     "olc/olc-client",
     "olc/olc-ffi",
     "olc/interop/oracle-client",
