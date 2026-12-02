@@ -28,8 +28,7 @@
 //     (the camera or the line is not there), 100 "Speaker not found";
 //   - the answer to screensharing_switch_on is
 //     server:response:your_screensharing_switch_on, as the real call names
-//     it. The pinned Go engine decodes another name and ignores this one: it
-//     goes on asking through the speakers state, which names the sharer;
+//     it, and the pinned Go engine reads it by that name;
 //   - server:screensharing_switched_on, server:screensharing_switched_off
 //     {session_id} and server:speaker_cam_state_changed {session_id,
 //     cam_state} go to the other guests;
@@ -102,10 +101,9 @@ const (
 	methodVideoRsp    = "server:response:get_video_from_user"
 	methodScreenRsp   = "server:response:get_screensharing_from_user"
 	// methodSwitchOnRsp is what the real call answers the switch-on with.
-	// The Go engine decodes server:response:screensharing_switch_on, a name
-	// the real call never sends: a fix is landing in the engine. The pinned
-	// engine ignores this one and learns the share is on from the speakers
-	// state, which is enough.
+	// The engine reads it by this name too (methodScreenOnRsp) since the
+	// pin ae745514; before, it decoded another name and learned the share
+	// was on from the speakers state.
 	methodSwitchOnRsp = "server:response:your_screensharing_switch_on"
 	// What the real call says on a quiet socket, from a live trace (a quiet
 	// 60 s cell and three joins): a heartbeat every 5 s to every joined

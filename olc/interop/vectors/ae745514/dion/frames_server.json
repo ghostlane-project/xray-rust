@@ -1,5 +1,5 @@
 {
- "pin": "02ae1fdc12431f0e57c2ed4384afd7fd68296406",
+ "pin": "ae7455145c62294094c551569fae4165823b6ed2",
  "generator": "internal/engine/dion/zz_vectors_test.go",
  "sources": [
   "internal/engine/dion/signal.go:236-340 (decodeFrame, decodeSpeakers)",
