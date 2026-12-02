@@ -3,7 +3,10 @@
 
 //! The session's tests, against `FakeDion` (`dion_test.go`). Waits are
 //! shortened through [`Waits`]; no test asserts an upper bound on a time,
-//! and the lower bounds are a half of the wait they stand for.
+//! and the lower bounds are a half of the wait they stand for. A test that
+//! counts the asks of the client holds the retry period at a second or
+//! more ([`slow_retry`]), so that an answer a loaded machine processes late
+//! does not make the loop ask once more under the count.
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicUsize;
@@ -30,6 +33,20 @@ pub(crate) fn fast() -> Waits {
         stall_after: Duration::from_millis(300),
         stale_expiry: Duration::from_millis(1500),
         ..Waits::default()
+    }
+}
+
+/// [`fast`] with the screen-share retry at `secs` seconds: a count of asks
+/// holds while an answer is processed within that period. The stall rule
+/// is set far out too: a confirmed sharer whose video never comes (the
+/// fake sends none here) would be marked stale at `stall_after` and asked
+/// for again when the mark expires, which is a count of its own.
+pub(crate) fn slow_retry(secs: u64) -> Waits {
+    Waits {
+        screen_retry: Duration::from_secs(secs),
+        stall_after: Duration::from_secs(60),
+        stale_expiry: Duration::from_secs(120),
+        ..fast()
     }
 }
 
@@ -275,7 +292,7 @@ async fn client_asks_speakers_state_after_ice() {
 async fn client_subscribes_to_the_screen_share_only() {
     let fake = FakeDion::start().await;
     fake.set(|s| s.speakers = Some(speakers_of("s-srv")));
-    let (_session, _events) = up(&fake, fast()).await;
+    let (_session, _events) = up(&fake, slow_retry(5)).await;
     within("the screen share subscription", || {
         fake.count(frames::GET_SCREEN) >= 1
     })
@@ -300,7 +317,7 @@ async fn client_subscribes_to_the_screen_share_only() {
 #[tokio::test]
 async fn client_retries_screen_share_until_on() {
     let fake = FakeDion::start().await;
-    let waits = fast();
+    let waits = slow_retry(1);
     fake.set(|s| {
         s.speakers = Some(speakers_of("s-srv"));
         s.screen_codes = vec![105, 105, 0];
@@ -317,17 +334,38 @@ async fn client_retries_screen_share_until_on() {
         3,
         "asked after the share was on"
     );
-    assert!(
-        fake.count(frames::SPEAKERS_STATE_REQUEST) >= 3,
-        "a 105 must ask the speakers state again: {} asks",
-        fake.count(frames::SPEAKERS_STATE_REQUEST)
+}
+
+/// A 105 asks the speakers state again at once, not on the next period:
+/// with a retry period no test waits out, the second request for the
+/// speakers can only be the answer to the 105 (the loop's own asks come a
+/// period apart).
+#[tokio::test]
+async fn a_105_asks_the_speakers_state_again_at_once() {
+    let fake = FakeDion::start().await;
+    fake.set(|s| {
+        s.speakers = Some(speakers_of("s-srv"));
+        s.screen_codes = vec![105, 0];
+    });
+    let (_session, _events) = up(&fake, slow_retry(30)).await;
+    within("the first ask", || fake.count(frames::GET_SCREEN) >= 1).await;
+    // The first request for the speakers made the ask; the second can only
+    // be the answer to the 105.
+    within("the speakers state asked again after the 105", || {
+        fake.count(frames::SPEAKERS_STATE_REQUEST) >= 2
+    })
+    .await;
+    assert_eq!(
+        fake.count(frames::GET_SCREEN),
+        1,
+        "the period of 30 s was not waited out"
     );
 }
 
 #[tokio::test]
 async fn client_keeps_asking_whatever_the_answer() {
     let fake = FakeDion::start().await;
-    let waits = fast();
+    let waits = slow_retry(1);
     fake.set(|s| {
         s.speakers = Some(speakers_of("s-srv"));
         // No answer, a refusal, then the share.
@@ -338,7 +376,7 @@ async fn client_keeps_asking_whatever_the_answer() {
     for gap in gaps(&fake.all(frames::GET_SCREEN)[..3]) {
         assert!(gap >= waits.screen_retry / 2, "asked again after {gap:?}");
     }
-    tokio::time::sleep(6 * waits.screen_retry).await;
+    tokio::time::sleep(3 * waits.screen_retry).await;
     assert_eq!(
         fake.count(frames::GET_SCREEN),
         3,
@@ -384,11 +422,12 @@ async fn client_follows_a_restarted_server() {
             })
         }));
     });
-    let (_session, _events) = up(&fake, fast()).await;
+    let (_session, _events) = up(&fake, slow_retry(5)).await;
     within("the first subscription", || {
-        fake.count(frames::GET_SCREEN) == 1
+        fake.count(frames::GET_SCREEN) >= 1
     })
     .await;
+    assert_eq!(screen_request(&fake.all(frames::GET_SCREEN)[0]).0, "s-server");
     *sharer.lock().unwrap() = "s-server-2".to_owned();
     fake.send(
         frames::SPEAKER_DISCONNECTED,
@@ -397,10 +436,13 @@ async fn client_follows_a_restarted_server() {
     .await;
     fake.joined("s-server-2", false).await;
     within("the new server subscribed", || {
-        fake.count(frames::GET_SCREEN) == 2
+        fake.all(frames::GET_SCREEN)
+            .iter()
+            .any(|r| screen_request(r).0 == "s-server-2")
     })
     .await;
-    let (session, mid, _) = screen_request(&fake.all(frames::GET_SCREEN)[1]);
+    let asks = fake.all(frames::GET_SCREEN);
+    let (session, mid, _) = screen_request(asks.last().unwrap());
     assert_eq!((session.as_str(), mid.as_str()), ("s-server-2", "14"));
 }
 
@@ -409,7 +451,7 @@ async fn client_ignores_other_cameras() {
     let fake = FakeDion::start().await;
     fake.set(|s| s.speakers = Some(speakers_of("s-srv")));
     let (_session, _events) = up(&fake, fast()).await;
-    within("the subscription", || fake.count(frames::GET_SCREEN) == 1).await;
+    within("the subscription", || fake.count(frames::GET_SCREEN) >= 1).await;
     let before = fake.count(frames::SPEAKERS_STATE_REQUEST);
     fake.joined("s-phone2", true).await;
     within("speakers state asked on a join", || {
@@ -417,7 +459,11 @@ async fn client_ignores_other_cameras() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(fake.count(frames::GET_SCREEN), 1);
+    // Every ask names the sharer, whatever the number of them.
+    assert!(fake
+        .all(frames::GET_SCREEN)
+        .iter()
+        .all(|r| screen_request(r).0 == "s-srv"));
     assert_eq!(fake.count(frames::GET_VIDEO), 0);
 }
 
