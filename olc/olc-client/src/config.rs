@@ -363,7 +363,8 @@ impl Config {
     /// room by its host alone: an MTS join link names the owner's account
     /// and the event (Go's gate withholds both ids), a VK join link is the
     /// call's whole secret, and an engine's own URL carries the guest's
-    /// tokens. Another engine's room is an address and is named as it is.
+    /// tokens. A room under a provider or engine the client does not know is
+    /// `<hidden>`. Another engine's room is an address and is named as it is.
     #[must_use]
     pub fn room_label(&self, room: &str) -> String {
         if self.is_video_carrier() {
@@ -371,6 +372,12 @@ impl Config {
                 Some(host) => format!("{host}/<hidden>"),
                 None => "<malformed room link>".to_owned(),
             };
+        }
+        // A provider or an engine the client does not know (a misspelt
+        // DION among them) is no carrier whose room is an address: its
+        // room may be any carrier's whole secret.
+        if self.engine_name().is_err() {
+            return "<hidden>".to_owned();
         }
         if self.provider != PROVIDER_SALUTEJAZZ {
             return room.to_owned();
@@ -771,6 +778,12 @@ mod tests {
                 "{name:?}"
             );
             assert!(!Config::engine_carries_video(name));
+            // And its room is as hidden as DION's own: a bare slug is the
+            // room's whole secret, whatever the provider's spelling.
+            let label = cfg.room_label("abc-def-ghi");
+            assert!(!label.contains("abc-def-ghi"), "{name:?}: {label}");
+            let shown = format!("{cfg:?}");
+            assert!(!shown.contains("abc-def-ghi"), "{name:?}: {shown}");
         }
     }
 
