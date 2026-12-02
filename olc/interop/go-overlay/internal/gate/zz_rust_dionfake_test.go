@@ -43,10 +43,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/openlibrecommunity/olcrtc/internal/engine/dionfake"
 )
@@ -286,11 +288,22 @@ func TestDionFakeRefusesWhatItCannotServe(t *testing.T) {
 	}
 }
 
-// TestGateRustDionFake is the gate on the dionfake target.
-func TestGateRustDionFake(t *testing.T) {
-	if *gateTargetName != targetDionFake {
-		t.Skip("the DION fake-call gate runs with -olcrtc.gate-target=dionfake")
-	}
+// dionFakeRun is one pass of the gate over a hub.
+type dionFakeRun struct {
+	rep      Report
+	opt      Options
+	target   *DionFakeTarget
+	watch    *mtsLogWatch
+	flavours []string
+}
+
+// runDionFake is the gate's plan on the dionfake target over `hub`, for the
+// scenarios `keep` names (all of S0-S5 for a nil one). It fails the test for
+// a flavour or a room it cannot serve, and for a cell that fails unless
+// `failing` says the run expects one (it is logged then, and the caller reads
+// the report).
+func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, failing bool) dionFakeRun {
+	t.Helper()
 	root := moduleRoot(t)
 	dir, err := resolveDir(root, *gateDir)
 	if err != nil {
@@ -300,13 +313,8 @@ func TestGateRustDionFake(t *testing.T) {
 	if err := os.MkdirAll(dir, artifactsPerm); err != nil {
 		t.Fatal(err)
 	}
-	hub, err := dionfake.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(hub.Close)
 	capture := StartCapture()
-	defer capture.Stop()
+	t.Cleanup(capture.Stop)
 	// The watch sits between the logger and the capture: it reads the
 	// lines as they were written.
 	watch := newMTSLogWatch(log.Writer())
@@ -317,6 +325,9 @@ func TestGateRustDionFake(t *testing.T) {
 	registryMu.Lock()
 	saved := registry
 	registry = rtcScenarios(saved)
+	if keep != nil {
+		registry = slices.DeleteFunc(registry, func(s Scenario) bool { return !keep(s) })
+	}
 	registryMu.Unlock()
 	t.Cleanup(func() {
 		registryMu.Lock()
@@ -347,12 +358,30 @@ func TestGateRustDionFake(t *testing.T) {
 	RunPlan(runContext(t), opt, func(name string, cell func() error) {
 		t.Run(name, func(t *testing.T) {
 			if err := cell(); err != nil {
+				if failing {
+					t.Logf("cell failed, as this run expects: %v", err)
+					return
+				}
 				t.Error(err)
 			}
 		})
 	})
 	log.SetOutput(watch.next)
-	rep := rec.Report()
+	return dionFakeRun{rep: rec.Report(), opt: opt, target: target, watch: watch, flavours: flavours}
+}
+
+// TestGateRustDionFake is the gate on the dionfake target.
+func TestGateRustDionFake(t *testing.T) {
+	if *gateTargetName != targetDionFake {
+		t.Skip("the DION fake-call gate runs with -olcrtc.gate-target=dionfake")
+	}
+	hub, err := dionfake.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	run := runDionFake(t, hub, nil, false)
+	rep, opt, target, watch, flavours := run.rep, run.opt, run.target, run.watch, run.flavours
 	for _, c := range rep.Cells {
 		t.Logf("cell %s: %s %v %q", c.ID, c.Status, c.Metrics, c.Failures)
 	}
@@ -397,5 +426,60 @@ func TestGateRustDionFake(t *testing.T) {
 				strings.Join(samples, "\n"))
 		}
 		t.Logf("rust client: %d log lines, %d with a secret of the join", lines, leaks)
+	}
+}
+
+// TestGateRustDionFakeWithoutHeartbeat holds the client's idle rule to a
+// call that goes quiet: the real call sends a heartbeat every 5 s, which is
+// what keeps the client (like the engine's, a 60 s read idle limit) from
+// dropping a quiet socket. With the heartbeat switched off the hub says
+// nothing after the join, and S4 (a quiet minute) must see the client drop
+// the socket at its limit and join again: a rejoin the quiet cell counts as
+// a reconnect, so the cell does not pass. It runs S4 alone, with its quiet lengthened to 90 s.
+func TestGateRustDionFakeWithoutHeartbeat(t *testing.T) {
+	if *gateTargetName != targetDionFake {
+		t.Skip("the DION fake-call gate runs with -olcrtc.gate-target=dionfake")
+	}
+	hub, err := dionfake.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	hub.SetHeartbeat(0)
+	// S4's own minute ends before the client's 60 s idle limit does (the
+	// client's last frame from the call comes a few seconds into the cell):
+	// the quiet is lengthened to run past it.
+	saved := quietAfterLoad
+	quietAfterLoad = 90 * time.Second
+	t.Cleanup(func() { quietAfterLoad = saved })
+	run := runDionFake(t, hub, func(s Scenario) bool { return s.ID == "S4" }, true)
+
+	cells := 0
+	for _, c := range run.rep.Cells {
+		if !strings.HasSuffix(c.ID, "/S4") {
+			continue
+		}
+		cells++
+		t.Logf("cell %s: %s %v %q", c.ID, c.Status, c.Metrics, c.Failures)
+		if fmt.Sprint(c.Status) == "pass" {
+			t.Errorf("S4 passed on a call that says nothing: the client held a silent socket past its idle limit")
+		}
+	}
+	if cells == 0 {
+		t.Error("S4 did not run")
+	}
+	run.target.mu.Lock()
+	ended := append([]dionEnd(nil), run.target.ended...)
+	run.target.mu.Unlock()
+	joins := 0
+	for _, e := range ended {
+		for _, j := range e.state.Joins {
+			if j.Guest == rustFlavour {
+				joins++
+			}
+		}
+	}
+	if joins < 2 {
+		t.Errorf("the client joined %d times in a quiet minute with no heartbeat, want at least 2 (the drop at the idle limit and the rejoin)", joins)
 	}
 }

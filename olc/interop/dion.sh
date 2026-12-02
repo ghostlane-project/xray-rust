@@ -16,8 +16,12 @@
 #         over VP8 on the dionfake target, the Go server (engine dion on
 #         the overlay's dionfake provider: the engine has no direct
 #         credentials for DION) and the client in one forwarding fake call
-#         (internal/engine/dionfake); with it runs the test that holds the
-#         room's checks to what they name;
+#         (internal/engine/dionfake), whose hub says what the real call
+#         says (a heartbeat every 5 s, no answer to client_stat_zip); with
+#         it run the test that holds the room's checks to what they name
+#         and the one that holds the client's idle rule to a hub with its
+#         heartbeat off (S4 alone, the client drops the quiet socket and
+#         joins again);
 #   rust  the TestRustDion* tests (internal/engine/dion): the Rust client
 #         against the engine's own fake call, one guest: the identity, the
 #         join and the subscription to the sharer, the retry after a refusal,
@@ -33,7 +37,7 @@ set -euo pipefail
 
 OLC_CARRIER=dion
 OLC_GATE_TARGET=dionfake
-OLC_GATE_RUN='^(TestGateRustDionFake|TestDionRoomFailuresNameWhatARoomSawWrong)$'
+OLC_GATE_RUN='^(TestGateRustDionFake|TestGateRustDionFakeWithoutHeartbeat|TestDionRoomFailuresNameWhatARoomSawWrong)$'
 OLC_RUST_PKG=./internal/engine/dion
 OLC_RUST_RUN='^TestRustDion'
 OLC_GO_PKGS=(./internal/engine/dion ./internal/engine/dionfake)

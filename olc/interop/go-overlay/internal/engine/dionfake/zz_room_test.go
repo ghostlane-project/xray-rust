@@ -416,3 +416,102 @@ func TestServeFakeDion(t *testing.T) {
 		t.Errorf("served for %s without the parent closing stdin", serveLifetime)
 	}
 }
+
+// beats counts the heartbeats a guest is sent in the next `d`, and lists
+// the methods of everything else it was sent.
+func (r *rawGuest) beats(d time.Duration) (n int, others []string) {
+	r.t.Helper()
+	deadline := time.After(d)
+	for {
+		select {
+		case f, ok := <-r.frames:
+			if !ok {
+				r.t.Fatal("the socket closed")
+			}
+			var got string
+			_ = json.Unmarshal(f["method"], &got)
+			if got == methodHeartbeat {
+				n++
+			} else {
+				others = append(others, got)
+			}
+		case <-deadline:
+			return n, others
+		}
+	}
+}
+
+// The hub says on a quiet socket what the real call says in a live trace: a
+// heartbeat to every joined session at the hub's period, an answer to each
+// pc_ice_stat, and no answer to client_stat_zip.
+func TestTheHubSaysOnAQuietSocketWhatTheRealCallSays(t *testing.T) {
+	hub, err := Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	if got := time.Duration(hub.beat.Load()); got != HeartbeatEvery || HeartbeatEvery != 5*time.Second {
+		t.Errorf("the default heartbeat is %s, want 5s", got)
+	}
+	hub.SetHeartbeat(50 * time.Millisecond)
+	room := hub.Open()
+	a := joinRaw(t, room, "a")
+	b := joinRaw(t, room, "b")
+
+	// Each guest is sent a heartbeat of its own, again and again.
+	for _, g := range []*rawGuest{a, b} {
+		g.expect(methodHeartbeat)
+		g.expect(methodHeartbeat)
+		g.expect(methodHeartbeat)
+	}
+
+	// pc_ice_stat is answered once per request; client_stat_zip never.
+	a.send(methodPCIceStat, map[string]any{})
+	a.send(methodPCIceStat, map[string]any{})
+	a.send(methodClientStat, map[string]any{})
+	a.send(methodClientStat, map[string]any{})
+	_, others := a.beats(600 * time.Millisecond)
+	answers := 0
+	for _, m := range others {
+		switch m {
+		case methodPCIceStatRsp:
+			answers++
+		case methodConnected, methodYouJoined:
+		default:
+			t.Errorf("the hub sent %q to a guest that sent two stat reports", m)
+		}
+	}
+	if answers != 2 {
+		t.Errorf("%d answers to 2 pc_ice_stat, want 2", answers)
+	}
+	member := room.member(a.session)
+	member.mu.Lock()
+	stats := member.stats
+	member.mu.Unlock()
+	if stats != 2 {
+		t.Errorf("the room counted %d client_stat reports, want 2", stats)
+	}
+	if st := room.State(); len(st.Strays) != 0 || len(st.Refused) != 0 {
+		t.Errorf("state = %+v", st)
+	}
+	room.Close()
+}
+
+// A hub with its heartbeat off says nothing on a quiet socket: the case the
+// client's idle rule is held to.
+func TestAHubWithoutAHeartbeatSaysNothing(t *testing.T) {
+	hub, err := Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	hub.SetHeartbeat(0)
+	room := hub.Open()
+	a := joinRaw(t, room, "a")
+	a.send(methodClientStat, map[string]any{})
+	n, others := a.beats(500 * time.Millisecond)
+	if n != 0 || len(others) != 0 {
+		t.Errorf("a quiet hub sent %d heartbeats and %q", n, others)
+	}
+	room.Close()
+}

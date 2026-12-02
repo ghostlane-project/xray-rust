@@ -107,16 +107,18 @@ const (
 	// engine ignores this one and learns the share is on from the speakers
 	// state, which is enough.
 	methodSwitchOnRsp = "server:response:your_screensharing_switch_on"
-	// The stat reports are answered, which keeps an idle socket from being
-	// silent: both engines read the socket under a 60 s idle limit and
-	// the engine holds live calls for hours, so the real call says
-	// something on a quiet socket. What it says is not known; neither
-	// decoder reads these.
-	methodClientStatRsp = "server:response:client_stat_zip"
-	methodPCIceStatRsp  = "server:response:pc_ice_stat"
-	methodSwitchedOn    = "server:screensharing_switched_on"
-	methodSwitchedOff   = "server:screensharing_switched_off"
-	methodCamChanged    = "server:speaker_cam_state_changed"
+	// What the real call says on a quiet socket, from a live trace (a quiet
+	// 60 s cell and three joins): a heartbeat every 5 s to every joined
+	// session (the longest gap between incoming frames was 5 s), an answer
+	// to each pc_ice_stat, and no answer to client_stat_zip, ever. Both
+	// engines read the socket under a 60 s idle limit; it is the heartbeat
+	// that keeps a quiet room's socket from being dropped, so a hub
+	// without one (SetHeartbeat(0)) shows the rule at work.
+	methodHeartbeat    = "server:notify:main:heartbeat"
+	methodPCIceStatRsp = "server:response:pc_ice_stat"
+	methodSwitchedOn   = "server:screensharing_switched_on"
+	methodSwitchedOff  = "server:screensharing_switched_off"
+	methodCamChanged   = "server:speaker_cam_state_changed"
 
 	methodSubscribe     = "client:main:request:subscribe:conference"
 	methodSDPOffer      = "client:request:media:sdp_offer"
@@ -131,6 +133,9 @@ const (
 	methodScreenQuality = "client:request:screensharing_quality_change"
 	methodScreenOff     = "client:request:screensharing_switch_off"
 )
+
+// HeartbeatEvery is the real call's heartbeat period.
+const HeartbeatEvery = 5 * time.Second
 
 // Guest is what a provider would hand an engine for one guest of a room: the
 // engine's direct credentials (URL, Token, Extra).
@@ -247,6 +252,8 @@ type member struct {
 	user    string
 	conn    *websocket.Conn
 	wmu     sync.Mutex
+	// stop ends the member's heartbeat with its socket.
+	stop chan struct{}
 
 	mu       sync.Mutex
 	pc       *webrtc.PeerConnection
@@ -302,6 +309,9 @@ type Hub struct {
 	rooms  map[string]*Room // by slug
 	seats  map[string]*seat // by token
 	socket map[string]*pending
+
+	// beat is the heartbeat period in nanoseconds, 0 for none.
+	beat atomic.Int64
 }
 
 // pending is a socket address connect/wss handed out.
@@ -318,10 +328,16 @@ func Start() (*Hub, error) {
 		return nil, fmt.Errorf("dionfake: listen: %w", err)
 	}
 	h := &Hub{ln: ln, rooms: map[string]*Room{}, seats: map[string]*seat{}, socket: map[string]*pending{}}
+	h.beat.Store(int64(HeartbeatEvery))
 	h.srv = &http.Server{Handler: http.HandlerFunc(h.serve), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = h.srv.Serve(ln) }()
 	return h, nil
 }
+
+// SetHeartbeat sets the period of the heartbeat every joined session is sent
+// (the real call's is [HeartbeatEvery]); 0 switches it off. It applies to
+// the sessions that join after it.
+func (h *Hub) SetHeartbeat(d time.Duration) { h.beat.Store(int64(d)) }
 
 // Base is the hub's http://host:port: the API's base, and the address of the
 // sockets.
@@ -630,6 +646,21 @@ func zipDecode(s string, out any) error {
 	return nil
 }
 
+// heartbeat is the call's notice every period to a joined session, until its
+// socket ends.
+func (m *member) heartbeat(every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-tick.C:
+			m.push(methodHeartbeat, nil)
+		}
+	}
+}
+
 // push is a server frame to the member.
 func (m *member) push(method string, params any) {
 	m.send(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
@@ -667,7 +698,8 @@ func (m *member) speaker() map[string]any {
 
 // serveSocket is one guest's signalling socket, to its end.
 func (r *Room) serveSocket(c *websocket.Conn, p *pending) {
-	m := &member{room: r, name: p.seat.name, session: p.session, user: "u-" + p.session, conn: c, slots: map[string]*slot{}}
+	m := &member{room: r, name: p.seat.name, session: p.session, user: "u-" + p.session, conn: c, slots: map[string]*slot{}, stop: make(chan struct{})}
+	defer close(m.stop)
 	defer r.leave(m)
 	m.push(methodConnected, nil)
 	for {
@@ -705,6 +737,9 @@ func (r *Room) take(m *member, method string, params json.RawMessage) {
 		r.joined = append(r.joined, m)
 		r.mu.Unlock()
 		m.push(methodYouJoined, map[string]any{"ice_servers": []any{}})
+		if every := time.Duration(r.hub.beat.Load()); every > 0 {
+			go m.heartbeat(every)
+		}
 		for _, o := range others {
 			o.push(methodSpeakerJoin, map[string]any{
 				"session_id": m.session, "user_id": m.user, "name": m.name, "cam_state": false,
@@ -717,10 +752,10 @@ func (r *Room) take(m *member, method string, params json.RawMessage) {
 	case methodPCIceStat:
 		m.push(methodPCIceStatRsp, map[string]any{})
 	case methodClientStat:
+		// Counted, and never answered: the real call does not.
 		m.mu.Lock()
 		m.stats++
 		m.mu.Unlock()
-		m.push(methodClientStatRsp, map[string]any{})
 	case methodCamState:
 		var p struct {
 			State bool `json:"state"`
