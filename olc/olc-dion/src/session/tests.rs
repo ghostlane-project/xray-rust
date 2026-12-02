@@ -427,7 +427,10 @@ async fn client_follows_a_restarted_server() {
         fake.count(frames::GET_SCREEN) >= 1
     })
     .await;
-    assert_eq!(screen_request(&fake.all(frames::GET_SCREEN)[0]).0, "s-server");
+    assert_eq!(
+        screen_request(&fake.all(frames::GET_SCREEN)[0]).0,
+        "s-server"
+    );
     *sharer.lock().unwrap() = "s-server-2".to_owned();
     fake.send(
         frames::SPEAKER_DISCONNECTED,

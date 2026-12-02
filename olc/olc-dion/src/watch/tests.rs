@@ -368,7 +368,9 @@ async fn a_supervisor_that_dies_ends_the_session() {
     let fake = FakeDion::start().await;
     let (session, mut events) = supervised(&fake, fast()).await;
     within("the session can send", || session.can_send()).await;
-    session.trip.store(true, std::sync::atomic::Ordering::Release);
+    session
+        .trip
+        .store(true, std::sync::atomic::Ordering::Release);
     session.reconnect("test");
     assert_eq!(
         news(&mut events, Duration::from_secs(20)).await,

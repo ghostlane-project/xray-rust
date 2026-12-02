@@ -1094,8 +1094,7 @@ mod tests {
         assert_eq!(listed, vec![at.clone(), "s1".to_owned()]);
         assert_eq!(sharer, None);
         let body = json!({"speakers": [], "screensharing": {"session_id": at, "user_id": "u"}});
-        let Ok(Event::Speakers { sharer, .. }) = decode(&speakers_frame(&body.to_string()))
-        else {
+        let Ok(Event::Speakers { sharer, .. }) = decode(&speakers_frame(&body.to_string())) else {
             panic!("refused")
         };
         assert_eq!(sharer.map(|s| s.session_id), Some(at));
