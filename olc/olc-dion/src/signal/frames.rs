@@ -38,7 +38,7 @@ pub const SCREEN_ANSWER: &str = "server:response:get_screensharing_from_user";
 /// `methodYouKicked`.
 pub const YOU_KICKED: &str = "server:you_kicked";
 /// `methodScreenOnRsp`.
-pub const SCREEN_ON_ANSWER: &str = "server:response:screensharing_switch_on";
+pub const SCREEN_ON_ANSWER: &str = "server:response:your_screensharing_switch_on";
 
 /// `methodSubscribe`.
 pub const SUBSCRIBE: &str = "client:main:request:subscribe:conference";
