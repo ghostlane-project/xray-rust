@@ -503,6 +503,7 @@ impl Generation {
         let rx = self.rx.clone();
         let held = session.rtp_held.guard();
         let on_frame = session.on_frame.clone();
+        let mut arrived = false;
         peer.set_rtp_sink(Some(Box::new(move |p: &RtpPacket| {
             let handler = locked(&on_frame).clone();
             let routed = feed.push(
@@ -520,6 +521,11 @@ impl Generation {
             );
             if routed == reader::Routed::Screen {
                 rx.stamp();
+                if !arrived {
+                    arrived = true;
+                    // The cross-language tests read this line; no id in it.
+                    olc_net::debug!("dion: screen video arriving");
+                }
             }
             held.set(feed.held_bytes());
         })));

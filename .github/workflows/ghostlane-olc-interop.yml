@@ -53,6 +53,7 @@ jobs:
         run: |
           bash olc/interop/vkcalls.sh --dry
           bash olc/interop/mtslink.sh --dry
+          bash olc/interop/dion.sh --dry
 
   engine-client:
     name: fakes with ghostlane-engine as the Rust client
@@ -117,6 +118,14 @@ jobs:
           set -o pipefail
           bash olc/interop/mtslink.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee mtslink.log
 
+      - name: Build the Rust client for the DION cross-language tests
+        run: cargo build --locked --release -p olc-client --bin olc-client --features shaped-tls
+
+      - name: DION, the Rust client in the engine's fake call
+        run: |
+          set -o pipefail
+          bash olc/interop/dion.sh "$PWD/target/release/olc-client" rust 2>&1 | tee dion-rust.log
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -125,6 +134,7 @@ jobs:
             fakeroom.log
             vkcalls.log
             mtslink.log
+            dion-rust.log
             olc/interop/.work/gate-artifacts
           retention-days: 7
           if-no-files-found: warn
