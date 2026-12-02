@@ -94,6 +94,8 @@ expected=(
 	# server frames and their events, the connect/wss call and the socket's handshake.
 	dion/zip.json dion/frames_client.json dion/frames_server.json dion/requests_wss.json
 	dion/refusal_wss.json
+	# The offer (a text of its own, and the frame's params).
+	dion/offer.json dion/offer.sdp
 )
 # internal/zzvectors' own generator (olc-net: Go's form encoding and its
 # Set-Cookie rules) writes net/; its files are expected once it is there.

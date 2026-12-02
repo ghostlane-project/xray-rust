@@ -63,6 +63,7 @@ func TestZZVectors(t *testing.T) {
 	zzServerFrames(t)
 	zzWSSRequests(t)
 	zzWSSRefusals(t)
+	zzOffer(t)
 }
 
 func zzConstantsFile(t *testing.T) {
