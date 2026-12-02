@@ -566,6 +566,44 @@ pub enum Event {
     Other,
 }
 
+/// Not in Go: the ICE servers kept of a `you_joined` (a call lists a
+/// handful; the TURN servers allocated are cut at six after this).
+pub const ICE_SERVERS_MAX: usize = 8;
+/// Not in Go: the URLs kept of one ICE server.
+pub const ICE_URLS_MAX: usize = 16;
+/// Not in Go: the longest URL, user name or credential kept, in bytes. An
+/// ICE server past any of these three bounds is left out whole, as the
+/// sibling crate `olc-vkcalls` leaves it out: a server that is not what a
+/// call hands out is not one to allocate on.
+pub const ICE_TEXT_MAX: usize = 512;
+
+/// The servers of a `you_joined` that are within the bounds
+/// ([`ICE_SERVERS_MAX`] of them, [`ICE_URLS_MAX`] URLs each, every text at
+/// [`ICE_TEXT_MAX`]); an entry past a bound is left out whole, as are
+/// entries with no URL (they name nothing to allocate on). What is built
+/// here is at most the frame's own size: nothing is cloned per URL.
+fn bounded_ice(raw: Vec<IceRaw>) -> Vec<IceServer> {
+    let mut out = Vec::new();
+    for s in raw {
+        if out.len() >= ICE_SERVERS_MAX {
+            break;
+        }
+        let over = s.urls.len() > ICE_URLS_MAX
+            || s.urls.iter().any(|u| u.len() > ICE_TEXT_MAX)
+            || s.username.len() > ICE_TEXT_MAX
+            || s.credential.len() > ICE_TEXT_MAX;
+        if over || s.urls.is_empty() {
+            continue;
+        }
+        out.push(IceServer {
+            urls: s.urls,
+            username: s.username,
+            credential: Zeroizing::new(s.credential),
+        });
+    }
+    out
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct IceRaw {
@@ -650,15 +688,7 @@ pub fn decode(text: &str) -> Result<Event, FrameError> {
         YOU_JOINED => {
             let p: YouJoinedRaw = params_of(params)?;
             Ok(Event::YouJoined {
-                ice_servers: p
-                    .ice_servers
-                    .into_iter()
-                    .map(|s| IceServer {
-                        urls: s.urls,
-                        username: s.username,
-                        credential: Zeroizing::new(s.credential),
-                    })
-                    .collect(),
+                ice_servers: bounded_ice(p.ice_servers),
             })
         }
         SDP_ANSWER => {
@@ -930,5 +960,51 @@ mod tests {
             !shown.contains("secret-1") && !shown.contains("name-1"),
             "{shown}"
         );
+    }
+
+    /// A `you_joined` of one frame that names thousands of URLs and a huge
+    /// credential decodes to a bounded list: `olc_rtc::turn::servers` makes
+    /// a `TurnServer` per URL with its own copy of the credential, so what
+    /// passes this decoder is what is allocated.
+    #[test]
+    fn an_ice_list_is_bounded_whatever_the_frame_names() {
+        let urls: Vec<String> = (0..4000).map(|i| format!("turn:a:{i}")).collect();
+        let many_urls = json!({"urls": urls, "username": "u", "credential": "c".repeat(60_000)});
+        let one_credential = json!({"urls": ["turn:a:1"], "username": "u",
+            "credential": "c".repeat(60_000)});
+        let one_url = json!({"urls": ["turn:".to_owned() + &"a".repeat(2000)], "username": "u",
+            "credential": "c"});
+        let fine = json!({"urls": ["turn:b:1", "turn:b:2"], "username": "u", "credential": "c"});
+        let mut servers = vec![many_urls, one_credential, one_url];
+        servers.extend((0..300).map(|_| fine.clone()));
+        let text = json!({"method": YOU_JOINED, "params": {"ice_servers": servers}}).to_string();
+        assert!(text.len() < crate::signal::READ_LIMIT);
+        let Event::YouJoined { ice_servers } = decode(&text).unwrap() else {
+            panic!("not you_joined")
+        };
+        assert_eq!(ice_servers.len(), ICE_SERVERS_MAX);
+        for s in &ice_servers {
+            assert!(s.urls.len() <= ICE_URLS_MAX);
+            assert!(s.urls.iter().all(|u| u.len() <= ICE_TEXT_MAX));
+            assert!(s.username.len() <= ICE_TEXT_MAX && s.credential.len() <= ICE_TEXT_MAX);
+        }
+        // The servers within the bounds are the ones kept, in order.
+        assert!(ice_servers.iter().all(|s| s.urls[0].starts_with("turn:b:")));
+    }
+
+    /// At the bounds, nothing is cut.
+    #[test]
+    fn an_ice_server_at_the_bounds_is_kept_whole() {
+        let url = format!("turn:{}", "a".repeat(ICE_TEXT_MAX - 5));
+        let urls: Vec<String> = (0..ICE_URLS_MAX).map(|_| url.clone()).collect();
+        let text = json!({"method": YOU_JOINED, "params": {"ice_servers": [
+            {"urls": urls, "username": "u".repeat(ICE_TEXT_MAX),
+             "credential": "c".repeat(ICE_TEXT_MAX)}]}})
+        .to_string();
+        let Event::YouJoined { ice_servers } = decode(&text).unwrap() else {
+            panic!("not you_joined")
+        };
+        assert_eq!(ice_servers.len(), 1);
+        assert_eq!(ice_servers[0].urls.len(), ICE_URLS_MAX);
     }
 }
