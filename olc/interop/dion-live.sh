@@ -14,6 +14,11 @@
 # reconnect a cell reports: read the count in the log before running it
 # again, and look for leftover processes after it.
 #
+# The rooms: the file holds the pool (two rooms). The app's release gate takes
+# the FIRST room (run number 0), so a hand run takes the SECOND by default
+# (-olcrtc.gate-run-number=1); DION_LIVE_RUN_NUMBER=<n> picks another. Two
+# parties in one room break both runs: look at the release gate before a run.
+#
 # <rooms-file> is read here, into OLCRTC_GATE_DION_ROOMS, and never echoed. ALL
 # output goes through a scrub that replaces each line of the file, each slug in
 # it and dion://<slug> with <room-N>; the scrub's self-test runs first and a
@@ -52,6 +57,13 @@ dion_sed_escape() {
 	printf '%s' "$1" | sed -e 's/[][\.*^$|/&]/\\&/g'
 }
 
+# dion_run_number: the run number that picks the room of the pool: the
+# SECOND (1) unless DION_LIVE_RUN_NUMBER says another; the app's release gate
+# takes the first.
+dion_run_number() {
+	printf '%s' "${DION_LIVE_RUN_NUMBER:-1}"
+}
+
 # The self-test: a fake rooms file, a line naming its slug.
 dion_scrub_selftest() {
 	local dir fake script out
@@ -68,7 +80,14 @@ dion_scrub_selftest() {
 	case $out in *'<room-2>'*) ;; *) olc_die "dion-live: the scrub's self-test failed: no <room-2>" ;; esac
 }
 
+# The hand run takes the second room unless told otherwise.
+dion_run_number_selftest() {
+	(unset DION_LIVE_RUN_NUMBER; [ "$(dion_run_number)" = 1 ]) || olc_die "dion-live: the default run number is not the second room's"
+	(DION_LIVE_RUN_NUMBER=0; [ "$(dion_run_number)" = 0 ]) || olc_die "dion-live: DION_LIVE_RUN_NUMBER is not read"
+}
+
 dion_scrub_selftest
+dion_run_number_selftest
 echo "dion-live: the scrub's self-test passed"
 [ "${DION_LIVE_SELFTEST_ONLY:-}" != 1 ] || exit 0
 
@@ -100,7 +119,8 @@ env -u OLCRTC_GATE_LINK -u OLCRTC_GATE_TELEMOST_ROOMS -u OLCRTC_GATE_WBSTREAM_RO
 	-run "${DION_LIVE_RUN:-^TestGateRustLive\$}" -v -olcrtc.gate -olcrtc.gate-target=local \
 	-olcrtc.gate-providers=dion -olcrtc.gate-transports=vp8channel \
 	-olcrtc.gate-rust-live -olcrtc.gate-rust-only -olcrtc.gate-rust-live-scenarios=S0,S1,S2,S3 \
-	-olcrtc.gate-rust-bin="$shim" -olcrtc.gate-dir="$OLC_WORK/gate-artifacts" "$@" 2>&1 |
+	-olcrtc.gate-rust-bin="$shim" -olcrtc.gate-dir="$OLC_WORK/gate-artifacts" \
+	-olcrtc.gate-run-number="$(dion_run_number)" "$@" 2>&1 |
 	sed -f "$scrub" | grep -v '^=== \(RUN\|PAUSE\|CONT\)'
 rc=${PIPESTATUS[0]}
 set -e
