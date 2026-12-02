@@ -1,0 +1,483 @@
+{
+ "pin": "02ae1fdc12431f0e57c2ed4384afd7fd68296406",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/signal.go:236-340 (decodeFrame, decodeSpeakers)",
+  "internal/engine/dion/signal_test.go:98-171 (the frames the engine's fake sends)",
+  "internal/engine/dion/dion_test.go:146-168 (the fake's pushes and its error frames)"
+ ],
+ "cases": {
+  "note": "Server frames and the event decodeFrame makes of each, in the port's words: kind other is a frame decodeFrame ignores (an unknown method), dropped a frame it refuses (not JSON, or a known method whose params do not decode), connected the notice dialSignal reads itself. A zip-valued field is written decoded, as {\"zip\": \u003cjson\u003e}; the frame sent is the zip string. The video and switch-on answers are for the server role and are not here.",
+  "cases": [
+   {
+    "name": "the connected notice",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:notify:main:connected"
+    },
+    "event": {
+     "kind": "connected"
+    }
+   },
+   {
+    "name": "a heartbeat",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:notify:main:heartbeat"
+    },
+    "event": {
+     "kind": "other"
+    }
+   },
+   {
+    "name": "an unknown method",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:something:else",
+     "params": {}
+    },
+    "event": {
+     "kind": "other"
+    }
+   },
+   {
+    "name": "no method",
+    "frame": {
+     "jsonrpc": "2.0",
+     "params": {}
+    },
+    "event": {
+     "kind": "other"
+    }
+   },
+   {
+    "name": "you_joined with one server",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:you_joined",
+     "params": {
+      "ice_servers": [
+       {
+        "credential": "c",
+        "urls": [
+         "turn:x:3478"
+        ],
+        "username": "u"
+       }
+      ]
+     }
+    },
+    "event": {
+     "ice_servers": [
+      {
+       "credential": "c",
+       "urls": [
+        "turn:x:3478"
+       ],
+       "username": "u"
+      }
+     ],
+     "kind": "you_joined"
+    }
+   },
+   {
+    "name": "you_joined with none",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:you_joined",
+     "params": {
+      "ice_servers": []
+     }
+    },
+    "event": {
+     "ice_servers": [],
+     "kind": "you_joined"
+    }
+   },
+   {
+    "name": "you_joined with two servers",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:you_joined",
+     "params": {
+      "ice_servers": [
+       {
+        "credential": "",
+        "urls": [
+         "stun:a:3478"
+        ],
+        "username": ""
+       },
+       {
+        "credential": "c2",
+        "urls": [
+         "turn:b:3478",
+         "turns:b:5349"
+        ],
+        "username": "u2"
+       }
+      ]
+     }
+    },
+    "event": {
+     "ice_servers": [
+      {
+       "credential": "",
+       "urls": [
+        "stun:a:3478"
+       ],
+       "username": ""
+      },
+      {
+       "credential": "c2",
+       "urls": [
+        "turn:b:3478",
+        "turns:b:5349"
+       ],
+       "username": "u2"
+      }
+     ],
+     "kind": "you_joined"
+    }
+   },
+   {
+    "name": "you_joined with params that are no object",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:you_joined",
+     "params": "x"
+    },
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "sdp_answer",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:sdp_answer",
+     "params": {
+      "answer": {
+       "zip": {
+        "sdp": "v=0",
+        "type": "answer"
+       }
+      }
+     }
+    },
+    "event": {
+     "kind": "sdp_answer",
+     "sdp": "v=0"
+    }
+   },
+   {
+    "name": "sdp_answer with an answer that is no zip",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:sdp_answer",
+     "params": {
+      "answer": "not base64!"
+     }
+    },
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "speaker_joined",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:speaker_joined",
+     "params": {
+      "cam_state": true,
+      "name": "n3",
+      "session_id": "s3",
+      "user_id": "u3"
+     }
+    },
+    "event": {
+     "kind": "speaker_joined",
+     "session_id": "s3",
+     "user_id": "u3"
+    }
+   },
+   {
+    "name": "speaker_joined with params that are no object",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:speaker_joined",
+     "params": "x"
+    },
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "speaker_disconnected",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:speaker_disconnected",
+     "params": {
+      "session_id": "s3"
+     }
+    },
+    "event": {
+     "kind": "speaker_disconnected",
+     "session_id": "s3"
+    }
+   },
+   {
+    "name": "speakers with a sharer",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "screensharing": {
+        "name": "n2",
+        "session_id": "s2",
+        "user_id": "u2"
+       },
+       "speakers": [
+        {
+         "cam_state": true,
+         "is_guest": true,
+         "name": "n1",
+         "session_id": "s1",
+         "user_id": "u1"
+        }
+       ]
+      }
+     }
+    },
+    "event": {
+     "kind": "speakers",
+     "sharer": {
+      "session_id": "s2",
+      "user_id": "u2"
+     }
+    }
+   },
+   {
+    "name": "speakers with an empty sharer",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "screensharing": {},
+       "speakers": [
+        {
+         "cam_state": true,
+         "is_guest": true,
+         "name": "n1",
+         "session_id": "s1",
+         "user_id": "u1"
+        }
+       ]
+      }
+     }
+    },
+    "event": {
+     "kind": "speakers",
+     "sharer": null
+    }
+   },
+   {
+    "name": "speakers with a null sharer",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "screensharing": null,
+       "speakers": [
+        {
+         "cam_state": true,
+         "is_guest": true,
+         "name": "n1",
+         "session_id": "s1",
+         "user_id": "u1"
+        }
+       ]
+      }
+     }
+    },
+    "event": {
+     "kind": "speakers",
+     "sharer": null
+    }
+   },
+   {
+    "name": "speakers with no sharer key",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "speakers": []
+      }
+     }
+    },
+    "event": {
+     "kind": "speakers",
+     "sharer": null
+    }
+   },
+   {
+    "name": "speakers with a sharer that has no user",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "screensharing": {
+        "session_id": "s4"
+       },
+       "speakers": [
+        {
+         "cam_state": true,
+         "is_guest": true,
+         "name": "n1",
+         "session_id": "s1",
+         "user_id": "u1"
+        }
+       ]
+      }
+     }
+    },
+    "event": {
+     "kind": "speakers",
+     "sharer": {
+      "session_id": "s4",
+      "user_id": ""
+     }
+    }
+   },
+   {
+    "name": "speakers whose params are no string",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": {}
+    },
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "speakers whose zip is no JSON",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:conf_speakers_state_zip",
+     "params": "bm90IGpzb24="
+    },
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "the screen share answered",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:response:get_screensharing_from_user",
+     "params": {
+      "session_id": "s2",
+      "transceiver_id": "14"
+     }
+    },
+    "event": {
+     "error": null,
+     "kind": "screen_share"
+    }
+   },
+   {
+    "name": "the screen share refused with 105",
+    "frame": {
+     "error": {
+      "code": 105,
+      "message": "Screen sharing not switched on"
+     },
+     "jsonrpc": "2.0",
+     "method": "server:response:get_screensharing_from_user",
+     "params": {
+      "session_id": "s2",
+      "transceiver_id": "14"
+     }
+    },
+    "event": {
+     "error": {
+      "code": 105,
+      "message": "Screen sharing not switched on"
+     },
+     "kind": "screen_share"
+    }
+   },
+   {
+    "name": "the screen share refused with no params",
+    "frame": {
+     "error": {
+      "code": 500,
+      "message": ""
+     },
+     "jsonrpc": "2.0",
+     "method": "server:response:get_screensharing_from_user"
+    },
+    "event": {
+     "error": {
+      "code": 500,
+      "message": ""
+     },
+     "kind": "screen_share"
+    }
+   },
+   {
+    "name": "the screen share with a null error",
+    "frame": {
+     "error": null,
+     "jsonrpc": "2.0",
+     "method": "server:response:get_screensharing_from_user",
+     "params": {
+      "session_id": "s2",
+      "transceiver_id": "14"
+     }
+    },
+    "event": {
+     "error": null,
+     "kind": "screen_share"
+    }
+   },
+   {
+    "name": "you_kicked",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "server:you_kicked"
+    },
+    "event": {
+     "kind": "you_kicked"
+    }
+   },
+   {
+    "name": "a frame that is no JSON",
+    "text": "not json",
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "a frame that is a JSON array",
+    "text": "[1,2]",
+    "event": {
+     "kind": "dropped"
+    }
+   },
+   {
+    "name": "a frame that is a JSON string",
+    "text": "\"x\"",
+    "event": {
+     "kind": "dropped"
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,343 @@
+{
+ "pin": "02ae1fdc12431f0e57c2ed4384afd7fd68296406",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/signal.go:343-460 (the client frames)",
+  "internal/engine/dion/signal.go:462-553 (the stat report)"
+ ],
+ "cases": {
+  "note": "Every client frame the engine sends, as the socket read it, for event ev-0001, session s-0001, user u-0001 and one host candidate. A zip-valued field is written decoded, as {\"zip\": \u003cjson\u003e}. sdp_offer is sent with the two descriptors and two channels named here (the offer's own vector is offer.json); report is the stat report client_stat was given. The candidate's base64 text is inside candidates.",
+  "event_id": "ev-0001",
+  "report": {
+   "report_time_unix_ms": 1700000000000,
+   "connection": {
+    "bytes_received": 123456,
+    "bytes_sent": 7890,
+    "current_rtt": 0.042
+   },
+   "audio": {
+    "in": {
+     "bytes_received": 1000,
+     "codec": "opus",
+     "is_enabled": true,
+     "jitter_buffer_delay": 1.5,
+     "jitter_buffer_emitted_count": 20,
+     "jitter": 0.001,
+     "mid": 9,
+     "packets_lost": 1,
+     "packets_received": 50
+    }
+   },
+   "video": {
+    "in": [
+     {
+      "bytes_received": 5000,
+      "codec": "VP8",
+      "is_enabled": true,
+      "jitter_buffer_delay": 0.5,
+      "jitter_buffer_emitted_count": 10,
+      "jitter": 0.002,
+      "mid": 14,
+      "packets_lost": 0,
+      "packets_received": 90,
+      "framerate": 25,
+      "freeze_count": 0,
+      "resolution": {
+       "height": 720,
+       "width": 1280
+      },
+      "rid": "",
+      "total_freezes_duration": 0,
+      "session_id": "s-server"
+     }
+    ],
+    "out_v2": [
+     {
+      "mid": 12,
+      "bytes_sent": 4000,
+      "codec": "VP8",
+      "is_enabled": true,
+      "packets_sent": 60,
+      "remote_stats": {
+       "jitter": 0.003,
+       "fraction_packets_lost": 0.25,
+       "packets_lost": 2,
+       "rtt": 0.04
+      },
+      "target_bitrate": 1500000,
+      "framerate": 25,
+      "freeze_count": 0,
+      "resolution": {
+       "height": 360,
+       "width": 640
+      },
+      "rid": "",
+      "total_freezes_duration": 0,
+      "session_id": "s-0001",
+      "scalability_mode": "L1T1"
+     }
+    ],
+    "out": {
+     "mid": 12,
+     "bytes_sent": 4000,
+     "codec": "VP8",
+     "is_enabled": true,
+     "packets_sent": 60,
+     "remote_stats": {
+      "jitter": 0.003,
+      "fraction_packets_lost": 0.25,
+      "packets_lost": 2,
+      "rtt": 0.04
+     },
+     "target_bitrate": 1500000,
+     "framerate": 25,
+     "freeze_count": 0,
+     "resolution": {
+      "height": 360,
+      "width": 640
+     },
+     "rid": "",
+     "total_freezes_duration": 0,
+     "session_id": "s-0001",
+     "scalability_mode": "L1T1"
+    }
+   },
+   "screensharing": {}
+  },
+  "frames": [
+   {
+    "name": "subscribe_conference",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:main:request:subscribe:conference",
+     "params": {
+      "conf_user_session_id": "s-0001",
+      "event_id": "ev-0001",
+      "main_user_session_id": null,
+      "product_version": "6.14.0",
+      "subscription_version": "2.0"
+     }
+    }
+   },
+   {
+    "name": "sdp_offer",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:media:sdp_offer",
+     "params": {
+      "cam_state": false,
+      "datachannels": [
+       {
+        "id": 0,
+        "label": "vad"
+       },
+       {
+        "id": 4,
+        "label": "media_messages"
+       }
+      ],
+      "mic_state": false,
+      "noise_suppression_state": true,
+      "offer": {
+       "zip": {
+        "sdp": "v=0\r\na=x \u003c\u0026\u003e\r\n",
+        "type": "offer"
+       }
+      },
+      "screen_sharing_quality": "default",
+      "transceivers": [
+       {
+        "ctype": "Video",
+        "direction": "RecvOnly",
+        "session_id": "",
+        "transceiver_id": "0"
+       },
+       {
+        "ctype": "Video",
+        "direction": "SendOnly",
+        "session_id": "s-0001",
+        "transceiver_id": "12"
+       }
+      ],
+      "video_quality": null
+     }
+    }
+   },
+   {
+    "name": "ice_candidates",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:send_ice_candidates_zip",
+     "params": {
+      "zip": {
+       "candidates": [
+        "eyJjYW5kaWRhdGUiOiJjYW5kaWRhdGU6MSAxIHVkcCAyMTMwNzA2NDMxIDE5Mi4wLjIuMSA1MDAwMCB0eXAgaG9zdCIsInNkcE1pZCI6IjAiLCJzZHBNTGluZUluZGV4IjowfQ=="
+       ]
+      }
+     }
+    }
+   },
+   {
+    "name": "pc_ice_stat",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:pc_ice_stat",
+     "params": {
+      "device": "web"
+     }
+    }
+   },
+   {
+    "name": "client_stat",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:client_stat_zip",
+     "params": {
+      "zip": {
+       "audio": {
+        "in": {
+         "bytes_received": 1000,
+         "codec": "opus",
+         "is_enabled": true,
+         "jitter": 0.001,
+         "jitter_buffer_delay": 1.5,
+         "jitter_buffer_emitted_count": 20,
+         "mid": 9,
+         "packets_lost": 1,
+         "packets_received": 50
+        }
+       },
+       "connection": {
+        "bytes_received": 123456,
+        "bytes_sent": 7890,
+        "current_rtt": 0.042
+       },
+       "report_time_unix_ms": 1700000000000,
+       "screensharing": {},
+       "video": {
+        "in": [
+         {
+          "bytes_received": 5000,
+          "codec": "VP8",
+          "framerate": 25,
+          "freeze_count": 0,
+          "is_enabled": true,
+          "jitter": 0.002,
+          "jitter_buffer_delay": 0.5,
+          "jitter_buffer_emitted_count": 10,
+          "mid": 14,
+          "packets_lost": 0,
+          "packets_received": 90,
+          "resolution": {
+           "height": 720,
+           "width": 1280
+          },
+          "rid": "",
+          "session_id": "s-server",
+          "total_freezes_duration": 0
+         }
+        ],
+        "out": {
+         "bytes_sent": 4000,
+         "codec": "VP8",
+         "framerate": 25,
+         "freeze_count": 0,
+         "is_enabled": true,
+         "mid": 12,
+         "packets_sent": 60,
+         "remote_stats": {
+          "fraction_packets_lost": 0.25,
+          "jitter": 0.003,
+          "packets_lost": 2,
+          "rtt": 0.04
+         },
+         "resolution": {
+          "height": 360,
+          "width": 640
+         },
+         "rid": "",
+         "scalability_mode": "L1T1",
+         "session_id": "s-0001",
+         "target_bitrate": 1500000,
+         "total_freezes_duration": 0
+        },
+        "out_v2": [
+         {
+          "bytes_sent": 4000,
+          "codec": "VP8",
+          "framerate": 25,
+          "freeze_count": 0,
+          "is_enabled": true,
+          "mid": 12,
+          "packets_sent": 60,
+          "remote_stats": {
+           "fraction_packets_lost": 0.25,
+           "jitter": 0.003,
+           "packets_lost": 2,
+           "rtt": 0.04
+          },
+          "resolution": {
+           "height": 360,
+           "width": 640
+          },
+          "rid": "",
+          "scalability_mode": "L1T1",
+          "session_id": "s-0001",
+          "target_bitrate": 1500000,
+          "total_freezes_duration": 0
+         }
+        ]
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "speakers_state",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:conf_speakers_state_zip",
+     "params": {
+      "zip": {
+       "input_video_quality": "auto",
+       "screen_params": {
+        "height": 720,
+        "width": 1280
+       },
+       "session_ids": [],
+       "tile_params": {
+        "is_mode_blocked": false,
+        "mode": "mosaic",
+        "mosaic_params": {
+         "max_tiles_count": 9
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "get_screensharing",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:get_screensharing_from_user",
+     "params": {
+      "session_id": "s-0001",
+      "transceiver_id": "14",
+      "user_id": "u-0001"
+     }
+    }
+   },
+   {
+    "name": "cam_state_change",
+    "frame": {
+     "jsonrpc": "2.0",
+     "method": "client:request:cam_state_change",
+     "params": {
+      "state": true
+     }
+    }
+   }
+  ]
+ }
+}

@@ -90,6 +90,10 @@ expected=(
 	# DION's auth provider (internal/auth/dion): the room link in every form,
 	# the web identity, the guest's requests and the refusals' texts.
 	dion/parse_room.json dion/identity.json dion/requests_api.json dion/refusal_text.json
+	# DION's signalling (internal/engine/dion): the zip body, the client frames, the
+	# server frames and their events, the connect/wss call and the socket's handshake.
+	dion/zip.json dion/frames_client.json dion/frames_server.json dion/requests_wss.json
+	dion/refusal_wss.json
 )
 # internal/zzvectors' own generator (olc-net: Go's form encoding and its
 # Set-Cookie rules) writes net/; its files are expected once it is there.

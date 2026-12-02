@@ -23,6 +23,8 @@ use std::time::Duration;
 
 pub mod auth;
 pub mod identity;
+pub mod offer;
+pub mod signal;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]

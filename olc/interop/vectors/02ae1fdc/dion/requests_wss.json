@@ -1,0 +1,155 @@
+{
+ "pin": "02ae1fdc12431f0e57c2ed4384afd7fd68296406",
+ "generator": "internal/engine/dion/zz_vectors_test.go",
+ "sources": [
+  "internal/engine/dion/dion.go:171-203 (connectWSS)",
+  "internal/engine/dion/signal.go:155-190 (dialSignal)",
+  "internal/protect/protect.go:93-113, 219-229 (the HTTP client, the WebSocket dialer)"
+ ],
+ "cases": {
+  "note": "connect_wss is the connect/wss call as Go's net/http wrote it on a plain-HTTP loopback connection (header lines in wire order, HTTP/1.1; over TLS the client offers h2 too). handshakes are the lines gorilla wrote to a plain socket that then refused the upgrade: the request line, and the header lines as a sorted set.",
+  "masked": {
+   "\u003capi\u003e": "the listener's host:port (the Host header)",
+   "\u003ckey\u003e": "Sec-WebSocket-Key, 16 random bytes in base64",
+   "\u003cuuid4\u003e": "a random version-4 uuid, new on every request",
+   "\u003cws\u003e": "the listener's host:port"
+  },
+  "connect_wss": {
+   "flow": "connect_wss",
+   "url": "wss://signal.example/ws?token=x",
+   "requests": [
+    {
+     "flow": "connect_wss",
+     "seq": 0,
+     "server": "api",
+     "connection": 0,
+     "method": "POST",
+     "target": "/conference/v1/connect/wss",
+     "proto": "HTTP/1.1",
+     "headers": [
+      "Host: \u003capi\u003e",
+      "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+      "Content-Length: 23",
+      "Accept: */*",
+      "Accept-Language: en",
+      "Authorization: Bearer tok-1",
+      "Content-Type: application/json",
+      "D-Browser-Type: Chrome",
+      "D-Browser-Version: 147.0.0.0",
+      "D-Device-Brand: Dell",
+      "D-Device-Model: PC",
+      "D-Device-Type: pc",
+      "D-Os: Windows",
+      "D-Os-Version: 10",
+      "D-Platform: web",
+      "D-Screen-Height: 1080",
+      "D-Screen-Width: 1920",
+      "Origin: https://dion.vc",
+      "Referer: https://dion.vc/",
+      "Sec-Fetch-Dest: empty",
+      "Sec-Fetch-Mode: cors",
+      "Sec-Fetch-Site: same-site",
+      "X-Request-Id: \u003cuuid4\u003e",
+      "Accept-Encoding: gzip"
+     ],
+     "body": "{\"session_id\":\"s-0001\"}"
+    }
+   ]
+  },
+  "handshakes": [
+   {
+    "flow": "handshake_with_a_query",
+    "dialled": "ws://\u003cws\u003e/ws?token=t",
+    "line": "GET /ws?token=t\u0026socket_version=2.0 HTTP/1.1",
+    "headers": [
+     "Accept-Language: en",
+     "Accept: */*",
+     "Connection: Upgrade",
+     "D-Browser-Type: Chrome",
+     "D-Browser-Version: 147.0.0.0",
+     "D-Device-Brand: Dell",
+     "D-Device-Model: PC",
+     "D-Device-Type: pc",
+     "D-Os-Version: 10",
+     "D-Os: Windows",
+     "D-Platform: web",
+     "D-Screen-Height: 1080",
+     "D-Screen-Width: 1920",
+     "Host: \u003cws\u003e",
+     "Origin: https://dion.vc",
+     "Referer: https://dion.vc/",
+     "Sec-Fetch-Dest: empty",
+     "Sec-Fetch-Mode: cors",
+     "Sec-Fetch-Site: same-site",
+     "Sec-WebSocket-Key: \u003ckey\u003e",
+     "Sec-WebSocket-Version: 13",
+     "Upgrade: websocket",
+     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+     "X-Request-Id: \u003cuuid4\u003e"
+    ]
+   },
+   {
+    "flow": "handshake_without_a_query",
+    "dialled": "ws://\u003cws\u003e/ws",
+    "line": "GET /ws?socket_version=2.0 HTTP/1.1",
+    "headers": [
+     "Accept-Language: en",
+     "Accept: */*",
+     "Connection: Upgrade",
+     "D-Browser-Type: Chrome",
+     "D-Browser-Version: 147.0.0.0",
+     "D-Device-Brand: Dell",
+     "D-Device-Model: PC",
+     "D-Device-Type: pc",
+     "D-Os-Version: 10",
+     "D-Os: Windows",
+     "D-Platform: web",
+     "D-Screen-Height: 1080",
+     "D-Screen-Width: 1920",
+     "Host: \u003cws\u003e",
+     "Origin: https://dion.vc",
+     "Referer: https://dion.vc/",
+     "Sec-Fetch-Dest: empty",
+     "Sec-Fetch-Mode: cors",
+     "Sec-Fetch-Site: same-site",
+     "Sec-WebSocket-Key: \u003ckey\u003e",
+     "Sec-WebSocket-Version: 13",
+     "Upgrade: websocket",
+     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+     "X-Request-Id: \u003cuuid4\u003e"
+    ]
+   },
+   {
+    "flow": "handshake_with_its_version",
+    "dialled": "ws://\u003cws\u003e/ws?token=t\u0026socket_version=2.0",
+    "line": "GET /ws?token=t\u0026socket_version=2.0 HTTP/1.1",
+    "headers": [
+     "Accept-Language: en",
+     "Accept: */*",
+     "Connection: Upgrade",
+     "D-Browser-Type: Chrome",
+     "D-Browser-Version: 147.0.0.0",
+     "D-Device-Brand: Dell",
+     "D-Device-Model: PC",
+     "D-Device-Type: pc",
+     "D-Os-Version: 10",
+     "D-Os: Windows",
+     "D-Platform: web",
+     "D-Screen-Height: 1080",
+     "D-Screen-Width: 1920",
+     "Host: \u003cws\u003e",
+     "Origin: https://dion.vc",
+     "Referer: https://dion.vc/",
+     "Sec-Fetch-Dest: empty",
+     "Sec-Fetch-Mode: cors",
+     "Sec-Fetch-Site: same-site",
+     "Sec-WebSocket-Key: \u003ckey\u003e",
+     "Sec-WebSocket-Version: 13",
+     "Upgrade: websocket",
+     "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+     "X-Request-Id: \u003cuuid4\u003e"
+    ]
+   }
+  ]
+ }
+}
