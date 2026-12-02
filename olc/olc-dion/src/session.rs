@@ -73,7 +73,7 @@ use crate::offer::{self, SCREEN_RECV_MID};
 use crate::signal::frames::{self, Candidate, Event, IceServer, Sharer};
 use crate::signal::{self, Signal};
 use crate::watch::{Rejoiner, RxClock};
-use crate::{Error, Waits, LIMIT_REASON, MAX_RECONNECTS};
+use crate::{Error, Waits, LIMIT_REASON, MAX_RECONNECTS, SUPERVISOR_LOST, WATCH_LOST};
 
 pub mod client;
 pub mod reader;
@@ -805,9 +805,19 @@ impl Generation {
     }
 }
 
+/// One generation's peer events ([`watch_events`]). A task that ends any
+/// other way than by returning (a panic in a handler of the transport's)
+/// ends the session ([`WATCH_LOST`]): nothing else would see that peer
+/// connection fail.
+async fn watch_peer(gen: Arc<Generation>, events: mpsc::Receiver<PeerEvent>) {
+    let mut lost = EndOnDrop::new(gen.session.clone(), WATCH_LOST);
+    watch_events(gen, events).await;
+    lost.returned();
+}
+
 /// One generation's peer events: the candidates a TURN allocation gathers,
 /// the keyframe requests, DTLS, and pion's states, until the driver ends.
-async fn watch_peer(gen: Arc<Generation>, mut events: mpsc::Receiver<PeerEvent>) {
+async fn watch_events(gen: Arc<Generation>, mut events: mpsc::Receiver<PeerEvent>) {
     let mut state = PcWatcher::new();
     loop {
         let ev = tokio::select! {
@@ -934,6 +944,10 @@ pub struct Session {
     ended: AtomicBool,
     /// [`Session::supervise`] was called.
     supervised: AtomicBool,
+    /// A test's switch: the next rejoin panics, as a fault of the stack
+    /// under it would.
+    #[cfg(test)]
+    pub(crate) trip: AtomicBool,
 }
 
 impl std::fmt::Debug for Session {
@@ -982,6 +996,8 @@ impl Session {
             stats_sent: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
             supervised: AtomicBool::new(false),
+            #[cfg(test)]
+            trip: AtomicBool::new(false),
         });
         Ok((session, events))
     }
@@ -1157,6 +1173,9 @@ impl Session {
     /// its own until the session is closed, ends or is dropped. The task
     /// keeps the session alive only while a rejoin runs. A second call does
     /// nothing.
+    ///
+    /// A task that ends any other way (a panic under a rejoin) ends the
+    /// session ([`SUPERVISOR_LOST`]): no later request would be served.
     pub fn supervise(self: &Arc<Self>) {
         if self.supervised.swap(true, Ordering::AcqRel) {
             return;
@@ -1164,12 +1183,14 @@ impl Session {
         let supervisor = self.supervisor.clone();
         let rejoiner = Rejoiner(Arc::downgrade(self));
         let mut stopped = self.stopped.subscribe();
+        let mut lost = EndOnDrop::new(Arc::downgrade(self), SUPERVISOR_LOST);
         tokio::spawn(async move {
             // An error is the sender gone: the session was dropped.
             let stop = async move {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             };
             supervisor.watch(&rejoiner, stop).await;
+            lost.returned();
         });
     }
 
@@ -1186,6 +1207,11 @@ impl Session {
         }
         self.reconnecting.store(true, Ordering::Release);
         let _running = Running(&self.reconnecting);
+        #[cfg(test)]
+        assert!(
+            !self.trip.load(Ordering::Acquire),
+            "the test's panic under a rejoin"
+        );
         let old = locked(&self.gen).take();
         if let Some(gen) = old {
             // A client has no screen share to leave: the close frame is
@@ -1229,6 +1255,43 @@ impl Session {
             if let Some((peer, watching)) = gen.teardown().await {
                 Self::gone(peer, watching).await;
             }
+        }
+    }
+}
+
+/// Ends the session when the task that holds it ends any other way than by
+/// returning: a panic under it, which tokio would swallow with the task,
+/// leaving a session that takes requests and serves none.
+struct EndOnDrop {
+    session: Weak<Session>,
+    reason: &'static str,
+    armed: bool,
+}
+
+impl EndOnDrop {
+    const fn new(session: Weak<Session>, reason: &'static str) -> Self {
+        Self {
+            session,
+            reason,
+            armed: true,
+        }
+    }
+
+    /// The task is returning: nothing to say.
+    const fn returned(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // A session its owner closed has nothing left to end.
+        if let Some(session) = self.session.upgrade().filter(|s| !s.is_closed()) {
+            olc_net::info!("dion: {}", self.reason);
+            session.end(self.reason);
         }
     }
 }

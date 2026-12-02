@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use olc_net::reconnect::Request;
-use olc_vp8channel::engine::EngineEvent;
+use olc_vp8channel::engine::{EngineEvent, VideoEngine};
 use olc_vp8channel::transport::Stream;
 use tokio::sync::mpsc;
 
@@ -358,4 +358,57 @@ async fn other_video_does_not_hide_a_stalled_sharer() {
     })
     .await;
     pumping.abort();
+}
+
+/// A rejoin that panics takes the supervisor's task with it: the session
+/// says its end, once, and is closed, where it would otherwise take
+/// requests for ever and serve none (the app would never fail over).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_supervisor_that_dies_ends_the_session() {
+    let fake = FakeDion::start().await;
+    let (session, mut events) = supervised(&fake, fast()).await;
+    within("the session can send", || session.can_send()).await;
+    session.trip.store(true, std::sync::atomic::Ordering::Release);
+    session.reconnect("test");
+    assert_eq!(
+        news(&mut events, Duration::from_secs(20)).await,
+        EngineEvent::Ended(crate::SUPERVISOR_LOST.to_owned())
+    );
+    assert!(!session.can_send());
+    assert_eq!(crate::SUPERVISOR_LOST, "reconnect supervisor stopped");
+    // Said once.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(events.try_recv().is_err(), "the end was said twice");
+}
+
+/// The task that reads a generation's peer events ends the session when it
+/// dies (a handler of the transport's that panics): nothing else would see
+/// that peer connection fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_that_dies_ends_the_session() {
+    let fake = FakeDion::start().await;
+    let (session, mut events) = up(&fake, fast()).await;
+    session.set_keyframe_handler(Some(Arc::new(|| panic!("the test's handler"))));
+    within("the call's keyframe request ending the session", || {
+        fake.pli_camera();
+        !session.can_send()
+    })
+    .await;
+    assert_eq!(
+        news(&mut events, Duration::from_secs(20)).await,
+        EngineEvent::Ended(crate::WATCH_LOST.to_owned())
+    );
+    assert_eq!(crate::WATCH_LOST, "peer connection watch stopped");
+}
+
+/// A session its owner closed has nothing left to end: no news of a lost
+/// task comes after a close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_is_not_a_lost_task() {
+    let fake = FakeDion::start().await;
+    let (session, mut events) = supervised(&fake, fast()).await;
+    within("the session can send", || session.can_send()).await;
+    session.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(events.try_recv().is_err());
 }

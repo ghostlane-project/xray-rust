@@ -98,6 +98,14 @@ pub const MAX_RECONNECTS: u32 = 10;
 /// What a session says when it has used up [`MAX_RECONNECTS`].
 pub const LIMIT_REASON: &str = "reconnect limit reached";
 
+/// Why a session ended whose supervisor's task died (the Rust client's own:
+/// a Go panic ends the process).
+pub const SUPERVISOR_LOST: &str = "reconnect supervisor stopped";
+
+/// Why a session ended when the task that reads its peer connection's
+/// events died (the Rust client's own).
+pub const WATCH_LOST: &str = "peer connection watch stopped";
+
 /// The payload type of the video the offer names (`videoPayloadType`).
 pub const VIDEO_PAYLOAD_TYPE: u8 = 96;
 
