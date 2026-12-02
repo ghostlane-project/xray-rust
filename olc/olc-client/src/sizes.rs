@@ -302,8 +302,10 @@ fn dion_rows() -> [Row; 3] {
             // The service's frames are a few KiB (the largest seen live,
             // 5.5 KB): one being read and one waiting.
             burst: 16 << 10,
-            formula: "SIGNAL_HELD: (EVENTS_BUFFER + 1) x READ_LIMIT (256 KiB), the frame being \
-                      read and the events waiting for the session, each at most a frame",
+            formula: "SIGNAL_HELD: (EVENTS_BUFFER + 1) x EVENT_MAX (256 KiB, the frame limit; a \
+                      zip body inflates to the same ZIP_LIMIT and the speakers and ICE lists \
+                      are cut at their bounds), the frame being read and the events waiting \
+                      for the session",
         },
         Row {
             layer: "DION generation (resend cache, screen reader, held candidates)",

@@ -39,10 +39,19 @@ const WSS_PATH: &str = "/conference/v1/connect/wss";
 /// speaker list grows with its guests; more than that is not read.
 pub const READ_LIMIT: usize = 256 << 10;
 
+/// The most one decoded event holds, in bytes: a frame's size
+/// ([`READ_LIMIT`]). A zipped body inflates to at most
+/// [`crate::ZIP_LIMIT`], which is the same size; the ICE servers and the
+/// speakers list are cut at bounds ([`frames::ICE_SERVERS_MAX`],
+/// [`frames::SPEAKERS_MAX`] and the like) that put them far under it. A
+/// text event is the frame's own strings.
+pub const EVENT_MAX: usize = READ_LIMIT;
+
+const _: () = assert!(crate::ZIP_LIMIT <= EVENT_MAX);
+
 /// What a [`Signal`] holds at most, in bytes: the frame being read and the
-/// events waiting for the consumer, each at most a frame's size
-/// ([`READ_LIMIT`]; an event is a part of its frame).
-pub const SIGNAL_HELD: usize = (EVENTS_BUFFER + 1) * READ_LIMIT;
+/// events waiting for the consumer, each at most [`EVENT_MAX`].
+pub const SIGNAL_HELD: usize = (EVENTS_BUFFER + 1) * EVENT_MAX;
 
 /// What a socket that does not know of its own address sends: the
 /// version of the socket protocol (`socket_version`).

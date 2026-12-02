@@ -111,9 +111,12 @@ pub const BODY_LIMIT: usize = 1 << 20;
 /// bytes.
 pub const ERROR_LIMIT: usize = 512;
 
-/// The most a gzip body inflates to: 1 MiB. Ruling: Go allows 8 MiB
-/// (`maxZipBody`), a phone 1.
-pub const ZIP_LIMIT: usize = 1 << 20;
+/// The most a gzip body inflates to: 256 KiB, the size of the largest
+/// frame read ([`signal::READ_LIMIT`]). Ruling: Go allows 8 MiB
+/// (`maxZipBody`); a phone holds up to [`EVENTS_BUFFER`] events, and the
+/// largest body seen live was 5.5 KB, so an event is held to a frame's size
+/// ([`signal::EVENT_MAX`]).
+pub const ZIP_LIMIT: usize = signal::READ_LIMIT;
 
 /// The signalling events waiting for the session's reader: 64
 /// (`eventsBuffer`).

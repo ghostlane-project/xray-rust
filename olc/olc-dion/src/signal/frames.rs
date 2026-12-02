@@ -576,6 +576,15 @@ pub const ICE_URLS_MAX: usize = 16;
 /// sibling crate `olc-vkcalls` leaves it out: a server that is not what a
 /// call hands out is not one to allocate on.
 pub const ICE_TEXT_MAX: usize = 512;
+/// Not in Go: the speakers kept of a speakers answer. A room seats the
+/// server and at most a few dozen guests (twelve were seen live); the rest
+/// of a longer list is not read.
+pub const SPEAKERS_MAX: usize = 64;
+/// Not in Go: the longest session or user id kept of a speakers answer,
+/// in bytes. The call's ids are 36 characters; a longer one can never be
+/// one this client asked for, so it is left out of the list and is no
+/// sharer.
+pub const ID_MAX: usize = 128;
 
 /// The servers of a `you_joined` that are within the bounds
 /// ([`ICE_SERVERS_MAX`] of them, [`ICE_URLS_MAX`] URLs each, every text at
@@ -604,6 +613,38 @@ fn bounded_ice(raw: Vec<IceRaw>) -> Vec<IceServer> {
     out
 }
 
+/// The session ids of a speakers list: the first [`SPEAKERS_MAX`] entries
+/// whose id is within [`ID_MAX`]; the entries after them are skipped
+/// without being read into anything.
+fn listed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct List;
+    impl<'de> serde::de::Visitor<'de> for List {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of speakers")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<String>, A::Error> {
+            let mut out = Vec::new();
+            while out.len() < SPEAKERS_MAX {
+                let Some(s) = seq.next_element::<SpeakerRaw>()? else {
+                    return Ok(out);
+                };
+                if s.session_id.len() <= ID_MAX {
+                    out.push(s.session_id);
+                }
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(List)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct IceRaw {
@@ -628,7 +669,8 @@ struct SpeakerRaw {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct SpeakersRaw {
-    speakers: Vec<SpeakerRaw>,
+    #[serde(deserialize_with = "listed")]
+    speakers: Vec<String>,
     screensharing: Option<SpeakerRaw>,
 }
 
@@ -718,10 +760,11 @@ pub fn decode(text: &str) -> Result<Event, FrameError> {
             let body = zip::decode(enc).map_err(|_| FrameError::Params)?;
             let p: SpeakersRaw = serde_json::from_slice(&body).map_err(|_| FrameError::Params)?;
             Ok(Event::Speakers {
-                listed: p.speakers.into_iter().map(|s| s.session_id).collect(),
+                listed: p.speakers,
                 sharer: p
                     .screensharing
                     .filter(|s| !s.session_id.is_empty())
+                    .filter(|s| s.session_id.len() <= ID_MAX && s.user_id.len() <= ID_MAX)
                     .map(|s| Sharer {
                         session_id: s.session_id,
                         user_id: s.user_id,
@@ -1006,5 +1049,70 @@ mod tests {
         };
         assert_eq!(ice_servers.len(), 1);
         assert_eq!(ice_servers[0].urls.len(), ICE_URLS_MAX);
+    }
+
+    fn speakers_frame(body: &str) -> String {
+        json!({"method": SPEAKERS_STATE, "params": zip::encode(body.as_bytes())}).to_string()
+    }
+
+    /// A few KB naming a hundred thousand empty speakers is refused or
+    /// decodes to a bounded event, never to a list as long as the body.
+    #[test]
+    fn a_speakers_answer_of_empty_entries_is_bounded() {
+        for count in [50_000, 100_000, 300_000] {
+            let body = format!(r#"{{"speakers":[{}]}}"#, vec!["{}"; count].join(","));
+            let text = speakers_frame(&body);
+            assert!(text.len() < 8 << 10, "{} bytes", text.len());
+            match decode(&text) {
+                Ok(Event::Speakers { listed, .. }) => {
+                    assert!(listed.len() <= SPEAKERS_MAX, "{count}: {}", listed.len());
+                }
+                Ok(other) => panic!("{other:?}"),
+                Err(e) => assert_eq!(e, FrameError::Params),
+            }
+        }
+        // Within the zip limit the list is cut at the bound.
+        let body = format!(r#"{{"speakers":[{}]}}"#, vec!["{}"; 50_000].join(","));
+        let Ok(Event::Speakers { listed, .. }) = decode(&speakers_frame(&body)) else {
+            panic!("a body within the limit was refused")
+        };
+        assert_eq!(listed.len(), SPEAKERS_MAX);
+    }
+
+    /// An id past its bound is no entry of the list and no sharer; one at
+    /// the bound is kept.
+    #[test]
+    fn a_speakers_id_past_its_bound_is_left_out() {
+        let long = "x".repeat(ID_MAX + 1);
+        let at = "y".repeat(ID_MAX);
+        let body = json!({"speakers": [{"session_id": long}, {"session_id": at}, {"session_id": "s1"}],
+            "screensharing": {"session_id": long, "user_id": "u"}});
+        let Ok(Event::Speakers { listed, sharer }) = decode(&speakers_frame(&body.to_string()))
+        else {
+            panic!("refused")
+        };
+        assert_eq!(listed, vec![at.clone(), "s1".to_owned()]);
+        assert_eq!(sharer, None);
+        let body = json!({"speakers": [], "screensharing": {"session_id": at, "user_id": "u"}});
+        let Ok(Event::Speakers { sharer, .. }) = decode(&speakers_frame(&body.to_string()))
+        else {
+            panic!("refused")
+        };
+        assert_eq!(sharer.map(|s| s.session_id), Some(at));
+    }
+
+    /// The figure `SIGNAL_HELD` states follows the bound of an event, and
+    /// no event is bigger than that: the zip body is held to the frame's
+    /// size, and the worst speakers list is far under it.
+    #[test]
+    fn the_held_figure_follows_the_event_bound() {
+        use crate::signal::{EVENT_MAX, SIGNAL_HELD};
+        assert_eq!(SIGNAL_HELD, (crate::EVENTS_BUFFER + 1) * EVENT_MAX);
+        // Also a compile-time assertion beside `EVENT_MAX`; read at run time here
+        // so the test names the failure.
+        let zip = std::hint::black_box(crate::ZIP_LIMIT);
+        assert!(zip <= EVENT_MAX, "a zip body may inflate past an event");
+        let worst = SPEAKERS_MAX * (ID_MAX + std::mem::size_of::<String>()) + 2 * ID_MAX;
+        assert!(worst <= EVENT_MAX / 8, "{worst}");
     }
 }
