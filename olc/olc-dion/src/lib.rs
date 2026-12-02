@@ -30,6 +30,7 @@ pub mod signal;
 mod testing;
 #[cfg(test)]
 mod vectors;
+pub mod watch;
 
 /// The waits and cadences of the engine (`dion.go:67-79`, `signal.go:72-82`),
 /// fields so a test can shorten them; `Default` is Go's values.

@@ -24,9 +24,9 @@
 use std::time::Instant;
 
 use olc_vp8channel::channel::Carrier;
-use olc_vp8channel::rtp_reader::{MAX_RETAINED_PAYLOAD, MIME_VP8};
-pub use olc_vp8channel::rtp_reader::READER_HELD;
 use olc_vp8channel::rtp_reader::TrackReader;
+pub use olc_vp8channel::rtp_reader::READER_HELD;
+use olc_vp8channel::rtp_reader::{MAX_RETAINED_PAYLOAD, MIME_VP8};
 
 /// The SSRCs known not to be the screen share's that are remembered, at
 /// most; past it the list starts again (each is judged once more).
@@ -172,9 +172,17 @@ mod tests {
         packets(frame, seq)
             .iter()
             .map(|p| {
-                f.push(ssrc, p.seq, p.marker, PT, &p.payload, Instant::now(), &mut |f| {
-                    got.push(f.to_vec());
-                })
+                f.push(
+                    ssrc,
+                    p.seq,
+                    p.marker,
+                    PT,
+                    &p.payload,
+                    Instant::now(),
+                    &mut |f| {
+                        got.push(f.to_vec());
+                    },
+                )
             })
             .collect()
     }
@@ -229,7 +237,9 @@ mod tests {
         // A payload past the bound is dropped before the reader.
         let long = vec![0x10; MAX_RETAINED_PAYLOAD + 1];
         assert_eq!(
-            f.push(7, 1, true, PT, &long, Instant::now(), &mut |_| panic!("a frame")),
+            f.push(7, 1, true, PT, &long, Instant::now(), &mut |_| panic!(
+                "a frame"
+            )),
             Routed::Screen
         );
         assert_eq!(f.held_bytes(), 0);

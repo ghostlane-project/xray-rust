@@ -72,6 +72,7 @@ use crate::identity::API_BASE;
 use crate::offer::{self, SCREEN_RECV_MID};
 use crate::signal::frames::{self, Candidate, Event, IceServer, Sharer};
 use crate::signal::{self, Signal};
+use crate::watch::{Rejoiner, RxClock};
 use crate::{Error, Waits, LIMIT_REASON, MAX_RECONNECTS};
 
 pub mod client;
@@ -230,6 +231,8 @@ pub(crate) struct Generation {
     peer: Mutex<Option<Peer>>,
     media: Mutex<Media>,
     state: Mutex<State>,
+    /// The last packet of mid 14's stream.
+    rx: Arc<RxClock>,
     candidates: Mutex<Candidates>,
     pc: watch::Sender<PcState>,
     was_connected: AtomicBool,
@@ -243,7 +246,12 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
-    fn new(session: Weak<Session>, signal: Signal, id: String, waits: Waits) -> (Arc<Self>, Waiters) {
+    fn new(
+        session: Weak<Session>,
+        signal: Signal,
+        id: String,
+        waits: Waits,
+    ) -> (Arc<Self>, Waiters) {
         let (joined_tx, joined) = mpsc::channel(1);
         let (answer_tx, answer) = mpsc::channel(1);
         let gen = Arc::new(Self {
@@ -258,9 +266,10 @@ impl Generation {
                 packetizer: Packetizer::random(Payloader::Vp8(Vp8Payloader::with_picture_id(0))),
             }),
             state: Mutex::new(State {
-                choice: SharerChoice::default(),
+                choice: SharerChoice::new(waits.stale_expiry),
                 ready: false,
             }),
+            rx: Arc::new(RxClock::default()),
             candidates: Mutex::new(Candidates::default()),
             pc: watch::channel(PcState::New).0,
             was_connected: AtomicBool::new(false),
@@ -303,9 +312,7 @@ impl Generation {
 
     /// Whether `id` is this client's own session, now or before a rejoin.
     fn is_me(&self, id: &str) -> bool {
-        id.is_empty()
-            || id == self.id
-            || self.session.upgrade().is_some_and(|s| s.was_mine(id))
+        id.is_empty() || id == self.id || self.session.upgrade().is_some_and(|s| s.was_mine(id))
     }
 
     fn is_ready(&self) -> bool {
@@ -413,7 +420,10 @@ impl Generation {
         let made = peer.with_rtc(offer::lay_out)?;
         // `SetLocalDescription` starts the gathering, after the offer was
         // taken: the candidates are held until the answer is applied.
-        if let Some(host) = peer.gather().map_err(|e| peer_error("local description", &e))? {
+        if let Some(host) = peer
+            .gather()
+            .map_err(|e| peer_error("local description", &e))?
+        {
             self.local_candidate(&peer, &host);
         }
         self.signal
@@ -436,7 +446,8 @@ impl Generation {
             .map_err(|e| peer_error("remote description", &e))?;
         self.media_ready(session, &peer, camera)?;
         if let Some(batch) = self.open_candidates() {
-            self.send("candidates", frames::ice_candidates(&batch)).await;
+            self.send("candidates", frames::ice_candidates(&batch))
+                .await;
         }
 
         self.await_connected().await?;
@@ -489,11 +500,12 @@ impl Generation {
             })
         };
         let mut feed = ScreenFeed::new(*pt, resolve);
+        let rx = self.rx.clone();
         let held = session.rtp_held.guard();
         let on_frame = session.on_frame.clone();
         peer.set_rtp_sink(Some(Box::new(move |p: &RtpPacket| {
             let handler = locked(&on_frame).clone();
-            feed.push(
+            let routed = feed.push(
                 *p.header.ssrc,
                 p.header.sequence_number,
                 p.header.marker,
@@ -506,6 +518,9 @@ impl Generation {
                     }
                 },
             );
+            if routed == reader::Routed::Screen {
+                rx.stamp();
+            }
             held.set(feed.held_bytes());
         })));
         Ok(())
@@ -550,12 +565,41 @@ impl Generation {
     /// `becomeReady` (client): the camera is on, and the first speakers
     /// query and the stats follow.
     async fn become_ready(self: &Arc<Self>) {
-        self.send("cam_state_change", frames::cam_state_change(true)).await;
+        self.send("cam_state_change", frames::cam_state_change(true))
+            .await;
         locked(&self.state).ready = true;
+        let gen = self.clone();
+        self.spawn(async move { gen.watch_stall().await });
         let gen = self.clone();
         self.spawn(async move { gen.after_ice().await });
         let gen = self.clone();
         self.spawn(async move { gen.report_stats().await });
+    }
+
+    /// `watchStall`: a sharer whose video stopped arriving is dropped:
+    /// after a server's rejoin DION keeps the old session listed, and
+    /// nothing else says it is gone.
+    async fn watch_stall(&self) {
+        let every = (self.waits.stall_after / 4).max(Duration::from_millis(1));
+        let mut tick = tokio::time::interval(every);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let found = locked(&self.state).choice.stall(
+                Instant::now(),
+                self.rx.last(),
+                self.waits.stall_after,
+            );
+            for id in &found.restored {
+                olc_net::info!("dion: video from {id} is back");
+            }
+            if let Some(id) = &found.dropped {
+                olc_net::info!(
+                    "dion: no video from {id} for {:?}, looking for another sharer",
+                    self.waits.stall_after
+                );
+            }
+        }
     }
 
     /// Asks who is in the call once the media has had a moment to come up:
@@ -666,7 +710,7 @@ impl Generation {
                     self.send("speakers state", frames::speakers_state()).await;
                 }
             }
-            Event::Speakers { sharer, .. } => self.on_speakers(sharer).await,
+            Event::Speakers { sharer, listed } => self.on_speakers(sharer, &listed).await,
             Event::ScreenShare { session_id, error } => {
                 self.on_screen_result(&session_id, error.map_or(0, |(code, _)| code))
                     .await;
@@ -677,11 +721,14 @@ impl Generation {
         }
     }
 
-    async fn on_speakers(&self, named: Option<Sharer>) {
+    async fn on_speakers(&self, named: Option<Sharer>, listed: &[String]) {
         let ask = {
             let mut st = locked(&self.state);
             let ready = st.ready;
-            st.choice.speakers(named.as_ref(), ready, |id| self.is_me(id))
+            st.choice
+                .speakers(named.as_ref(), listed, ready, Instant::now(), |id| {
+                    self.is_me(id)
+                })
         };
         if let Some(sharer) = ask {
             self.ask_screen(&sharer).await;
@@ -852,8 +899,6 @@ pub struct Session {
     host_ip: IpAddr,
     frame_ns: i64,
     waits: Waits,
-    // Read by the rejoin.
-    #[allow(dead_code)]
     refresh: Option<Refresh>,
     max_joins: u32,
     /// `AddVideoTrack` was called.
@@ -869,21 +914,20 @@ pub struct Session {
     on_keyframe: Mutex<Option<KeyframeHandler>>,
     /// What the generation's reader holds (the memory line).
     rtp_held: HeldGauge,
-    // Written by the rejoin and the end of the session.
-    #[allow(dead_code)]
     news: mpsc::Sender<EngineEvent>,
     /// Serialises and coalesces the rejoin requests.
     supervisor: Arc<Reconnector>,
     /// A rejoin is running (`reconnecting`): [`Stream::reconnect`] is
     /// refused.
-    reconnecting: AtomicBool,
+    pub(crate) reconnecting: AtomicBool,
     /// Rejoins asked for so far.
     rejoins: AtomicUsize,
     /// The `client_stat` reports sent (`stats`).
     stats_sent: AtomicUsize,
     /// The session's end was said (`endOnce`).
-    #[allow(dead_code)]
     ended: AtomicBool,
+    /// [`Session::supervise`] was called.
+    supervised: AtomicBool,
 }
 
 impl std::fmt::Debug for Session {
@@ -931,6 +975,7 @@ impl Session {
             rejoins: AtomicUsize::new(0),
             stats_sent: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
+            supervised: AtomicBool::new(false),
         });
         Ok((session, events))
     }
@@ -965,7 +1010,7 @@ impl Session {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn generation(&self) -> Option<Arc<Generation>> {
+    pub(crate) fn generation(&self) -> Option<Arc<Generation>> {
         locked(&self.gen).clone()
     }
 
@@ -989,7 +1034,6 @@ impl Session {
 
     /// The sharer this client asks for and whether DION confirmed it.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn sharer(&self) -> (Option<String>, bool) {
         self.generation().map_or((None, false), |g| {
             let st = locked(&g.state);
@@ -1027,11 +1071,7 @@ impl Session {
         }
         let (token, event_id, api) = {
             let held = locked(&self.creds);
-            (
-                held.token.clone(),
-                held.event_id.clone(),
-                held.api.clone(),
-            )
+            (held.token.clone(), held.event_id.clone(), held.api.clone())
         };
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
         self.remember(&id);
@@ -1055,12 +1095,10 @@ impl Session {
             armed: true,
         };
         gen.start(events);
-        let joined = tokio::time::timeout(
-            join_bound(&self.waits),
-            gen.join(self, &event_id, waiters),
-        )
-        .await
-        .unwrap_or(Err(Error::ConnectTimeout));
+        let joined =
+            tokio::time::timeout(join_bound(&self.waits), gen.join(self, &event_id, waiters))
+                .await
+                .unwrap_or(Err(Error::ConnectTimeout));
         match joined {
             Ok(()) => {
                 joining.armed = false;
@@ -1109,9 +1147,61 @@ impl Session {
         let _ = tokio::time::timeout(CLOSE_DRAIN + Duration::from_secs(1), gone).await;
     }
 
+    /// `WatchConnection`: serves the session's rejoin requests on a task of
+    /// its own until the session is closed, ends or is dropped. The task
+    /// keeps the session alive only while a rejoin runs. A second call does
+    /// nothing.
+    pub fn supervise(self: &Arc<Self>) {
+        if self.supervised.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let supervisor = self.supervisor.clone();
+        let rejoiner = Rejoiner(Arc::downgrade(self));
+        let mut stopped = self.stopped.subscribe();
+        tokio::spawn(async move {
+            // An error is the sender gone: the session was dropped.
+            let stop = async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            };
+            supervisor.watch(&rejoiner, stop).await;
+        });
+    }
+
+    /// `reconnect`: tears the old join down, the call never holds two of
+    /// ours, then joins again as a fresh guest from the provider (none on
+    /// direct credentials), and tells the transport.
+    ///
+    /// # Errors
+    /// [`Error::SessionClosed`]; [`Error::Refresh`] when the provider
+    /// refuses; the join's.
+    pub async fn rejoin(self: &Arc<Self>) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::SessionClosed);
+        }
+        self.reconnecting.store(true, Ordering::Release);
+        let _running = Running(&self.reconnecting);
+        let old = locked(&self.gen).take();
+        if let Some(gen) = old {
+            // A client has no screen share to leave: the close frame is
+            // all the call hears.
+            if let Some((peer, watching)) = gen.teardown().await {
+                Self::gone(peer, watching).await;
+            }
+        }
+        take_join(self.max_joins)?;
+        if let Some(refresh) = &self.refresh {
+            let fresh = refresh.issue().await.map_err(Error::Refresh)?;
+            *locked(&self.creds) = Held::of(&fresh);
+        }
+        self.join_room().await?;
+        // `NotifyReconnect`: the transport shakes hands again over the
+        // rebuilt carrier. A full queue has a `Reconnected` in it already.
+        let _ = self.news.try_send(EngineEvent::Reconnected);
+        Ok(())
+    }
+
     /// `signalEnded`: the session is over for good; said once.
-    #[allow(dead_code)]
-    fn end(&self, reason: &str) {
+    pub(crate) fn end(&self, reason: &str) {
         if !self.ended.swap(true, Ordering::AcqRel) {
             let _ = self.news.try_send(EngineEvent::Ended(reason.to_owned()));
         }
@@ -1134,6 +1224,15 @@ impl Session {
                 Self::gone(peer, watching).await;
             }
         }
+    }
+}
+
+/// Resets the `reconnecting` flag when a rejoin ends, however it ends.
+struct Running<'a>(&'a AtomicBool);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -1297,8 +1396,7 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
     };
     let host_ip = match j.host_ip {
         Some(ip) => ip,
-        None => olc_rtc::ice::default_ipv4()
-            .map_err(|e| peer_error("new peer connection", &e))?,
+        None => olc_rtc::ice::default_ipv4().map_err(|e| peer_error("new peer connection", &e))?,
     };
     olc_rtc::init();
     let (session, events) = Session::new(Settings {
@@ -1311,6 +1409,7 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
     })?;
     session.add_video_track();
     session.join_room().await?;
+    session.supervise();
     Ok(Joined {
         engine: session,
         events,
@@ -1318,4 +1417,4 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

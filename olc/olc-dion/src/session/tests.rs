@@ -21,7 +21,7 @@ use crate::testing::{bounded, FakeDion, Rec, Speakers};
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Go's `fast`: every wait of the client shortened.
-fn fast() -> Waits {
+pub(crate) fn fast() -> Waits {
     Waits {
         speakers_after_ice: Duration::from_millis(20),
         stat_first: Duration::from_millis(40),
@@ -33,7 +33,7 @@ fn fast() -> Waits {
     }
 }
 
-fn settings(fake: &FakeDion, waits: Waits) -> Settings {
+pub(crate) fn settings(fake: &FakeDion, waits: Waits) -> Settings {
     Settings {
         credentials: fake.credentials(),
         host_ip: LOOPBACK,
@@ -45,7 +45,10 @@ fn settings(fake: &FakeDion, waits: Waits) -> Settings {
 }
 
 /// A session joined to `fake`.
-async fn up(fake: &FakeDion, waits: Waits) -> (Arc<Session>, mpsc::Receiver<EngineEvent>) {
+pub(crate) async fn up(
+    fake: &FakeDion,
+    waits: Waits,
+) -> (Arc<Session>, mpsc::Receiver<EngineEvent>) {
     let (session, events) = Session::new(settings(fake, waits)).unwrap();
     session.add_video_track();
     bounded(session.connect()).await.unwrap();
@@ -53,7 +56,7 @@ async fn up(fake: &FakeDion, waits: Waits) -> (Arc<Session>, mpsc::Receiver<Engi
 }
 
 /// Polls `cond` until it holds, or fails the test after 20 s.
-async fn within(what: &str, mut cond: impl FnMut() -> bool) {
+pub(crate) async fn within(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if cond() {
@@ -66,7 +69,7 @@ async fn within(what: &str, mut cond: impl FnMut() -> bool) {
 
 /// What the call answers a speakers state request with: `sharer` shares
 /// its screen (user `u-<id>` less its `s-`), and two camera guests.
-fn speakers_of(sharer: &str) -> Speakers {
+pub(crate) fn speakers_of(sharer: &str) -> Speakers {
     let sharer = sharer.to_owned();
     Arc::new(move |_me: &str| {
         let user = format!("u-{}", sharer.trim_start_matches("s-"));
@@ -82,20 +85,26 @@ fn speakers_of(sharer: &str) -> Speakers {
 }
 
 /// The `(session_id, transceiver_id, user_id)` of a screen share request.
-fn screen_request(r: &Rec) -> (String, String, String) {
+pub(crate) fn screen_request(r: &Rec) -> (String, String, String) {
     let field = |k: &str| r.params[k].as_str().unwrap_or("").to_owned();
-    (field("session_id"), field("transceiver_id"), field("user_id"))
+    (
+        field("session_id"),
+        field("transceiver_id"),
+        field("user_id"),
+    )
 }
 
 /// A frame of the transport's: the epoch header and `n` bytes.
-fn frame(tag: u8, n: usize) -> Vec<u8> {
+pub(crate) fn frame(tag: u8, n: usize) -> Vec<u8> {
     let mut frame = epoch_header(1, 2, 3).to_vec();
     frame.extend((0..n).map(|i| tag ^ (i as u8)));
     frame
 }
 
-fn gaps(recs: &[Rec]) -> Vec<Duration> {
-    recs.windows(2).map(|w| w[1].at.duration_since(w[0].at)).collect()
+pub(crate) fn gaps(recs: &[Rec]) -> Vec<Duration> {
+    recs.windows(2)
+        .map(|w| w[1].at.duration_since(w[0].at))
+        .collect()
 }
 
 #[tokio::test]
@@ -103,7 +112,7 @@ async fn a_session_without_an_event_id_is_refused() {
     let fake = FakeDion::start().await;
     let mut s = settings(&fake, fast());
     s.credentials.event_id = Zeroizing::new(String::new());
-    let err = Session::new(s).err().expect("a refusal");
+    let err = Session::new(s).unwrap_err();
     assert_eq!(err, Error::NoEventId);
     assert_eq!(err.to_string(), "dion: no event_id in the credentials");
     assert_eq!(fake.wss_count(), 0);
@@ -131,10 +140,7 @@ async fn a_join_that_never_gets_you_joined_fails() {
     let (session, _events) = Session::new(settings(&fake, waits)).unwrap();
     session.add_video_track();
     let started = Instant::now();
-    assert_eq!(
-        bounded(session.connect()).await,
-        Err(Error::NoYouJoined)
-    );
+    assert_eq!(bounded(session.connect()).await, Err(Error::NoYouJoined));
     assert!(started.elapsed() >= Duration::from_millis(200));
     // The join's generation went with it.
     assert_eq!(session.session_id(), "");
@@ -224,7 +230,9 @@ async fn candidates_wait_for_the_answer() {
     assert!(one["candidate"].as_str().unwrap().starts_with("candidate:"));
     assert_eq!(one["sdpMid"], "0");
     assert_eq!(one["sdpMLineIndex"], 0);
-    assert!(one["usernameFragment"].as_str().is_some_and(|u| !u.is_empty()));
+    assert!(one["usernameFragment"]
+        .as_str()
+        .is_some_and(|u| !u.is_empty()));
 }
 
 #[tokio::test]
@@ -236,7 +244,10 @@ async fn client_asks_speakers_state_after_ice() {
     };
     let (_session, _events) = up(&fake, waits).await;
     within("cam_state_change", || fake.count(frames::CAM_STATE) == 1).await;
-    assert_eq!(fake.all(frames::CAM_STATE)[0].params, json!({"state": true}));
+    assert_eq!(
+        fake.all(frames::CAM_STATE)[0].params,
+        json!({"state": true})
+    );
     within("speakers state", || {
         fake.count(frames::SPEAKERS_STATE_REQUEST) >= 1
     })
@@ -275,7 +286,11 @@ async fn client_subscribes_to_the_screen_share_only() {
         screen_request(&fake.all(frames::GET_SCREEN)[0]),
         ("s-srv".to_owned(), "14".to_owned(), "u-srv".to_owned())
     );
-    assert_eq!(fake.count(frames::GET_VIDEO), 0, "the client pulled a camera");
+    assert_eq!(
+        fake.count(frames::GET_VIDEO),
+        0,
+        "the client pulled a camera"
+    );
     assert_eq!(fake.count(frames::SCREEN_ON), 0);
     assert_eq!(fake.count(frames::CAM_STATE), 1);
     // The camera went out on mid 12.
@@ -297,7 +312,11 @@ async fn client_retries_screen_share_until_on() {
         assert!(gap >= waits.screen_retry / 2, "retried after {gap:?}");
     }
     tokio::time::sleep(3 * waits.screen_retry).await;
-    assert_eq!(fake.count(frames::GET_SCREEN), 3, "asked after the share was on");
+    assert_eq!(
+        fake.count(frames::GET_SCREEN),
+        3,
+        "asked after the share was on"
+    );
     assert!(
         fake.count(frames::SPEAKERS_STATE_REQUEST) >= 3,
         "a 105 must ask the speakers state again: {} asks",
@@ -320,7 +339,11 @@ async fn client_keeps_asking_whatever_the_answer() {
         assert!(gap >= waits.screen_retry / 2, "asked again after {gap:?}");
     }
     tokio::time::sleep(6 * waits.screen_retry).await;
-    assert_eq!(fake.count(frames::GET_SCREEN), 3, "asked after the share was on");
+    assert_eq!(
+        fake.count(frames::GET_SCREEN),
+        3,
+        "asked after the share was on"
+    );
 }
 
 #[tokio::test]
@@ -367,8 +390,11 @@ async fn client_follows_a_restarted_server() {
     })
     .await;
     *sharer.lock().unwrap() = "s-server-2".to_owned();
-    fake.send(frames::SPEAKER_DISCONNECTED, json!({"session_id": "s-server"}))
-        .await;
+    fake.send(
+        frames::SPEAKER_DISCONNECTED,
+        json!({"session_id": "s-server"}),
+    )
+    .await;
     fake.joined("s-server-2", false).await;
     within("the new server subscribed", || {
         fake.count(frames::GET_SCREEN) == 2
@@ -461,7 +487,11 @@ async fn stats_cadence() {
     tokio::time::sleep(waits.stat_every).await;
     let n = session.stats_sent();
     tokio::time::sleep(4 * waits.stat_every).await;
-    assert_eq!(session.stats_sent(), n, "stats still counted after the close");
+    assert_eq!(
+        session.stats_sent(),
+        n,
+        "stats still counted after the close"
+    );
 }
 
 /// What a JSON value is made of, its leaves reduced to their kinds.
@@ -506,9 +536,11 @@ async fn stats_name_the_clients_send_mid() {
     fake.set(|s| s.speakers = Some(speakers_of("s-srv")));
     let (_session, _events) = up(&fake, fast()).await;
     within("a report with the share in", || {
-        fake.all(frames::CLIENT_STAT)
-            .iter()
-            .any(|r| r.unzipped()["video"]["in"].as_array().is_some_and(|a| a.len() == 1))
+        fake.all(frames::CLIENT_STAT).iter().any(|r| {
+            r.unzipped()["video"]["in"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1)
+        })
     })
     .await;
     let ours = fake
@@ -557,9 +589,17 @@ async fn a_join_publishes_the_camera_and_hears_the_sharer() {
     let got = fake.read(|s| s.got[0].clone());
     assert_eq!(got.pt, 96);
     assert!(got.marker);
-    assert_eq!(got.payload.first(), Some(&0x10), "S bit of a VP8 descriptor");
+    assert_eq!(
+        got.payload.first(),
+        Some(&0x10),
+        "S bit of a VP8 descriptor"
+    );
     assert!(got.payload.ends_with(b"abc"), "{:?}", got.payload);
-    assert_eq!(Some(got.ssrc), fake.camera_ssrc(), "not the camera's stream");
+    assert_eq!(
+        Some(got.ssrc),
+        fake.camera_ssrc(),
+        "not the camera's stream"
+    );
 
     // The sharer's frame reaches the handler byte for byte.
     let shared = frame(0x11, 2600);
@@ -737,9 +777,15 @@ async fn join_budget_is_spent_before_anything_is_asked() {
         max_joins: max,
     };
     // The first join is made: it fails at connect/wss, and spent the one.
-    assert!(matches!(bounded(join(make(1))).await, Err(Error::WssRefused(_))));
+    assert!(matches!(
+        bounded(join(make(1))).await,
+        Err(Error::WssRefused(_))
+    ));
     let asked = fake.read(|s| s.registers);
-    assert_eq!(bounded(join(make(1))).await.unwrap_err(), Error::JoinBudget(1));
+    assert_eq!(
+        bounded(join(make(1))).await.unwrap_err(),
+        Error::JoinBudget(1)
+    );
     assert_eq!(fake.read(|s| s.registers), asked, "the call was asked");
 }
 
@@ -770,10 +816,16 @@ async fn debug_names_no_secret() {
     let mut s = settings(&fake, fast());
     s.credentials.token = Zeroizing::new("TOKEN-SECRET".to_owned());
     let text = format!("{s:?}");
-    assert!(!text.contains("TOKEN-SECRET") && !text.contains(SLUG), "{text}");
+    assert!(
+        !text.contains("TOKEN-SECRET") && !text.contains(SLUG),
+        "{text}"
+    );
     let (session, _events) = Session::new(s).unwrap();
     session.add_video_track();
     bounded(session.connect()).await.unwrap();
     let text = format!("{session:?}");
-    assert!(!text.contains("TOKEN-SECRET") && !text.contains(&fake.session()), "{text}");
+    assert!(
+        !text.contains("TOKEN-SECRET") && !text.contains(&fake.session()),
+        "{text}"
+    );
 }

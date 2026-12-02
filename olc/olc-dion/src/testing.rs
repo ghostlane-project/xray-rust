@@ -383,7 +383,6 @@ pub(crate) struct Rec {
     /// The frame's params as JSON: a zipped frame's is the string.
     pub(crate) params: Value,
     /// Which socket (0 is the first) it came on.
-    #[allow(dead_code)]
     pub(crate) socket: usize,
 }
 
@@ -587,8 +586,7 @@ async fn serve(st: Arc<Mutex<FakeState>>, mut ws: WsFake) {
             }
             frames::SDP_OFFER => {
                 let text = params["offer"].as_str().unwrap_or("");
-                let envelope: Value =
-                    serde_json::from_slice(&zip::decode(text).unwrap()).unwrap();
+                let envelope: Value = serde_json::from_slice(&zip::decode(text).unwrap()).unwrap();
                 let sdp = envelope["sdp"].as_str().unwrap_or("").to_owned();
                 st.lock().unwrap().offers.push(sdp.clone());
                 let Some((fresh, answer)) = answer_offer(&sdp) else {
@@ -723,7 +721,13 @@ impl FakeDion {
 
     /// The frames of one method, in order.
     pub(crate) fn all(&self, method: &str) -> Vec<Rec> {
-        self.read(|s| s.frames.iter().filter(|r| r.method == method).cloned().collect())
+        self.read(|s| {
+            s.frames
+                .iter()
+                .filter(|r| r.method == method)
+                .cloned()
+                .collect()
+        })
     }
 
     pub(crate) fn count(&self, method: &str) -> usize {
@@ -760,19 +764,16 @@ impl FakeDion {
     }
 
     /// `server:you_kicked`.
-    #[allow(dead_code)]
     pub(crate) async fn kick(&self) {
         self.send(frames::YOU_KICKED, Value::Null).await;
     }
 
     /// The call ends the socket, with no close frame.
-    #[allow(dead_code)]
     pub(crate) async fn close_socket(&self) {
         self.newest().hang_up().await;
     }
 
     /// The call closes the media and leaves the socket up.
-    #[allow(dead_code)]
     pub(crate) fn close_media(&self) {
         self.peer().close();
     }
@@ -796,8 +797,9 @@ impl FakeDion {
         let mut s = self.st.lock().unwrap();
         let pt = VIDEO_PAYLOAD_TYPE.into();
         let entry = s.lines.entry(mid).or_insert_with(|| {
-            let line = SendLine::declare(&peer, Mid::from(mid.to_string().as_str()), None, pt, false)
-                .expect("the call has the line");
+            let line =
+                SendLine::declare(&peer, Mid::from(mid.to_string().as_str()), None, pt, false)
+                    .expect("the call has the line");
             (
                 line,
                 Packetizer::random(Payloader::Vp8(Vp8Payloader::with_picture_id(0))),
