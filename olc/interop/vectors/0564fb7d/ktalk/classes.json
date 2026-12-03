@@ -1,0 +1,334 @@
+{
+ "pin": "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f",
+ "generator": "internal/auth/ktalk/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/ktalk/api.go (classify, do)",
+  "internal/auth/ktalk/ktalk.go (guest, withhold)"
+ ],
+ "cases": [
+  {
+   "call": "context",
+   "status": 302,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "space_unknown",
+   "text": "ktalk: space unknown: unexpected status 302"
+  },
+  {
+   "call": "context",
+   "status": 400,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "space_unknown",
+   "text": "ktalk: space unknown: unexpected status 400"
+  },
+  {
+   "call": "context",
+   "status": 401,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "space_unknown",
+   "text": "ktalk: space unknown: unexpected status 401"
+  },
+  {
+   "call": "context",
+   "status": 403,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "space_unknown",
+   "text": "ktalk: space unknown: unexpected status 403"
+  },
+  {
+   "call": "context",
+   "status": 404,
+   "body": "{\"errorMessage\":\"room abcdefghijkl does not exist\"}",
+   "class": "space_unknown",
+   "text": "ktalk: space unknown: unexpected status 404"
+  },
+  {
+   "call": "context",
+   "status": 408,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 408"
+  },
+  {
+   "call": "context",
+   "status": 425,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 425"
+  },
+  {
+   "call": "context",
+   "status": 429,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 429"
+  },
+  {
+   "call": "context",
+   "status": 500,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 500"
+  },
+  {
+   "call": "context",
+   "status": 503,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 503"
+  },
+  {
+   "call": "session",
+   "status": 302,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 302"
+  },
+  {
+   "call": "session",
+   "status": 400,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 400"
+  },
+  {
+   "call": "session",
+   "status": 401,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 401"
+  },
+  {
+   "call": "session",
+   "status": 403,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 403"
+  },
+  {
+   "call": "session",
+   "status": 404,
+   "body": "{\"errorMessage\":\"room abcdefghijkl does not exist\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 404"
+  },
+  {
+   "call": "session",
+   "status": 408,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 408"
+  },
+  {
+   "call": "session",
+   "status": 425,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 425"
+  },
+  {
+   "call": "session",
+   "status": 429,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 429"
+  },
+  {
+   "call": "session",
+   "status": 500,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 500"
+  },
+  {
+   "call": "session",
+   "status": 503,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 503"
+  },
+  {
+   "call": "room",
+   "status": 302,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 302"
+  },
+  {
+   "call": "room",
+   "status": 400,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 400"
+  },
+  {
+   "call": "room",
+   "status": 401,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 401"
+  },
+  {
+   "call": "room",
+   "status": 403,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 403"
+  },
+  {
+   "call": "room",
+   "status": 404,
+   "body": "{\"errorMessage\":\"room abcdefghijkl does not exist\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: unexpected status 404"
+  },
+  {
+   "call": "room",
+   "status": 408,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 408"
+  },
+  {
+   "call": "room",
+   "status": 425,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 425"
+  },
+  {
+   "call": "room",
+   "status": 429,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 429"
+  },
+  {
+   "call": "room",
+   "status": 500,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 500"
+  },
+  {
+   "call": "room",
+   "status": 503,
+   "body": "{\"errorMessage\":\"no\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: unexpected status 503"
+  },
+  {
+   "call": "context",
+   "status": 200,
+   "body": "{}",
+   "class": "ok",
+   "text": ""
+  },
+  {
+   "call": "context",
+   "status": 200,
+   "body": "\u003chtml\u003e\u003c/html\u003e",
+   "class": "ok",
+   "text": ""
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"expiresIn\":1}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: answer lacks what the call needs"
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: answer lacks what the call needs"
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"aaaaaaa\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: session token has an unexpected shape"
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"aaaaaaaa\"}",
+   "class": "ok",
+   "text": ""
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "class": "ok",
+   "text": ""
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: session token has an unexpected shape"
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "{\"token\":\"a b\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: session token has an unexpected shape"
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "\u003chtml\u003e\u003c/html\u003e",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: decode answer: invalid character '\u003c' looking for beginning of value",
+   "cause_from": 43
+  },
+  {
+   "call": "session",
+   "status": 200,
+   "body": "null",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: session: answer lacks what the call needs"
+  },
+  {
+   "call": "room",
+   "status": 200,
+   "body": "{\"allowAnonymous\":false,\"conferenceId\":\"abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+   "class": "guests_refused",
+   "text": "ktalk: guests refused: room does not allow anonymous guests"
+  },
+  {
+   "call": "room",
+   "status": 200,
+   "body": "{\"allowAnonymous\":true}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: room: answer lacks what the call needs"
+  },
+  {
+   "call": "room",
+   "status": 200,
+   "body": "{\"allowAnonymous\":true,\"conferenceId\":\"\"}",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: room: answer lacks what the call needs"
+  },
+  {
+   "call": "room",
+   "status": 200,
+   "body": "{\"conferenceId\":\"abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+   "class": "ok",
+   "text": ""
+  },
+  {
+   "call": "room",
+   "status": 200,
+   "body": "\u003chtml\u003e\u003c/html\u003e",
+   "class": "unreachable",
+   "text": "ktalk: service unreachable: decode answer: invalid character '\u003c' looking for beginning of value",
+   "cause_from": 43
+  }
+ ]
+}

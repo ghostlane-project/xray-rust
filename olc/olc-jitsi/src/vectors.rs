@@ -436,3 +436,24 @@ fn the_relay_window_answers_go_s_scripts_as_go_does() {
         }
     }
 }
+
+/// Kontur Talk's wire contract, copied from the engine at the pin as it is
+/// (`jitsi/ktalk_frames.json`, no envelope), pinned by its sidecar's SHA-256.
+#[test]
+fn talk_frames_are_the_engines() {
+    let raw = olc_interop::load_engine_raw("jitsi/ktalk_frames.json");
+    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(v["schema"], 2);
+    for (k, n) in [
+        ("frames", 7),
+        ("invalid_frames", 4),
+        ("streams", 22),
+        ("senders", 7),
+    ] {
+        assert_eq!(v[k].as_array().unwrap().len(), n, "{k}");
+    }
+    assert_eq!(
+        olc_interop::engine_pin(),
+        "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f"
+    );
+}

@@ -329,15 +329,15 @@ func startRust(ctx context.Context, bin string, ep Endpoint, extra func(*rustCon
 		extra(&cfg)
 	}
 	raw, _ := json.Marshal(cfg)
-	return startChild(ctx, "rust client", bin, dir, "client.json", raw, nil)
+	return zzStartChild(ctx, "rust client", bin, dir, "client.json", raw, nil)
 }
 
-// startChild runs the client binary bin on the config cfg, written as name
+// zzStartChild runs the client binary bin on the config cfg, written as name
 // into dir (the child's own directory, removed when it is halted), with env
 // added to this process's. Every line of its stderr goes to the process log,
 // where the cell's capture reads it, but a Go runtime's gctrace lines, which
 // are kept as a number instead.
-func startChild(ctx context.Context, who, bin, dir, name string, cfg []byte, env []string) (*rustChild, error) {
+func zzStartChild(ctx context.Context, who, bin, dir, name string, cfg []byte, env []string) (*rustChild, error) {
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, cfg, 0o600); err != nil {
 		_ = os.RemoveAll(dir)

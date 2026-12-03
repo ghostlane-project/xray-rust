@@ -1,5 +1,5 @@
 {
- "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "pin": "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f",
  "generator": "internal/auth/dion/zz_vectors_test.go",
  "sources": [
   "internal/auth/dion/api.go:44-85 (call), 88-113 (lookup, registerGuest)",

@@ -1,8 +1,9 @@
 {
- "pin": "2d4266af3947f4d9940efafb0d5aabb6207f6659",
+ "pin": "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f",
  "generator": "internal/engine/jitsi/zz_vectors_test.go",
  "sources": [
-  "internal/engine/jitsi/relaywindow.go"
+  "internal/engine/jitsi/relaywindow.go",
+  "internal/relaywin/relaywin.go"
  ],
  "cases": [
   {
@@ -129,22 +130,12 @@
     },
     {
      "op": {
-      "op": "timing",
-      "n": 1000,
-      "at_ms": 0
-     },
-     "marks": [],
-     "on": true,
-     "full": false
-    },
-    {
-     "op": {
       "op": "sent",
-      "n": 523288,
+      "n": 195608,
       "at_ms": 0
      },
      "marks": [
-      524288
+      196608
      ],
      "on": true,
      "full": false
@@ -154,10 +145,10 @@
       "op": "room",
       "at_ms": 100
      },
-     "room": "open",
+     "room": "held",
      "marks": [],
      "on": true,
-     "full": false
+     "full": true
     },
     {
      "op": {
@@ -167,7 +158,7 @@
      },
      "marks": [],
      "on": true,
-     "full": false
+     "full": true
     },
     {
      "op": {
@@ -185,9 +176,9 @@
       "at_ms": 1500
      },
      "room": "probe",
-     "probe": 525288,
+     "probe": 197608,
      "marks": [
-      525288
+      197608
      ],
      "on": true,
      "full": true
@@ -208,9 +199,9 @@
       "at_ms": 2800
      },
      "room": "probe",
-     "probe": 525288,
+     "probe": 197608,
      "marks": [
-      525288
+      197608
      ],
      "on": true,
      "full": true
@@ -218,7 +209,7 @@
     {
      "op": {
       "op": "echo",
-      "counter": 524288,
+      "counter": 196608,
       "at_ms": 0
      },
      "marks": [],
@@ -238,7 +229,7 @@
     {
      "op": {
       "op": "echo",
-      "counter": 525288,
+      "counter": 197608,
       "at_ms": 0
      },
      "marks": [],
@@ -285,11 +276,11 @@
     {
      "op": {
       "op": "sent",
-      "n": 524288,
+      "n": 196608,
       "at_ms": 0
      },
      "marks": [
-      525288
+      197608
      ],
      "on": true,
      "full": false
@@ -309,8 +300,11 @@
       "op": "room",
       "at_ms": 20000
      },
-     "room": "held",
-     "marks": [],
+     "room": "probe",
+     "probe": 197608,
+     "marks": [
+      197608
+     ],
      "on": true,
      "full": true
     },
@@ -319,8 +313,11 @@
       "op": "room",
       "at_ms": 29000
      },
-     "room": "held",
-     "marks": [],
+     "room": "probe",
+     "probe": 197608,
+     "marks": [
+      197608
+     ],
      "on": true,
      "full": true
     },
@@ -332,7 +329,7 @@
      "room": "open",
      "marks": [],
      "on": false,
-     "full": true
+     "full": false
     },
     {
      "op": {

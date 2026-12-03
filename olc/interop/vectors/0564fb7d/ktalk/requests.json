@@ -1,0 +1,191 @@
+{
+ "pin": "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f",
+ "generator": "internal/auth/ktalk/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/ktalk/ktalk.go (guest: the three calls and their order)",
+  "internal/auth/ktalk/api.go (do), identity.go (browserHeaders)",
+  "internal/auth/ktalk/ktalk_test.go (the fake service)"
+ ],
+ "cases": {
+  "note": "Every request of Provider.Issue as the package's fake service saw it: method, path, the header names and values (not Host, Content-Length, Accept-Encoding, Cookie), whether the context answer's cookie came back, and the body's keys with the shape of each value. Authorization is on the room call only.",
+  "flows": [
+   {
+    "flow": "named",
+    "link": "https://acme.ktalk.ru/abcdefghijkl",
+    "name": "n",
+    "requests": [
+     {
+      "method": "GET",
+      "path": "/api/context",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": false
+     },
+     {
+      "method": "POST",
+      "path": "/api/authorize/session",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Content-Type": "application/json",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true,
+      "body": {
+       "anonymousSecret": "re:^[A-Za-z0-9]{15}$",
+       "consentOnCreate": true,
+       "name": "n"
+      }
+     },
+     {
+      "method": "GET",
+      "path": "/api/rooms/abcdefghijkl",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Authorization": "Session tok-0123456789abcdef",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true
+     }
+    ]
+   },
+   {
+    "flow": "nameless",
+    "link": "acme.ktalk.ru/abcdefghijkl",
+    "name": "",
+    "requests": [
+     {
+      "method": "GET",
+      "path": "/api/context",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": false
+     },
+     {
+      "method": "POST",
+      "path": "/api/authorize/session",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Content-Type": "application/json",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true,
+      "body": {
+       "anonymousSecret": "re:^[A-Za-z0-9]{15}$",
+       "consentOnCreate": true,
+       "name": "Guest"
+      }
+     },
+     {
+      "method": "GET",
+      "path": "/api/rooms/abcdefghijkl",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Authorization": "Session tok-0123456789abcdef",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true
+     }
+    ]
+   },
+   {
+    "flow": "room_with_underscore_and_dash",
+    "link": "https://acme.ktalk.ru/Ab_9-Cd",
+    "name": "n",
+    "requests": [
+     {
+      "method": "GET",
+      "path": "/api/context",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": false
+     },
+     {
+      "method": "POST",
+      "path": "/api/authorize/session",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Content-Type": "application/json",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true,
+      "body": {
+       "anonymousSecret": "re:^[A-Za-z0-9]{15}$",
+       "consentOnCreate": true,
+       "name": "n"
+      }
+     },
+     {
+      "method": "GET",
+      "path": "/api/rooms/Ab_9-Cd",
+      "header": {
+       "Accept": "application/json, text/plain, */*",
+       "Accept-Language": "en-US,en;q=0.9",
+       "Authorization": "Session tok-0123456789abcdef",
+       "Origin": "https://acme.ktalk.ru",
+       "Referer": "https://acme.ktalk.ru/",
+       "Sec-Fetch-Dest": "empty",
+       "Sec-Fetch-Mode": "cors",
+       "Sec-Fetch-Site": "same-origin",
+       "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0"
+      },
+      "cookie": true
+     }
+    ]
+   }
+  ]
+ }
+}

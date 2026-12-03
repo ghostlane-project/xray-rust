@@ -99,7 +99,7 @@ func (c goChildClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) 
 	if *gateGoGCTrace {
 		env = []string{"GODEBUG=gctrace=1"}
 	}
-	child, err := startChild(ctx, "go client", c.bin, dir, "client.json", raw, env)
+	child, err := zzStartChild(ctx, "go client", c.bin, dir, "client.json", raw, env)
 	if err != nil {
 		return nil, err
 	}
