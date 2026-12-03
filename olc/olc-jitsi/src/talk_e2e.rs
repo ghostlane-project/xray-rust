@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::join::tests::{fake_with, Fake, Opts};
+use crate::join::tests::{fake_with, AfterJoin, Fake, Opts};
 use crate::join::JoinConfig;
 use crate::reissue::Refresh;
 use crate::relaywin::default_timing;
@@ -124,6 +124,8 @@ pub(crate) async fn fake(opts: Opts) -> Fake {
 pub(crate) struct Reports {
     pub(crate) ended: Arc<Mutex<Vec<String>>>,
     pub(crate) reconnected: Arc<AtomicUsize>,
+    /// What the peer sent, in order.
+    pub(crate) data: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 /// Short waits for a rejoin that finds nobody: the offer after a rejoin and
@@ -154,14 +156,23 @@ pub(crate) async fn connect(
     let reports = Reports {
         ended: Arc::default(),
         reconnected: Arc::default(),
+        data: Arc::default(),
     };
-    let (e, r) = (reports.ended.clone(), reports.reconnected.clone());
+    let (e, r, d) = (
+        reports.ended.clone(),
+        reports.reconnected.clone(),
+        reports.data.clone(),
+    );
     let session = Session::connect(SessionConfig {
         join: join_config(f),
         host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         relay_only: false,
         require_targeted_peer: false,
-        on_data: Arc::new(|_| {}),
+        on_data: Arc::new(move |b| {
+            d.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(b.to_vec());
+        }),
         on_data_async: None,
         on_ended: Arc::new(move |why| {
             e.lock()
@@ -220,4 +231,114 @@ pub(crate) fn occupant(f: &Fake, index: usize) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) use crate::session_e2e::until;
+pub(crate) use crate::session_e2e::{initiate, jvb, until, Pool};
+
+/// A Jicofo that offers a bridge peer's offer each time a client joins; the
+/// peers are in the pool, in the order of the joins. A test that does not
+/// play the bridge leaves every setup waiting for its data channel.
+pub(crate) async fn offering() -> (Fake, Pool) {
+    let pool: Pool = Arc::default();
+    let p2 = pool.clone();
+    let after: AfterJoin = Arc::new(move || {
+        let j = jvb();
+        let st = initiate(&j.offer);
+        p2.lock().unwrap().push(Some(j));
+        vec![st]
+    });
+    let f = fake(Opts {
+        after_join: Some(after),
+        turn: false,
+        ..Opts::default()
+    })
+    .await;
+    (f, pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{decode_raw, endpoint_message, parse_seq_frame, SeqFrame, SeqKind};
+    use crate::session_e2e::{accept_of, serve_bridge, take_jvb, Side};
+
+    const SERVER: u32 = 0xb0b0_b0b0;
+
+    /// Reads the client's frames until a numbered data frame carries `want`;
+    /// its (sender epoch, receiver epoch, number).
+    async fn expect_numbered(side: &mut Side, want: &[u8]) -> (u32, u32, u32) {
+        for _ in 0..100 {
+            let m = tokio::time::timeout(Duration::from_secs(5), side.frames.recv())
+                .await
+                .expect("no frame from the client in 5 s")
+                .expect("the bridge's queue ended");
+            let raw = decode_raw(&m).expect("a raw payload");
+            let f = parse_seq_frame(&raw).expect("a numbered frame, never OLR1");
+            assert_eq!(f.kind, SeqKind::Data);
+            if f.body == want {
+                return (f.sender_epoch, f.receiver_epoch, f.seq);
+            }
+            assert_eq!(f.seq, 0, "only an announce goes unnumbered");
+            assert!(f.body.is_empty());
+        }
+        panic!("the client's frame {want:?} did not reach the bridge");
+    }
+
+    /// Says `data` as if the server (another endpoint) sent it, numbered.
+    fn say_numbered(side: &Side, receiver: u32, seq: u32, data: &[u8]) {
+        let frame = crate::frame::encode_seq_frame(&SeqFrame {
+            kind: SeqKind::Data,
+            sender_epoch: SERVER,
+            receiver_epoch: receiver,
+            seq,
+            body: data,
+        })
+        .unwrap();
+        let json = endpoint_message("", &frame)
+            .replace("\"to\":\"\"", "\"to\":\"\",\"from\":\"srv00001\"");
+        let id = side.chan.lock().unwrap().expect("the channel's id");
+        assert!(side.peer.write(id, false, json.as_bytes()).unwrap());
+    }
+
+    /// A whole Talk session over the fake: the join through the signalling
+    /// URL, the bridge, numbered frames both ways.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_talk_session_carries_both_ways_over_the_fake() {
+        let (f, pool) = offering().await;
+        let (session, r) = connect(&f, None, RejoinTimes::default()).await;
+        assert!(
+            queries(&f)[0] == query(0) && f.seen.lock().unwrap().config.is_empty(),
+            "the join went through the signalling URL"
+        );
+        let accept = accept_of(&f, 0).await;
+        let mut side = serve_bridge(take_jvb(&pool, 0), &accept).await;
+        until("the bridge to open", || session.can_send()).await;
+        let local = session.bridge().local_epoch();
+
+        // Out: numbered in the order they go, under receiver 0 while the
+        // server is unknown.
+        session.send(b"world").await.unwrap();
+        session.send(b"again").await.unwrap();
+        assert_eq!(expect_numbered(&mut side, b"world").await, (local, 0, 1));
+        assert_eq!(expect_numbered(&mut side, b"again").await, (local, 0, 2));
+
+        // In: the server's numbered frames reach the layer above.
+        say_numbered(&side, local, 1, b"hello from the server");
+        say_numbered(&side, local, 2, b"and more");
+        until("the server's data", || r.data.lock().unwrap().len() >= 2).await;
+        assert_eq!(
+            r.data.lock().unwrap().as_slice(),
+            [b"hello from the server".to_vec(), b"and more".to_vec()]
+        );
+        assert!(session.peer_seen());
+
+        // The server is known now: the next frame is for its epoch, and the
+        // numbering restarts under the new pair.
+        session.send(b"third").await.unwrap();
+        assert_eq!(
+            expect_numbered(&mut side, b"third").await,
+            (local, SERVER, 1)
+        );
+        assert!(r.ended.lock().unwrap().is_empty());
+        assert_eq!(upgrades(&f), 1, "no rejoin");
+        session.close().await;
+    }
+}

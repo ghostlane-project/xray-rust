@@ -132,17 +132,17 @@ pub(crate) fn initiate(offer: &str) -> String {
 }
 
 /// The bridge side of one peer connection, once the client has answered.
-struct Side {
-    peer: Peer,
-    frames: mpsc::UnboundedReceiver<Message>,
-    chan: Arc<Mutex<Option<ChannelId>>>,
+pub(crate) struct Side {
+    pub(crate) peer: Peer,
+    pub(crate) frames: mpsc::UnboundedReceiver<Message>,
+    pub(crate) chan: Arc<Mutex<Option<ChannelId>>>,
     seen_cfg: Arc<Mutex<Option<(String, String)>>>,
     video_in: Arc<AtomicU64>,
 }
 
 /// Takes the client's `session-accept` as the answer of `jvb` and plays the
 /// bridge: the hello is answered, the client's frames are handed to the test.
-async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
+pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
     let j = parse_stanza(accept).unwrap();
     let candidates: Vec<String> = j
         .contents
@@ -314,7 +314,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
 }
 
 /// Waits for connection `index`'s `session-accept` and returns it.
-async fn accept_of(f: &Fake, index: usize) -> String {
+pub(crate) async fn accept_of(f: &Fake, index: usize) -> String {
     for _ in 0..500 {
         {
             let s = f.seen.lock().unwrap();
@@ -344,7 +344,7 @@ async fn accept_of(f: &Fake, index: usize) -> String {
     panic!("NOACCEPT on connection {index}: {}", shown.join(" "));
 }
 
-fn take_jvb(pool: &Pool, index: usize) -> Jvb {
+pub(crate) fn take_jvb(pool: &Pool, index: usize) -> Jvb {
     pool.lock().unwrap()[index]
         .take()
         .expect("the connection's bridge peer")

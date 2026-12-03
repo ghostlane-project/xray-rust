@@ -21,10 +21,14 @@ use tokio::time::Instant;
 
 use crate::epoch::{random_epoch, Epochs, PeerIdError};
 use crate::frame::{
-    decode_raw, encode_frame, endpoint_message, legacy_endpoint_message, FrameError, Message,
-    WindowFrame, WindowKind, MAGIC,
+    decode_raw, encode_frame, encode_seq_frame, endpoint_message, legacy_endpoint_message,
+    stamp_seq, takes_number, FrameError, Message, SeqFrame, SeqKind, WindowFrame, WindowKind,
+    MAGIC,
 };
 use crate::relaywin::{window_frame_bytes, Action, RelayWindow, Room, Timing};
+use crate::seq::{
+    receive as seq_receive, ClientRx, FrameMode, Lanes, Rx, Streams, CLIENT_GAP_LINE, REASON_GAP,
+};
 use crate::xmpp::conn::BoxFut;
 
 /// What the sender holds in its queue: frames, not bytes
@@ -102,12 +106,21 @@ pub struct BridgeConfig {
     pub require_targeted_peer: bool,
     /// The relay window's timers.
     pub timing: Timing,
+    /// The frames the session speaks: plain `OLR1`, or Talk's numbered
+    /// `OLR2`, in which a data frame is numbered as it goes on the bridge
+    /// and a gap or a reset in what comes in starts the session over.
+    pub frame: FrameMode,
 }
 
 struct Core {
     epochs: Epochs,
     win: RelayWindow,
     wire: Option<Arc<dyn Wire>>,
+    /// The numbering of what this side sends (Talk only), one lane: a
+    /// client talks to one server.
+    lanes: Lanes,
+    /// What this side has received, per sending endpoint (Talk only).
+    streams: Streams,
 }
 
 struct Sh {
@@ -152,6 +165,8 @@ impl Bridge {
             epochs: Epochs::new(random_epoch(), cfg.require_targeted_peer),
             win: RelayWindow::new(cfg.timing),
             wire: None,
+            lanes: Lanes::default(),
+            streams: Streams::default(),
         };
         let sh = Arc::new(Sh {
             cfg,
@@ -228,7 +243,8 @@ impl Bridge {
         }
         let frame = {
             let c = lock(&self.sh.core);
-            encode_frame(data.unwrap_or(&[]), c.epochs.local(), c.epochs.peer_epoch())
+            self.sh
+                .encode(data.unwrap_or(&[]), c.epochs.local(), c.epochs.peer_epoch())
                 .map_err(|FrameError::SendTooLarge| BridgeError::TooLarge)?
         };
         let mut closed = self.sh.closed.subscribe();
@@ -281,6 +297,9 @@ impl Bridge {
             }
         }
         let Some(raw) = raw else { return (true, None) };
+        if self.sh.cfg.frame == FrameMode::Sequenced {
+            return self.process_seq(gen, &m.from, &raw);
+        }
         let (body, reset) = {
             let mut c = lock(&self.sh.core);
             let got = c.epochs.receive(&m.from, &raw, Instant::now().into_std());
@@ -293,6 +312,47 @@ impl Bridge {
             self.sh.relay_wake.notify_waiters();
         }
         (true, body.filter(|b| !b.is_empty()))
+    }
+
+    /// A Talk session's data message: the receive rules of the numbered
+    /// frames ([`seq_receive`]); a peer that changed restarts the relay
+    /// windows (the caller of the epoch rules moves them), and a gap or a
+    /// reset asks for a rejoin.
+    fn process_seq(&self, gen: u64, from: &str, raw: &[u8]) -> (bool, Option<Vec<u8>>) {
+        let (rx, reset) = {
+            let mut c = lock(&self.sh.core);
+            let Core {
+                epochs,
+                streams,
+                win,
+                ..
+            } = &mut *c;
+            let rx = seq_receive(
+                &mut ClientRx { epochs, streams },
+                from,
+                raw,
+                Instant::now().into_std(),
+            );
+            let reset = epochs.take_windows_reset();
+            if reset {
+                win.reset();
+            }
+            (rx, reset)
+        };
+        if reset {
+            self.sh.relay_wake.notify_waiters();
+        }
+        match rx {
+            Rx::Drop => (true, None),
+            Rx::Deliver { body } => (true, Some(raw[body].to_vec()).filter(|b| !b.is_empty())),
+            Rx::Reconnect(reason) => {
+                if reason == REASON_GAP {
+                    olc_net::info!("{CLIENT_GAP_LINE}");
+                }
+                self.request_reconnect(gen, reason);
+                (true, None)
+            }
+        }
     }
 
     /// Asks for a rejoin whatever generation is live (`requestReconnect`): a
@@ -315,7 +375,9 @@ impl Bridge {
     fn window_frame(&self, from: &str, f: &WindowFrame) {
         let (action, wire, local) = {
             let mut c = lock(&self.sh.core);
-            let Core { epochs, win, wire } = &mut *c;
+            let Core {
+                epochs, win, wire, ..
+            } = &mut *c;
             let action = win.on_frame(from, f, epochs, Instant::now().into_std());
             (action, wire.clone(), epochs.local())
         };
@@ -408,6 +470,11 @@ impl Bridge {
             c.epochs.reset_peer();
             c.win.reset();
             c.wire = None;
+            // A new local epoch is the one place the numbering starts over:
+            // the old numbers mean nothing to the frames after
+            // (`startLocalEpoch`); `reset_peer` changes none.
+            c.lanes.clear();
+            c.streams.clear();
         }
         self.sh.relay_wake.notify_waiters();
     }
@@ -442,6 +509,39 @@ impl Bridge {
 }
 
 impl Sh {
+    /// `data` as a frame of the session's kind from `local` to `peer`; a
+    /// numbered frame goes out with sequence 0 and takes its number when it
+    /// goes on the bridge ([`Sh::number`]).
+    fn encode(&self, data: &[u8], local: u32, peer: u32) -> Result<Vec<u8>, FrameError> {
+        match self.cfg.frame {
+            FrameMode::Plain => encode_frame(data, local, peer),
+            FrameMode::Sequenced => encode_seq_frame(&SeqFrame {
+                kind: SeqKind::Data,
+                sender_epoch: local,
+                receiver_epoch: peer,
+                seq: 0,
+                body: data,
+            }),
+        }
+    }
+
+    /// Numbers a data frame in place as it goes on the bridge, under the
+    /// pair of epochs it carries. Called after the waits and the last
+    /// staleness check: a frame dropped as stale takes no number, and a send
+    /// that then fails has spent one. An empty frame (the epoch announce) and
+    /// the keepalive stay unnumbered.
+    fn number(&self, frame: &mut [u8]) {
+        if self.cfg.frame != FrameMode::Sequenced || !takes_number(frame) {
+            return;
+        }
+        let u32_at = |at: usize| {
+            u32::from_be_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]])
+        };
+        let (sender, receiver) = (u32_at(4), u32_at(8));
+        let n = lock(&self.core).lanes.stamp("", sender, receiver);
+        stamp_seq(frame, n);
+    }
+
     fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -530,7 +630,7 @@ impl Sh {
         true
     }
 
-    async fn send_frame(&self, frame: Vec<u8>) {
+    async fn send_frame(&self, mut frame: Vec<u8>) {
         let to = lock(&self.core)
             .epochs
             .send_target(Instant::now().into_std())
@@ -547,6 +647,7 @@ impl Sh {
         {
             return;
         }
+        self.number(&mut frame);
         if let Err(e) = wire.send(&endpoint_message(&to, &frame)).await {
             if !self.is_closed() {
                 olc_net::debug!("jitsi bridge send: {e}");
@@ -594,7 +695,7 @@ async fn keepalive_loop(sh: Arc<Sh>) {
         let Some(wire) = sh.wire() else { continue };
         let frame = {
             let c = lock(&sh.core);
-            encode_frame(&[], c.epochs.local(), c.epochs.peer_epoch())
+            sh.encode(&[], c.epochs.local(), c.epochs.peer_epoch())
         };
         let Ok(frame) = frame else { continue };
         if let Err(e) = wire.send(&legacy_endpoint_message("", &frame)).await {
@@ -654,6 +755,10 @@ mod tests {
     }
 
     fn rig(targeted: bool) -> Rig {
+        rig_with(FrameMode::Plain, targeted)
+    }
+
+    fn rig_with(frame: FrameMode, targeted: bool) -> Rig {
         let data = Arc::new(Mutex::new(Vec::new()));
         let reconnects = Arc::new(Mutex::new(Vec::new()));
         let (d, r) = (data.clone(), reconnects.clone());
@@ -666,6 +771,7 @@ mod tests {
             }),
             require_targeted_peer: targeted,
             timing: crate::relaywin::default_timing(),
+            frame,
         });
         let wire = Arc::new(FakeWire::default());
         bridge.set_wire(Some(wire.clone()));
@@ -1023,5 +1129,518 @@ mod tests {
         settle().await;
         r.bridge.close();
         assert!(!t.await.unwrap());
+    }
+
+    /// Kontur Talk's numbered frames in the bridge.
+    mod talk {
+        use super::*;
+        use crate::frame::parse_seq_frame;
+        use crate::relaywin::MESSAGES;
+        use crate::seq::REASON_RESET;
+
+        const SRV1: &str = "srv00001";
+        const SRV2: &str = "srv00002";
+        const SERVER: u32 = 0xb0b0;
+        const OTHER: u32 = 0xc0c0;
+
+        fn seq_rig(targeted: bool) -> Rig {
+            rig_with(FrameMode::Sequenced, targeted)
+        }
+
+        /// A bridge message from endpoint `from` that carries `frame`.
+        fn message(frame: &[u8], from: &str) -> Message {
+            let json = endpoint_message("", frame)
+                .replace("\"to\":\"\"", &format!("\"to\":\"\",\"from\":\"{from}\""));
+            Message::parse(&json).unwrap()
+        }
+
+        fn data_from(sender: u32, receiver: u32, seq: u32, body: &[u8], from: &str) -> Message {
+            let f = encode_seq_frame(&SeqFrame {
+                kind: SeqKind::Data,
+                sender_epoch: sender,
+                receiver_epoch: receiver,
+                seq,
+                body,
+            })
+            .unwrap();
+            message(&f, from)
+        }
+
+        fn reset_from(sender: u32, receiver: u32, seq: u32, from: &str) -> Message {
+            let f = encode_seq_frame(&SeqFrame {
+                kind: SeqKind::Reset,
+                sender_epoch: sender,
+                receiver_epoch: receiver,
+                seq,
+                body: &[],
+            })
+            .unwrap();
+            message(&f, from)
+        }
+
+        /// What a message on the wire is: kind, epochs, number and body of
+        /// its numbered frame.
+        type Sent = (SeqKind, u32, u32, u32, Vec<u8>);
+
+        fn sent(t: &str) -> Sent {
+            let m = Message::parse(t).unwrap();
+            let raw = decode_raw(&m).unwrap();
+            let f = parse_seq_frame(&raw).unwrap_or_else(|| panic!("not a numbered frame: {t}"));
+            (
+                f.kind,
+                f.sender_epoch,
+                f.receiver_epoch,
+                f.seq,
+                f.body.to_vec(),
+            )
+        }
+
+        /// The numbered data frames the wire carried, in order, as (number,
+        /// body); the window's own frames are not among them.
+        fn numbers(w: &FakeWire) -> Vec<(u32, Vec<u8>)> {
+            w.texts()
+                .iter()
+                .filter_map(|t| {
+                    let m = Message::parse(t)?;
+                    parse_seq_frame(&decode_raw(&m)?).map(|f| (f.seq, f.body.to_vec()))
+                })
+                .collect()
+        }
+
+        fn frame_of(local: u32, peer: u32, seq: u32, body: &[u8]) -> Vec<u8> {
+            encode_seq_frame(&SeqFrame {
+                kind: SeqKind::Data,
+                sender_epoch: local,
+                receiver_epoch: peer,
+                seq,
+                body,
+            })
+            .unwrap()
+        }
+
+        /// Runs `f` with the log lines taken; one test at a time, as the sink
+        /// is the process's.
+        fn captured<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+            static LOG: Mutex<()> = Mutex::new(());
+            let _turn = LOG.lock().unwrap_or_else(PoisonError::into_inner);
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let l2 = lines.clone();
+            olc_net::log::set_sink(Some(Arc::new(move |l: &str| {
+                l2.lock().unwrap().push(l.to_owned());
+            })));
+            let out = f();
+            olc_net::log::set_sink(None);
+            let got = lines.lock().unwrap().clone();
+            (out, got)
+        }
+
+        fn gap_lines(lines: &[String]) -> usize {
+            lines
+                .iter()
+                .filter(|l| l.ends_with(CLIENT_GAP_LINE))
+                .count()
+        }
+
+        fn endpoint(r: &Rig) -> Option<String> {
+            lock(&r.bridge.sh.core).epochs.endpoint().map(str::to_owned)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_talk_session_numbers_data_and_not_announces_or_keepalives() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            r.bridge.start_announce();
+            settle().await;
+            let local = r.bridge.local_epoch();
+            // The announce: numbered 0, no body, to the room, under no peer.
+            assert_eq!(
+                r.wire.texts(),
+                [endpoint_message("", &frame_of(local, 0, 0, b""))]
+            );
+            // The first data frames: 1, 2, under receiver 0.
+            r.bridge.send(Some(b"one")).await.unwrap();
+            r.bridge.send(Some(b"two")).await.unwrap();
+            settle().await;
+            assert_eq!(
+                r.wire.texts()[1..],
+                [
+                    endpoint_message("", &frame_of(local, 0, 1, b"one")),
+                    endpoint_message("", &frame_of(local, 0, 2, b"two")),
+                ]
+            );
+            // The server is confirmed: a new pair, the numbering restarts.
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            r.bridge.send(Some(b"three")).await.unwrap();
+            r.bridge.send(Some(b"four")).await.unwrap();
+            settle().await;
+            assert_eq!(
+                r.wire.texts()[3..],
+                [
+                    endpoint_message("", &frame_of(local, SERVER, 1, b"three")),
+                    endpoint_message("", &frame_of(local, SERVER, 2, b"four")),
+                ]
+            );
+            // The keepalive: the legacy envelope, number 0, the known peer.
+            tokio::time::advance(KEEPALIVE).await;
+            settle().await;
+            assert_eq!(
+                r.wire.texts().last(),
+                Some(&legacy_endpoint_message(
+                    "",
+                    &frame_of(local, SERVER, 0, b"")
+                ))
+            );
+            assert_eq!(r.wire.texts().len(), 6);
+        }
+
+        /// A relay window an echo turned on and that is full: the rig, its
+        /// local epoch, and how many frames went before one was held.
+        async fn full_window(targeted: bool) -> (Rig, u32, usize) {
+            let r = seq_rig(targeted);
+            r.bridge.mark_ready();
+            if targeted {
+                r.bridge.confirm_peer("0000b0b0").unwrap();
+            }
+            let local = r.bridge.local_epoch();
+            let gen = r.bridge.generation();
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"hi", SRV1)));
+            let chunk = vec![7u8; 1000];
+            r.bridge.send(Some(&chunk)).await.unwrap();
+            settle().await;
+            let first = r
+                .wire
+                .marks()
+                .iter()
+                .find(|m| m.kind == WindowKind::Mark)
+                .copied()
+                .expect("a mark");
+            let echo = WindowFrame {
+                kind: WindowKind::Echo,
+                sender_epoch: SERVER,
+                receiver_epoch: local,
+                counter: first.counter,
+            };
+            r.bridge.deliver(gen, Some(&window_from(&echo, SRV1)));
+            let n = MESSAGES + 8;
+            for _ in 0..n {
+                r.bridge.send(Some(&chunk)).await.unwrap();
+            }
+            settle().await;
+            let held_at = r.wire.texts().len();
+            assert!(held_at < n, "the window did not hold: {held_at} of {n}");
+            (r, local, held_at)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_frame_takes_its_number_when_it_goes_on_the_bridge() {
+            // Frames held by the window are numbered as they go, in the order
+            // they were sent, after the ones that went before.
+            let (r, local, held_at) = full_window(true).await;
+            let before: Vec<u32> = numbers(&r.wire).iter().map(|n| n.0).collect();
+            assert_eq!(before, (1..=held_at as u32).collect::<Vec<_>>());
+            tokio::time::advance(S(2)).await;
+            settle().await;
+            let probe = r.wire.marks().last().copied().unwrap();
+            let gen = r.bridge.generation();
+            let echo = WindowFrame {
+                kind: WindowKind::Echo,
+                sender_epoch: SERVER,
+                receiver_epoch: local,
+                counter: probe.counter,
+            };
+            r.bridge.deliver(gen, Some(&window_from(&echo, SRV1)));
+            settle().await;
+            let all: Vec<u32> = numbers(&r.wire).iter().map(|n| n.0).collect();
+            assert_eq!(all.len(), MESSAGES + 9, "the held frames went");
+            assert_eq!(all, (1..=all.len() as u32).collect::<Vec<_>>());
+
+            // A frame made stale by a reconnect during the hold takes none.
+            let (r, local, held_at) = full_window(true).await;
+            let went = numbers(&r.wire).len();
+            assert_eq!(went, held_at);
+            r.bridge.reset_for_reconnect();
+            r.bridge.set_wire(Some(r.wire.clone()));
+            r.bridge.mark_ready();
+            tokio::time::advance(S(2)).await;
+            settle().await;
+            assert_eq!(numbers(&r.wire).len(), went, "a stale frame went");
+            r.bridge.send(Some(b"fresh")).await.unwrap();
+            settle().await;
+            let last = sent(r.wire.texts().last().unwrap());
+            let new_local = r.bridge.local_epoch();
+            assert_ne!(new_local, local);
+            assert_eq!(last, (SeqKind::Data, new_local, 0, 1, b"fresh".to_vec()));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_talk_session_drops_olr1_and_a_plain_one_drops_olr2() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            assert!(r
+                .bridge
+                .deliver(gen, Some(&from_peer(SERVER, local, b"old", SRV1))));
+            assert!(r.data.lock().unwrap().is_empty());
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"new", SRV1)));
+            assert_eq!(r.data.lock().unwrap().as_slice(), [b"new".to_vec()]);
+
+            let r = rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"new", SRV1)));
+            assert!(r.data.lock().unwrap().is_empty());
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            r.bridge
+                .deliver(gen, Some(&from_peer(SERVER, local, b"old", SRV1)));
+            assert_eq!(r.data.lock().unwrap().as_slice(), [b"old".to_vec()]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_gap_delivers_nothing_more_and_asks_once() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            let (_, lines) = captured(|| {
+                for (seq, body) in [(1, b"a"), (3, b"c"), (4, b"d")] {
+                    r.bridge
+                        .deliver(gen, Some(&data_from(SERVER, local, seq, body, SRV1)));
+                }
+            });
+            assert_eq!(r.data.lock().unwrap().as_slice(), [b"a".to_vec()]);
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
+            assert_eq!(gap_lines(&lines), 1, "{lines:?}");
+            assert!(!r.bridge.is_ready(), "the queued rejoin closes the bridge");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stale_frames_after_our_reconnect_are_no_gap() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, old) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, old, 1, b"a", SRV1)));
+            r.bridge.reset_for_reconnect();
+            assert_ne!(r.bridge.local_epoch(), old);
+            for seq in [2, 3, 7] {
+                r.bridge
+                    .deliver(gen, Some(&data_from(SERVER, old, seq, b"x", SRV1)));
+            }
+            assert_eq!(r.data.lock().unwrap().as_slice(), [b"a".to_vec()]);
+            assert!(
+                r.reconnects.lock().unwrap().is_empty(),
+                "a stale frame is no gap"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_servers_lane_restarting_at_one_is_a_gap() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            let (_, lines) = captured(|| {
+                for seq in [1, 2, 3, 1] {
+                    r.bridge
+                        .deliver(gen, Some(&data_from(SERVER, local, seq, b"x", SRV1)));
+                }
+            });
+            assert_eq!(r.data.lock().unwrap().len(), 3);
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
+            assert_eq!(gap_lines(&lines), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reset_from_the_confirmed_peer_asks_for_a_reconnect() {
+            for targeted in [false, true] {
+                let r = seq_rig(targeted);
+                r.bridge.mark_ready();
+                r.bridge.confirm_peer("0000b0b0").unwrap();
+                let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+                for seq in [7, 0] {
+                    r.bridge
+                        .deliver(gen, Some(&reset_from(SERVER, local, seq, SRV1)));
+                }
+                assert_eq!(
+                    r.reconnects.lock().unwrap().as_slice(),
+                    [REASON_RESET, REASON_RESET]
+                );
+                // Not from a peer that is not the confirmed one, nor naming
+                // another epoch of ours.
+                r.reconnects.lock().unwrap().clear();
+                r.bridge
+                    .deliver(gen, Some(&reset_from(OTHER, local, 7, SRV1)));
+                r.bridge
+                    .deliver(gen, Some(&reset_from(SERVER, local ^ 1, 7, SRV1)));
+                assert!(r.reconnects.lock().unwrap().is_empty());
+                assert!(r.data.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reset_before_the_latch_is_taken_from_any_endpoint() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            assert_eq!(endpoint(&r), None);
+            r.bridge
+                .deliver(gen, Some(&reset_from(SERVER, local, 7, "srv00009")));
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_RESET]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reset_from_another_endpoint_is_ignored_once_latched() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)));
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            r.bridge
+                .deliver(gen, Some(&reset_from(SERVER, local, 7, SRV2)));
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            r.bridge
+                .deliver(gen, Some(&reset_from(SERVER, local, 7, SRV1)));
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_RESET]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_latch_moves_only_with_an_admitted_frame() {
+            // A delivered frame from another endpoint re-binds.
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)));
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"b", SRV2)));
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV2));
+            assert_eq!(r.data.lock().unwrap().len(), 2);
+
+            // A gap frame from another endpoint does not.
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)));
+            let (_, lines) = captured(|| {
+                r.bridge
+                    .deliver(gen, Some(&data_from(SERVER, local, 5, b"b", SRV2)));
+            });
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            assert_eq!(r.data.lock().unwrap().len(), 1);
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
+            assert_eq!(gap_lines(&lines), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_talk_client_takes_any_server_before_it_confirms_one() {
+            let r = seq_rig(true);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)));
+            r.bridge
+                .deliver(gen, Some(&data_from(OTHER, local, 1, b"b", SRV2)));
+            assert_eq!(
+                r.data.lock().unwrap().as_slice(),
+                [b"a".to_vec(), b"b".to_vec()]
+            );
+            // Once one is confirmed, the others are not taken.
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            r.bridge
+                .deliver(gen, Some(&data_from(OTHER, local, 2, b"c", SRV2)));
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 2, b"d", SRV1)));
+            assert_eq!(r.data.lock().unwrap().len(), 3);
+            assert_eq!(r.data.lock().unwrap().last(), Some(&b"d".to_vec()));
+            assert!(r.reconnects.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_new_local_epoch_drops_every_lane_and_stream() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, l1) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, l1, 1, b"x", SRV1)));
+            r.bridge.send(Some(b"a")).await.unwrap();
+            r.bridge.send(Some(b"b")).await.unwrap();
+            settle().await;
+            assert_eq!(
+                numbers(&r.wire).iter().map(|n| n.0).collect::<Vec<_>>(),
+                [1, 2]
+            );
+            // A reconnect: the new epoch. The new epoch is put back to the
+            // old value, as a collision would, so that only a table that was
+            // not cleared can tell: it would number 3 and take 2 as next.
+            r.bridge.reset_for_reconnect();
+            lock(&r.bridge.sh.core).epochs.set_local(l1);
+            r.bridge.set_wire(Some(r.wire.clone()));
+            r.bridge.mark_ready();
+            r.bridge.send(Some(b"c")).await.unwrap();
+            settle().await;
+            assert_eq!(numbers(&r.wire).last().map(|n| n.0), Some(1), "the lane");
+            // The receive loop of the new bridge (the old one is stale).
+            let gen = r.bridge.generation();
+            let (_, lines) = captured(|| {
+                r.bridge
+                    .deliver(gen, Some(&data_from(SERVER, l1, 2, b"y", SRV1)));
+            });
+            assert_eq!(r.data.lock().unwrap().len(), 1, "the stream");
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
+            assert_eq!(gap_lines(&lines), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reset_peer_keeps_lanes_and_streams() {
+            let r = seq_rig(false);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            // The lane under no peer, the stream of the server.
+            r.bridge.send(Some(b"a")).await.unwrap();
+            settle().await;
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 1, b"x", SRV1)));
+            // Forgetting the peer: the lane and the stream go on where they
+            // were (the peer is learned again from the next frame).
+            r.bridge.reset_peer();
+            r.bridge.send(Some(b"b")).await.unwrap();
+            settle().await;
+            r.bridge
+                .deliver(gen, Some(&data_from(SERVER, local, 2, b"y", SRV1)));
+            assert_eq!(
+                numbers(&r.wire).iter().map(|n| n.0).collect::<Vec<_>>(),
+                [1, 2]
+            );
+            assert_eq!(
+                r.data.lock().unwrap().as_slice(),
+                [b"x".to_vec(), b"y".to_vec()]
+            );
+            assert!(r.reconnects.lock().unwrap().is_empty());
+        }
+
+        /// The caller of the epoch rules moves the relay windows: a frame of
+        /// a new peer, delivered, starts them over, and a sender the old
+        /// window held goes.
+        #[tokio::test(start_paused = true)]
+        async fn a_peer_that_changes_restarts_the_relay_windows() {
+            let (r, local, held_at) = full_window(false).await;
+            let gen = r.bridge.generation();
+            r.bridge
+                .deliver(gen, Some(&data_from(OTHER, local, 1, b"new", SRV2)));
+            settle().await;
+            assert_eq!(r.data.lock().unwrap().last(), Some(&b"new".to_vec()));
+            assert!(
+                r.wire.texts().len() > held_at,
+                "the held frames did not go when the peer changed"
+            );
+            assert!(r.reconnects.lock().unwrap().is_empty());
+        }
     }
 }

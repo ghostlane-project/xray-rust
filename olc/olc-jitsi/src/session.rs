@@ -392,6 +392,7 @@ impl Session {
             on_reconnect,
             require_targeted_peer: cfg.require_targeted_peer,
             timing: cfg.timing,
+            frame: cfg.frame,
         });
         let (closed, _) = watch::channel(false);
         let target = Mutex::new(Target::of(&cfg.join));
@@ -1288,31 +1289,13 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
         assert_eq!(mid_of(ANSWER, "text"), None);
     }
 
-    use crate::join::tests::{AfterJoin, Opts};
-    use crate::session_e2e::{initiate, jvb, until as until_e2e, Pool};
+    use crate::join::tests::Opts;
+    use crate::session_e2e::until as until_e2e;
     use crate::talk_e2e::{
-        connect as talk_connect, fake as talk_fake, occupant, quick_times, said, upgrades, Issuer,
+        connect as talk_connect, fake as talk_fake, occupant, offering, quick_times, said,
+        upgrades, Issuer,
     };
     use tokio::sync::Notify;
-
-    /// A Jicofo that offers a bridge peer's offer each time a client joins;
-    /// the bridge itself never answers, so a setup waits for its data
-    /// channel.
-    async fn offering() -> crate::join::tests::Fake {
-        let pool: Pool = Arc::default();
-        let after: AfterJoin = Arc::new(move || {
-            let j = jvb();
-            let st = initiate(&j.offer);
-            pool.lock().unwrap().push(Some(j));
-            vec![st]
-        });
-        talk_fake(Opts {
-            after_join: Some(after),
-            turn: false,
-            ..Opts::default()
-        })
-        .await
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closed_before_the_rejoin_starts_asks_nothing() {
@@ -1409,7 +1392,7 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
     /// waited for leaves no peer connection running (a rejoin).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closed_during_setup_leaves_no_peer_connection_after_a_rejoin() {
-        let f = offering().await;
+        let (f, _pool) = offering().await;
         let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
         until_e2e("the first answer", || said(&f, 0, "session-accept")).await;
         session.reconnect("test");
@@ -1422,7 +1405,7 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closed_during_setup_leaves_no_peer_connection_after_a_full_reconnect() {
-        let f = offering().await;
+        let (f, _pool) = offering().await;
         let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
         until_e2e("the first answer", || said(&f, 0, "session-accept")).await;
         let sh = session.sh_for_test().clone();
@@ -1438,7 +1421,7 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
     /// it joins with is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_full_reconnect_closes_the_peer_connection_it_replaces() {
-        let f = offering().await;
+        let (f, _pool) = offering().await;
         let refusing: crate::reissue::Refresh =
             Arc::new(|| Box::pin(async { Err("no credentials".to_owned()) }));
         let (session, _r) = talk_connect(&f, Some(refusing), RejoinTimes::default()).await;
