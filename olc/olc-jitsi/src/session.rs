@@ -36,10 +36,12 @@ use crate::ice::turn_servers;
 use crate::jingle::build::{accept_body, media_name_for_mid, transport_info_content};
 use crate::jingle::parse::{candidate_line, parse_transport_info, Parsed};
 use crate::jingle::sdp::stack_view;
-use crate::join::{join_muc, JoinConfig, JoinError, Joined};
+use crate::join::{join_muc_until, leave_and_close, JoinConfig, JoinError, Joined, STOPPED};
 use crate::nick::xmpp_domain;
+use crate::reissue::{refresh_target, Refresh};
 use crate::relaywin::Timing;
 use crate::seq::FrameMode;
+use crate::signal::Target;
 use crate::stanza;
 use crate::xmpp::conn::{BoxFut, Conn, Incoming};
 
@@ -92,6 +94,11 @@ impl Default for RejoinTimes {
     }
 }
 
+/// How long `close` waits for a rejoin in flight to end its own cleanup
+/// before its task is aborted: a leave's echo (5 s) and a transport's
+/// goodbye (5 s) at most.
+pub const REJOIN_END_WAIT: Duration = Duration::from_secs(12);
+
 /// Failed attempts in a row that end the session (`maxReconnects`).
 pub const MAX_RECONNECTS: u32 = 5;
 
@@ -122,6 +129,9 @@ pub struct SessionConfig {
     /// The frame mode the credentials name: plain `OLR1` frames, or Talk's
     /// numbered `OLR2` ones.
     pub frame: FrameMode,
+    /// Asks the layer above for fresh credentials before every rejoin and
+    /// full reconnect; `None` keeps the target the session joined with.
+    pub refresh: Option<Refresh>,
 }
 
 /// The ids of the keepalive track: stream `olcrtc-ka-<8>`, track
@@ -285,14 +295,33 @@ struct Live {
     fixed_tasks: Vec<JoinHandle<()>>,
 }
 
-struct Sh {
-    cfg: SessionConfig,
+pub(crate) struct Sh {
+    pub(crate) cfg: SessionConfig,
     bridge: Bridge,
     live: Mutex<Live>,
     closed: watch::Sender<bool>,
     closing: AtomicBool,
+    /// Set first thing in `close`, for what waits on a rejoin's steps.
+    closing_tx: watch::Sender<bool>,
     reconnecting: Arc<AtomicBool>,
     reconnector: Arc<Reconnector>,
+    /// The host, room and signalling URL the next join uses.
+    target: Mutex<Target>,
+    /// The last peer connection `complete_setup` made, set or not.
+    #[cfg(test)]
+    last_peer: Mutex<Option<Peer>>,
+}
+
+impl Sh {
+    /// The target the next join uses.
+    pub(crate) fn target(&self) -> Target {
+        lock(&self.target).clone()
+    }
+
+    /// Replaces the target: every value of a refresh passed.
+    pub(crate) fn set_target(&self, t: Target) {
+        *lock(&self.target) = t;
+    }
 }
 
 /// A Jitsi session: the client end of a tunnel's link.
@@ -326,7 +355,8 @@ impl Session {
     /// The join's.
     pub async fn connect(cfg: SessionConfig) -> Result<Self, JoinError> {
         olc_rtc::init();
-        let joined = join_muc(&cfg.join).await?;
+        let (closing_tx, _) = watch::channel(false);
+        let joined = join_muc_until(&cfg.join, None).await?;
         let reconnector = Arc::new(
             Reconnector::new(MAX_RECONNECTS, "jitsi reconnect limit reached")
                 .with_count_failures(true),
@@ -364,6 +394,7 @@ impl Session {
             timing: cfg.timing,
         });
         let (closed, _) = watch::channel(false);
+        let target = Mutex::new(Target::of(&cfg.join));
         let sh = Arc::new(Sh {
             cfg,
             bridge,
@@ -376,10 +407,16 @@ impl Session {
             }),
             closed,
             closing: AtomicBool::new(false),
+            closing_tx,
             reconnecting,
             reconnector,
+            target,
+            #[cfg(test)]
+            last_peer: Mutex::new(None),
         });
-        let (conn, ice) = install_conn(&sh, joined);
+        let (conn, ice) = install_conn(&sh, joined)
+            .await
+            .map_err(|_| JoinError(STOPPED.into()))?;
         let wait = tokio::spawn(wait_for_offer(sh.clone(), conn, ice));
         let watch = tokio::spawn(watch_reconnects(sh.clone()));
         {
@@ -388,6 +425,18 @@ impl Session {
             live.fixed_tasks.push(watch);
         }
         Ok(Self { sh })
+    }
+
+    /// The shared state, for the tests that drive a rejoin themselves.
+    #[cfg(test)]
+    pub(crate) fn sh_for_test(&self) -> &Arc<Sh> {
+        &self.sh
+    }
+
+    /// The last peer connection a setup made, set or not.
+    #[cfg(test)]
+    pub(crate) fn last_peer_for_test(&self) -> Option<olc_rtc::peer::Peer> {
+        lock(&self.sh.last_peer).clone()
     }
 
     /// Asks for a rejoin, as the layers above do when their path is dead
@@ -456,6 +505,8 @@ impl Session {
         if self.sh.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        // First of all: a rejoin that is waiting on anything stops there.
+        self.sh.closing_tx.send_replace(true);
         let (conn, peer) = {
             let mut live = lock(&self.sh.live);
             (live.conn.take(), live.peer.take())
@@ -471,6 +522,13 @@ impl Session {
             c.close().await;
         }
         self.sh.closed.send_replace(true);
+        // A rejoin in flight ends its own cleanup (a room left, a
+        // connection closed) before its task is aborted: every wait it has
+        // is cut by the closing flag, so this is brief.
+        let until = tokio::time::Instant::now() + REJOIN_END_WAIT;
+        while self.sh.reconnecting.load(Ordering::Acquire) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let tasks = {
             let mut live = lock(&self.sh.live);
             let mut all = std::mem::take(&mut live.conn_tasks);
@@ -489,29 +547,47 @@ impl Session {
 }
 
 /// Takes a joined room: the ping and the trickle start; the offer is the
-/// caller's to wait for.
-fn install_conn(sh: &Arc<Sh>, joined: Joined) -> (Conn, Vec<crate::ice::IceServer>) {
+/// caller's to wait for. A session that is closing takes nothing: the
+/// connection is left and closed, and the answer is [`RejoinError::Closed`].
+async fn install_conn(
+    sh: &Arc<Sh>,
+    joined: Joined,
+) -> Result<(Conn, Vec<crate::ice::IceServer>), RejoinError> {
     let Joined {
         conn,
         incoming,
         ice,
         ..
     } = joined;
+    if sh.closing.load(Ordering::Acquire) {
+        leave_and_close(conn, Some(sh.closing_tx.subscribe())).await;
+        return Err(RejoinError::Closed);
+    }
     let tasks = [
         tokio::spawn(ping_loop(sh.clone(), conn.clone())),
         tokio::spawn(trickle_in(sh.clone(), incoming)),
     ];
-    let mut live = lock(&sh.live);
-    live.conn = Some(conn.clone());
-    live.conn_tasks.extend(tasks);
-    drop(live);
-    if sh.closing.load(Ordering::Acquire) {
-        // A join that finished while the session was closing: nothing will
-        // close it later.
-        let c = conn.clone();
-        tokio::spawn(async move { c.close().await });
+    {
+        let mut live = lock(&sh.live);
+        live.conn = Some(conn.clone());
+        live.conn_tasks.extend(tasks);
     }
-    (conn, ice)
+    if sh.closing.load(Ordering::Acquire) {
+        // A close that ran between the check and the store did not see this
+        // connection: it is taken back and closed here, or nothing would.
+        let (taken, tasks) = {
+            let mut live = lock(&sh.live);
+            (live.conn.take(), std::mem::take(&mut live.conn_tasks))
+        };
+        for t in tasks {
+            t.abort();
+        }
+        if let Some(c) = taken {
+            leave_and_close(c, Some(sh.closing_tx.subscribe())).await;
+        }
+        return Err(RejoinError::Closed);
+    }
+    Ok((conn, ice))
 }
 
 /// Why a rejoin attempt did not end in a session.
@@ -527,15 +603,6 @@ pub enum RejoinError {
     /// The attempt failed.
     #[error("{0}")]
     Failed(String),
-}
-
-/// Leaves the room (its echo awaited for up to 5 s) and closes the
-/// connection, as `Close` does.
-async fn leave_and_close(conn: Conn) {
-    if conn.leave_muc_wait(Duration::from_secs(5)).await.is_err() {
-        let _ = conn.send(&stanza::leave(&conn.room_jid())).await;
-    }
-    conn.close().await;
 }
 
 /// What a rejoin tears down before it joins again: the peer connection, the
@@ -554,19 +621,50 @@ async fn teardown(sh: &Arc<Sh>) {
         t.abort();
     }
     if let Some(c) = conn {
-        leave_and_close(c).await;
+        // A close that comes during the leave cuts its wait, not the leave.
+        leave_and_close(c, Some(sh.closing_tx.subscribe())).await;
     }
 }
 
-fn join_settings(sh: &Sh) -> JoinConfig {
-    let mut j = sh.cfg.join.clone();
-    j.budget = sh.cfg.times.join;
-    j
+/// Runs `f` unless the session is closing, and stops it the moment it is
+/// (`Err(Closed)`); what `f` made and had not handed over is dropped with it,
+/// so a step that made something keeps it where the teardown finds it.
+async fn or_closing<T>(sh: &Sh, f: impl std::future::Future<Output = T>) -> Result<T, RejoinError> {
+    let mut rx = sh.closing_tx.subscribe();
+    tokio::select! {
+        biased;
+        () = wait_closed(&mut rx) => Err(RejoinError::Closed),
+        v = f => Ok(v),
+    }
 }
 
-/// One attempt (`reconnect`): a new epoch, the room joined again and the
-/// offer waited for; when any of that fails, the full reconnect.
-async fn rejoin(sh: &Arc<Sh>) -> Result<(), RejoinError> {
+/// The settings of a join: fresh credentials first (`refreshCredentials`,
+/// asked in `reconnect` and again in `reconnectFull`), then the join from the
+/// target. Nothing is asked of a closed session.
+async fn join_settings(sh: &Arc<Sh>) -> Result<JoinConfig, RejoinError> {
+    or_closing(sh, refresh_target(sh)).await??;
+    if sh.closing.load(Ordering::Acquire) {
+        return Err(RejoinError::Closed);
+    }
+    let mut j = sh.cfg.join.clone();
+    sh.target().apply(&mut j);
+    j.budget = sh.cfg.times.join;
+    Ok(j)
+}
+
+/// The join, which the session's closing ends where it stands.
+async fn join_or_stop(sh: &Arc<Sh>, settings: &JoinConfig) -> Result<Joined, RejoinError> {
+    match join_muc_until(settings, Some(sh.closing_tx.subscribe())).await {
+        Ok(j) => Ok(j),
+        Err(e) if e.0 == STOPPED || sh.closing.load(Ordering::Acquire) => Err(RejoinError::Closed),
+        Err(e) => Err(RejoinError::Failed(e.to_string())),
+    }
+}
+
+/// One attempt (`reconnect`): a new epoch, fresh credentials, the room
+/// joined again and the offer waited for; when the join or what follows it
+/// fails, the full reconnect. A refresh that fails ends the attempt.
+pub(crate) async fn rejoin(sh: &Arc<Sh>) -> Result<(), RejoinError> {
     if sh.closing.load(Ordering::Acquire) {
         return Err(RejoinError::Closed);
     }
@@ -581,62 +679,84 @@ async fn rejoin(sh: &Arc<Sh>) -> Result<(), RejoinError> {
 async fn rejoin_steps(sh: &Arc<Sh>) -> Result<(), RejoinError> {
     sh.bridge.reset_for_reconnect();
     teardown(sh).await;
+    let settings = join_settings(sh).await?;
     olc_net::info!("jitsi: rejoin (non-blocking) ...");
-    let joined = match join_muc(&join_settings(sh)).await {
+    let joined = match join_or_stop(sh, &settings).await {
         Ok(j) => j,
+        Err(RejoinError::Closed) => return Err(RejoinError::Closed),
         Err(e) => {
             olc_net::info!("jitsi: rejoin failed: {e} - full reconnect");
             return full_reconnect(sh).await;
         }
     };
-    let (conn, ice) = install_conn(sh, joined);
-    let parsed = match conn.wait_session_initiate(sh.cfg.times.reinitiate).await {
-        Ok(p) => p,
-        Err(e) => {
+    let (conn, ice) = install_conn(sh, joined).await?;
+    let parsed = match or_closing(sh, conn.wait_session_initiate(sh.cfg.times.reinitiate)).await {
+        Err(closed) => {
+            teardown(sh).await;
+            return Err(closed);
+        }
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
             olc_net::info!("jitsi: wait reinitiate failed: {e} - full reconnect");
             return full_reconnect(sh).await;
         }
     };
-    if let Err(e) = complete_setup(sh, &conn, &parsed, &ice).await {
-        olc_net::info!("jitsi: negotiate after reinitiate failed: {e} - full reconnect");
-        return full_reconnect(sh).await;
+    match or_closing(sh, complete_setup(sh, &conn, &parsed, &ice)).await {
+        Err(closed) => {
+            teardown(sh).await;
+            return Err(closed);
+        }
+        Ok(Err(e)) => {
+            olc_net::info!("jitsi: negotiate after reinitiate failed: {e} - full reconnect");
+            return full_reconnect(sh).await;
+        }
+        Ok(Ok(())) => {}
     }
     finish_reconnect(sh, "reinitiate");
     Ok(())
 }
 
-/// `reconnectFull`: the session is dropped and made again; alone in the room
-/// it parks and says so with [`RejoinError::NoPeer`].
-async fn full_reconnect(sh: &Arc<Sh>) -> Result<(), RejoinError> {
-    teardown(sh).await;
-    sh.bridge.reset_for_reconnect();
-    olc_net::info!("jitsi: full reconnect ...");
-    let joined = join_muc(&join_settings(sh))
-        .await
-        .map_err(|e| RejoinError::Failed(e.to_string()))?;
+/// `reconnectFull`: the session is dropped and made again with fresh
+/// credentials; alone in the room it parks and says so with
+/// [`RejoinError::NoPeer`]. A closed session asks for nothing and joins
+/// nothing. The peer connection it replaces is closed with the rest.
+pub(crate) async fn full_reconnect(sh: &Arc<Sh>) -> Result<(), RejoinError> {
     if sh.closing.load(Ordering::Acquire) {
-        let (c, _) = install_conn(sh, joined);
-        c.close().await;
         return Err(RejoinError::Closed);
     }
-    let (conn, ice) = install_conn(sh, joined);
-    match conn.wait_session_initiate(sh.cfg.times.full).await {
-        Err(_) => {
+    teardown(sh).await;
+    sh.bridge.reset_for_reconnect();
+    let settings = join_settings(sh).await?;
+    olc_net::info!("jitsi: full reconnect ...");
+    let joined = join_or_stop(sh, &settings).await?;
+    let (conn, ice) = install_conn(sh, joined).await?;
+    match or_closing(sh, conn.wait_session_initiate(sh.cfg.times.full)).await {
+        Err(closed) => {
+            teardown(sh).await;
+            Err(closed)
+        }
+        Ok(Err(_)) => {
             // Parked: the offer, when it comes, is set up in the background.
             let t = tokio::spawn(wait_for_offer(sh.clone(), conn, ice));
             lock(&sh.live).conn_tasks.push(t);
             Err(RejoinError::NoPeer)
         }
-        Ok(parsed) => {
-            if let Err(e) = complete_setup(sh, &conn, &parsed, &ice).await {
+        Ok(Ok(parsed)) => match or_closing(sh, complete_setup(sh, &conn, &parsed, &ice)).await {
+            Err(closed) => {
                 teardown(sh).await;
-                return Err(RejoinError::Failed(format!(
-                    "jitsi setup after full reconnect: {e}"
-                )));
+                Err(closed)
             }
-            finish_reconnect(sh, "full");
-            Ok(())
-        }
+            Ok(Err(e)) => {
+                teardown(sh).await;
+                Err(RejoinError::Failed(format!(
+                    "jitsi setup after full reconnect: {e}"
+                )))
+            }
+            Ok(Ok(())) => {
+                finish_reconnect(sh, "full");
+                Ok(())
+            }
+        },
     }
 }
 
@@ -698,10 +818,42 @@ async fn wait_for_offer(sh: Arc<Sh>, conn: Conn, ice: Vec<crate::ice::IceServer>
             }
         },
     };
-    if let Err(e) = complete_setup(&sh, &conn, &parsed, &ice).await {
-        if !sh.closing.load(Ordering::Acquire) {
-            olc_net::info!("jitsi: jingle setup failed: {e}");
-            sh.bridge.ask_reconnect("jingle setup failed");
+    match or_closing(&sh, complete_setup(&sh, &conn, &parsed, &ice)).await {
+        // The setup was cut by the close: the peer it made is closed here
+        // (the close itself closes what the session already holds).
+        Err(_) => end_peer(&sh),
+        Ok(Err(e)) => {
+            if !sh.closing.load(Ordering::Acquire) {
+                olc_net::info!("jitsi: jingle setup failed: {e}");
+                sh.bridge.ask_reconnect("jingle setup failed");
+            }
+        }
+        Ok(Ok(())) => {}
+    }
+}
+
+/// Closes the peer connection the session holds, if any.
+fn end_peer(sh: &Sh) {
+    let peer = lock(&sh.live).peer.take();
+    if let Some(p) = peer {
+        p.close();
+    }
+}
+
+/// Closes the peer connection a setup made unless the session took it: a
+/// setup that is dropped half way (a close) leaves none running.
+struct EndOnDrop(Option<Peer>);
+
+impl EndOnDrop {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            p.close();
         }
     }
 }
@@ -725,6 +877,11 @@ async fn complete_setup(
     };
     let expected_relays = pcfg.turn.len().min(olc_rtc::turn::MAX_ALLOCATIONS);
     let (peer, mut events) = Peer::start(&pcfg).map_err(|e| format!("new pc: {e}"))?;
+    #[cfg(test)]
+    {
+        *lock(&sh.last_peer) = Some(peer.clone());
+    }
+    let mut guard = EndOnDrop(Some(peer.clone()));
     let offer = SdpOffer::from_sdp_string(&stack_view(&parsed.sdp))
         .map_err(|e| format!("set remote desc: {e}"))?;
     let answer = peer
@@ -797,6 +954,8 @@ async fn complete_setup(
             old.close();
         }
     }
+    // The session holds it now: its teardown and its close end it.
+    guard.keep();
     let (opened_tx, opened_rx) = oneshot::channel();
     let task = tokio::spawn(peer_task(
         sh.clone(),
@@ -1127,5 +1286,169 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
         assert_eq!(XMPP_PING_WAIT, Duration::from_secs(15));
         assert_eq!(mid_of(ANSWER, "video").as_deref(), Some("video"));
         assert_eq!(mid_of(ANSWER, "text"), None);
+    }
+
+    use crate::join::tests::{AfterJoin, Opts};
+    use crate::session_e2e::{initiate, jvb, until as until_e2e, Pool};
+    use crate::talk_e2e::{
+        connect as talk_connect, fake as talk_fake, occupant, quick_times, said, upgrades, Issuer,
+    };
+    use tokio::sync::Notify;
+
+    /// A Jicofo that offers a bridge peer's offer each time a client joins;
+    /// the bridge itself never answers, so a setup waits for its data
+    /// channel.
+    async fn offering() -> crate::join::tests::Fake {
+        let pool: Pool = Arc::default();
+        let after: AfterJoin = Arc::new(move || {
+            let j = jvb();
+            let st = initiate(&j.offer);
+            pool.lock().unwrap().push(Some(j));
+            vec![st]
+        });
+        talk_fake(Opts {
+            after_join: Some(after),
+            turn: false,
+            ..Opts::default()
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_before_the_rejoin_starts_asks_nothing() {
+        let f = talk_fake(Opts::default()).await;
+        let issuer = Issuer::new();
+        let (session, _r) = talk_connect(&f, Some(issuer.refresh()), quick_times()).await;
+        session.close().await;
+        assert_eq!(
+            rejoin(session.sh_for_test()).await,
+            Err(RejoinError::Closed)
+        );
+        assert_eq!(issuer.calls(), 0, "a closed session asked for credentials");
+        assert_eq!(upgrades(&f), 1, "a closed session joined");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_reconnect_of_a_closed_session_asks_for_nothing() {
+        let f = talk_fake(Opts::default()).await;
+        let issuer = Issuer::new();
+        let (session, _r) = talk_connect(&f, Some(issuer.refresh()), quick_times()).await;
+        session.close().await;
+        assert_eq!(
+            full_reconnect(session.sh_for_test()).await,
+            Err(RejoinError::Closed)
+        );
+        assert_eq!(issuer.calls(), 0);
+        assert_eq!(upgrades(&f), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rejoin_closed_during_the_refresh_does_not_join() {
+        let f = talk_fake(Opts::default()).await;
+        let issuer = Issuer::new();
+        let (session, _r) = talk_connect(&f, Some(issuer.refresh()), quick_times()).await;
+        let gate = issuer.hold();
+        let sh = session.sh_for_test().clone();
+        let t = tokio::spawn(async move { rejoin(&sh).await });
+        until_e2e("the refresh to be asked", || issuer.calls() == 1).await;
+        session.close().await;
+        gate.notify_one();
+        assert_eq!(t.await.unwrap(), Err(RejoinError::Closed));
+        assert_eq!(upgrades(&f), 1, "joined after the close");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_reconnect_closed_during_the_refresh_does_not_join() {
+        let f = talk_fake(Opts::default()).await;
+        let issuer = Issuer::new();
+        let (session, _r) = talk_connect(&f, Some(issuer.refresh()), quick_times()).await;
+        let gate = issuer.hold();
+        let sh = session.sh_for_test().clone();
+        let t = tokio::spawn(async move { full_reconnect(&sh).await });
+        until_e2e("the refresh to be asked", || issuer.calls() == 1).await;
+        session.close().await;
+        gate.notify_one();
+        assert_eq!(t.await.unwrap(), Err(RejoinError::Closed));
+        assert_eq!(upgrades(&f), 1, "joined after the close");
+    }
+
+    /// The room's join answer is slow; the close comes while it is awaited.
+    /// The presence is out, so the client is an occupant until it leaves:
+    /// the close leaves, whatever the answer does later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_during_the_join_leaves_no_occupant() {
+        let gate = Arc::new(Notify::new());
+        let f = talk_fake(Opts {
+            hold_join: Some((1, gate.clone())),
+            ..Opts::default()
+        })
+        .await;
+        let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
+        session.reconnect("test");
+        until_e2e("the rejoin's presence", || occupant(&f, 1)).await;
+        session.close().await;
+        // The answer comes after the close.
+        gate.notify_one();
+        until_e2e("the leave to be read", || !occupant(&f, 1)).await;
+        assert!(!occupant(&f, 0), "the first connection left at the rejoin");
+        assert_eq!(upgrades(&f), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_while_waiting_for_the_offer_leaves_the_room() {
+        let f = talk_fake(Opts::default()).await;
+        let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
+        assert!(occupant(&f, 0));
+        session.close().await;
+        until_e2e("the leave", || said(&f, 0, "type=\"unavailable\"")).await;
+        assert!(!occupant(&f, 0));
+        assert!(crate::join::tests::gone(&f, 0, Duration::from_secs(3)).await);
+    }
+
+    /// A close while the answer to an offer is being made and the bridge
+    /// waited for leaves no peer connection running (a rejoin).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_during_setup_leaves_no_peer_connection_after_a_rejoin() {
+        let f = offering().await;
+        let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
+        until_e2e("the first answer", || said(&f, 0, "session-accept")).await;
+        session.reconnect("test");
+        until_e2e("the second answer", || said(&f, 1, "session-accept")).await;
+        let peer = session.last_peer_for_test().expect("a peer connection");
+        assert!(!peer.is_ended());
+        session.close().await;
+        until_e2e("the peer connection to end", || peer.is_ended()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_during_setup_leaves_no_peer_connection_after_a_full_reconnect() {
+        let f = offering().await;
+        let (session, _r) = talk_connect(&f, None, RejoinTimes::default()).await;
+        until_e2e("the first answer", || said(&f, 0, "session-accept")).await;
+        let sh = session.sh_for_test().clone();
+        let t = tokio::spawn(async move { full_reconnect(&sh).await });
+        until_e2e("the second answer", || said(&f, 1, "session-accept")).await;
+        let peer = session.last_peer_for_test().expect("a peer connection");
+        session.close().await;
+        assert_eq!(t.await.unwrap(), Err(RejoinError::Closed));
+        until_e2e("the peer connection to end", || peer.is_ended()).await;
+    }
+
+    /// A full reconnect closes the peer connection it replaces, though what
+    /// it joins with is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_reconnect_closes_the_peer_connection_it_replaces() {
+        let f = offering().await;
+        let refusing: crate::reissue::Refresh =
+            Arc::new(|| Box::pin(async { Err("no credentials".to_owned()) }));
+        let (session, _r) = talk_connect(&f, Some(refusing), RejoinTimes::default()).await;
+        until_e2e("the answer", || said(&f, 0, "session-accept")).await;
+        let old = session.last_peer_for_test().expect("a peer connection");
+        assert!(!old.is_ended());
+        let r = full_reconnect(session.sh_for_test()).await;
+        assert!(matches!(r, Err(RejoinError::Failed(_))), "{r:?}");
+        until_e2e("the replaced peer connection to end", || old.is_ended()).await;
+        assert_eq!(upgrades(&f), 1, "nothing was joined");
+        session.close().await;
     }
 }

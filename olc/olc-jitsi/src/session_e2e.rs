@@ -72,7 +72,7 @@ fn config(name: &'static str) -> PeerConfig {
     }
 }
 
-async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
+pub(crate) async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
     for _ in 0..500 {
         if f() {
             return;
@@ -84,15 +84,15 @@ async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
 
 /// The JVB: a peer that offers audio, video and data, and the loop that plays
 /// the bridge's part on the client's channel.
-struct Jvb {
+pub(crate) struct Jvb {
     peer: Peer,
     pending: Option<SdpPendingOffer>,
     old_mids: Vec<String>,
-    offer: String,
+    pub(crate) offer: String,
     events: Option<mpsc::Receiver<PeerEvent>>,
 }
 
-fn jvb() -> Jvb {
+pub(crate) fn jvb() -> Jvb {
     olc_rtc::init();
     let (peer, events) = Peer::start(&config("jvb")).unwrap();
     let (offer, pending) = peer.with_rtc(|rtc| {
@@ -123,7 +123,7 @@ fn jvb() -> Jvb {
 }
 
 /// The offer as the focus's `session-initiate`.
-fn initiate(offer: &str) -> String {
+pub(crate) fn initiate(offer: &str) -> String {
     format!(
         "<iq from='secret-room@muc.meet.jitsi/focus' to='x@meet.jitsi/res' id='si1' type='set' xmlns='jabber:client'>\
          <jingle xmlns='urn:xmpp:jingle:1' action='session-initiate' initiator='secret-room@muc.meet.jitsi/focus' sid='sid-e2e'>{}</jingle></iq>",
@@ -240,7 +240,7 @@ impl Side {
 
 const DOCKER: &str = "var config = {};\nconfig.hosts = {};\nconfig.hosts.domain = 'meet.jitsi';\nconfig.hosts.muc = 'muc.meet.jitsi';\n";
 
-type Pool = Arc<Mutex<Vec<Option<Jvb>>>>;
+pub(crate) type Pool = Arc<Mutex<Vec<Option<Jvb>>>>;
 
 /// A Jicofo that offers a new bridge peer's offer each time a client joins.
 async fn fake_jicofo(pool: &Pool, offers: bool) -> Fake {
@@ -306,6 +306,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
         times,
         timing: default_timing(),
         frame: crate::seq::FrameMode::Plain,
+        refresh: None,
     })
     .await
     .expect("the join");

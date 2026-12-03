@@ -18,12 +18,13 @@ use tokio::sync::mpsc;
 use crate::bridge::{BridgeError, OnDataAsync};
 use crate::epoch::PeerIdError;
 use crate::join::{JoinConfig, JoinError};
+use crate::reissue::Refresh;
 use crate::relaywin::default_timing;
 use crate::seq::FrameMode;
 use crate::session::{RejoinTimes, Session, SessionConfig};
 
 /// What a link needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinkConfig {
     /// The room and how it is joined.
     pub join: JoinConfig,
@@ -35,6 +36,20 @@ pub struct LinkConfig {
     /// The frame mode the credentials name; [`FrameMode::Plain`] for a
     /// Jitsi room.
     pub frame: FrameMode,
+    /// Asks for fresh credentials before every rejoin and full reconnect;
+    /// `None` keeps the credentials the link joined with.
+    pub refresh: Option<Refresh>,
+}
+
+impl std::fmt::Debug for LinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkConfig")
+            .field("join", &self.join)
+            .field("relay_only", &self.relay_only)
+            .field("frame", &self.frame)
+            .field("refresh", &self.refresh.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A Jitsi link.
@@ -93,6 +108,7 @@ impl Link {
             times: RejoinTimes::default(),
             timing: default_timing(),
             frame: cfg.frame,
+            refresh: cfg.refresh,
         })
         .await?;
         Ok(Arc::new(Self {

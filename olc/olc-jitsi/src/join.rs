@@ -32,6 +32,42 @@ use crate::xmpp::conn::{
     BoxFut, Conn, ConnConfig, ConnError, FocusInfo, Incoming, Rx, Tx, CLOSE_WAIT,
 };
 
+/// What ends a join before it is done: the session's closing flag. A join
+/// that is stopped leaves nothing behind (a room it entered is left first).
+pub type Stop = tokio::sync::watch::Receiver<bool>;
+
+/// What a stopped join says; the session reads it as its own close.
+pub const STOPPED: &str = "jitsi: session closed";
+
+/// Resolves once `stop` is set; never when its sender is gone.
+async fn wait_stopped(rx: &mut Stop) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// `f`, or `None` once `stop` is set (checked first, so a stop already set
+/// runs nothing of `f`).
+async fn until_stopped<T>(
+    stop: &Option<Stop>,
+    f: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(rx) = stop else {
+        return Some(f.await);
+    };
+    let mut rx = rx.clone();
+    tokio::select! {
+        biased;
+        () = wait_stopped(&mut rx) => None,
+        v = f => Some(v),
+    }
+}
+
 /// The WebSocket's read limit (`SetReadLimit(1 << 20)`).
 pub const WS_READ_LIMIT: usize = 1 << 20;
 /// The WebSocket's handshake, the login's steps and the focus's wait each
@@ -317,7 +353,11 @@ async fn try_once(
 /// The library's `Dial`, then the focus, the services and the room, all
 /// within `cfg.budget` of the dial's start. A join that fails after the
 /// login closes the connection it logged in on, whatever the failure.
-async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinError>, Discovery) {
+async fn join_once(
+    cfg: &JoinConfig,
+    fallback: bool,
+    stop: &Option<Stop>,
+) -> (Result<Joined, JoinError>, Discovery) {
     let mut disc = Discovery::default();
     let jc = if let Some(signal) = &cfg.signal {
         // `signalConfig`: the service has no config.js, and hands out the
@@ -334,12 +374,13 @@ async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinErro
                 .config_base
                 .clone()
                 .unwrap_or_else(|| format!("https://{}", cfg.host));
-            match fetch_config(&base, &cfg.host, cfg.limits).await {
-                Ok((body, domain)) => {
+            match until_stopped(stop, fetch_config(&base, &cfg.host, cfg.limits)).await {
+                None => return (Err(JoinError(STOPPED.into())), disc),
+                Some(Ok((body, domain))) => {
                     disc.found = domain;
                     body
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     disc.failure = e;
                     String::new()
                 }
@@ -352,16 +393,17 @@ async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinErro
         (None, Some(u)) => with_room(u, &cfg.room),
         (_, None) => jc.websocket_url(&cfg.host, &cfg.room),
     };
-    let result = join_steps(cfg, &jc, &ws_url)
-        .await
-        .map(|(conn, incoming, focus, services)| Joined {
-            conn,
-            incoming,
-            ice: convert_ice(&services),
-            focus,
-            discovery: disc.clone(),
-            fell_back: fallback,
-        });
+    let result =
+        join_steps(cfg, &jc, &ws_url, stop)
+            .await
+            .map(|(conn, incoming, focus, services)| Joined {
+                conn,
+                incoming,
+                ice: convert_ice(&services),
+                focus,
+                discovery: disc.clone(),
+                fell_back: fallback,
+            });
     (result, disc)
 }
 
@@ -394,16 +436,58 @@ async fn join_steps(
     cfg: &JoinConfig,
     jc: &JitsiConfig,
     ws_url: &str,
+    stop: &Option<Stop>,
 ) -> Result<Entered, JoinError> {
     let deadline = Instant::now() + cfg.budget;
-    let (conn, incoming) = dial_and_login(cfg, jc, ws_url, deadline).await?;
-    match enter_room(&conn, &cfg.nick, deadline).await {
-        Ok((focus, services)) => Ok((conn, incoming, focus, services)),
-        Err(e) => {
-            let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
+    // Stopped before the login: nothing is logged in, nothing to leave.
+    let Some(login) = until_stopped(stop, dial_and_login(cfg, jc, ws_url, deadline)).await else {
+        return Err(JoinError(STOPPED.into()));
+    };
+    let (conn, incoming) = login?;
+    let close = |conn: Conn| async move {
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
+    };
+    let prelude = until_stopped(stop, allocate(&conn, deadline)).await;
+    let (focus, services) = match prelude {
+        None => {
+            close(conn).await;
+            return Err(JoinError(STOPPED.into()));
+        }
+        Some(Err(e)) => {
+            close(conn).await;
+            return Err(e);
+        }
+        Some(Ok(done)) => done,
+    };
+    // The presence goes out in this step: a stop in it leaves the room
+    // before it closes, or the server keeps the occupant.
+    match until_stopped(stop, enter_muc(&conn, &cfg.nick, deadline)).await {
+        None => {
+            leave_and_close(conn, stop.clone()).await;
+            Err(JoinError(STOPPED.into()))
+        }
+        Some(Err(e)) => {
+            close(conn).await;
             Err(e)
         }
+        Some(Ok(())) => Ok((conn, incoming, focus, services)),
     }
+}
+
+/// Leaves the room (its echo awaited for up to 5 s, unless `stop` ends the
+/// wait: the leave is out by then) and closes the connection, as `Close`
+/// does.
+pub(crate) async fn leave_and_close(conn: Conn, stop: Option<Stop>) {
+    let leave = crate::stanza::leave(&conn.room_jid());
+    if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+        // Stopped already: the leave goes out, its echo is not waited for.
+        let _ = conn.send(&leave).await;
+    } else if let Some(Err(_)) =
+        until_stopped(&stop, conn.leave_muc_wait(Duration::from_secs(5))).await
+    {
+        let _ = conn.send(&leave).await;
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
 }
 
 /// What is left until `deadline`.
@@ -455,23 +539,23 @@ async fn within<T>(
     }
 }
 
-/// The focus, the services and the room on a connection that is logged in
-/// (`j.go:515-529`). On a failure the connection is the caller's to close.
-async fn enter_room(
-    conn: &Conn,
-    nick: &str,
-    deadline: Instant,
-) -> Result<(FocusInfo, Vec<Service>), JoinError> {
+/// The focus and the services on a connection that is logged in
+/// (`j.go:515-523`). On a failure the connection is the caller's to close.
+async fn allocate(conn: &Conn, deadline: Instant) -> Result<(FocusInfo, Vec<Service>), JoinError> {
     let focus = within(deadline, conn.allocate_focus(left(deadline)))
         .await
         .map_err(|e| JoinError(format!("allocate focus: {e}")))?;
     let services = within(deadline, conn.discover_services(left(deadline)))
         .await
         .map_err(|e| JoinError(format!("discover services: {e}")))?;
+    Ok((focus, services))
+}
+
+/// The room (`j.go:524-529`).
+async fn enter_muc(conn: &Conn, nick: &str, deadline: Instant) -> Result<(), JoinError> {
     within(deadline, conn.join_muc(nick, left(deadline)))
         .await
-        .map_err(|e| JoinError(format!("join muc: {e}")))?;
-    Ok((focus, services))
+        .map_err(|e| JoinError(format!("join muc: {e}")))
 }
 
 /// `dialBOSH`: the session at the URL config.js names, and the login over
@@ -546,6 +630,16 @@ async fn dial_ws(
 /// The engine's text: `jitsi join muc: <cause>` and, when discovery failed,
 /// ` (config.js unavailable: <why>)`.
 pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
+    join_muc_until(cfg, None).await
+}
+
+/// [`join_muc`] that `stop` ends: a join stopped before its login ends at
+/// once, one stopped after it closes the connection (leaving the room first
+/// when its presence may be out). The error is [`STOPPED`].
+///
+/// # Errors
+/// [`join_muc`]'s, or [`STOPPED`].
+pub async fn join_muc_until(cfg: &JoinConfig, stop: Option<Stop>) -> Result<Joined, JoinError> {
     if let Some(signal) = &cfg.signal {
         // The engine checks the URL where it takes it (`New`); a config
         // that did not come through it is refused here, before any dial.
@@ -553,7 +647,10 @@ pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
             return Err(JoinError(format!("jitsi join muc: {e}")));
         }
     }
-    let (first, disc) = join_once(cfg, false).await;
+    let (first, disc) = join_once(cfg, false, &stop).await;
+    if first.as_ref().err().is_some_and(|e| e.0 == STOPPED) {
+        return first;
+    }
     let failed = !disc.failure.is_empty();
     let retry = should_retry_with_fallback(first.as_ref().err().map(|e| e.0.as_str()), failed);
     let result = if retry {
@@ -562,7 +659,7 @@ pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
             cfg.host,
             disc.failure
         );
-        join_once(cfg, true).await.0
+        join_once(cfg, true, &stop).await.0
     } else {
         first
     };
@@ -571,6 +668,7 @@ pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
             j.discovery = disc;
             Ok(j)
         }
+        Err(e) if e.0 == STOPPED => Err(e),
         Err(e) if failed => Err(JoinError(format!(
             "jitsi join muc: {e} (config.js unavailable: {})",
             disc.failure
@@ -616,6 +714,10 @@ pub(crate) mod tests {
         /// words is read and never answered: a focus that does not say, a
         /// room that does not echo.
         pub no_answer: Option<(usize, &'static str)>,
+        /// From the connection of this index on, the answer to the room's
+        /// join presence waits for the gate (`notify_one`), a MUC that is
+        /// slow to say a client is in.
+        pub hold_join: Option<(usize, Arc<tokio::sync::Notify>)>,
     }
 
     impl Default for Opts {
@@ -628,6 +730,7 @@ pub(crate) mod tests {
                 bosh: None,
                 bosh_status: None,
                 no_answer: None,
+                hold_join: None,
             }
         }
     }
@@ -647,6 +750,10 @@ pub(crate) mod tests {
         /// Whether the client's side of each socket has ended, per
         /// connection: nothing more can come on it.
         pub gone: Vec<bool>,
+        /// Whether each connection's client is an occupant of the room: its
+        /// join presence was read and no leave has been since. A closed
+        /// socket is no leave (the server keeps a session it may resume).
+        pub occupants: Vec<bool>,
     }
 
     pub(crate) struct Fake {
@@ -774,6 +881,7 @@ pub(crate) mod tests {
             s.upgrades.push(head.clone());
             s.said.push(Vec::new());
             s.gone.push(false);
+            s.occupants.push(false);
             s.said.len() - 1
         };
         let accept = {
@@ -858,7 +966,8 @@ pub(crate) mod tests {
             f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         }
         f.extend_from_slice(&payload);
-        ws.sock.write_all(&f).await.unwrap();
+        // A client that is gone is not the fake's failure.
+        let _ = ws.sock.write_all(&f).await;
     }
 
     async fn hear(ws: &mut Wsc) -> Option<String> {
@@ -923,6 +1032,9 @@ pub(crate) mod tests {
                 ws.compressed_seen = false;
             }
             record(&t);
+            if t.starts_with("<presence ") {
+                seen.lock().unwrap().occupants[index] = !t.contains("type=\"unavailable\"");
+            }
             if opts
                 .no_answer
                 .is_some_and(|(from, words)| index >= from && t.contains(words))
@@ -962,6 +1074,11 @@ pub(crate) mod tests {
                 if t.contains("type=\"unavailable\"") {
                     say(ws, &format!("<presence from='{to}' type='unavailable' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><status code='110'/></x></presence>")).await;
                     continue;
+                }
+                if let Some((from, gate)) = &opts.hold_join {
+                    if index >= *from {
+                        gate.notified().await;
+                    }
                 }
                 say(ws, &format!("<presence from='{to}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><status code='110'/></x></presence>")).await;
                 if let Some(h) = &opts.after_join {

@@ -23,6 +23,7 @@ pub mod link;
 #[cfg(test)]
 mod live_replay;
 pub mod nick;
+pub mod reissue;
 pub mod relaywin;
 pub mod room;
 pub mod seq;
@@ -31,6 +32,8 @@ pub mod session;
 mod session_e2e;
 pub mod signal;
 pub mod stanza;
+#[cfg(test)]
+mod talk_e2e;
 #[cfg(test)]
 mod vectors;
 pub mod xml;
