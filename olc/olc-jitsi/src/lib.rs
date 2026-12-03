@@ -29,6 +29,7 @@ pub mod seq;
 pub mod session;
 #[cfg(test)]
 mod session_e2e;
+pub mod signal;
 pub mod stanza;
 #[cfg(test)]
 mod vectors;

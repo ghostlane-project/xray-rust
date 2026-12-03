@@ -305,6 +305,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
         }),
         times,
         timing: default_timing(),
+        frame: crate::seq::FrameMode::Plain,
     })
     .await
     .expect("the join");

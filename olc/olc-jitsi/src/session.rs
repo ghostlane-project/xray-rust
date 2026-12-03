@@ -39,6 +39,7 @@ use crate::jingle::sdp::stack_view;
 use crate::join::{join_muc, JoinConfig, JoinError, Joined};
 use crate::nick::xmpp_domain;
 use crate::relaywin::Timing;
+use crate::seq::FrameMode;
 use crate::stanza;
 use crate::xmpp::conn::{BoxFut, Conn, Incoming};
 
@@ -118,6 +119,9 @@ pub struct SessionConfig {
     pub times: RejoinTimes,
     /// The relay window's timers.
     pub timing: Timing,
+    /// The frame mode the credentials name: plain `OLR1` frames, or Talk's
+    /// numbered `OLR2` ones.
+    pub frame: FrameMode,
 }
 
 /// The ids of the keepalive track: stream `olcrtc-ka-<8>`, track

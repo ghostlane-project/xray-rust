@@ -19,6 +19,7 @@ use crate::bridge::{BridgeError, OnDataAsync};
 use crate::epoch::PeerIdError;
 use crate::join::{JoinConfig, JoinError};
 use crate::relaywin::default_timing;
+use crate::seq::FrameMode;
 use crate::session::{RejoinTimes, Session, SessionConfig};
 
 /// What a link needs.
@@ -31,6 +32,9 @@ pub struct LinkConfig {
     pub host_ip: Option<IpAddr>,
     /// Only relayed candidates.
     pub relay_only: bool,
+    /// The frame mode the credentials name; [`FrameMode::Plain`] for a
+    /// Jitsi room.
+    pub frame: FrameMode,
 }
 
 /// A Jitsi link.
@@ -88,6 +92,7 @@ impl Link {
             }),
             times: RejoinTimes::default(),
             timing: default_timing(),
+            frame: cfg.frame,
         })
         .await?;
         Ok(Arc::new(Self {

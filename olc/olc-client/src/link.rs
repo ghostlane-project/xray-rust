@@ -122,6 +122,7 @@ fn jitsi_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkError> 
         join,
         host_ip: cfg.host_ip()?,
         relay_only: cfg.relay_only()?,
+        frame: olc_jitsi::seq::FrameMode::Plain,
     })
 }
 

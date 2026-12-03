@@ -26,6 +26,7 @@ use crate::configjs::{
     FALLBACK_CONFIG, FALLBACK_XMPP_DOMAIN, GRACE, MAX_BODY, PAUSE,
 };
 use crate::ice::{convert_ice, IceServer, Service};
+use crate::signal::check_signal_url;
 use crate::xmpp::bosh;
 use crate::xmpp::conn::{
     BoxFut, Conn, ConnConfig, ConnError, FocusInfo, Incoming, Rx, Tx, CLOSE_WAIT,
@@ -65,8 +66,8 @@ impl Default for Limits {
     }
 }
 
-/// One join's settings.
-#[derive(Debug, Clone)]
+/// One join's settings. `Debug` shows no host, room or signalling URL.
+#[derive(Clone)]
 pub struct JoinConfig {
     /// The web host.
     pub host: String,
@@ -86,6 +87,26 @@ pub struct JoinConfig {
     pub limits: Limits,
     /// Offer permessage-deflate (as Go does).
     pub deflate: bool,
+    /// The signalling WebSocket URL the credentials carry (Kontur Talk),
+    /// without the room. When set no config.js is asked for: the config is
+    /// the docker-jitsi-meet domains with this as the WebSocket and no BOSH
+    /// (`signalConfig`), and the room is appended to it as to any WebSocket
+    /// URL. [`JoinConfig::ws_url`] then replaces only the scheme, host and
+    /// path, the query staying the signal's.
+    pub signal: Option<String>,
+}
+
+impl std::fmt::Debug for JoinConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinConfig")
+            .field(
+                "signal",
+                &if self.signal.is_some() { "set" } else { "none" },
+            )
+            .field("budget", &self.budget)
+            .field("deflate", &self.deflate)
+            .finish_non_exhaustive()
+    }
 }
 
 impl JoinConfig {
@@ -101,6 +122,7 @@ impl JoinConfig {
             ws_url: None,
             limits: Limits::default(),
             deflate: true,
+            signal: None,
         }
     }
 }
@@ -297,31 +319,38 @@ async fn try_once(
 /// login closes the connection it logged in on, whatever the failure.
 async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinError>, Discovery) {
     let mut disc = Discovery::default();
-    let body = if fallback {
-        FALLBACK_CONFIG.to_owned()
+    let jc = if let Some(signal) = &cfg.signal {
+        // `signalConfig`: the service has no config.js, and hands out the
+        // URL the library dials. Nothing is asked of the host.
+        disc.found = FALLBACK_XMPP_DOMAIN.to_owned();
+        let mut jc = JitsiConfig::from_body(&cfg.host, FALLBACK_CONFIG);
+        jc.websocket.clone_from(signal);
+        jc
     } else {
-        let base = cfg
-            .config_base
-            .clone()
-            .unwrap_or_else(|| format!("https://{}", cfg.host));
-        match fetch_config(&base, &cfg.host, cfg.limits).await {
-            Ok((body, domain)) => {
-                disc.found = domain;
-                body
+        let body = if fallback {
+            FALLBACK_CONFIG.to_owned()
+        } else {
+            let base = cfg
+                .config_base
+                .clone()
+                .unwrap_or_else(|| format!("https://{}", cfg.host));
+            match fetch_config(&base, &cfg.host, cfg.limits).await {
+                Ok((body, domain)) => {
+                    disc.found = domain;
+                    body
+                }
+                Err(e) => {
+                    disc.failure = e;
+                    String::new()
+                }
             }
-            Err(e) => {
-                disc.failure = e;
-                String::new()
-            }
-        }
+        };
+        JitsiConfig::from_body(&cfg.host, &body)
     };
-    let jc = JitsiConfig::from_body(&cfg.host, &body);
-    let ws_url = match &cfg.ws_url {
-        Some(u) => {
-            let sep = if u.contains('?') { '&' } else { '?' };
-            format!("{u}{sep}room={}", cfg.room)
-        }
-        None => jc.websocket_url(&cfg.host, &cfg.room),
+    let ws_url = match (&cfg.signal, &cfg.ws_url) {
+        (Some(signal), Some(u)) => with_room(&replace_origin(signal, u), &cfg.room),
+        (None, Some(u)) => with_room(u, &cfg.room),
+        (_, None) => jc.websocket_url(&cfg.host, &cfg.room),
     };
     let result = join_steps(cfg, &jc, &ws_url)
         .await
@@ -334,6 +363,22 @@ async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinErro
             fell_back: fallback,
         });
     (result, disc)
+}
+
+/// `url` with the room appended by the library's rule.
+fn with_room(url: &str, room: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}room={room}")
+}
+
+/// `signal` with the scheme, host and path of `seam` (a test's fake) and
+/// its own query.
+fn replace_origin(signal: &str, seam: &str) -> String {
+    let base = seam.split('?').next().unwrap_or(seam);
+    match signal.split_once('?') {
+        Some((_, query)) => format!("{base}?{query}"),
+        None => base.to_owned(),
+    }
 }
 
 /// The connection of a join, what its read loop hands on, the focus's answer
@@ -501,6 +546,13 @@ async fn dial_ws(
 /// The engine's text: `jitsi join muc: <cause>` and, when discovery failed,
 /// ` (config.js unavailable: <why>)`.
 pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
+    if let Some(signal) = &cfg.signal {
+        // The engine checks the URL where it takes it (`New`); a config
+        // that did not come through it is refused here, before any dial.
+        if let Err(e) = check_signal_url(signal) {
+            return Err(JoinError(format!("jitsi join muc: {e}")));
+        }
+    }
     let (first, disc) = join_once(cfg, false).await;
     let failed = !disc.failure.is_empty();
     let retry = should_retry_with_fallback(first.as_ref().err().map(|e| e.0.as_str()), failed);
@@ -934,6 +986,153 @@ pub(crate) mod tests {
             budget: Duration::from_secs(10),
         };
         c
+    }
+
+    const TALK_ROOM: &str =
+        "abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TALK_SIGNAL: &str =
+        "wss://acme.ktalk.ru/jitsi/xmpp-websocket?sessionToken=tok-0123456789abcdef";
+
+    /// A join as a Talk session has it: the signalling URL in the config, the
+    /// fake standing in for its host.
+    fn talk(fake: &Fake) -> JoinConfig {
+        let mut c = quick(fake, "acme.ktalk.ru");
+        c.room = TALK_ROOM.to_owned();
+        c.signal = Some(TALK_SIGNAL.to_owned());
+        c
+    }
+
+    #[tokio::test]
+    async fn a_plain_session_still_asks_for_config_js() {
+        let f = fake(
+            vec![(200, "application/javascript", DOCKER.into())],
+            "meet.jitsi",
+        )
+        .await;
+        let j = join_muc(&quick(&f, "web.example")).await.unwrap();
+        assert_eq!(f.seen.lock().unwrap().config.len(), 1);
+        assert_eq!(j.discovery.found, "meet.jitsi");
+        let up = f.seen.lock().unwrap().upgrades[0].clone();
+        assert!(
+            up.starts_with("GET /xmpp-websocket?room=secret-room HTTP/1.1"),
+            "{up}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_session_asks_no_config_js() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        let j = join_muc(&talk(&f)).await.unwrap();
+        let s = f.seen.lock().unwrap();
+        assert!(s.config.is_empty(), "config.js was asked: {:?}", s.config);
+        assert!(
+            s.said[0][0].contains("to=\"meet.jitsi\""),
+            "{}",
+            s.said[0][0]
+        );
+        drop(s);
+        assert!(j.focus.ready);
+        assert_eq!(j.discovery.failure, "");
+        assert!(!j.fell_back);
+    }
+
+    #[tokio::test]
+    async fn the_signal_url_is_dialed_with_the_room_appended() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        join_muc(&talk(&f)).await.unwrap();
+        let up = f.seen.lock().unwrap().upgrades[0].clone();
+        let first = up.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "GET /xmpp-websocket?sessionToken=tok-0123456789abcdef&room={TALK_ROOM} HTTP/1.1"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_signal_url_dials_nothing() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        let mut c = talk(&f);
+        c.signal = Some("ws://acme.ktalk.ru/x?sessionToken=tok-0123456789abcdef".into());
+        let e = join_muc(&c).await.unwrap_err();
+        assert_eq!(e.0, "jitsi join muc: jitsi signalling URL refused");
+        assert!(f.seen.lock().unwrap().upgrades.is_empty());
+    }
+
+    #[test]
+    fn debug_hides_the_signal_the_host_and_the_room() {
+        let c = JoinConfig {
+            signal: Some(TALK_SIGNAL.into()),
+            room: TALK_ROOM.into(),
+            ..JoinConfig::new("acme.ktalk.ru", TALK_ROOM, "n", Duration::from_secs(1))
+        };
+        let shown = format!("{c:?}");
+        for secret in ["acme", "abcdefghijkl", "tok-0123", "sessionToken"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// The upgrade's headers are the library's (`conn.go:148-162`), each
+    /// once, for a plain and a signal session, with the extension line when
+    /// deflate is on.
+    #[tokio::test]
+    async fn the_websocket_carries_the_librarys_headers() {
+        for signal in [false, true] {
+            for deflate in [false, true] {
+                let f = fake(
+                    vec![(200, "application/javascript", DOCKER.into())],
+                    "meet.jitsi",
+                )
+                .await;
+                let mut c = if signal {
+                    talk(&f)
+                } else {
+                    quick(&f, "web.example")
+                };
+                c.deflate = deflate;
+                join_muc(&c).await.unwrap();
+                let up = f.seen.lock().unwrap().upgrades[0].clone();
+                let lines: Vec<&str> = up.lines().skip(1).filter(|l| !l.is_empty()).collect();
+                let mut names: Vec<String> = lines
+                    .iter()
+                    .map(|l| l.split(':').next().unwrap().to_ascii_lowercase())
+                    .collect();
+                names.sort();
+                let mut want: Vec<&str> = vec![
+                    "user-agent",
+                    "origin",
+                    "accept",
+                    "accept-language",
+                    "cache-control",
+                    "pragma",
+                    "sec-fetch-dest",
+                    "sec-fetch-mode",
+                    "sec-fetch-site",
+                    "sec-websocket-protocol",
+                    // The handshake's own.
+                    "host",
+                    "connection",
+                    "upgrade",
+                    "sec-websocket-key",
+                    "sec-websocket-version",
+                ];
+                if deflate {
+                    want.push("sec-websocket-extensions");
+                }
+                want.sort_unstable();
+                assert_eq!(names, want, "signal {signal} deflate {deflate}:\n{up}");
+                for (name, value) in [
+                    ("Accept: ", "*/*"),
+                    ("Accept-Language: ", "en-US,en;q=0.9"),
+                    ("Cache-Control: ", "no-cache"),
+                    ("Pragma: ", "no-cache"),
+                    ("Sec-WebSocket-Protocol: ", "xmpp"),
+                ] {
+                    assert!(lines.contains(&format!("{name}{value}").as_str()), "{up}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
