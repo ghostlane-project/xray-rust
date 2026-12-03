@@ -316,7 +316,7 @@ impl Bridge {
         let (action, wire, local) = {
             let mut c = lock(&self.sh.core);
             let Core { epochs, win, wire } = &mut *c;
-            let action = win.on_frame(from, f, epochs);
+            let action = win.on_frame(from, f, epochs, Instant::now().into_std());
             (action, wire.clone(), epochs.local())
         };
         match action {
@@ -665,7 +665,7 @@ mod tests {
                 true
             }),
             require_targeted_peer: targeted,
-            timing: Timing::default(),
+            timing: crate::relaywin::default_timing(),
         });
         let wire = Arc::new(FakeWire::default());
         bridge.set_wire(Some(wire.clone()));
@@ -899,7 +899,9 @@ mod tests {
         let gen = r.bridge.generation();
         r.bridge
             .deliver(gen, Some(&from_peer(0xb0b0, local, b"hi", "ep-b")));
-        let chunk = vec![7u8; 8000];
+        // Small frames, so that the messages bind before the 64 KiB a window
+        // not yet sized for its leg lets out.
+        let chunk = vec![7u8; 1000];
         // The first frame is marked; its echo turns the window on.
         r.bridge.send(Some(&chunk)).await.unwrap();
         settle().await;

@@ -2280,7 +2280,10 @@ mod tests {
             })
         );
         assert_eq!(looked.room("x", t0()), twin.room("x", t0()));
-        assert_eq!(looked.room("x", at(DEFAULT_PROBE_AFTER)), twin.room("x", at(DEFAULT_PROBE_AFTER)));
+        assert_eq!(
+            looked.room("x", at(DEFAULT_PROBE_AFTER)),
+            twin.room("x", at(DEFAULT_PROBE_AFTER))
+        );
         assert_eq!(looked.size("x"), twin.size("x"));
         assert_eq!(looked.len(), 1);
     }

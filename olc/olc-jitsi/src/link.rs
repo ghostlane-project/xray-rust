@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use crate::bridge::{BridgeError, OnDataAsync};
 use crate::epoch::PeerIdError;
 use crate::join::{JoinConfig, JoinError};
-use crate::relaywin::Timing;
+use crate::relaywin::default_timing;
 use crate::session::{RejoinTimes, Session, SessionConfig};
 
 /// What a link needs.
@@ -87,7 +87,7 @@ impl Link {
                 let _ = reconnected.try_send(LinkEvent::Reconnected);
             }),
             times: RejoinTimes::default(),
-            timing: Timing::default(),
+            timing: default_timing(),
         })
         .await?;
         Ok(Arc::new(Self {

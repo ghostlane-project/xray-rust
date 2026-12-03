@@ -373,23 +373,20 @@ fn the_accept_of_a_real_offer_is_the_body_go_writes() {
     );
 }
 
-/// J10's `V relaywin.json`: the window driven by Go's scripts answers as
-/// Go's does at every step: what a room check says, the marks that went out,
-/// whether the window is on and full.
+/// J10's `V relaywin.json`, at the engine pin since the window is sized per
+/// leg: the window driven by Go's scripts answers as Go's does at every step:
+/// what a room check says, the marks that went out, whether the window is on
+/// and full. Every step, sends and echoes too, runs at its script time.
 #[test]
 fn the_relay_window_answers_go_s_scripts_as_go_does() {
-    use crate::relaywin::{RelayWindow, Room, Timing};
+    use crate::relaywin::{default_timing, RelayWindow, Room};
     use std::time::{Duration, Instant};
-    let scripts = load("jitsi/relaywin.json");
+    let scripts = olc_interop::load_engine("jitsi/relaywin.json");
     assert_eq!(list(&scripts).len(), 4);
     for sc in list(&scripts) {
         let name = s(&sc["name"]);
         let base = Instant::now();
-        let mut w = RelayWindow::new(Timing {
-            probe: Duration::from_secs(3600),
-            dead: Duration::from_secs(30),
-            retry: Duration::from_millis(250),
-        });
+        let mut w = RelayWindow::new(default_timing());
         for (i, step) in list(&sc["steps"]).iter().enumerate() {
             let op = &step["op"];
             let at = base + Duration::from_millis(n(&op["at_ms"]));
@@ -399,7 +396,7 @@ fn the_relay_window_answers_go_s_scripts_as_go_does() {
             match s(&op["op"]) {
                 "sent" => marks.extend(w.sent(n(&op["n"]) as usize, at)),
                 "echo" => {
-                    w.echo(op["counter"].as_u64().unwrap_or(0));
+                    w.echo(op["counter"].as_u64().unwrap_or(0), at);
                 }
                 "room" => match w.room(at) {
                     Room::Open => room = "open",
@@ -410,7 +407,6 @@ fn the_relay_window_answers_go_s_scripts_as_go_does() {
                         marks.push(c);
                     }
                 },
-                "timing" => w.set_probe(Duration::from_millis(n(&op["n"]))),
                 "reset" => w.reset(),
                 other => panic!("{other}"),
             }
@@ -432,6 +428,106 @@ fn the_relay_window_answers_go_s_scripts_as_go_does() {
                 w.is_held(),
                 step["full"].as_bool().unwrap(),
                 "{at_step}: full"
+            );
+        }
+    }
+}
+
+/// The engine's relay numbers (`jitsi/talk_constants.json`) are this
+/// crate's.
+#[test]
+fn the_relay_numbers_are_the_engines() {
+    use crate::relaywin::{
+        default_timing, DEAD_AFTER, HORIZON, MARK_EVERY, MIN_WINDOW, PROBE_AFTER, RETRY, WINDOW,
+    };
+    use std::time::Duration;
+    let c = olc_interop::load_engine("jitsi/talk_constants.json");
+    let ms = |k: &str| Duration::from_millis(n(&c[k]));
+    assert_eq!(n(&c["relay_window"]), WINDOW);
+    assert_eq!(n(&c["relay_mark_every"]), MARK_EVERY);
+    assert_eq!(ms("relay_horizon_ms"), HORIZON);
+    assert_eq!(n(&c["relay_min_window"]), MIN_WINDOW);
+    assert_eq!(ms("relay_probe_after_ms"), PROBE_AFTER);
+    assert_eq!(ms("relay_dead_after_ms"), DEAD_AFTER);
+    assert_eq!(ms("relay_retry_ms"), RETRY);
+    let t = default_timing();
+    assert_eq!(
+        (t.window, t.mark_every, t.horizon, t.min_window),
+        (WINDOW, MARK_EVERY, HORIZON, MIN_WINDOW)
+    );
+}
+
+/// The sized window replays the engine's scripts (`jitsi/relay_sized.json`):
+/// `olc_relaywin::Windows` at the engine's timing, key `""`, every step at
+/// its virtual time.
+#[test]
+fn the_sized_window_replays_the_engines_script() {
+    use crate::relaywin::default_timing;
+    use olc_relaywin::Windows;
+    use std::time::{Duration, Instant};
+    let scripts = olc_interop::load_engine("jitsi/relay_sized.json");
+    assert_eq!(list(&scripts).len(), 4);
+    for sc in list(&scripts) {
+        let name = s(&sc["name"]);
+        let mut w = Windows::new(default_timing());
+        let base = Instant::now();
+        for (i, step) in list(&sc["steps"]).iter().enumerate() {
+            let op = &step["op"];
+            let want = &step["want"];
+            let at = base + Duration::from_millis(n(&op["at_ms"]));
+            let here = format!("{name} step {i} ({})", op["op"]);
+            match s(&op["op"]) {
+                "sent" => {
+                    let (due, counter) = w.sent("", n(&op["n"]) as usize, at);
+                    assert_eq!(due, want["due"].as_bool().unwrap_or(false), "{here}: due");
+                    assert_eq!(
+                        counter,
+                        want["counter"].as_u64().unwrap_or(0),
+                        "{here}: counter"
+                    );
+                }
+                "echo" => {
+                    let counter = op["counter"].as_u64().unwrap_or(0);
+                    let (moved, turned_on) = w.apply_echo_at("", counter, Some(at));
+                    assert_eq!(
+                        moved,
+                        want["moved"].as_bool().unwrap_or(false),
+                        "{here}: moved"
+                    );
+                    assert_eq!(
+                        turned_on,
+                        want["turned_on"].as_bool().unwrap_or(false),
+                        "{here}: turned on"
+                    );
+                }
+                "room" => {
+                    let a = w.room("", at);
+                    assert_eq!(Some(a.ok), want["ok"].as_bool(), "{here}: ok");
+                    assert_eq!(
+                        a.probe,
+                        want["probe"].as_bool().unwrap_or(false),
+                        "{here}: probe"
+                    );
+                    assert_eq!(
+                        a.counter,
+                        want["counter"].as_u64().unwrap_or(0),
+                        "{here}: counter"
+                    );
+                }
+                "size" => {}
+                other => panic!("{other}"),
+            }
+            assert_eq!(w.size(""), n(&want["size"]), "{here}: size");
+            let look = w.look("");
+            assert_eq!(
+                look.is_some_and(|l| l.on),
+                want["on"].as_bool().unwrap(),
+                "{here}: on"
+            );
+            assert_eq!(
+                look.map_or(0, |l| l.in_flight),
+                n(&want["in_flight"]),
+                "{here}: in flight"
             );
         }
     }

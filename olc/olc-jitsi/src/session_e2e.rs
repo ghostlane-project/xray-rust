@@ -35,7 +35,7 @@ use crate::jingle::parse::parse_stanza;
 use crate::jingle::sdp::to_sdp;
 use crate::join::tests::{fake_with, gone, AfterJoin, Fake, Opts};
 use crate::join::{JoinConfig, Limits};
-use crate::relaywin::Timing;
+use crate::relaywin::default_timing;
 use crate::session::{Session, SessionConfig, CHANNEL_LABEL, CHANNEL_PROTOCOL};
 
 const MIDS: [&str; 3] = ["audio", "video", "data"];
@@ -304,7 +304,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
             r.fetch_add(1, Ordering::Relaxed);
         }),
         times,
-        timing: Timing::default(),
+        timing: default_timing(),
     })
     .await
     .expect("the join");
