@@ -24,6 +24,7 @@ members = [
     "olc/olc-relaywin",
     "olc/olc-salutejazz",
     "olc/olc-jitsi",
+    "olc/olc-ktalk",
     "olc/olc-mtslink",
     "olc/olc-vkcalls",
     "olc/olc-dion",

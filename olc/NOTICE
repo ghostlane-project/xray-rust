@@ -9,6 +9,9 @@ It is a derivative work of olcRTC at commit
 License requires, the NOTICE of that work follows unchanged. The upstream WTFPL
 text it refers to is reproduced in olc/docs/upstream-license-wtfpl.txt.
 
+olc/olc-ktalk and the Kontur Talk parts of olc/olc-jitsi port the engine at the pin
+olc/interop/lib.sh names.
+
 Port and interop tooling:
 
     Copyright 2026 the Ghostlane authors

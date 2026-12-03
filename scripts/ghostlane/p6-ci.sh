@@ -38,7 +38,7 @@ say() { echo "== $*"; }
 SHIPPED="ghostlane-core xray-ffi olc-ffi"
 # The core half under xray-ffi (xray-ffi -> xray-core-rs -> xray-wireguard -> gotatun).
 CORE_CRATES="xray-ffi xray-core-rs xray-wireguard gotatun"
-OLC_CRATES="olc-wire olc-kcp olc-vp8channel olc-muxconn olc-net olc-rtc olc-relaywin olc-salutejazz olc-jitsi olc-mtslink olc-vkcalls olc-dion olc-client olc-ffi"
+OLC_CRATES="olc-wire olc-kcp olc-vp8channel olc-muxconn olc-net olc-rtc olc-relaywin olc-salutejazz olc-jitsi olc-ktalk olc-mtslink olc-vkcalls olc-dion olc-client olc-ffi"
 
 host_tests() {
     # ghostlane-core: both cores on one runtime and one byte budget.

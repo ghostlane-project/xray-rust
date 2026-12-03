@@ -2243,6 +2243,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-ktalk"
+version = "0.10.0"
+dependencies = [
+ "olc-interop",
+ "olc-net",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "olc-mtslink"
 version = "0.10.0"
 dependencies = [
