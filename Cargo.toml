@@ -21,6 +21,7 @@ members = [
     "olc/olc-muxconn",
     "olc/olc-net",
     "olc/olc-rtc",
+    "olc/olc-relaywin",
     "olc/olc-salutejazz",
     "olc/olc-jitsi",
     "olc/olc-mtslink",

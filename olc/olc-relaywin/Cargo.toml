@@ -1,0 +1,12 @@
+[package]
+name = "olc-relaywin"
+description = "The olcRTC relay window shared by the Jitsi and SaluteJazz carriers, ported from the Go engine's internal/relaywin: bytes in flight toward each destination, marks and echoes, sized per leg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# The workspace's tokio; only `sync` is used (`Wake` is a `tokio::sync::Notify` and a flag).
+tokio.workspace = true

@@ -2297,6 +2297,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-relaywin"
+version = "0.10.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "olc-rtc"
 version = "0.10.0"
 dependencies = [
@@ -2331,6 +2338,7 @@ version = "0.10.0"
 dependencies = [
  "ghostlane-atomic64",
  "olc-net",
+ "olc-relaywin",
  "olc-rtc",
  "rand 0.8.6",
  "serde",
