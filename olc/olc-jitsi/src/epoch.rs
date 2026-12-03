@@ -62,6 +62,7 @@ pub struct Epochs {
     endpoint: Option<String>,
     endpoint_seen: Option<Instant>,
     last_reconnect: Option<Instant>,
+    windows_reset: bool,
 }
 
 impl Epochs {
@@ -77,6 +78,7 @@ impl Epochs {
             endpoint: None,
             endpoint_seen: None,
             last_reconnect: None,
+            windows_reset: false,
         }
     }
 
@@ -140,28 +142,59 @@ impl Epochs {
         let Some((sender, receiver, body)) = self.parse(payload) else {
             return DROPPED;
         };
-        let mut reset_windows = false;
-        if self.require_targeted {
-            if receiver != self.local {
-                return DROPPED;
-            }
-            if self.peer != 0 && sender != self.peer {
-                return DROPPED;
-            }
-        } else if self.peer == 0 {
-            self.peer = sender;
-        } else if self.peer != sender {
-            // A peer epoch change is fresh peer state, not a reason to
-            // reconnect: a fresh peer starts a fresh relay window.
-            self.peer = sender;
-            reset_windows = true;
+        if !self.accept(from, sender, receiver, now) {
+            return DROPPED;
         }
-        if !self.require_targeted || self.peer != 0 {
-            self.latch_endpoint(from, now);
-        }
+        let reset_windows = self.take_windows_reset();
+        self.latch_delivered(from, now);
         Received {
             body: Some(body.to_vec()),
             reset_windows,
+        }
+    }
+
+    /// The acceptance rules on the two epochs of a frame whose header the
+    /// caller has read, whatever the frame's magic (`parseEpochFrame`'s
+    /// epoch checks and `acceptEpochFrame`): a frame from epoch 0 or from
+    /// ourselves, or addressed to another epoch than ours, is refused; a
+    /// session that requires a targeted peer also refuses what is not
+    /// addressed to it and what is not from its confirmed peer; any other
+    /// learns the sender as the peer, and a changed peer is noted for
+    /// [`Epochs::take_windows_reset`]. It never moves the latch: the caller
+    /// does that once the frame is delivered ([`Epochs::latch_delivered`]).
+    ///
+    /// `from` and `now` are the call shape of [`Epochs::receive`] and unused
+    /// here, the latch being the caller's.
+    pub fn accept(&mut self, _from: &str, sender: u32, receiver: u32, _now: Instant) -> bool {
+        if sender == 0 || sender == self.local {
+            return false;
+        }
+        if receiver != 0 && receiver != self.local {
+            return false;
+        }
+        if self.require_targeted {
+            return receiver == self.local && (self.peer == 0 || sender == self.peer);
+        }
+        if self.peer != 0 && self.peer != sender {
+            // A peer epoch change is fresh peer state, not a reason to
+            // reconnect: a fresh peer starts a fresh relay window.
+            self.windows_reset = true;
+        }
+        self.peer = sender;
+        true
+    }
+
+    /// Whether a peer change was accepted since the last call: the relay
+    /// windows start over. Clears the note.
+    pub fn take_windows_reset(&mut self) -> bool {
+        std::mem::take(&mut self.windows_reset)
+    }
+
+    /// Moves the latch for a delivered frame from `from`: only once a peer
+    /// is bound, for a session that requires a targeted peer.
+    pub fn latch_delivered(&mut self, from: &str, now: Instant) {
+        if !self.require_targeted || self.peer != 0 {
+            self.latch_endpoint(from, now);
         }
     }
 
@@ -384,6 +417,42 @@ mod tests {
         let more = e.receive("server", &frame(0x1111, 0x3333, b"MORE"), NOW());
         assert_eq!(more.body.as_deref(), Some(&b"MORE"[..]));
         assert_eq!(e.endpoint(), Some("server"));
+    }
+
+    /// `accept` is the rules on two epochs, with no header and no latch.
+    #[test]
+    fn accept_judges_two_epochs_and_never_latches() {
+        let mut e = Epochs::new(0x4444, false);
+        assert!(!e.accept("a", 0, 0, NOW()), "sender 0");
+        assert!(!e.accept("a", 0x4444, 0, NOW()), "our own");
+        assert!(!e.accept("a", 0x1111, 0x9999, NOW()), "another receiver");
+        assert!(e.accept("a", 0x1111, 0, NOW()));
+        assert_eq!(e.peer_epoch(), 0x1111);
+        assert_eq!(e.endpoint(), None, "the caller latches");
+        assert!(!e.take_windows_reset(), "the first peer is learned");
+        assert!(e.accept("a", 0x2222, 0x4444, NOW()));
+        assert!(
+            e.take_windows_reset(),
+            "a changed peer starts the windows over"
+        );
+        assert!(!e.take_windows_reset(), "and it is noted once");
+        let mut t = Epochs::new(0x4444, true);
+        assert!(
+            !t.accept("a", 0x1111, 0, NOW()),
+            "targeted: not addressed to us"
+        );
+        assert!(t.accept("a", 0x1111, 0x4444, NOW()));
+        assert_eq!(t.peer_epoch(), 0, "targeted: nothing is learned");
+        t.confirm_peer("00001111").unwrap();
+        assert!(
+            !t.accept("a", 0x2222, 0x4444, NOW()),
+            "not the confirmed peer"
+        );
+        t.latch_delivered("srv", NOW());
+        assert_eq!(t.endpoint(), Some("srv"));
+        let mut unbound = Epochs::new(0x4444, true);
+        unbound.latch_delivered("srv", NOW());
+        assert_eq!(unbound.endpoint(), None, "no peer is bound yet");
     }
 
     #[test]

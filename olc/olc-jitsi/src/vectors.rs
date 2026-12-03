@@ -533,6 +533,277 @@ fn the_sized_window_replays_the_engines_script() {
     }
 }
 
+use crate::frame::{
+    encode_seq_frame, parse_seq_frame, stamp_seq, takes_number, SeqFrame, SeqKind, SEQ_HEADER,
+    SEQ_MAGIC, SEQ_MAX_BODY,
+};
+use crate::seq::{self, Admit, ClientRx, FrameMode, Lanes, Rx, Streams};
+
+/// `jitsi/ktalk_frames.json` (no envelope; `load_engine_raw` checks its
+/// sidecar's SHA-256).
+fn ktalk() -> Value {
+    serde_json::from_slice(&olc_interop::load_engine_raw("jitsi/ktalk_frames.json")).unwrap()
+}
+
+fn epoch_of(v: &Value) -> u32 {
+    u32::try_from(n(v)).unwrap()
+}
+
+fn seq_kind(v: &Value) -> SeqKind {
+    match n(v) {
+        0 => SeqKind::Data,
+        1 => SeqKind::Reset,
+        other => panic!("a kind {other} the vectors never name"),
+    }
+}
+
+#[test]
+fn every_frame_row_encodes_and_parses_as_the_engine() {
+    let file = ktalk();
+    let rows = list(&file["frames"]);
+    assert_eq!(rows.len(), 7);
+    assert_eq!(SEQ_MAGIC, *b"OLR2");
+    for row in rows {
+        let name = s(&row["name"]);
+        let body = unhex(s(&row["body_hex"]));
+        let want = unhex(s(&row["hex"]));
+        let f = SeqFrame {
+            kind: seq_kind(&row["kind"]),
+            sender_epoch: epoch_of(&row["sender_epoch"]),
+            receiver_epoch: epoch_of(&row["receiver_epoch"]),
+            seq: epoch_of(&row["seq"]),
+            body: &body,
+        };
+        assert_eq!(encode_seq_frame(&f).unwrap(), want, "{name}: encode");
+        assert_eq!(parse_seq_frame(&want), Some(f), "{name}: parse");
+    }
+}
+
+#[test]
+fn every_invalid_frame_is_refused() {
+    let file = ktalk();
+    let rows = list(&file["invalid_frames"]);
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let bytes = unhex(s(&row["hex"]));
+        assert_eq!(
+            parse_seq_frame(&bytes),
+            None,
+            "{}: {}",
+            row["name"],
+            row["error"]
+        );
+    }
+}
+
+/// The bodies a run of frames delivered, as hex: an accepted frame with no
+/// body (an announce, a keepalive) delivers nothing.
+fn delivered(out: &[Rx], frames: &[Vec<u8>]) -> Vec<String> {
+    out.iter()
+        .zip(frames)
+        .filter_map(|(rx, frame)| match rx {
+            Rx::Deliver { body } if !body.is_empty() => Some(hex_of(&frame[body.clone()])),
+            _ => None,
+        })
+        .collect()
+}
+
+fn hex_list(v: &Value) -> Vec<String> {
+    list(v).iter().map(|h| s(h).to_owned()).collect()
+}
+
+#[test]
+fn every_client_stream_row_delivers_what_the_engine_delivers() {
+    let file = ktalk();
+    let rows: Vec<&Value> = list(&file["streams"])
+        .iter()
+        .filter(|r| s(&r["role"]) == "client")
+        .collect();
+    assert_eq!(rows.len(), 12);
+    for row in rows {
+        let now = Instant::now();
+        let mut epochs = Epochs::new(epoch_of(&row["local_epoch"]), true);
+        let peer = epoch_of(&row["peer_epoch"]);
+        if peer != 0 {
+            epochs.confirm_peer(&format!("{peer:08x}")).unwrap();
+        }
+        if let Some(latched) = row.get("latched_endpoint") {
+            epochs.latch_endpoint(s(latched), now);
+        }
+        let mut streams = Streams::default();
+        let mut rx = ClientRx {
+            epochs: &mut epochs,
+            streams: &mut streams,
+        };
+        let frames: Vec<Vec<u8>> = list(&row["frames"]).iter().map(|f| unhex(s(f))).collect();
+        let endpoint = s(&row["endpoint"]);
+        let row_name = s(&row["name"]);
+        let out: Vec<Rx> = frames
+            .iter()
+            .map(|f| seq::receive(&mut rx, endpoint, f, now))
+            .collect();
+        assert_eq!(
+            delivered(&out, &frames),
+            hex_list(&row["delivered"]),
+            "{row_name}"
+        );
+        assert_eq!(
+            out.iter().filter(|r| matches!(r, Rx::Reconnect(_))).count(),
+            usize::from(s(&row["outcome"]) == "reconnect"),
+            "{row_name}"
+        );
+    }
+}
+
+/// The server rows the client replays: their rules are admission's alone.
+const SERVER_ROWS_ADMISSION_ALONE: [&str; 5] = [
+    "untargeted_starts_anywhere",
+    "untargeted_then_targeted",
+    "wrap",
+    "keepalive_between",
+    "new_sender_epoch_restarts",
+];
+
+/// The rows not replayed: the server's half of the wire, which Rust never
+/// runs. `server_gap`, `server_frame_after_a_gap_is_answered_again`,
+/// `server_first_targeted_not_one`, `untargeted_gap_then_targeted` and
+/// `broken_stream_revived_by_a_new_sender_epoch` need a server's broken
+/// stream and the reset it sends; `server_unknown_epoch_and_broadcast_are_unsequenced`
+/// is peer mode (a frame to an endpoint whose epoch is not known).
+const SKIPPED_STREAM_ROWS: [&str; 5] = [
+    "server_gap",
+    "server_frame_after_a_gap_is_answered_again",
+    "server_first_targeted_not_one",
+    "untargeted_gap_then_targeted",
+    "broken_stream_revived_by_a_new_sender_epoch",
+];
+const SKIPPED_SENDER_ROWS: [&str; 1] = ["server_unknown_epoch_and_broadcast_are_unsequenced"];
+
+#[test]
+fn the_server_stream_rows_that_admission_alone_decides() {
+    let file = ktalk();
+    for name in SERVER_ROWS_ADMISSION_ALONE {
+        let row = list(&file["streams"])
+            .iter()
+            .find(|r| s(&r["name"]) == name)
+            .unwrap_or_else(|| panic!("{name} is not in the vectors"));
+        assert_eq!(s(&row["role"]), "server", "{name}");
+        let mut streams = Streams::default();
+        let endpoint = s(&row["endpoint"]);
+        let mut got = Vec::new();
+        for f in list(&row["frames"]) {
+            let bytes = unhex(s(f));
+            let sf = parse_seq_frame(&bytes).unwrap_or_else(|| panic!("{name}: a bad frame"));
+            let verdict = streams.admit(endpoint, sf.sender_epoch, sf.receiver_epoch, sf.seq);
+            if matches!(verdict, Admit::Unsequenced | Admit::Deliver) && !sf.body.is_empty() {
+                got.push(hex_of(sf.body));
+            }
+        }
+        assert_eq!(got, hex_list(&row["delivered"]), "{name}");
+    }
+}
+
+#[test]
+fn the_skipped_rows_are_named() {
+    let file = ktalk();
+    let names = |key: &str, role: &str| -> Vec<String> {
+        let mut v: Vec<String> = list(&file[key])
+            .iter()
+            .filter(|r| r.get("role").is_none_or(|x| s(x) == role))
+            .map(|r| s(&r["name"]).to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let mut not_replayed: Vec<String> = SKIPPED_STREAM_ROWS
+        .iter()
+        .chain(&SERVER_ROWS_ADMISSION_ALONE)
+        .map(|x| (*x).to_owned())
+        .collect();
+    not_replayed.sort();
+    assert_eq!(names("streams", "server"), not_replayed);
+    let server_senders: Vec<String> = names("senders", "server");
+    let mut want: Vec<String> = SKIPPED_SENDER_ROWS
+        .iter()
+        .chain(&[
+            "server_numbers_each_client_alone",
+            "server_lane_restarts_when_the_clients_epoch_changes",
+        ])
+        .map(|x| (*x).to_owned())
+        .collect();
+    want.sort();
+    assert_eq!(server_senders, want);
+    assert_eq!(names("senders", "client").len(), 4);
+}
+
+#[test]
+fn every_sender_row_numbers_as_the_engine() {
+    let file = ktalk();
+    let mut replayed = 0;
+    for row in list(&file["senders"]) {
+        let name = s(&row["name"]);
+        if SKIPPED_SENDER_ROWS.contains(&name) {
+            continue;
+        }
+        replayed += 1;
+        let mut local = epoch_of(&row["local_epoch"]);
+        let mut lanes = Lanes::default();
+        for (i, step) in list(&row["steps"]).iter().enumerate() {
+            let here = format!("{name} step {i} ({})", step["op"]);
+            let to = step.get("to").map_or("", s);
+            let peer = step.get("peer_epoch").map_or(0, epoch_of);
+            let frame_of = |body: &[u8], local: u32| {
+                encode_seq_frame(&SeqFrame {
+                    kind: SeqKind::Data,
+                    sender_epoch: local,
+                    receiver_epoch: peer,
+                    seq: 0,
+                    body,
+                })
+                .unwrap()
+            };
+            match s(&step["op"]) {
+                "send" => {
+                    let mut frame = frame_of(&unhex(s(&step["body_hex"])), local);
+                    if takes_number(&frame) {
+                        let q = lanes.stamp(to, local, peer);
+                        stamp_seq(&mut frame, q);
+                    }
+                    assert_eq!(hex_of(&frame), s(&step["frame"]), "{here}");
+                }
+                "keepalive" => {
+                    let frame = frame_of(&[], local);
+                    assert!(!takes_number(&frame), "{here}");
+                    assert_eq!(hex_of(&frame), s(&step["frame"]), "{here}");
+                }
+                "new_local_epoch" => {
+                    local = epoch_of(&step["epoch"]);
+                    lanes.clear();
+                }
+                "lane_last" => lanes.seed(to, local, peer, epoch_of(&step["value"])),
+                other => panic!("{here}: an op the vectors name and we do not know: {other}"),
+            }
+        }
+    }
+    assert_eq!(replayed, 6);
+}
+
+#[test]
+fn the_talk_texts_are_the_engines() {
+    let c = olc_interop::load_engine("jitsi/talk_constants.json");
+    assert_eq!(seq::CLIENT_GAP_LINE, s(&c["client_gap_line"]));
+    assert_eq!(seq::REASON_GAP, s(&c["reason_gap"]));
+    assert_eq!(seq::REASON_RESET, s(&c["reason_reset"]));
+    assert_eq!(
+        FrameMode::from_credential("seq2").unwrap_err().to_string(),
+        s(&c["err_frame_mode"])
+    );
+    assert_eq!(n(&c["max_streams"]), seq::MAX_STREAMS as u64);
+    assert_eq!(n(&c["seq_header"]), SEQ_HEADER as u64);
+    assert_eq!(n(&c["max_message"]) as usize - SEQ_HEADER, SEQ_MAX_BODY);
+    assert_eq!(s(&c["frame_seq1"]), "seq1");
+}
+
 /// Kontur Talk's wire contract, copied from the engine at the pin as it is
 /// (`jitsi/ktalk_frames.json`, no envelope), pinned by its sidecar's SHA-256.
 #[test]

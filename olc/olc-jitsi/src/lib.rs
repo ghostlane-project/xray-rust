@@ -25,6 +25,7 @@ mod live_replay;
 pub mod nick;
 pub mod relaywin;
 pub mod room;
+pub mod seq;
 pub mod session;
 #[cfg(test)]
 mod session_e2e;

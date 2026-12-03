@@ -54,6 +54,111 @@ pub fn encode_frame(data: &[u8], local: u32, peer: u32) -> Result<Vec<u8>, Frame
     Ok(f)
 }
 
+/// A numbered data frame starts with this (`bridgeSeqMagic`).
+pub const SEQ_MAGIC: [u8; 4] = *b"OLR2";
+/// Magic, two epochs, kind and sequence number (`seqHeaderLen`).
+pub const SEQ_HEADER: usize = 4 + EPOCH_HEADER + 1 + 4;
+/// The most a numbered frame's body may hold: 16367 bytes.
+pub const SEQ_MAX_BODY: usize = MAX_MESSAGE - SEQ_HEADER;
+
+/// What a numbered frame is (`seqKindData`, `seqKindReset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqKind {
+    /// The tunnel's bytes, or an empty announce or keepalive.
+    Data,
+    /// A server's word that frames of the receiver's epoch were lost after
+    /// the number the frame carries.
+    Reset,
+}
+
+/// A numbered (`OLR2`) frame, decoded (`seqFrame`). `body` aliases the bytes
+/// it was parsed from, at most [`SEQ_MAX_BODY`] of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqFrame<'a> {
+    /// Data or reset.
+    pub kind: SeqKind,
+    /// The sender's epoch.
+    pub sender_epoch: u32,
+    /// The epoch it is for, 0 before the sender knows it.
+    pub receiver_epoch: u32,
+    /// 0 is unnumbered; else 1, 2, ... `0xFFFF_FFFF`, then 1.
+    pub seq: u32,
+    /// The data; a reset has none.
+    pub body: &'a [u8],
+}
+
+/// `f` laid out (`encodeSeqFrame`). A reset has no body, so a reset's body is
+/// left out: Go refuses it with `errSeqFrameKind`, which the one error of
+/// this module's callers cannot carry; no caller here makes a reset.
+///
+/// # Errors
+/// [`FrameError::SendTooLarge`] for a body past [`SEQ_MAX_BODY`].
+pub fn encode_seq_frame(f: &SeqFrame<'_>) -> Result<Vec<u8>, FrameError> {
+    if f.body.len() > SEQ_MAX_BODY {
+        return Err(FrameError::SendTooLarge);
+    }
+    let body = if f.kind == SeqKind::Reset {
+        &[][..]
+    } else {
+        f.body
+    };
+    let mut b = Vec::with_capacity(SEQ_HEADER + body.len());
+    b.extend_from_slice(&SEQ_MAGIC);
+    b.extend_from_slice(&f.sender_epoch.to_be_bytes());
+    b.extend_from_slice(&f.receiver_epoch.to_be_bytes());
+    b.push(match f.kind {
+        SeqKind::Data => 0,
+        SeqKind::Reset => 1,
+    });
+    b.extend_from_slice(&f.seq.to_be_bytes());
+    b.extend_from_slice(body);
+    Ok(b)
+}
+
+/// The numbered frame `b` is (`parseSeqFrame`); `None` for fewer than
+/// [`SEQ_HEADER`] bytes, another magic, a kind other than 0 and 1, or a reset
+/// with a body.
+#[must_use]
+pub fn parse_seq_frame(b: &[u8]) -> Option<SeqFrame<'_>> {
+    if b.len() < SEQ_HEADER || b[..4] != SEQ_MAGIC {
+        return None;
+    }
+    let u32_at = |at: usize| Some(u32::from_be_bytes(b[at..at + 4].try_into().ok()?));
+    let kind = match b[12] {
+        0 => SeqKind::Data,
+        1 => SeqKind::Reset,
+        _ => return None,
+    };
+    let body = &b[SEQ_HEADER..];
+    if kind == SeqKind::Reset && !body.is_empty() {
+        return None;
+    }
+    Some(SeqFrame {
+        kind,
+        sender_epoch: u32_at(4)?,
+        receiver_epoch: u32_at(8)?,
+        seq: u32_at(13)?,
+        body,
+    })
+}
+
+/// Whether a frame about to go on the bridge takes a number: a numbered data
+/// frame with a body. An empty one (the epoch announce, a keepalive) stays
+/// unnumbered (`stampSeq`'s guard).
+#[must_use]
+pub fn takes_number(frame: &[u8]) -> bool {
+    frame.len() > SEQ_HEADER && frame[..4] == SEQ_MAGIC && frame[12] == 0
+}
+
+/// Writes `seq` into an `OLR2` frame, in place (bytes 13 to 17). A frame
+/// shorter than the header is left as it is. Call it after [`takes_number`]
+/// says so, with the number [`crate::seq::Lanes::stamp`] gave.
+pub fn stamp_seq(frame: &mut [u8], seq: u32) {
+    if let Some(at) = frame.get_mut(13..SEQ_HEADER) {
+        at.copy_from_slice(&seq.to_be_bytes());
+    }
+}
+
 /// What a relay-window frame is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowKind {
@@ -406,5 +511,64 @@ mod tests {
             WindowFrame::parse(&odd).map(|f| f.kind),
             Some(WindowKind::Other(9))
         );
+    }
+
+    /// A numbered frame's bounds and the guards of a number.
+    #[test]
+    fn a_numbered_frame_has_its_bounds() {
+        assert_eq!(SEQ_HEADER, 17);
+        assert_eq!(SEQ_MAX_BODY, 16367);
+        let body = vec![7u8; SEQ_MAX_BODY];
+        let f = SeqFrame {
+            kind: SeqKind::Data,
+            sender_epoch: 1,
+            receiver_epoch: 2,
+            seq: 3,
+            body: &body,
+        };
+        let bytes = encode_seq_frame(&f).unwrap();
+        assert_eq!(bytes.len(), MAX_MESSAGE);
+        assert_eq!(parse_seq_frame(&bytes), Some(f));
+        let long = vec![7u8; SEQ_MAX_BODY + 1];
+        assert_eq!(
+            encode_seq_frame(&SeqFrame { body: &long, ..f }),
+            Err(FrameError::SendTooLarge)
+        );
+        // A reset has no body: it is left out.
+        let reset = encode_seq_frame(&SeqFrame {
+            kind: SeqKind::Reset,
+            ..f
+        })
+        .unwrap();
+        assert_eq!(reset.len(), SEQ_HEADER);
+        assert_eq!(
+            parse_seq_frame(&reset).map(|r| r.kind),
+            Some(SeqKind::Reset)
+        );
+    }
+
+    #[test]
+    fn only_a_data_frame_with_a_body_takes_a_number() {
+        let make = |kind, body: &[u8]| {
+            encode_seq_frame(&SeqFrame {
+                kind,
+                sender_epoch: 1,
+                receiver_epoch: 2,
+                seq: 0,
+                body,
+            })
+            .unwrap()
+        };
+        let mut data = make(SeqKind::Data, b"x");
+        assert!(takes_number(&data));
+        stamp_seq(&mut data, 0x0102_0304);
+        assert_eq!(&data[13..17], &[1, 2, 3, 4]);
+        assert_eq!(parse_seq_frame(&data).map(|f| f.seq), Some(0x0102_0304));
+        assert!(!takes_number(&make(SeqKind::Data, b"")));
+        assert!(!takes_number(&make(SeqKind::Reset, b"")));
+        assert!(!takes_number(&encode_frame(b"x", 1, 2).unwrap()));
+        let mut short = [1u8; 10];
+        stamp_seq(&mut short, 9);
+        assert_eq!(short, [1u8; 10]);
     }
 }
