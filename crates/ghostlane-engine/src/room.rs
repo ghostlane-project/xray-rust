@@ -908,6 +908,7 @@ mod carried {
                     "engine": "salutejazz",
                     "token": "password",
                     "room_id": "roomcode",
+                    "provider_base": "http://127.0.0.1:9",
                     "engine_extra": {"gateway": "http://127.0.0.1:9", "conferenceId": "conf"},
                     "ice_transport_policy": "relay",
                     "dns": "127.0.0.1:53"
@@ -935,6 +936,7 @@ mod carried {
             assert_eq!(half.token.as_deref(), Some("password"));
             assert_eq!(half.room_id.as_deref(), Some("roomcode"));
             assert_eq!(half.ice_policy.as_deref(), Some("relay"));
+            assert_eq!(half.provider_base.as_deref(), Some("http://127.0.0.1:9"));
             assert_eq!(
                 half.engine_extra
                     .as_ref()
@@ -1012,6 +1014,7 @@ mod carried {
                     && half.token.is_none()
                     && half.room_id.is_none()
                     && half.engine_extra.is_none()
+                    && half.provider_base.is_none()
                     && half.ice_policy.is_none()
             );
         }
@@ -1038,6 +1041,34 @@ mod carried {
             assert!(messages
                 .iter()
                 .all(|message| !message.contains("somewhere")));
+        }
+
+        #[test]
+        fn a_bad_provider_base_is_refused_at_its_path() {
+            for bad in [json!(42), json!(""), json!("ftp://127.0.0.1:9"), json!("acme.ktalk.ru")] {
+                let spec = json!({
+                    "provider": "none",
+                    "transport": "datachannel",
+                    "rooms": ["tcp://127.0.0.1:7000/room"],
+                    "key": "6b".repeat(32),
+                    "provider_base": bad
+                });
+                let (half, found) = read(&spec);
+                assert!(half.is_none(), "{bad} was accepted");
+                assert!(found.0.iter().any(|found| found.severity == Severity::Error
+                    && found.path.as_deref() == Some("$.provider_base")));
+                assert!(found.0.iter().all(|found| !found.message.contains("ktalk")));
+            }
+            for good in ["http://127.0.0.1:9", "https://127.0.0.1:9/x"] {
+                let spec = json!({
+                    "provider": "none",
+                    "transport": "datachannel",
+                    "rooms": ["tcp://127.0.0.1:7000/room"],
+                    "key": "6b".repeat(32),
+                    "provider_base": good
+                });
+                assert!(read(&spec).0.is_some(), "{good} was refused");
+            }
         }
 
         #[test]

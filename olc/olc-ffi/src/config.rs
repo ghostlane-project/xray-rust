@@ -708,6 +708,7 @@ mod tests {
         assert!(
             c.room_id.is_empty() && c.engine_extra.is_empty() && c.ice_transport_policy.is_empty()
         );
+        assert!(c.provider_base.is_empty() && client.provider_base.is_empty());
         assert!(
             client.room_id.is_empty()
                 && client.engine_extra.is_empty()
@@ -722,7 +723,9 @@ mod tests {
         c.engine_extra
             .insert("gateway".into(), "http://127.0.0.1:9".into());
         c.ice_transport_policy = "relay".into();
+        c.provider_base = "http://127.0.0.1:9".into();
         let client = c.client_config(String::new(), false);
+        assert_eq!(client.provider_base, "http://127.0.0.1:9");
         assert_eq!(client.room_id, "roomcode");
         assert_eq!(
             client.engine_extra.get("gateway").map(String::as_str),
