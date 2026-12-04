@@ -10,7 +10,7 @@
 //! required, the signalling URL goes through [`check_signal_url`], and a
 //! refresh never turns a plain session into a Talk one or back. The errors
 //! name no value: the cause the refresh gave is cut of every secret the
-//! session holds ([`withhold`]).
+//! session holds ([`Withhold`]).
 //!
 //! Memory: one [`Target`] is replaced per join; the refresh is cut at
 //! [`CREDENTIAL_REFRESH_TIMEOUT`], so nothing waits for it for ever.
@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use crate::nick::normalise_host;
 use crate::session::{RejoinError, Sh};
-use crate::signal::{check_signal_url, Credentials, Target, SIGNAL_TOKEN_PARAM};
+use crate::signal::{check_signal_url, Credentials, Target};
+use crate::withhold::Withhold;
 use zeroize::Zeroizing;
 
 /// What a refresh gives: credentials, or why not. The text is withheld
@@ -40,31 +41,6 @@ fn failed(text: &str) -> RejoinError {
     RejoinError::Failed(format!("jitsi: credentials: {text}"))
 }
 
-/// `text` without the session's host, room, signalling URL and the token
-/// in it (`withhold`).
-#[must_use]
-pub fn withhold(text: &str, target: &Target) -> String {
-    let signal = target.signal.as_ref().map(|s| s.as_str());
-    let prefix = format!("{SIGNAL_TOKEN_PARAM}=");
-    let token = signal
-        .and_then(|s| s.split_once('?'))
-        .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix(prefix.as_str())));
-    let mut out = text.to_owned();
-    for secret in [
-        signal,
-        Some(target.room.as_str()),
-        Some(target.host.as_str()),
-        token,
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    {
-        out = out.replace(secret, "<hidden>");
-    }
-    out
-}
-
 /// The refresh's answer as the target a join uses, or why it is refused
 /// (`refreshCredentials` without the storing): `current` is what the
 /// session joined with, so a flip between plain and Talk is seen.
@@ -74,7 +50,7 @@ pub fn withhold(text: &str, target: &Target) -> String {
 pub(crate) async fn issue(refresh: &Refresh, current: &Target) -> Result<Target, RejoinError> {
     let creds = match tokio::time::timeout(CREDENTIAL_REFRESH_TIMEOUT, refresh()).await {
         Err(_) => return Err(failed("context deadline exceeded")),
-        Ok(Err(cause)) => return Err(failed(&withhold(&cause, current))),
+        Ok(Err(cause)) => return Err(failed(&Withhold::of(current).text(&cause))),
         Ok(Ok(creds)) => creds,
     };
     let host = normalise_host(&creds.host);
@@ -232,7 +208,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "jitsi: credentials: unreachable for <hidden> and <hidden>"
+            "jitsi: credentials: unreachable for <space> and <conference>"
         );
         // One counted failure: the supervisor's non-failure is the parked
         // room alone.
@@ -343,7 +319,7 @@ mod tests {
             HOST,
             crate::talk_e2e::TOKEN0
         );
-        let out = withhold(&cause, &t);
+        let out = Withhold::of(&t).text(&cause);
         for secret in ["acme", "abcdefghijkl", "tok-0123"] {
             assert!(!out.contains(secret), "{out}");
         }

@@ -49,6 +49,7 @@ use crate::turnhosts::{
     Attempt, RelayProbe, TurnRotation, WatchEnd, DIRECT_PAIR_LOG, PATH_POLL, PATH_WAIT,
     RELAY_PAIR_LOG, RELAY_SCTP_DEADLINE,
 };
+use crate::withhold::{Withhold, QUIET_LEAVE_GRACE, QUIET_LEAVE_WAIT};
 use crate::xmpp::conn::{BoxFut, Conn, Incoming};
 
 /// The data channel's label and protocol (`J/j.go`).
@@ -340,6 +341,23 @@ impl Sh {
         lock(&self.target).clone()
     }
 
+    /// What takes the session's secrets out of a line or an error: of the
+    /// target as it stands.
+    pub(crate) fn withhold(&self) -> Withhold {
+        Withhold::of(&self.target())
+    }
+
+    /// ` the room` for a signal session, nothing for a plain one: where a
+    /// line of the session says it is.
+    fn at(&self) -> String {
+        let w = self.withhold();
+        if w.is_signal() {
+            format!(" {}", w.where_())
+        } else {
+            String::new()
+        }
+    }
+
     /// Replaces the target: every value of a refresh passed.
     pub(crate) fn set_target(&self, t: Target) {
         *lock(&self.target) = t;
@@ -485,6 +503,22 @@ impl Session {
         note_failed_ice(&self.sh, &att);
     }
 
+    /// Stands in for the room's occupant list.
+    #[cfg(test)]
+    pub(crate) fn set_occupants_for_test(
+        &self,
+        f: impl Fn() -> Vec<String> + Send + Sync + 'static,
+    ) {
+        *lock(&self.sh.occupants) = Some(Arc::new(f));
+    }
+
+    /// What a relay pair that carried no SCTP does to attempt `index`.
+    #[cfg(test)]
+    pub(crate) fn relay_stalled_for_test(&self, index: usize) {
+        let att = lock(&self.sh.attempts)[index].clone();
+        relay_stalled(&self.sh, &att);
+    }
+
     /// The TURN hosts the rotation leaves out.
     #[cfg(test)]
     pub(crate) fn skipped_for_test(&self) -> Vec<String> {
@@ -580,8 +614,13 @@ impl Session {
         }
         self.sh.bridge.close();
         if let Some(c) = &conn {
-            if c.leave_muc_wait(Duration::from_secs(5)).await.is_err() {
+            // The room left (confirmed within 5 s, else sent once); a signal
+            // session lets the unconfirmed leave go out, and writes no line.
+            if c.leave_muc_wait(QUIET_LEAVE_WAIT).await.is_err() {
                 let _ = c.send(&stanza::leave(&c.room_jid())).await;
+                if self.sh.withhold().is_signal() {
+                    tokio::time::sleep(QUIET_LEAVE_GRACE).await;
+                }
             }
             c.close().await;
         }
@@ -744,12 +783,15 @@ async fn rejoin_steps(sh: &Arc<Sh>) -> Result<(), RejoinError> {
     sh.bridge.reset_for_reconnect();
     teardown(sh).await;
     let settings = join_settings(sh).await?;
-    olc_net::info!("jitsi: rejoin (non-blocking) ...");
+    olc_net::info!("jitsi: rejoin{} (non-blocking) ...", sh.at());
     let joined = match join_or_stop(sh, &settings).await {
         Ok(j) => j,
         Err(RejoinError::Closed) => return Err(RejoinError::Closed),
         Err(e) => {
-            olc_net::info!("jitsi: rejoin failed: {e} - full reconnect");
+            olc_net::info!(
+                "jitsi: rejoin failed: {} - full reconnect",
+                sh.withhold().text(&e.to_string())
+            );
             return full_reconnect(sh).await;
         }
     };
@@ -761,7 +803,10 @@ async fn rejoin_steps(sh: &Arc<Sh>) -> Result<(), RejoinError> {
         }
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
-            olc_net::info!("jitsi: wait reinitiate failed: {e} - full reconnect");
+            olc_net::info!(
+                "jitsi: wait reinitiate failed: {} - full reconnect",
+                sh.withhold().text(&e.to_string())
+            );
             return full_reconnect(sh).await;
         }
     };
@@ -771,7 +816,10 @@ async fn rejoin_steps(sh: &Arc<Sh>) -> Result<(), RejoinError> {
             return Err(closed);
         }
         Ok(Err(e)) => {
-            olc_net::info!("jitsi: negotiate after reinitiate failed: {e} - full reconnect");
+            olc_net::info!(
+                "jitsi: negotiate after reinitiate failed: {} - full reconnect",
+                sh.withhold().text(&e)
+            );
             return full_reconnect(sh).await;
         }
         Ok(Ok(())) => {}
@@ -791,7 +839,7 @@ pub(crate) async fn full_reconnect(sh: &Arc<Sh>) -> Result<(), RejoinError> {
     teardown(sh).await;
     sh.bridge.reset_for_reconnect();
     let settings = join_settings(sh).await?;
-    olc_net::info!("jitsi: full reconnect ...");
+    olc_net::info!("jitsi: full reconnect{} ...", sh.at());
     let joined = join_or_stop(sh, &settings).await?;
     let (conn, ice) = install_conn(sh, joined).await?;
     match or_closing(sh, conn.wait_session_initiate(sh.cfg.times.full)).await {
@@ -812,9 +860,10 @@ pub(crate) async fn full_reconnect(sh: &Arc<Sh>) -> Result<(), RejoinError> {
             }
             Ok(Err(e)) => {
                 teardown(sh).await;
-                Err(RejoinError::Failed(format!(
-                    "jitsi setup after full reconnect: {e}"
-                )))
+                Err(RejoinError::Failed(
+                    sh.withhold()
+                        .text(&format!("jitsi setup after full reconnect: {e}")),
+                ))
             }
             Ok(Ok(())) => {
                 finish_reconnect(sh, "full");
@@ -832,7 +881,7 @@ fn finish_reconnect(sh: &Arc<Sh>, mode: &str) {
         let _ = b.send(None).await;
     });
     (sh.cfg.on_reconnected)();
-    olc_net::info!("jitsi: reconnected ({mode})");
+    olc_net::info!("jitsi: reconnected{} ({mode})", sh.at());
 }
 
 /// The supervisor's session: its attempts, and what ends it.
@@ -846,7 +895,10 @@ impl Rejoin for Rejoiner {
     }
 
     fn failed(&self, err: &RejoinError) {
-        olc_net::info!("jitsi reconnect failed: {err}");
+        olc_net::info!(
+            "jitsi reconnect failed: {}",
+            self.0.withhold().text(&err.to_string())
+        );
     }
 
     fn limit_reached(&self, reason: &str) {
@@ -939,7 +991,10 @@ async fn wait_for_offer(sh: Arc<Sh>, conn: Conn, ice: Vec<crate::ice::IceServer>
             Ok(p) => p,
             Err(e) => {
                 if !sh.closing.load(Ordering::Acquire) {
-                    olc_net::info!("jitsi: wait jingle failed: {e}");
+                    olc_net::info!(
+                        "jitsi: wait jingle failed: {}",
+                        sh.withhold().text(&e.to_string())
+                    );
                     sh.bridge.ask_reconnect("wait jingle failed");
                 }
                 return;
@@ -952,7 +1007,7 @@ async fn wait_for_offer(sh: Arc<Sh>, conn: Conn, ice: Vec<crate::ice::IceServer>
         Err(_) => end_peer(&sh),
         Ok(Err(e)) => {
             if !sh.closing.load(Ordering::Acquire) {
-                olc_net::info!("jitsi: jingle setup failed: {e}");
+                olc_net::info!("jitsi: jingle setup failed: {}", sh.withhold().text(&e));
                 sh.bridge.ask_reconnect("jingle setup failed");
             }
         }
@@ -992,7 +1047,15 @@ async fn complete_setup(
     parsed: &Parsed,
     ice: &[crate::ice::IceServer],
 ) -> Result<(), String> {
-    olc_net::info!("jitsi: session-initiate received");
+    let w = sh.withhold();
+    if w.is_signal() {
+        olc_net::info!(
+            "jitsi: session-initiate received; colibri-ws={}",
+            w.colibri(&parsed.colibri_ws)
+        );
+    } else {
+        olc_net::info!("jitsi: session-initiate received");
+    }
     // The ICE policy: the test hook's relay-only turns:443 servers (any
     // session), then, for a signal session only, the rotation's one TURN
     // host; a plain session's servers are otherwise untouched.
@@ -1427,8 +1490,8 @@ async fn ping_loop(sh: Arc<Sh>, conn: Conn) {
                 if sh.closing.load(Ordering::Acquire) {
                     return;
                 }
-                olc_net::debug!("jitsi: xmpp keepalive: {e}");
-                let reason = e.to_string();
+                let reason = sh.withhold().text(&e.to_string());
+                olc_net::debug!("jitsi: xmpp keepalive: {reason}");
                 if reason != last {
                     sh.bridge
                         .ask_reconnect(&format!("xmpp keepalive: {reason}"));

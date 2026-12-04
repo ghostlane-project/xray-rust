@@ -26,7 +26,8 @@ use crate::configjs::{
     FALLBACK_CONFIG, FALLBACK_XMPP_DOMAIN, GRACE, MAX_BODY, PAUSE,
 };
 use crate::ice::{convert_ice, IceServer, Service};
-use crate::signal::check_signal_url;
+use crate::signal::{check_signal_url, Target};
+use crate::withhold::Withhold;
 use crate::xmpp::bosh;
 use crate::xmpp::conn::{
     BoxFut, Conn, ConnConfig, ConnError, FocusInfo, Incoming, Rx, Tx, CLOSE_WAIT,
@@ -130,6 +131,11 @@ pub struct JoinConfig {
     /// URL. [`JoinConfig::ws_url`] then replaces only the scheme, host and
     /// path, the query staying the signal's.
     pub signal: Option<String>,
+    /// The XMPP layer writes none of its debug lines naming a JID or a
+    /// stanza (Go turns the library's debug off for Talk): set for a signal
+    /// session, whose every line and error is also cut of the room
+    /// ([`crate::withhold::Withhold`]).
+    pub quiet: bool,
 }
 
 impl std::fmt::Debug for JoinConfig {
@@ -139,6 +145,7 @@ impl std::fmt::Debug for JoinConfig {
                 "signal",
                 &if self.signal.is_some() { "set" } else { "none" },
             )
+            .field("quiet", &self.quiet)
             .field("budget", &self.budget)
             .field("deflate", &self.deflate)
             .finish_non_exhaustive()
@@ -159,6 +166,7 @@ impl JoinConfig {
             limits: Limits::default(),
             deflate: true,
             signal: None,
+            quiet: false,
         }
     }
 }
@@ -519,7 +527,9 @@ async fn dial_and_login(
         // The library's order: BOSH when the WebSocket did not dial and
         // config.js names one.
         Err(e) => {
-            olc_net::debug!("jitsi: the WebSocket did not dial ({e}); BOSH instead");
+            if !(cfg.quiet || cfg.signal.is_some()) {
+                olc_net::debug!("jitsi: the WebSocket did not dial ({e}); BOSH instead");
+            }
             login_bosh(&jc.bosh, cc, deadline).await
         }
     };
@@ -640,6 +650,19 @@ pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
 /// # Errors
 /// [`join_muc`]'s, or [`STOPPED`].
 pub async fn join_muc_until(cfg: &JoinConfig, stop: Option<Stop>) -> Result<Joined, JoinError> {
+    // Every text a signal session's join returns is cut of its space, room
+    // and token, whatever the transport quoted.
+    let w = Withhold::of(&Target::of(cfg));
+    join_muc_inner(cfg, stop, &w)
+        .await
+        .map_err(|e| JoinError(w.text(&e.0)))
+}
+
+async fn join_muc_inner(
+    cfg: &JoinConfig,
+    stop: Option<Stop>,
+    w: &Withhold,
+) -> Result<Joined, JoinError> {
     if let Some(signal) = &cfg.signal {
         // The engine checks the URL where it takes it (`New`); a config
         // that did not come through it is refused here, before any dial.
@@ -656,8 +679,8 @@ pub async fn join_muc_until(cfg: &JoinConfig, stop: Option<Stop>) -> Result<Join
     let result = if retry {
         olc_net::info!(
             "jitsi: server refused XMPP domain {}, config.js unavailable ({}); retrying with {FALLBACK_XMPP_DOMAIN}",
-            cfg.host,
-            disc.failure
+            w.space(&cfg.host),
+            w.text(&disc.failure)
         );
         join_once(cfg, true, &stop).await.0
     } else {
@@ -721,6 +744,13 @@ pub(crate) mod tests {
         /// The `<service/>` elements the services answer holds instead of
         /// the one `turn` asks for.
         pub services: Option<String>,
+        /// The upgrades of these indexes (0 the first the fake sees, the end
+        /// excluded) are answered 403 and no other: refused dials among the
+        /// good ones.
+        pub refuse_range: Option<(usize, usize)>,
+        /// The reason phrase of a refused upgrade, which the client quotes
+        /// in its error: a server that names the room in its refusal.
+        pub refuse_reason: Option<String>,
     }
 
     impl Default for Opts {
@@ -735,6 +765,8 @@ pub(crate) mod tests {
                 no_answer: None,
                 hold_join: None,
                 services: None,
+                refuse_range: None,
+                refuse_reason: None,
             }
         }
     }
@@ -866,13 +898,15 @@ pub(crate) mod tests {
         if !head.starts_with("GET /xmpp-websocket") {
             return;
         }
-        if opts.refuse_ws {
+        let nth = opts
+            .refuse_range
+            .is_some_and(|(from, to)| (from..to).contains(&seen.lock().unwrap().upgrades.len()));
+        if opts.refuse_ws || nth {
             seen.lock().unwrap().upgrades.push(head);
-            let _ = sock
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            let reason = opts.refuse_reason.as_deref().unwrap_or("Forbidden");
+            let resp =
+                format!("HTTP/1.1 403 {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
             return;
         }
         let key = head

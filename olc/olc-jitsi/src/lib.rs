@@ -40,5 +40,6 @@ mod testlog;
 pub mod turnhosts;
 #[cfg(test)]
 mod vectors;
+pub mod withhold;
 pub mod xml;
 pub mod xmpp;

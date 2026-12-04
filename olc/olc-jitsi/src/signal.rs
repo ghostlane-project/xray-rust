@@ -97,6 +97,7 @@ impl Target {
         join.host = (*self.host).clone();
         join.room = (*self.room).clone();
         join.signal = self.signal.as_ref().map(|s| (**s).clone());
+        join.quiet = join.signal.is_some();
     }
 }
 

@@ -592,4 +592,175 @@ mod tests {
         }
         session.close().await;
     }
+
+    /// What no line and no error of a Talk session may hold.
+    const SECRETS: [&str; 7] = [
+        "acme",
+        "abcdefghijkl",
+        "ABCDEFGHIJKL",
+        "0123456789abcdef",
+        "tok-",
+        "sessionToken",
+        "ktalk",
+    ];
+
+    fn assert_none(what: &str, text: &str) {
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{what} names {secret:?}: {text}");
+        }
+    }
+
+    use crate::session::PRESENCE_EVERY;
+
+    /// One whole signal session against the fake: the join, a rejoin the
+    /// fake refuses once (403 on the upgrade), a gap, a presence leave, a
+    /// stalled relay host, a close. Nothing it logs or returns names the
+    /// space, the room, the conference or the token; the lines Go writes
+    /// with `the room` hold it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_talk_session_logs_and_returns_nothing_of_the_room() {
+        const SERVER_ID: &str = "b0b0b0b0";
+        let log = Capture::start(true);
+        let pool: Pool = Arc::default();
+        let mut opts = offering_opts(&pool, Some(turn_services(&["127.0.0.1"])));
+        opts.refuse_range = Some((1, 2));
+        // The refusal quotes the room of the rejoin's credentials (the first
+        // refresh issues number 2), as a server that names it would.
+        opts.refuse_reason = Some(format!(
+            "Forbidden for {HOST} {} {}",
+            conference(2),
+            token(2)
+        ));
+        let f = fake(opts).await;
+        let issuer = Issuer::new();
+        PRESENCE_EVERY.with(|c| c.set(Some(Duration::from_millis(10))));
+        let (session, _r) =
+            connect_with(&f, Some(issuer.refresh()), RejoinTimes::default(), true).await;
+        PRESENCE_EVERY.with(|c| c.set(None));
+        let room = Arc::new(Mutex::new(vec![
+            "srv00001".to_owned(),
+            "cli00002".to_owned(),
+        ]));
+        let r2 = room.clone();
+        session.set_occupants_for_test(move || r2.lock().unwrap().clone());
+
+        // The first bridge, the server confirmed.
+        let accept = accept_of(&f, 0).await;
+        let side0 = serve_bridge(take_jvb(&pool, 0), &accept).await;
+        until("the bridge to open", || session.can_send()).await;
+        session.confirm_peer(SERVER_ID).unwrap();
+        let local = session.bridge().local_epoch();
+
+        // A gap: the rejoin's upgrade is refused (403), the full reconnect's
+        // is not.
+        say_numbered(&side0, local, 1, b"a");
+        say_numbered(&side0, local, 3, b"b");
+        until("the full reconnect's join", || upgrades(&f) >= 3).await;
+        let accept = accept_of(&f, 1).await;
+        let side1 = serve_bridge(take_jvb(&pool, 1), &accept).await;
+        until("the second bridge", || {
+            session.can_send() && session.last_peer_for_test().is_some_and(|p| !p.is_ended())
+        })
+        .await;
+        assert!(issuer.calls() >= 2, "credentials issued before each join");
+
+        // The server leaves the room after it was seen.
+        session.confirm_peer(SERVER_ID).unwrap();
+        say_numbered(&side1, session.bridge().local_epoch(), 1, b"c");
+        until("the server latched", || {
+            session.bridge().latched().is_some()
+        })
+        .await;
+        until("the server seen", || session.peer_seen()).await;
+        // Let the watch name it before it goes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        room.lock().unwrap().retain(|n| n != "srv00001");
+        until("the leave", || {
+            !lines_with(&log.lines(), "the peer left the room").is_empty()
+        })
+        .await;
+        until("the rejoin's attempt", || {
+            session.attempts_for_test().len() >= 3
+        })
+        .await;
+
+        // A relay pair that carried no SCTP, for the attempt now running.
+        session.relay_stalled_for_test(2);
+        session.close().await;
+
+        let lines = log.lines();
+        let text = lines.join("\n");
+        assert_none("the log", &text);
+        for want in [
+            "jitsi: rejoin the room (non-blocking) ...",
+            "jitsi: rejoin failed:",
+            "unexpected status: HTTP/1.1 403 Forbidden for <space> <conference> <token>",
+            "jitsi: full reconnect the room ...",
+            "jitsi reconnect requested: the peer left the room",
+            "jitsi: the relay pair carried no SCTP for 5s - the only TURN host is tried again",
+            "jitsi: session-initiate received; colibri-ws=",
+            crate::seq::CLIENT_GAP_LINE,
+        ] {
+            assert!(
+                lines.iter().any(|l| l.contains(want)),
+                "no line holds {want:?}:\n{text}"
+            );
+        }
+    }
+
+    /// The errors a join and a rejoin return hold none of it, and keep their
+    /// words.
+    #[tokio::test(flavor = "current_thread")]
+    async fn join_and_rejoin_errors_withhold_the_room() {
+        let _log = Capture::start(true);
+        // The first upgrade is refused: the join's error.
+        let quoted = format!("Forbidden for {HOST} {} {TOKEN0}", conference(0));
+        let f = fake(Opts {
+            refuse_ws: true,
+            refuse_reason: Some(quoted),
+            ..Opts::default()
+        })
+        .await;
+        let e = Session::connect(SessionConfig {
+            join: join_config(&f),
+            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            relay_only: false,
+            require_targeted_peer: false,
+            on_data: Arc::new(|_| {}),
+            on_data_async: None,
+            on_ended: Arc::new(|_| {}),
+            on_reconnected: Arc::new(|| {}),
+            times: quick_times(),
+            timing: default_timing(),
+            frame: FrameMode::Sequenced,
+            refresh: None,
+        })
+        .await
+        .expect_err("the upgrade was refused");
+        assert!(e.0.starts_with("jitsi join muc: xmpp dial: "), "{}", e.0);
+        assert_none("the join's error", &e.0);
+        assert!(
+            e.0.ends_with("Forbidden for <space> <conference> <token>"),
+            "the server's quote is cut: {}",
+            e.0
+        );
+
+        // A rejoin whose joins are all refused.
+        let f = fake(Opts {
+            refuse_range: Some((1, usize::MAX)),
+            refuse_reason: Some(format!("Forbidden for {HOST} {} {TOKEN0}", conference(0))),
+            ..Opts::default()
+        })
+        .await;
+        let (session, _r) = connect(&f, None, quick_times()).await;
+        let r = crate::session::rejoin(session.sh_for_test()).await;
+        let e = r.expect_err("every join was refused");
+        assert!(matches!(e, crate::session::RejoinError::Failed(_)), "{e:?}");
+        assert_none("the rejoin's error", &e.to_string());
+        assert!(
+            e.to_string().contains("<conference>"),
+            "the server's quote is cut: {e}"
+        );
+        session.close().await;
+    }
 }
