@@ -834,6 +834,6 @@ fn talk_frames_are_the_engines() {
     }
     assert_eq!(
         olc_interop::engine_pin(),
-        "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f"
+        "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e"
     );
 }

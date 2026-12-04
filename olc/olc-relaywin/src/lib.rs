@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A port of `internal/relaywin` of the olcRTC engine, first at commit
-//! 2d4266af for SaluteJazz, and now at `0564fb7d` (the one addition since is
+//! 2d4266af for SaluteJazz, and now at the tag v0.17.0, `00189eff` (the one addition since is
 //! [`Windows::look`]), shared by the Jitsi and SaluteJazz carriers.
 //!
 //! # Model

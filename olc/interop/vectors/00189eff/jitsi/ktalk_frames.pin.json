@@ -1,5 +1,5 @@
 {
- "pin": "0564fb7dd121a162338ad6a6ec8f4e46dd9c789f",
+ "pin": "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e",
  "generator": "internal/engine/jitsi/zz_vectors_talk_test.go",
  "sources": [
   "internal/engine/jitsi/testdata/ktalk_frames.json"
