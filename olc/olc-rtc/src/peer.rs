@@ -804,7 +804,7 @@ impl Peer {
         }
     }
 
-    /// The kind of the pair media goes on, as [`note_path`] keeps it: `None`
+    /// The kind of the pair media goes on, as the driver keeps it: `None`
     /// until media went out on the nominated pair. No address is exposed.
     #[must_use]
     pub fn path_kind(&self) -> Option<PathKind> {
