@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarriers};
 use crate::config::{
     Config, ConfigError, ENGINE_DION, ENGINE_INTEROP_P2P, ENGINE_INTEROP_PIPE, ENGINE_JITSI,
-    ENGINE_MTSLINK, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI, PROVIDER_SALUTEJAZZ,
-    TRANSPORT_VP8CHANNEL,
+    ENGINE_MTSLINK, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI, PROVIDER_KTALK,
+    PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
 };
 use crate::lane::Lane;
 use crate::pipe::PipeLink;
@@ -46,6 +46,10 @@ pub enum LinkError {
     /// Jitsi's: the join. The text holds no room name.
     #[error(transparent)]
     Jitsi(#[from] olc_jitsi::join::JoinError),
+    /// Kontur Talk's: the guest session. The text holds neither the space,
+    /// the room, the conference nor the token.
+    #[error(transparent)]
+    Ktalk(#[from] olc_ktalk::auth::AuthError),
     /// The settings.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -124,6 +128,53 @@ fn jitsi_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkError> 
         relay_only: cfg.relay_only()?,
         frame: olc_jitsi::seq::FrameMode::Plain,
         refresh: None,
+    })
+}
+
+/// Kontur Talk's link settings: a guest is issued from the room's link, and
+/// the join takes its conference as the room and its signalling URL as the
+/// `signal`; every rejoin asks the service for a new guest
+/// ([`olc_ktalk::auth::Refresh`]). The MUC nick is the guest's name
+/// sanitised, as for Jitsi. `provider_base` and `engine_extra.ws_url`
+/// (tests only) point the calls and the WebSocket at a fake.
+async fn ktalk_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkError> {
+    let name = cfg.participant_name();
+    let base = Some(cfg.provider_base.as_str()).filter(|b| !b.is_empty());
+    let issuer = Arc::new(olc_ktalk::auth::Refresh::new(&cfg.url, &name, base)?);
+    let creds = issuer.issue().await?;
+    let mut nick = olc_jitsi::nick::sanitise_nick(&name);
+    if nick.is_empty() {
+        nick = "olcrtc".to_owned();
+    }
+    let mut join = olc_jitsi::join::JoinConfig::new(
+        &creds.host,
+        &creds.conference,
+        &nick,
+        Duration::from_secs(60),
+    );
+    join.signal = Some(creds.signal.to_string());
+    join.quiet = true;
+    join.ws_url = cfg.engine_extra.get("ws_url").cloned();
+    let frame = olc_jitsi::seq::FrameMode::from_credential(olc_ktalk::auth::FRAME)
+        .map_err(|e| LinkError::Jitsi(olc_jitsi::join::JoinError(e.to_string())))?;
+    let refresh: olc_jitsi::reissue::Refresh = Arc::new(move || {
+        let issuer = issuer.clone();
+        Box::pin(async move {
+            let c = issuer.issue().await.map_err(|e| e.to_string())?;
+            Ok(olc_jitsi::signal::Credentials {
+                host: zeroize::Zeroizing::new(c.host.to_string()),
+                room: zeroize::Zeroizing::new(c.conference.to_string()),
+                signal: zeroize::Zeroizing::new(c.signal.to_string()),
+                frame: olc_ktalk::auth::FRAME.to_owned(),
+            })
+        })
+    });
+    Ok(olc_jitsi::link::LinkConfig {
+        join,
+        host_ip: cfg.host_ip()?,
+        relay_only: cfg.relay_only()?,
+        frame,
+        refresh: Some(refresh),
     })
 }
 
@@ -228,9 +279,16 @@ impl Link {
                     olc_salutejazz::Link::connect(jazz, events).await?,
                 ))
             }
-            ENGINE_JITSI => Ok(Link::Jitsi(
-                olc_jitsi::link::Link::connect(jitsi_config(cfg)?, events).await?,
-            )),
+            ENGINE_JITSI => {
+                let settings = if cfg.provider == PROVIDER_KTALK {
+                    ktalk_config(cfg).await?
+                } else {
+                    jitsi_config(cfg)?
+                };
+                Ok(Link::Jitsi(
+                    olc_jitsi::link::Link::connect(settings, events).await?,
+                ))
+            }
             other => Err(ConfigError::Engine(other.to_owned()).into()),
         }
     }
@@ -500,6 +558,158 @@ mod tests {
             }
         })
         .await;
+    }
+
+    const TALK_LINK: &str = "https://acme.ktalk.ru/abcdefghijkl";
+    const TALK_TOKEN: &str = "tok-0123456789abcdef";
+    const TALK_CONFERENCE: &str =
+        "abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The Talk service's three guest calls on loopback (plain HTTP): what
+    /// each request line was, in order.
+    async fn talk_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", ln.local_addr().unwrap());
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head_end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let head = String::from_utf8_lossy(&got[..head_end]).into_owned();
+                    let want: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(str::to_owned)
+                        })
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while got.len() < head_end + want {
+                        match s.read(&mut buf).await {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let line = head.lines().next().unwrap_or("").to_owned();
+                    let body = if line.starts_with("GET /api/context") {
+                        "{}".to_owned()
+                    } else if line.starts_with("POST /api/authorize/session") {
+                        format!(r#"{{"token":"{TALK_TOKEN}"}}"#)
+                    } else {
+                        format!(r#"{{"allowAnonymous":true,"conferenceId":"{TALK_CONFERENCE}"}}"#)
+                    };
+                    log.lock().unwrap().push(line);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// A Talk link asks the service for a guest (context, session, room, in
+    /// that order), then joins with the signalling URL: a fake WebSocket on
+    /// a closed port ends the join, and the error holds none of the
+    /// secrets.
+    #[tokio::test]
+    async fn a_ktalk_link_issues_then_joins_with_the_signal() {
+        crate::testing::bounded_for(Duration::from_secs(20), async {
+            let (base, seen) = talk_stub().await;
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let json = format!(
+                r#"{{"url":"{TALK_LINK}","key":"k","provider":"ktalk","transport":"datachannel","ice_local_ip":"127.0.0.1","provider_base":"{base}","engine_extra":{{"ws_url":"ws://127.0.0.1:{port}/jitsi/xmpp-websocket"}}}}"#
+            );
+            let Err(err) = pick(&json).await else {
+                panic!("a join on a closed port connected");
+            };
+            assert!(matches!(err, LinkError::Jitsi(_)), "{err:?}");
+            let lines = seen.lock().unwrap().clone();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert!(lines[0].starts_with("GET /api/context"), "{}", lines[0]);
+            assert!(
+                lines[1].starts_with("POST /api/authorize/session"),
+                "{}",
+                lines[1]
+            );
+            assert!(
+                lines[2].starts_with("GET /api/rooms/abcdefghijkl "),
+                "{}",
+                lines[2]
+            );
+            for shown in [err.to_string(), format!("{err:?}")] {
+                for secret in ["acme", "abcdefghijkl", TALK_TOKEN, TALK_CONFERENCE] {
+                    assert!(!shown.contains(secret), "{shown}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The Talk settings carry the credentials' frame mode, a refresh for
+    /// the rejoin, the conference as the room and the signal, quiet; their
+    /// `Debug` shows none of it.
+    #[tokio::test]
+    async fn the_ktalk_settings_carry_the_signal_the_frame_and_a_refresh() {
+        crate::testing::bounded_for(Duration::from_secs(20), async {
+            let (base, seen) = talk_stub().await;
+            let cfg = Config::from_json(
+                format!(
+                    r#"{{"url":"{TALK_LINK}","key":"k","provider":"ktalk","ice_local_ip":"127.0.0.1","provider_base":"{base}"}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let settings = ktalk_config(&cfg).await.unwrap();
+            assert_eq!(settings.frame, olc_jitsi::seq::FrameMode::Sequenced);
+            assert!(settings.join.quiet);
+            assert_eq!(settings.join.room, TALK_CONFERENCE);
+            assert_eq!(settings.join.host, "acme.ktalk.ru");
+            let signal = settings.join.signal.clone().unwrap();
+            assert!(signal.ends_with(&format!("?sessionToken={TALK_TOKEN}")), "{signal}");
+            let refresh = settings.refresh.clone().expect("a refresh");
+            let again = refresh().await.unwrap();
+            assert_eq!(*again.room, TALK_CONFERENCE);
+            assert_eq!(*again.signal, signal);
+            assert_eq!(again.frame, "seq1");
+            assert_eq!(seen.lock().unwrap().len(), 6, "a refresh is a new guest");
+            let shown = format!("{settings:?} {:?}", settings.join);
+            for secret in ["acme", "abcdefghijkl", TALK_TOKEN, TALK_CONFERENCE] {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        })
+        .await;
+    }
+
+    /// `TestTheGuestPathAndTheSignallingShareOneBrowser`: the guest calls
+    /// and the WebSocket claim one Firefox, in one language.
+    #[test]
+    fn the_guest_calls_and_the_signalling_share_one_browser() {
+        assert_eq!(
+            olc_ktalk::identity::USER_AGENT,
+            olc_jitsi::configjs::BROWSER_USER_AGENT
+        );
+        assert_eq!(
+            olc_ktalk::identity::ACCEPT_LANGUAGE,
+            olc_net::ws::ACCEPT_LANGUAGE
+        );
     }
 
     /// A carrier's engine in memory: VP9 for MTS Link, VP8 for VK Calls.

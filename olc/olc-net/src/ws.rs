@@ -206,6 +206,9 @@ fn clean(s: &str) -> Result<(), WsError> {
     Ok(())
 }
 
+/// The `Accept-Language` every handshake writes (the Go library's).
+pub const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
 fn build_request(req: &Request<'_>, key: &str) -> Result<String, WsError> {
     clean(req.host)?;
     clean(req.path)?;
@@ -235,7 +238,7 @@ fn build_request(req: &Request<'_>, key: &str) -> Result<String, WsError> {
         s.push_str(&format!("Origin: {v}\r\n"));
     }
     s.push_str("Sec-WebSocket-Version: 13\r\n");
-    s.push_str("Accept-Language: en-US,en;q=0.9\r\n");
+    s.push_str(&format!("Accept-Language: {ACCEPT_LANGUAGE}\r\n"));
     s.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
     for (n, v) in rest {
         s.push_str(&format!("{n}: {v}\r\n"));

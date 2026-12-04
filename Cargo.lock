@@ -2146,6 +2146,7 @@ dependencies = [
  "libc",
  "olc-dion",
  "olc-jitsi",
+ "olc-ktalk",
  "olc-mtslink",
  "olc-muxconn",
  "olc-net",

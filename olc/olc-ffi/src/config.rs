@@ -27,7 +27,7 @@ pub const CARRIED_TRANSPORTS: &[&str] = &[TRANSPORT_DATACHANNEL, TRANSPORT_VP8];
 /// `providerNone`: the room is an engine's URL, dialed directly.
 pub const PROVIDER_NONE: &str = "none";
 /// The providers this build carries: the client's (SaluteJazz, MTS Link,
-/// VK Calls, DION, Jitsi) and `none`; `set_provider` refuses any other, as Go refuses
+/// VK Calls, DION, Jitsi, Kontur Talk) and `none`; `set_provider` refuses any other, as Go refuses
 /// one it was built without (telemost, wbstream, max are not ported).
 pub const PROVIDERS: &[&str] = &[
     PROVIDER_NONE,
@@ -36,6 +36,7 @@ pub const PROVIDERS: &[&str] = &[
     olc_client::config::PROVIDER_VKCALLS,
     olc_client::config::PROVIDER_DION,
     olc_client::config::PROVIDER_JITSI,
+    olc_client::config::PROVIDER_KTALK,
 ];
 /// The engine `none` reaches: the interop hub's pipe (`interop-pipe`),
 /// whose rooms are `tcp://host:port/name`.
@@ -595,6 +596,30 @@ mod tests {
             cfg("vkcalls", "vp8channel", "").validate().is_err(),
             "a room"
         );
+    }
+
+    /// Kontur Talk is a provider of the Jitsi engine, not an engine: the
+    /// runtime takes it on datachannel alone; a service it does not carry is
+    /// still refused.
+    #[test]
+    fn set_provider_takes_ktalk() {
+        assert!(PROVIDERS.contains(&"ktalk"));
+        assert!(!direct_engine("ktalk"));
+        assert!(!PROVIDERS.contains(&"zoom"));
+        let mut c = RuntimeConfig::default();
+        c.key_hex = "00".repeat(32);
+        c.provider = "ktalk".into();
+        c.transport = "datachannel".into();
+        c.room = "https://acme.ktalk.ru/abcdefghijkl".into();
+        assert_eq!(c.validate(), Ok(()));
+        c.transport = "vp8channel".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "invalid mobile runtime configuration: transport \"vp8channel\" for engine \"jitsi\""
+        );
+        c.transport = "datachannel".into();
+        c.provider = "zoom".into();
+        assert!(c.validate().is_err());
     }
 
     /// DION is a provider the runtime takes, on vp8channel alone, and a

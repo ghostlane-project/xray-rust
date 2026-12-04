@@ -980,6 +980,24 @@ mod carried {
         }
 
         #[test]
+        fn ktalk_runs_datachannel() {
+            assert_eq!(carrier_transport("ktalk"), "datachannel");
+            let mut spec = fake_room();
+            let room = spec.get_mut("room").unwrap();
+            room["provider"] = json!("ktalk");
+            room["transport"] = json!("datachannel");
+            room.as_object_mut().unwrap().remove("engine");
+            assert!(check(room)
+                .iter()
+                .all(|found| found.severity != Severity::Error));
+            room["transport"] = json!("vp8channel");
+            assert!(check(room)
+                .iter()
+                .any(|found| found.severity == Severity::Error
+                    && found.path.as_deref() == Some("$.transport")));
+        }
+
+        #[test]
         fn a_plain_room_reads_no_interop_field() {
             let spec = json!({
                 "provider": "none",

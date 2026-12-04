@@ -56,6 +56,11 @@ pub const PROVIDER_VKCALLS: &str = "vkcalls";
 pub const PROVIDER_DION: &str = "dion";
 /// Jitsi's auth provider: `url` is the room link (`https://host/room`).
 pub const PROVIDER_JITSI: &str = "jitsi";
+/// Kontur Talk's auth provider: `url` is the room's link,
+/// `https://<space>.ktalk.ru/<room>` (the scheme optional). The engine is
+/// Jitsi, over `datachannel`; a guest's credentials come from the service's
+/// guest-session API.
+pub const PROVIDER_KTALK: &str = "ktalk";
 
 /// The ICE mode the client side asks of a carrier whose room link names
 /// none (`linkRole`'s `DefaultICE`, `internal/client/link.go:846-852`,
@@ -85,7 +90,7 @@ pub struct Config {
     pub engine: String,
     /// The auth provider (`auth.provider`): [`PROVIDER_NONE`] when empty, or
     /// [`PROVIDER_SALUTEJAZZ`], [`PROVIDER_MTSLINK`], [`PROVIDER_VKCALLS`],
-    /// [`PROVIDER_DION`], [`PROVIDER_JITSI`].
+    /// [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`].
     #[serde(default)]
     pub provider: String,
     /// `engine.Credentials.Extra` for a carrier's engine joined without its
@@ -264,13 +269,13 @@ pub enum ConfigError {
     Rule(String),
     /// An engine the port does not carry.
     #[error(
-        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz and jitsi (datachannel) and interop-p2p, mtslink, vkcalls and dion (vp8channel)"
+        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi and ktalk (datachannel) and interop-p2p, mtslink, vkcalls and dion (vp8channel)"
     )]
     Engine(String),
     /// A provider the port does not carry, or one whose engine is not the
     /// one named.
     #[error(
-        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, dion and jitsi"
+        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, dion, jitsi and ktalk"
     )]
     Provider(String),
     /// `ice_local_ip` is not an address.
@@ -388,17 +393,17 @@ impl Config {
         }
     }
 
-    /// Whether the settings name MTS Link, VK Calls, DION or Jitsi, by
-    /// provider or by engine (it reads both, so settings that would be
-    /// refused still hide their room). A Jitsi room's name is its whole
-    /// secret, and so is a DION link's slug.
+    /// Whether the settings name MTS Link, VK Calls, DION, Jitsi or Kontur
+    /// Talk, by provider or by engine (it reads both, so settings that would
+    /// be refused still hide their room). A Jitsi room's name is its whole
+    /// secret, and so is a DION link's slug and a Talk room's link.
     fn is_video_carrier(&self) -> bool {
         [self.provider.as_str(), self.engine.as_str()]
             .iter()
             .any(|n| {
                 matches!(
                     *n,
-                    ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION | ENGINE_JITSI
+                    ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION | ENGINE_JITSI | PROVIDER_KTALK
                 )
             })
     }
@@ -433,7 +438,9 @@ impl Config {
             PROVIDER_DION if self.engine.is_empty() || self.engine == ENGINE_DION => {
                 Ok(ENGINE_DION)
             }
-            PROVIDER_JITSI if self.engine.is_empty() || self.engine == ENGINE_JITSI => {
+            PROVIDER_JITSI | PROVIDER_KTALK
+                if self.engine.is_empty() || self.engine == ENGINE_JITSI =>
+            {
                 Ok(ENGINE_JITSI)
             }
             other => Err(ConfigError::Provider(other.to_owned())),
@@ -525,6 +532,22 @@ impl Config {
 /// digits, `.`, `-`, `:`; Go's `isHost`). A link with user info, or one
 /// that is no URL, gives none: nothing of it is safe to show.
 fn link_host(room: &str) -> Option<&str> {
+    // A Kontur Talk space is named by the service alone (`ktalk.ru`): the
+    // space's label is as secret as the room, and the link may come without
+    // its scheme.
+    let bare = room.trim();
+    let bare = bare.split_once("://").map_or(bare, |(_, rest)| rest);
+    if let Some(host) = bare.split(['/', '?', '#']).next() {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+        let suffix = olc_ktalk::link::DOMAIN_SUFFIX;
+        if host.len() > suffix.len()
+            && host.len() <= 253
+            && host.bytes().all(plain)
+            && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return Some(&suffix[1..]);
+        }
+    }
     let (scheme, rest) = room.trim().split_once("://")?;
     if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
@@ -760,6 +783,92 @@ mod tests {
                     cfg.room_label(room)
                 );
             }
+        }
+    }
+
+    /// Kontur Talk's provider is a provider of the Jitsi engine, over
+    /// datachannel alone.
+    #[test]
+    fn the_ktalk_provider_runs_jitsi_over_datachannel() {
+        let cfg = |raw: &str| Config::from_json(raw.as_bytes()).unwrap();
+        assert_eq!(PROVIDER_KTALK, "ktalk");
+        for json in [
+            r#"{"url":"https://acme.ktalk.ru/abcdefghijkl","key":"k","provider":"ktalk"}"#,
+            r#"{"url":"https://acme.ktalk.ru/abcdefghijkl","key":"k","provider":"ktalk","engine":"jitsi"}"#,
+        ] {
+            assert_eq!(cfg(json).engine_name(), Ok(ENGINE_JITSI), "{json}");
+        }
+        assert_eq!(
+            cfg(r#"{"url":"u","key":"k","provider":"ktalk","engine":"salutejazz"}"#).engine_name(),
+            Err(ConfigError::Provider(PROVIDER_KTALK.to_owned()))
+        );
+        assert!(!Config::engine_carries_video(ENGINE_JITSI));
+        // vp8channel is refused as Jitsi's is: the transport rule reads the
+        // engine, which does not carry video.
+        let vp8 = cfg(
+            r#"{"url":"https://acme.ktalk.ru/abcdefghijkl","key":"k","transport":"vp8channel","provider":"ktalk"}"#,
+        );
+        assert_ne!(
+            vp8.transport == TRANSPORT_VP8CHANNEL,
+            Config::engine_carries_video(vp8.engine_name().unwrap()),
+            "a vp8channel run of ktalk is the mismatch the link refuses"
+        );
+    }
+
+    /// A Talk room is named by the service alone, with or without its
+    /// scheme, in the label and in the settings' `Debug`.
+    #[test]
+    fn a_ktalk_room_is_named_by_the_service_alone() {
+        for room in [
+            "https://acme.ktalk.ru/abcdefghijkl",
+            "acme.ktalk.ru/abcdefghijkl",
+            "HTTPS://ACME.ktalk.ru/abcdefghijkl?x=1",
+        ] {
+            for who in [r#""provider":"ktalk""#, r#""engine":"ktalk""#] {
+                let cfg = Config::from_json(
+                    format!(
+                        r#"{{"url":"{room}","rooms":["{room}"],"key":"k","transport":"datachannel",{who}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                assert_eq!(cfg.room_label(room), "ktalk.ru/<hidden>", "{room}");
+                let shown = format!("{cfg:?}");
+                for secret in ["acme", "ACME", "abcdefghijkl"] {
+                    assert!(!shown.contains(secret), "{room}: {shown}");
+                }
+            }
+        }
+        // A bare name or another host is no Talk link: nothing is shown.
+        let cfg = Config::from_json(br#"{"url":"x","key":"k","provider":"ktalk"}"#).unwrap();
+        assert_eq!(cfg.room_label("abcdefghijkl"), "<malformed room link>");
+        assert_eq!(
+            cfg.room_label("https://acme.ktalk.example/abcdefghijkl"),
+            "acme.ktalk.example/<hidden>"
+        );
+    }
+
+    /// The client takes canonical names; a Talk spelling it does not know
+    /// is no carrier, and its room stays hidden.
+    #[test]
+    fn an_unknown_ktalk_spelling_is_no_carrier() {
+        for name in ["Ktalk ", "kontur", "KTALK", "ktalk.ru"] {
+            let cfg = Config::from_json(
+                format!(
+                    r#"{{"url":"https://acme.ktalk.ru/abcdefghijkl","key":"k","provider":"{name}"}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.engine_name(),
+                Err(ConfigError::Provider(name.to_owned())),
+                "{name:?}"
+            );
+            let label = cfg.room_label("https://acme.ktalk.ru/abcdefghijkl");
+            assert!(!label.contains("acme"), "{name:?}: {label}");
+            let shown = format!("{cfg:?}");
+            assert!(!shown.contains("abcdefghijkl"), "{name:?}: {shown}");
         }
     }
 
