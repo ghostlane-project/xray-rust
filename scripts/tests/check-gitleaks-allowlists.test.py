@@ -4,6 +4,7 @@
 import json
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -503,6 +504,43 @@ class EvidenceAllowlists(unittest.TestCase):
         changed = {path: text.replace(made_up, other).replace(every, other * 8)
                    for path, text in reviewed.items()}
         self.assertEqual(self.scan(changed), {(path, "generic-api-key") for path in changed})
+
+    def test_ktalk_made_up_token_exception_is_narrow(self):
+        # The Kontur Talk client's made-up session tokens (tok-0123456789abcdef,
+        # tok+/=0123456789abcdef) in the tests, the fake room and the vectors.
+        reviewed = [
+            "olc/interop/go-overlay/internal/gate/zz_rust_ktalkfake_test.go",
+            "olc/interop/vectors/00189eff/ktalk/credentials.json",
+            "olc/olc-jitsi/src/join.rs",
+            "olc/olc-jitsi/src/reissue.rs",
+            "olc/olc-jitsi/src/signal.rs",
+            "olc/olc-jitsi/src/withhold.rs",
+        ]
+        made_up = re.compile(r"tok(?:-[0-9]|\+/=0)123456789abcdef")
+        found = {}
+        for path in reviewed:
+            if (ROOT / path).exists():
+                lines = [line + "\n" for line in (ROOT / path).read_text().splitlines()
+                         if made_up.search(line)]
+                self.assertTrue(lines, path)
+                found[path] = "".join(lines)
+        if not found:
+            self.skipTest("the Kontur Talk files are not in this tree")
+        self.assertEqual(self.scan(found), set())
+        # The same lines anywhere else leak (the rule fires on them there).
+        moved = {"unreviewed/" + path.rsplit("/", 1)[1]: text for path, text in found.items()}
+        leaked = self.scan(moved)
+        self.assertTrue(leaked)
+        self.assertTrue(all(rule == "generic-api-key" for _, rule in leaked))
+        # A real-looking token in the same line shapes at the same paths leaks.
+        other = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        changed = {path: made_up.sub(other, text) for path, text in found.items()}
+        self.assertTrue(self.scan(changed))
+        # A real-looking token next to a made-up one on one line leaks too.
+        beside = {path: "".join(line.rstrip("\n") + " " + other + "\n"
+                                for line in text.splitlines())
+                  for path, text in found.items()}
+        self.assertTrue(self.scan(beside))
 
     def test_str0m_example_key_exception_is_narrow(self):
         # str0m 0.25.0 as crates.io ships it: cert.pem and examples/key.pem,

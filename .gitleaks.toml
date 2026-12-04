@@ -90,6 +90,34 @@ regexes = [
   '''^\s*"key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",?\s*$''',
 ]
 
+# The Kontur Talk client's made-up session tokens (tok-0123456789abcdef and its
+# siblings, tok+/=0123456789abcdef): the tests, the fake room and the vectors'
+# credentials hold them to see that no log line, error or Debug text carries
+# them. Only the generic rule, only these exact line shapes (each anchored,
+# the token spelled out, so a real-looking token on the same line leaves the
+# line unmatched), only at these paths.
+[[allowlists]]
+description = "olcRTC port made-up Kontur Talk session tokens of the tests and vectors"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^olc/interop/go-overlay/internal/gate/zz_rust_ktalkfake_test\.go$''',
+  '''^olc/interop/vectors/[0-9a-f]{8}/ktalk/credentials\.json$''',
+  '''^olc/olc-jitsi/src/(?:join|reissue|signal|withhold)\.rs$''',
+]
+regexes = [
+  '''^\s*"wss://x/jitsi/xmpp-websocket\?sessionToken=tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)",\s*$''',
+  '''^\s*"Authorization: Session tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)",\s*$''',
+  '''^\s*"(?:token|token_out)": "tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)",?\s*$''',
+  '''^\s*"signal": "wss://(?:acme|other)\.ktalk\.ru/jitsi/xmpp-websocket\?sessionToken=(?:tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)|tok%2B%2F%3D0123456789abcdef)",?\s*$''',
+  '''^\s*"wss://(?:acme|other)\.ktalk\.ru/(?:x|jitsi/xmpp-websocket)\?sessionToken=tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)"(?:\.into\(\))?[,;]\s*$''',
+  '''^\s*assert_eq!\(w\.text\("tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)"\), "<token>"\);\s*$''',
+  '''^\s*"\{SIGNAL\} \{ROOM\} (?:acme|other)\.ktalk\.ru tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)"\s*$''',
+  '''^\s*"GET /xmpp-websocket\?sessionToken=tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)&room=\{TALK_ROOM\} HTTP/1\.1"\s*$''',
+  '''^\s*c\.signal = Some\("ws://(?:acme|other)\.ktalk\.ru/x\?sessionToken=tok(?:-[0-9]123456789abcdef|\+/=0123456789abcdef)"\.into\(\)\);\s*$''',
+]
+
 # str0m 0.25.0, vendored for the olcRTC port exactly as crates.io ships it
 # (olc/vendor/str0m-0.25.0, 6c418b42 on gl/olc-p2p): cert.pem is the
 # self-signed key and certificate its ssl-gen.sh made for its examples, and
