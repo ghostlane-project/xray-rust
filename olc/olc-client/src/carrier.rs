@@ -81,7 +81,8 @@ impl CarrierJoin {
     /// The join `cfg` asks of `engine`.
     ///
     /// # Errors
-    /// `ice_local_ip` or `ice_transport_policy` do not read.
+    /// `ice_local_ip` or `ice_transport_policy` do not read, or
+    /// `provider_base` is not on a loopback host.
     pub fn from_config(cfg: &Config, engine: &str) -> Result<Self, ConfigError> {
         let via_provider = !(cfg.provider.is_empty() || cfg.provider == PROVIDER_NONE);
         Ok(Self {
@@ -94,7 +95,7 @@ impl CarrierJoin {
             } else {
                 cfg.engine_extra.clone()
             },
-            provider_base: (!cfg.provider_base.is_empty()).then(|| cfg.provider_base.clone()),
+            provider_base: cfg.checked_provider_base()?.map(str::to_owned),
             name: cfg.participant_name(),
             default_ice: DEFAULT_ICE,
             host_ip: cfg.host_ip()?,

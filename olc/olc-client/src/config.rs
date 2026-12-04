@@ -284,9 +284,53 @@ pub enum ConfigError {
     /// `ice_transport_policy` is neither `all` nor `relay`.
     #[error("ice_transport_policy {0:?}: all or relay")]
     IcePolicy(String),
+    /// `provider_base` is a test seam and names a loopback http(s) host
+    /// only. The text holds no part of the value.
+    #[error("provider_base must be an http:// or https:// URL on a loopback host")]
+    ProviderBase,
     /// The SOCKS listen address cannot be used (`ErrInvalidConfig`).
     #[error("invalid config: {0}")]
     Socks(&'static str),
+}
+
+/// Whether `base` is an `http://` or `https://` URL whose host is loopback
+/// (`127.0.0.0/8`, `::1` or `localhost`): the only hosts `provider_base`
+/// may name. Read by hand so a refusal can say nothing of the value.
+#[must_use]
+pub fn is_loopback_http_base(base: &str) -> bool {
+    let Some(rest) = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((host, after)) = inner.split_once(']') else {
+            return false;
+        };
+        (host, after.strip_prefix(':').unwrap_or(after), true)
+    } else {
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        (host, port, false)
+    };
+    // What follows the host is `:port` or nothing; a bracketed host with
+    // other text after it leaves a non-numeric "port" and is refused here.
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if bracketed {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl std::fmt::Debug for Config {
@@ -482,6 +526,24 @@ impl Config {
             .parse()
             .map(Some)
             .map_err(|_| ConfigError::IceLocalIp(self.ice_local_ip.clone()))
+    }
+
+    /// `provider_base` for a carrier's provider: `None` when empty, else the
+    /// base, which must be an http(s) URL on a loopback host. Every path
+    /// that applies the base asks here, so a link or a setter cannot point
+    /// the guest calls (room name, cookies) at another host.
+    ///
+    /// # Errors
+    /// [`ConfigError::ProviderBase`].
+    pub fn checked_provider_base(&self) -> Result<Option<&str>, ConfigError> {
+        let base = self.provider_base.as_str();
+        if base.is_empty() {
+            Ok(None)
+        } else if is_loopback_http_base(base) {
+            Ok(Some(base))
+        } else {
+            Err(ConfigError::ProviderBase)
+        }
     }
 
     /// Whether only relayed candidates are used.
@@ -1019,9 +1081,11 @@ mod tests {
     /// calls, and a refusal names no URL.
     #[test]
     fn a_provider_base_reaches_only_a_loopback_host() {
-        let with = |base: &str| Config {
-            provider_base: base.to_owned(),
-            ..Config::from_json(br#"{"url":"https://sfu.example/x","key":"k"}"#).unwrap()
+        let with = |base: &str| {
+            let mut cfg =
+                Config::from_json(br#"{"url":"https://sfu.example/x","key":"k"}"#).unwrap();
+            cfg.provider_base = base.to_owned();
+            cfg
         };
         assert_eq!(with("").checked_provider_base(), Ok(None));
         for good in [
@@ -1048,7 +1112,10 @@ mod tests {
             let err = with(bad).checked_provider_base().unwrap_err();
             assert_eq!(err, ConfigError::ProviderBase, "{bad}");
             let shown = format!("{err} {err:?}");
-            assert!(!shown.contains("ktalk") && !shown.contains("10.0.0"), "{shown}");
+            assert!(
+                !shown.contains("ktalk") && !shown.contains("10.0.0"),
+                "{shown}"
+            );
         }
     }
 

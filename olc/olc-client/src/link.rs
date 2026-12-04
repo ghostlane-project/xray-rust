@@ -139,7 +139,7 @@ fn jitsi_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkError> 
 /// (tests only) point the calls and the WebSocket at a fake.
 async fn ktalk_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkError> {
     let name = cfg.participant_name();
-    let base = Some(cfg.provider_base.as_str()).filter(|b| !b.is_empty());
+    let base = cfg.checked_provider_base()?;
     let issuer = Arc::new(olc_ktalk::auth::Refresh::new(&cfg.url, &name, base)?);
     let creds = issuer.issue().await?;
     let mut nick = olc_jitsi::nick::sanitise_nick(&name);
