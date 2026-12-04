@@ -190,8 +190,8 @@ def main():
         "rooms": [cfg["url"]] + list(cfg.get("rooms") or []),
         "key": cfg["key"],
     }
-    for field in ("engine", "token", "room_id", "engine_extra", "ice_transport_policy",
-                  "dns", "device_id", "channel", "debug"):
+    for field in ("engine", "token", "room_id", "provider_base", "engine_extra",
+                  "ice_transport_policy", "dns", "device_id", "channel", "debug"):
         value = cfg.get(field)
         if value not in (None, "", {}, []):
             room[field] = value

@@ -584,6 +584,14 @@ impl OlcrtcRuntime {
         self.set(|d| d.room_id = room_id.trim().to_owned());
     }
 
+    /// The base URL a fake carrier's guest-session API is asked at
+    /// (`provider_base` of the client's config). An interop seam, empty by
+    /// default: a shipped room never names one, its host comes from the
+    /// room link.
+    pub fn set_provider_base(&self, base: String) {
+        self.set(|d| d.provider_base = base.trim().to_owned());
+    }
+
     /// `SetEngineExtra`: `Engine.Extra` for a fake carrier's engine, as a
     /// JSON object of string values. An interop seam, empty by default: no
     /// real provider is ever handed extras by a shipped session.
