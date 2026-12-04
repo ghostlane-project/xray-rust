@@ -23,6 +23,8 @@
 // DION too (dion-live.sh runs it for DION from the build box), in the gate's pool rooms (the OLCRTC_GATE_* of the leg) with the Rust
 // client alone and -olcrtc.gate-rust-live-scenarios=S0,S1,S2,S3: the cells of
 // the Go legs, under the client rust (scripts/gate-rust-live.sh of the app).
+// Kontur Talk (ktalk-live.sh runs it from the build box, the pool of
+// OLCRTC_GATE_KTALK_ROOMS) adds S8R, the relay cell with the Rust client.
 
 package gate
 
@@ -74,9 +76,9 @@ func TestGateRustLive(t *testing.T) {
 			t.Fatalf("the live rust step runs SaluteJazz over datachannel alone: -olcrtc.gate-providers=%s "+
 				"-olcrtc.gate-transports=%s", providerSaluteJazz, transportData)
 		}
-	case "jitsi", "mtslink", "vkcalls", "dion":
+	case "jitsi", "mtslink", "vkcalls", "dion", providerKtalk:
 	default:
-		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls or dion: -olcrtc.gate-providers=%s", provider)
+		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls, dion or ktalk: -olcrtc.gate-providers=%s", provider)
 	}
 	root := moduleRoot(t)
 	local, thresholds, secrets := gateTarget(t, root, "", false)
@@ -92,6 +94,9 @@ func TestGateRustLive(t *testing.T) {
 	if *gateRustLiveScenarios != "" {
 		want := strings.Split(*gateRustLiveScenarios, ",")
 		registry = slices.DeleteFunc(slices.Clone(registry), func(s Scenario) bool { return !slices.Contains(want, s.ID) })
+		// S8R, Kontur Talk's relay cell with the Rust client as its relay
+		// client (zz_rust_relay_test.go), is asked for by name.
+		registry = withRelayCell(registry, want)
 	}
 	registryMu.Unlock()
 	t.Cleanup(func() {
