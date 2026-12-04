@@ -132,13 +132,12 @@ jobs:
           set -o pipefail
           bash olc/interop/dion.sh "$PWD/target/release/olc-client" rust 2>&1 | tee dion-rust.log
 
-      # The fake's gate and tests drive olc-client itself, not the engine's
-      # shim: the fake service is named by the client's provider_base, which
-      # the shim's session file does not carry.
+      # The gate runs the engine as it ships: the shim carries the fake
+      # service's provider_base into the session file.
       - name: Kontur Talk fake room, S0-S7
         run: |
           set -o pipefail
-          bash olc/interop/ktalk.sh "$PWD/target/release/olc-client" gate 2>&1 | tee ktalk.log
+          bash olc/interop/ktalk.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee ktalk.log
 
       - name: Kontur Talk, the Rust client behind the fake guest-session API
         run: |

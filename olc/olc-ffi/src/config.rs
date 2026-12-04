@@ -81,6 +81,10 @@ pub(crate) struct RuntimeConfig {
     /// The room's code when the engine takes its credentials directly
     /// (`Extra["roomID"]`). Empty on every shipped path.
     pub room_id: String,
+    /// The base URL a carrier's guest-session API is asked at, for a fake
+    /// carrier. Empty on every shipped path (the real host comes from the
+    /// room link). Bounded by the session file's own size limit.
+    pub provider_base: String,
     /// Credentials a fake carrier asks for in `Engine.Extra`. Empty on
     /// every shipped path, so no real provider ever sees it.
     pub engine_extra: BTreeMap<String, String>,
@@ -119,6 +123,7 @@ impl Default for RuntimeConfig {
             service_url: String::new(),
             engine_token: String::new(),
             room_id: String::new(),
+            provider_base: String::new(),
             engine_extra: BTreeMap::new(),
             ice_transport_policy: String::new(),
             liveness: olc_client::config::Liveness {
@@ -280,6 +285,7 @@ impl RuntimeConfig {
             &self.provider_token
         });
         cfg.room_id.clone_from(&self.room_id);
+        cfg.provider_base.clone_from(&self.provider_base);
         cfg.engine_extra.clone_from(&self.engine_extra);
         cfg.ice_transport_policy
             .clone_from(&self.ice_transport_policy);
