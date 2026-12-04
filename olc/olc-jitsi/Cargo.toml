@@ -20,6 +20,12 @@ thiserror.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+[features]
+# A test build only: `OLCRTC_TEST_ICE_RELAY=turns443` makes every attempt
+# offer only turns:<host>:443 servers and gather relayed candidates alone
+# (`internal/testhooks`). No shipped build enables it.
+ice-test-relay = []
+
 [dev-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 olc-interop = { path = "../interop/oracle-client" }

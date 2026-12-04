@@ -718,6 +718,9 @@ pub(crate) mod tests {
         /// join presence waits for the gate (`notify_one`), a MUC that is
         /// slow to say a client is in.
         pub hold_join: Option<(usize, Arc<tokio::sync::Notify>)>,
+        /// The `<service/>` elements the services answer holds instead of
+        /// the one `turn` asks for.
+        pub services: Option<String>,
     }
 
     impl Default for Opts {
@@ -731,6 +734,7 @@ pub(crate) mod tests {
                 bosh_status: None,
                 no_answer: None,
                 hold_join: None,
+                services: None,
             }
         }
     }
@@ -1059,10 +1063,10 @@ pub(crate) mod tests {
             } else if t.contains("focus_1") {
                 say(ws, "<iq id='focus_1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>").await;
             } else if t.contains("disco_1") {
-                let turn = if opts.turn {
-                    "<service type='turn' host='turn.example' port='3478' transport='udp' username='u' password='p'/>"
-                } else {
-                    ""
+                let turn = match (&opts.services, opts.turn) {
+                    (Some(s), _) => s.as_str(),
+                    (None, true) => "<service type='turn' host='turn.example' port='3478' transport='udp' username='u' password='p'/>",
+                    (None, false) => "",
                 };
                 say(ws, &format!("<iq id='disco_1' type='result' xmlns='jabber:client'><services xmlns='urn:xmpp:extdisco:2'>{turn}<service type='stun' host='stun.example'/></services></iq>")).await;
             } else if t.starts_with("<presence ") {

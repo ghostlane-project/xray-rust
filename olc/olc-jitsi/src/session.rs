@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use olc_net::reconnect::{Reconnector, Rejoin, Request};
 use olc_rtc::media::{RtpOut, SendLine};
-use olc_rtc::peer::{IceMode, Peer, PeerConfig, PeerEvent};
+use olc_rtc::peer::{IceConnectionState, IceMode, PathKind, Peer, PeerConfig, PeerEvent};
 use olc_rtc::str0m::change::SdpOffer;
 use olc_rtc::str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use olc_rtc::str0m::format::Codec;
@@ -43,6 +43,11 @@ use crate::relaywin::Timing;
 use crate::seq::FrameMode;
 use crate::signal::Target;
 use crate::stanza;
+use crate::turnhosts::{
+    blame, ice_relay_turns443, next_host_text, turns_on_443_only, watch_relay_pair, watches,
+    Attempt, RelayProbe, TurnRotation, WatchEnd, DIRECT_PAIR_LOG, PATH_POLL, PATH_WAIT,
+    RELAY_PAIR_LOG, RELAY_SCTP_DEADLINE,
+};
 use crate::xmpp::conn::{BoxFut, Conn, Incoming};
 
 /// The data channel's label and protocol (`J/j.go`).
@@ -307,6 +312,15 @@ pub(crate) struct Sh {
     reconnector: Arc<Reconnector>,
     /// The host, room and signalling URL the next join uses.
     target: Mutex<Target>,
+    /// Which TURN host each attempt of a signal session offers; it outlives
+    /// a rejoin.
+    turns: Mutex<TurnRotation>,
+    /// The servers each setup offered, as URLs, in order.
+    #[cfg(test)]
+    offered: Mutex<Vec<Vec<String>>>,
+    /// The attempts, in order.
+    #[cfg(test)]
+    attempts: Mutex<Vec<Arc<Attempt>>>,
     /// The last peer connection `complete_setup` made, set or not.
     #[cfg(test)]
     last_peer: Mutex<Option<Peer>>,
@@ -412,6 +426,11 @@ impl Session {
             reconnecting,
             reconnector,
             target,
+            turns: Mutex::new(TurnRotation::new()),
+            #[cfg(test)]
+            offered: Mutex::default(),
+            #[cfg(test)]
+            attempts: Mutex::default(),
             #[cfg(test)]
             last_peer: Mutex::new(None),
         });
@@ -432,6 +451,32 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn sh_for_test(&self) -> &Arc<Sh> {
         &self.sh
+    }
+
+    /// The servers each setup offered, as URLs.
+    #[cfg(test)]
+    pub(crate) fn offered_for_test(&self) -> Vec<Vec<String>> {
+        lock(&self.sh.offered).clone()
+    }
+
+    /// What an ICE that failed without ever connecting does to attempt
+    /// `index`, as the peer's events do it.
+    #[cfg(test)]
+    pub(crate) fn ice_failed_for_test(&self, index: usize) {
+        let att = lock(&self.sh.attempts)[index].clone();
+        note_failed_ice(&self.sh, &att);
+    }
+
+    /// The TURN hosts the rotation leaves out.
+    #[cfg(test)]
+    pub(crate) fn skipped_for_test(&self) -> Vec<String> {
+        lock(&self.sh.turns).skipped_hosts()
+    }
+
+    /// The attempts, in order.
+    #[cfg(test)]
+    pub(crate) fn attempts_for_test(&self) -> Vec<Arc<Attempt>> {
+        lock(&self.sh.attempts).clone()
     }
 
     /// The last peer connection a setup made, set or not.
@@ -866,14 +911,36 @@ async fn complete_setup(
     ice: &[crate::ice::IceServer],
 ) -> Result<(), String> {
     olc_net::info!("jitsi: session-initiate received");
+    // The ICE policy: the test hook's relay-only turns:443 servers (any
+    // session), then, for a signal session only, the rotation's one TURN
+    // host; a plain session's servers are otherwise untouched.
+    let signal_session = sh.target().signal.is_some();
+    let mut servers = ice.to_vec();
+    let mut relay_only = sh.cfg.relay_only;
+    if ice_relay_turns443() {
+        servers = turns_on_443_only(&servers);
+        relay_only = true;
+    }
+    let mut host = None;
+    if signal_session {
+        let (kept, chosen) = lock(&sh.turns).offer(&servers);
+        servers = kept;
+        host = chosen;
+    }
+    let att = Arc::new(Attempt::new(host));
+    #[cfg(test)]
+    {
+        lock(&sh.offered).push(servers.iter().flat_map(|s| s.urls.clone()).collect());
+        lock(&sh.attempts).push(att.clone());
+    }
     let pcfg = PeerConfig {
         name: "jitsi",
         crypto: olc_rtc::crypto(),
         dtls_version: DtlsVersion::Dtls12,
         host_ip: sh.cfg.host_ip,
         sctp_max_buffered: SCTP_BUFFERED,
-        turn: turn_servers(ice),
-        relay_only: sh.cfg.relay_only,
+        turn: turn_servers(&servers),
+        relay_only,
         ice_mode: IceMode::Udp,
     };
     let expected_relays = pcfg.turn.len().min(olc_rtc::turn::MAX_ALLOCATIONS);
@@ -967,6 +1034,10 @@ async fn complete_setup(
         early,
         parsed.clone(),
         opened_tx,
+        Ice {
+            att,
+            signal: signal_session,
+        },
     ));
     let keepalive = match (video, pt) {
         (Some(mid), Some(pt)) => Some(tokio::spawn(rtp_keepalive(
@@ -992,6 +1063,107 @@ async fn complete_setup(
     Ok(())
 }
 
+/// What an attempt's peer connection knows of its ICE.
+#[derive(Clone)]
+struct Ice {
+    /// The attempt: its TURN host, whether ICE connected, its blame.
+    att: Arc<Attempt>,
+    /// Whether the session joined through a signalling URL.
+    signal: bool,
+}
+
+/// Leaves the attempt's TURN host out when its ICE failed without ever
+/// connecting: with one host per attempt a dead host would otherwise be
+/// retried for ever. An attempt that connected, over any pair, blames
+/// nothing.
+pub(crate) fn note_failed_ice(sh: &Sh, att: &Attempt) {
+    if att.connected() {
+        return;
+    }
+    if let Some((skipped, of)) = blame(&sh.turns, att) {
+        olc_net::info!(
+            "jitsi: ICE never connected - {}",
+            next_host_text(skipped, of)
+        );
+    }
+}
+
+/// What the relay watch asks of this attempt's peer connection.
+struct PeerProbe {
+    peer: Peer,
+    open: Arc<AtomicBool>,
+}
+
+impl RelayProbe for PeerProbe {
+    fn path(&self) -> Option<PathKind> {
+        self.peer.path_kind()
+    }
+
+    fn bridge_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
+/// ICE connected: the kind of pair is written once per attempt (candidate
+/// types only, never an address), once media went out on it; a signal
+/// session still waiting for its bridge over a relay pair watches it, and
+/// ends the attempt when it carries nothing by the deadline: the peer is
+/// closed, the bridge wait fails and the paths that handle a failed setup
+/// move on.
+async fn pair_task(sh: Arc<Sh>, peer: Peer, ice: Ice, open: Arc<AtomicBool>) {
+    let until = tokio::time::Instant::now() + PATH_WAIT;
+    let kind = loop {
+        if let Some(k) = peer.path_kind() {
+            break k;
+        }
+        if peer.is_ended() || tokio::time::Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(PATH_POLL).await;
+    };
+    if !ice.att.take_pair_line() {
+        return;
+    }
+    olc_net::info!(
+        "jitsi: {}",
+        if kind == PathKind::Relay {
+            RELAY_PAIR_LOG
+        } else {
+            DIRECT_PAIR_LOG
+        }
+    );
+    let probe = PeerProbe {
+        peer: peer.clone(),
+        open,
+    };
+    if !watches(Some(kind), ice.signal, probe.bridge_open()) {
+        return;
+    }
+    let ended = async {
+        while !peer.is_ended() && !sh.closing.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if watch_relay_pair(&probe, RELAY_SCTP_DEADLINE, ended).await == WatchEnd::Stalled
+        && !sh.closing.load(Ordering::Acquire)
+    {
+        relay_stalled(&sh, &ice.att);
+        peer.close();
+    }
+}
+
+/// A relay pair that carried no SCTP by the deadline leaves its TURN host
+/// out of the next attempts, and says so once for the attempt.
+pub(crate) fn relay_stalled(sh: &Sh, att: &Attempt) {
+    if let Some((skipped, of)) = blame(&sh.turns, att) {
+        olc_net::info!(
+            "jitsi: the relay pair carried no SCTP for {}s - {}",
+            RELAY_SCTP_DEADLINE.as_secs(),
+            next_host_text(skipped, of)
+        );
+    }
+}
+
 /// The peer's events: the channel's open and the hello, then the bridge's
 /// messages; the end of the connection.
 #[allow(clippy::too_many_arguments)]
@@ -1004,7 +1176,9 @@ async fn peer_task(
     early: Vec<PeerEvent>,
     parsed: Parsed,
     opened: oneshot::Sender<Result<(), String>>,
+    ice: Ice,
 ) {
+    let bridge_open = Arc::new(AtomicBool::new(false));
     let mut opened = Some(opened);
     let mut gen: Option<u64> = None;
     let mut waiting: Vec<Message> = Vec::new();
@@ -1020,6 +1194,7 @@ async fn peer_task(
         };
         match ev {
             PeerEvent::ChannelOpen(id, label) if id == channel && label == CHANNEL_LABEL => {
+                bridge_open.store(true, Ordering::Release);
                 if let Err(e) = peer.write(channel, false, CLIENT_HELLO.as_bytes()) {
                     if let Some(o) = opened.take() {
                         let _ = o.send(Err(format!("client hello: {e}")));
@@ -1077,7 +1252,24 @@ async fn peer_task(
                 );
                 let _ = conn.send(&iq).await;
             }
+            PeerEvent::IceState(s) => match s {
+                IceConnectionState::Connected | IceConnectionState::Completed => {
+                    ice.att.mark_connected();
+                    if !ice.att.pair_logged() {
+                        let t = tokio::spawn(pair_task(
+                            sh.clone(),
+                            peer.clone(),
+                            ice.clone(),
+                            bridge_open.clone(),
+                        ));
+                        lock(&sh.live).peer_tasks.push(t);
+                    }
+                }
+                IceConnectionState::Disconnected => note_failed_ice(&sh, &ice.att),
+                _ => {}
+            },
             PeerEvent::Failed(why) => {
+                note_failed_ice(&sh, &ice.att);
                 olc_net::debug!("jitsi pc state: failed ({why})");
                 if !sh.closing.load(Ordering::Acquire) {
                     sh.bridge.ask_reconnect("jitsi peer connection failed");

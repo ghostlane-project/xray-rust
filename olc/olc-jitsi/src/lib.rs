@@ -35,6 +35,9 @@ pub mod stanza;
 #[cfg(test)]
 mod talk_e2e;
 #[cfg(test)]
+mod testlog;
+pub mod turnhosts;
+#[cfg(test)]
 mod vectors;
 pub mod xml;
 pub mod xmpp;

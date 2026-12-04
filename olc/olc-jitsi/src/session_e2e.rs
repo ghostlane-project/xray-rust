@@ -238,7 +238,7 @@ impl Side {
     }
 }
 
-const DOCKER: &str = "var config = {};\nconfig.hosts = {};\nconfig.hosts.domain = 'meet.jitsi';\nconfig.hosts.muc = 'muc.meet.jitsi';\n";
+pub(crate) const DOCKER: &str = "var config = {};\nconfig.hosts = {};\nconfig.hosts.domain = 'meet.jitsi';\nconfig.hosts.muc = 'muc.meet.jitsi';\n";
 
 pub(crate) type Pool = Arc<Mutex<Vec<Option<Jvb>>>>;
 

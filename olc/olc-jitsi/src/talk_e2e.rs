@@ -237,7 +237,24 @@ pub(crate) use crate::session_e2e::{initiate, jvb, until, Pool};
 /// peers are in the pool, in the order of the joins. A test that does not
 /// play the bridge leaves every setup waiting for its data channel.
 pub(crate) async fn offering() -> (Fake, Pool) {
-    let pool: Pool = Arc::default();
+    offering_with(None).await
+}
+
+/// The TURN services of an extdisco answer: one per host, over UDP.
+pub(crate) fn turn_services(hosts: &[&str]) -> String {
+    hosts
+        .iter()
+        .map(|h| {
+            format!(
+                "<service type='turn' host='{h}' port='3478' transport='udp' username='u' password='p'/>"
+            )
+        })
+        .collect()
+}
+
+/// The options of a Jicofo that offers a new bridge peer's offer at each
+/// join, with the answer's TURN services when `services` names them.
+fn offering_opts(pool: &Pool, services: Option<String>) -> Opts {
     let p2 = pool.clone();
     let after: AfterJoin = Arc::new(move || {
         let j = jvb();
@@ -245,13 +262,66 @@ pub(crate) async fn offering() -> (Fake, Pool) {
         p2.lock().unwrap().push(Some(j));
         vec![st]
     });
-    let f = fake(Opts {
+    Opts {
         after_join: Some(after),
         turn: false,
+        services,
         ..Opts::default()
-    })
+    }
+}
+
+/// [`offering`] whose services answer is `services`.
+pub(crate) async fn offering_with(services: Option<String>) -> (Fake, Pool) {
+    let pool: Pool = Arc::default();
+    let f = fake(offering_opts(&pool, services)).await;
+    (f, pool)
+}
+
+/// [`offering_with`] for a plain session: the fake also serves config.js.
+pub(crate) async fn offering_plain(services: Option<String>) -> (Fake, Pool) {
+    let pool: Pool = Arc::default();
+    let f = fake_with(
+        vec![
+            (
+                200,
+                "application/javascript",
+                crate::session_e2e::DOCKER.into()
+            );
+            20
+        ],
+        "meet.jitsi",
+        offering_opts(&pool, services),
+    )
     .await;
     (f, pool)
+}
+
+/// A plain Jitsi session over `f` (no signalling URL).
+pub(crate) async fn connect_plain(f: &Fake, times: RejoinTimes) -> Session {
+    let mut join = JoinConfig::new(
+        "web.example",
+        "secret-room",
+        "olcrtc",
+        Duration::from_secs(20),
+    );
+    join.config_base = Some(format!("http://{}", f.addr));
+    join.ws_url = Some(format!("ws://{}/xmpp-websocket", f.addr));
+    Session::connect(SessionConfig {
+        join,
+        host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        relay_only: false,
+        require_targeted_peer: false,
+        on_data: Arc::new(|_| {}),
+        on_data_async: None,
+        on_ended: Arc::new(|_| {}),
+        on_reconnected: Arc::new(|| {}),
+        times,
+        timing: default_timing(),
+        frame: FrameMode::Plain,
+        refresh: None,
+    })
+    .await
+    .expect("the join")
 }
 
 #[cfg(test)]
@@ -259,6 +329,8 @@ mod tests {
     use super::*;
     use crate::frame::{decode_raw, endpoint_message, parse_seq_frame, SeqFrame, SeqKind};
     use crate::session_e2e::{accept_of, serve_bridge, take_jvb, Side};
+    use crate::testlog::Capture;
+    use crate::turnhosts::DIRECT_PAIR_LOG;
 
     const SERVER: u32 = 0xb0b0_b0b0;
 
@@ -339,6 +411,174 @@ mod tests {
         );
         assert!(r.ended.lock().unwrap().is_empty());
         assert_eq!(upgrades(&f), 1, "no rejoin");
+        session.close().await;
+    }
+
+    const TWO_HOSTS: [&str; 2] = ["127.0.0.1", "127.0.0.2"];
+    const FIRST: &str = "turn:127.0.0.1:3478?transport=udp";
+    const SECOND: &str = "turn:127.0.0.2:3478?transport=udp";
+    const STUN: &str = "stun:stun.example:3478";
+
+    /// Waits for the `n`th setup to offer its servers; they are returned
+    /// for every setup so far.
+    async fn offered(session: &Session, n: usize) -> Vec<Vec<String>> {
+        until("the setups", || session.offered_for_test().len() >= n).await;
+        session.offered_for_test()
+    }
+
+    /// Ends the attempt that is waiting for its bridge: its peer connection
+    /// is closed, the setup fails and the session sets up again.
+    fn end_attempt(session: &Session) {
+        session
+            .last_peer_for_test()
+            .expect("a peer connection")
+            .close();
+    }
+
+    /// Waits for connection `n` (0 the first) to be answered: its setup is
+    /// then waiting for the bridge, which these tests never open.
+    async fn answered(f: &Fake, n: usize) {
+        until("the answer", || said(f, n, "session-accept")).await;
+    }
+
+    fn lines_with(lines: &[String], words: &str) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.contains(words))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_plain_session_offers_every_turn_server() {
+        let (f, _pool) = offering_plain(Some(turn_services(&TWO_HOSTS))).await;
+        let session = connect_plain(&f, RejoinTimes::default()).await;
+        let got = offered(&session, 1).await;
+        assert_eq!(got[0], [FIRST, SECOND, STUN], "every server, untouched");
+        assert_eq!(session.attempts_for_test()[0].host, None);
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_signal_session_offers_one_turn_host_per_attempt() {
+        let (f, _pool) = offering_with(Some(turn_services(&TWO_HOSTS))).await;
+        let (session, _r) = connect(&f, None, RejoinTimes::default()).await;
+        let got = offered(&session, 1).await;
+        assert_eq!(got[0], [FIRST, STUN], "one TURN host and the STUN server");
+        assert_eq!(
+            session.attempts_for_test()[0].host.as_deref(),
+            Some("127.0.0.1")
+        );
+        // Nothing blamed: a rejoin offers the same host again.
+        answered(&f, 0).await;
+        session.reconnect("test");
+        let got = offered(&session, 2).await;
+        assert_eq!(got[1], [FIRST, STUN]);
+        // A host blamed is left out of the next attempt: the attempt ends
+        // (its peer connection is closed, as a stalled relay pair's is) and
+        // the setup that follows offers the other.
+        answered(&f, 1).await;
+        session.ice_failed_for_test(1);
+        end_attempt(&session);
+        let got = offered(&session, 3).await;
+        assert_eq!(got[2], [SECOND, STUN]);
+        assert_eq!(session.skipped_for_test(), ["127.0.0.1"]);
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ice_that_never_connected_blames_the_host() {
+        let log = Capture::start(false);
+        let (f, _pool) = offering_with(Some(turn_services(&TWO_HOSTS))).await;
+        let (session, _r) = connect(&f, None, RejoinTimes::default()).await;
+        offered(&session, 1).await;
+        assert!(!session.attempts_for_test()[0].connected());
+        session.ice_failed_for_test(0);
+        // Said once for the attempt, with Go's words.
+        session.ice_failed_for_test(0);
+        let said = lines_with(&log.lines(), "ICE never connected");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].ends_with(
+                "jitsi: ICE never connected - another TURN host next attempt (1 of 2 left out)"
+            ),
+            "{said:?}"
+        );
+        assert_eq!(session.skipped_for_test(), ["127.0.0.1"]);
+        // The next attempt offers the other host; when that fails too, the
+        // set starts over.
+        answered(&f, 0).await;
+        end_attempt(&session);
+        let got = offered(&session, 2).await;
+        assert_eq!(got[1], [SECOND, STUN]);
+        answered(&f, 1).await;
+        session.ice_failed_for_test(1);
+        let said = lines_with(&log.lines(), "ICE never connected");
+        assert!(
+            said[1].ends_with("jitsi: ICE never connected - every TURN host failed, starting over"),
+            "{said:?}"
+        );
+        end_attempt(&session);
+        let got = offered(&session, 3).await;
+        assert_eq!(got[2], [FIRST, STUN]);
+        assert!(session.skipped_for_test().is_empty());
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ice_that_connected_over_any_pair_blames_nothing() {
+        let log = Capture::start(false);
+        let (f, pool) = offering_with(Some(turn_services(&TWO_HOSTS))).await;
+        let (session, _r) = connect(&f, None, RejoinTimes::default()).await;
+        let accept = accept_of(&f, 0).await;
+        let _side = serve_bridge(take_jvb(&pool, 0), &accept).await;
+        until("the bridge to open", || session.can_send()).await;
+        let att = session.attempts_for_test()[0].clone();
+        until("ICE to connect", || att.connected()).await;
+        // Whatever the state does later, the attempt blames nothing.
+        session.ice_failed_for_test(0);
+        assert!(session.skipped_for_test().is_empty());
+        assert!(
+            lines_with(&log.lines(), "ICE never connected").is_empty(),
+            "{:?}",
+            log.lines()
+        );
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_pair_line_is_written_once_per_attempt_and_names_no_address() {
+        let log = Capture::start(false);
+        let (f, pool) = offering().await;
+        let (session, _r) = connect(&f, None, RejoinTimes::default()).await;
+        let accept = accept_of(&f, 0).await;
+        let _side = serve_bridge(take_jvb(&pool, 0), &accept).await;
+        until("the bridge to open", || session.can_send()).await;
+        until("the pair line", || {
+            !lines_with(&log.lines(), DIRECT_PAIR_LOG).is_empty()
+        })
+        .await;
+        // Further ICE events of the attempt write nothing more.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(lines_with(&log.lines(), DIRECT_PAIR_LOG).len(), 1);
+        // A new attempt writes its own.
+        session.reconnect("test");
+        let accept = accept_of(&f, 1).await;
+        let _side2 = serve_bridge(take_jvb(&pool, 1), &accept).await;
+        until("the second pair line", || {
+            lines_with(&log.lines(), DIRECT_PAIR_LOG).len() >= 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pair = lines_with(&log.lines(), "ICE connected over");
+        assert_eq!(pair.len(), 2, "{pair:?}");
+        for l in &pair {
+            assert!(
+                l.ends_with("jitsi: ICE connected over a direct pair"),
+                "the line is the words and nothing after them: {l}"
+            );
+            assert!(!l.contains("127.0.0.1"), "{l}");
+        }
         session.close().await;
     }
 }

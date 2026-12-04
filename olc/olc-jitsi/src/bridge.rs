@@ -1221,17 +1221,7 @@ mod tests {
         /// Runs `f` with the log lines taken; one test at a time, as the sink
         /// is the process's.
         fn captured<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-            static LOG: Mutex<()> = Mutex::new(());
-            let _turn = LOG.lock().unwrap_or_else(PoisonError::into_inner);
-            let lines = Arc::new(Mutex::new(Vec::new()));
-            let l2 = lines.clone();
-            olc_net::log::set_sink(Some(Arc::new(move |l: &str| {
-                l2.lock().unwrap().push(l.to_owned());
-            })));
-            let out = f();
-            olc_net::log::set_sink(None);
-            let got = lines.lock().unwrap().clone();
-            (out, got)
+            crate::testlog::capture(f)
         }
 
         fn gap_lines(lines: &[String]) -> usize {
