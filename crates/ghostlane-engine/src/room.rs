@@ -245,6 +245,44 @@ mod carried {
     }
 
     /// The transport a carrier runs: the client carries one per engine.
+    /// Whether `base` is an `http://` or `https://` URL on a loopback host
+    /// (`127.0.0.0/8`, `[::1]`, `localhost`): the only hosts the interop seam's
+    /// `provider_base` may name. The same rule as olc-client's
+    /// `is_loopback_http_base`, which refuses it again when the session joins.
+    fn is_loopback_http_base(base: &str) -> bool {
+        let Some(rest) = base
+            .strip_prefix("http://")
+            .or_else(|| base.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return false;
+        }
+        let (host, port, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+            let Some((host, after)) = inner.split_once(']') else {
+                return false;
+            };
+            (host, after.strip_prefix(':').unwrap_or(after), true)
+        } else {
+            let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+            (host, port, false)
+        };
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if bracketed {
+            return host
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        }
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     fn carrier_transport(provider: &str) -> &'static str {
         match provider {
             "mtslink" | "vkcalls" | "dion" => "vp8channel",
@@ -425,9 +463,12 @@ mod carried {
         let provider_base = text(half, "provider_base", &mut found);
         if provider_base
             .as_deref()
-            .is_some_and(|base| !(base.starts_with("http://") || base.starts_with("https://")))
+            .is_some_and(|base| !is_loopback_http_base(base))
         {
-            found.error("$.provider_base", "must be an http:// or https:// URL");
+            found.error(
+                "$.provider_base",
+                "must be an http:// or https:// URL on a loopback host",
+            );
         }
         let ice_policy = text(half, "ice_transport_policy", &mut found);
         if ice_policy
@@ -1077,7 +1118,35 @@ mod carried {
                     && found.path.as_deref() == Some("$.provider_base")));
                 assert!(found.0.iter().all(|found| !found.message.contains("ktalk")));
             }
-            for good in ["http://127.0.0.1:9", "https://127.0.0.1:9/x"] {
+            for bad in [
+                "https://acme.ktalk.ru",
+                "http://10.0.0.1",
+                "http://127.0.0.1.example",
+                "http://127.0.0.1@acme.ktalk.ru",
+            ] {
+                let spec = json!({
+                    "provider": "none",
+                    "transport": "datachannel",
+                    "rooms": ["tcp://127.0.0.1:7000/room"],
+                    "key": "6b".repeat(32),
+                    "provider_base": bad
+                });
+                let (half, found) = read(&spec);
+                assert!(half.is_none(), "a base off loopback was accepted");
+                assert!(found.0.iter().any(|found| found.severity == Severity::Error
+                    && found.path.as_deref() == Some("$.provider_base")));
+                assert!(found
+                    .0
+                    .iter()
+                    .all(|found| !found.message.contains("ktalk")
+                        && !found.message.contains("10.0.0")));
+            }
+            for good in [
+                "http://127.0.0.1:9",
+                "https://127.0.0.1:9/x",
+                "http://[::1]:9",
+                "http://localhost:9",
+            ] {
                 let spec = json!({
                     "provider": "none",
                     "transport": "datachannel",

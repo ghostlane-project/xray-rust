@@ -1234,13 +1234,15 @@ impl Session {
 
     /// `signalEnded`: the session is over for good; said once.
     pub(crate) fn end(&self, reason: &str) {
-        if !self.ended.swap(true, Ordering::AcqRel) {
-            let _ = self.news.try_send(EngineEvent::Ended(reason.to_owned()));
-        }
+        // Closed first: whoever reads `Ended` finds the session closed.
+        let first = !self.ended.swap(true, Ordering::AcqRel);
         self.closed.store(true, Ordering::Release);
         self.stopped.send_replace(true);
         if let Some(gen) = locked(&self.gen).take() {
             gen.stop_sync();
+        }
+        if first {
+            let _ = self.news.try_send(EngineEvent::Ended(reason.to_owned()));
         }
     }
 
