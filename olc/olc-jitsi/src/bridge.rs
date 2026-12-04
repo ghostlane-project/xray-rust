@@ -427,6 +427,30 @@ impl Bridge {
         self.sh.relay_wake.notify_waiters();
     }
 
+    /// The latched endpoint and the generation of the latch's last write
+    /// ([`Epochs::latched`](crate::epoch::Epochs::latched)).
+    #[must_use]
+    pub fn latched(&self) -> Option<(u64, String)> {
+        lock(&self.sh.core)
+            .epochs
+            .latched()
+            .map(|(g, e)| (g, e.to_owned()))
+    }
+
+    /// Forgets the latched endpoint alone: the peer stays confirmed (the
+    /// presence watch took its leave).
+    pub fn clear_latch(&self) {
+        lock(&self.sh.core).epochs.clear_latch();
+    }
+
+    /// Latches `endpoint` as a delivered frame from it would.
+    #[cfg(test)]
+    pub(crate) fn latch_for_test(&self, endpoint: &str) {
+        lock(&self.sh.core)
+            .epochs
+            .latch_endpoint(endpoint, Instant::now().into_std());
+    }
+
     /// A peer epoch is latched, or `occupants` others are in the room.
     #[must_use]
     pub fn peer_seen(&self, occupants: usize) -> bool {

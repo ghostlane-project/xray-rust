@@ -153,6 +153,17 @@ pub(crate) async fn connect(
     refresh: Option<Refresh>,
     times: RejoinTimes,
 ) -> (Session, Reports) {
+    connect_with(f, refresh, times, false).await
+}
+
+/// [`connect`] as a client that takes only its confirmed peer's frames
+/// (`targeted`), the kind that watches the room for its server.
+pub(crate) async fn connect_with(
+    f: &Fake,
+    refresh: Option<Refresh>,
+    times: RejoinTimes,
+    targeted: bool,
+) -> (Session, Reports) {
     let reports = Reports {
         ended: Arc::default(),
         reconnected: Arc::default(),
@@ -167,7 +178,7 @@ pub(crate) async fn connect(
         join: join_config(f),
         host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         relay_only: false,
-        require_targeted_peer: false,
+        require_targeted_peer: targeted,
         on_data: Arc::new(move |b| {
             d.lock()
                 .unwrap_or_else(PoisonError::into_inner)

@@ -23,6 +23,7 @@ pub mod link;
 #[cfg(test)]
 mod live_replay;
 pub mod nick;
+pub mod presence;
 pub mod reissue;
 pub mod relaywin;
 pub mod room;

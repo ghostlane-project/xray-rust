@@ -38,6 +38,7 @@ use crate::jingle::parse::{candidate_line, parse_transport_info, Parsed};
 use crate::jingle::sdp::stack_view;
 use crate::join::{join_muc_until, leave_and_close, JoinConfig, JoinError, Joined, STOPPED};
 use crate::nick::xmpp_domain;
+use crate::presence::{Presence, PresenceWatch, PEER_LEFT, PRESENCE_POLL};
 use crate::reissue::{refresh_target, Refresh};
 use crate::relaywin::Timing;
 use crate::seq::FrameMode;
@@ -300,6 +301,10 @@ struct Live {
     fixed_tasks: Vec<JoinHandle<()>>,
 }
 
+/// What reads the room's occupants.
+#[cfg(test)]
+type OccupantList = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
 pub(crate) struct Sh {
     pub(crate) cfg: SessionConfig,
     bridge: Bridge,
@@ -324,6 +329,9 @@ pub(crate) struct Sh {
     /// The last peer connection `complete_setup` made, set or not.
     #[cfg(test)]
     last_peer: Mutex<Option<Peer>>,
+    /// Stands in for the room's occupant list when a test sets it.
+    #[cfg(test)]
+    occupants: Mutex<Option<OccupantList>>,
 }
 
 impl Sh {
@@ -433,16 +441,26 @@ impl Session {
             attempts: Mutex::default(),
             #[cfg(test)]
             last_peer: Mutex::new(None),
+            #[cfg(test)]
+            occupants: Mutex::new(None),
         });
         let (conn, ice) = install_conn(&sh, joined)
             .await
             .map_err(|_| JoinError(STOPPED.into()))?;
         let wait = tokio::spawn(wait_for_offer(sh.clone(), conn, ice));
         let watch = tokio::spawn(watch_reconnects(sh.clone()));
+        // A client (one that takes only the confirmed peer's frames) looks
+        // for its server in the room; a server has no single peer to watch.
+        let every = presence_every();
+        let presence = sh
+            .cfg
+            .require_targeted_peer
+            .then(|| tokio::spawn(watch_presence(sh.clone(), every)));
         {
             let mut live = lock(&sh.live);
             live.conn_tasks.push(wait);
             live.fixed_tasks.push(watch);
+            live.fixed_tasks.extend(presence);
         }
         Ok(Self { sh })
     }
@@ -846,6 +864,70 @@ async fn watch_reconnects(sh: Arc<Sh>) {
     let rejoiner = Rejoiner(sh.clone());
     let rc = sh.reconnector.clone();
     rc.watch(&rejoiner, wait_closed(&mut closed)).await;
+}
+
+/// The room's occupants as the watch reads them: the test's stand-in when
+/// one is set, else the live connection's; `None` with no live connection.
+fn occupant_list(sh: &Sh) -> Option<Vec<String>> {
+    #[cfg(test)]
+    {
+        let stub = lock(&sh.occupants).clone();
+        if let Some(f) = stub {
+            return Some(f());
+        }
+    }
+    lock(&sh.live).conn.as_ref().map(Conn::occupants)
+}
+
+/// One poll of the presence watch; when the server, once seen, is gone the
+/// latch is cleared (so one leave asks once) and a reconnect is asked. A
+/// request while a reconnect is under way is dropped by the session's
+/// policy and not logged as made.
+fn presence_step(sh: &Sh, watch: &mut PresenceWatch) -> Presence {
+    let latch = sh.bridge.latched();
+    let occupants = occupant_list(sh);
+    let verdict = watch.poll(
+        sh.bridge.is_ready(),
+        latch.as_ref().map(|(g, e)| (*g, e.as_str())),
+        occupants.as_deref(),
+    );
+    if verdict == Presence::Gone {
+        sh.bridge.clear_latch();
+        sh.bridge.ask_reconnect(PEER_LEFT);
+    }
+    verdict
+}
+
+/// `watchPeerPresence`: a poll every [`PRESENCE_POLL`] until the session
+/// closes.
+async fn watch_presence(sh: Arc<Sh>, every: Duration) {
+    let mut closed = sh.closed.subscribe();
+    let mut watch = PresenceWatch::new();
+    loop {
+        tokio::select! {
+            () = wait_closed(&mut closed) => return,
+            () = tokio::time::sleep(every) => {}
+        }
+        presence_step(&sh, &mut watch);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The presence poll period the next `connect` of this thread uses.
+    pub(crate) static PRESENCE_EVERY: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The poll period; a test may shorten it for the session it connects.
+fn presence_every() -> Duration {
+    #[cfg(test)]
+    {
+        if let Some(d) = PRESENCE_EVERY.with(std::cell::Cell::get) {
+            return d;
+        }
+    }
+    PRESENCE_POLL
 }
 
 /// `waitForJingle`, then `completeJingleSetup`.
@@ -1624,6 +1706,103 @@ m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:da
         assert!(matches!(r, Err(RejoinError::Failed(_))), "{r:?}");
         until_e2e("the replaced peer connection to end", || old.is_ended()).await;
         assert_eq!(upgrades(&f), 1, "nothing was joined");
+        session.close().await;
+    }
+
+    use crate::talk_e2e::connect_with;
+    use crate::testlog::Capture;
+
+    fn set_every(d: Option<Duration>) {
+        PRESENCE_EVERY.with(|c| c.set(d));
+    }
+
+    /// Makes the session's occupant list `room` and the bridge ready, with
+    /// `latched` as the server's latch.
+    fn stand_in(session: &Session, room: &Arc<Mutex<Vec<String>>>, latched: &str) {
+        let r = room.clone();
+        *lock(&session.sh_for_test().occupants) = Some(Arc::new(move || lock(&r).clone()));
+        session.bridge().mark_ready();
+        session.bridge().latch_for_test(latched);
+    }
+
+    fn room_of(names: &[&str]) -> Arc<Mutex<Vec<String>>> {
+        Arc::new(Mutex::new(names.iter().map(|s| (*s).to_owned()).collect()))
+    }
+
+    const LEFT_LINE: &str = "jitsi reconnect requested: the peer left the room";
+
+    /// A client that connects watches the room: its server in it, nothing is
+    /// asked; the server gone, a reconnect is, once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_starts_the_presence_watch() {
+        let log = Capture::start(false);
+        let f = talk_fake(Opts::default()).await;
+        set_every(Some(Duration::from_millis(10)));
+        let (session, _r) = connect_with(&f, None, quick_times(), true).await;
+        set_every(None);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let room = room_of(&["srv00001", "cli00002"]);
+        {
+            let (r, p) = (room.clone(), polls.clone());
+            *lock(&session.sh_for_test().occupants) = Some(Arc::new(move || {
+                p.fetch_add(1, Ordering::SeqCst);
+                lock(&r).clone()
+            }));
+        }
+        session.bridge().mark_ready();
+        session.bridge().latch_for_test("srv00001");
+        until_e2e("five polls", || polls.load(Ordering::SeqCst) >= 5).await;
+        assert!(
+            said_in(&log, LEFT_LINE).is_empty(),
+            "a reconnect was asked while the server was in the room"
+        );
+        lock(&room).retain(|n| n != "srv00001");
+        until_e2e("the leave", || !said_in(&log, LEFT_LINE).is_empty()).await;
+        assert_eq!(said_in(&log, LEFT_LINE).len(), 1);
+        assert!(session.bridge().latched().is_none(), "the latch is cleared");
+        session.close().await;
+    }
+
+    fn said_in(log: &Capture, words: &str) -> Vec<String> {
+        log.lines()
+            .into_iter()
+            .filter(|l| l.contains(words))
+            .collect()
+    }
+
+    /// A leave seen while a reconnect is under way: the request is dropped,
+    /// the latch is already cleared, nothing else asks, and the bridge is not
+    /// marked down by a request that was not made.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leave_during_a_reconnect_is_dropped_and_leaves_the_client_waiting() {
+        let log = Capture::start(false);
+        let f = talk_fake(Opts::default()).await;
+        // The background watch sleeps through the test: the steps are ours.
+        set_every(Some(Duration::from_secs(3600)));
+        let (session, _r) = connect_with(&f, None, quick_times(), true).await;
+        set_every(None);
+        let sh = session.sh_for_test().clone();
+        sh.reconnecting.store(true, Ordering::Release);
+        let room = room_of(&["srv00001", "cli00002"]);
+        stand_in(&session, &room, "srv00001");
+        let mut w = PresenceWatch::new();
+        assert_eq!(presence_step(&sh, &mut w), Presence::Here);
+        lock(&room).retain(|n| n != "srv00001");
+        assert_eq!(presence_step(&sh, &mut w), Presence::Unknown);
+        assert_eq!(presence_step(&sh, &mut w), Presence::Gone);
+        assert!(session.bridge().latched().is_none(), "the latch is cleared");
+        assert!(
+            said_in(&log, LEFT_LINE).is_empty(),
+            "the dropped request was logged as made"
+        );
+        assert!(
+            session.bridge().is_ready(),
+            "a request that was not made marked the bridge down"
+        );
+        // Nothing more asks: the latch is gone, the watch has nothing to say.
+        assert_eq!(presence_step(&sh, &mut w), Presence::Unknown);
+        assert!(said_in(&log, LEFT_LINE).is_empty());
+        sh.reconnecting.store(false, Ordering::Release);
         session.close().await;
     }
 }

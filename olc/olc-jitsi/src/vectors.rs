@@ -457,6 +457,19 @@ fn the_relay_numbers_are_the_engines() {
     );
 }
 
+/// The presence watch's numbers and reason are the engine's.
+#[test]
+fn the_presence_numbers_are_the_engines() {
+    use crate::presence::{PEER_LEFT, PRESENCE_GONE_AFTER, PRESENCE_POLL};
+    let c = olc_interop::load_engine("jitsi/talk_constants.json");
+    assert_eq!(
+        PRESENCE_POLL.as_millis(),
+        u128::from(n(&c["presence_poll_ms"]))
+    );
+    assert_eq!(u64::from(PRESENCE_GONE_AFTER), n(&c["presence_gone_after"]));
+    assert_eq!(PEER_LEFT, c["reason_left"]);
+}
+
 /// The sized window replays the engine's scripts (`jitsi/relay_sized.json`):
 /// `olc_relaywin::Windows` at the engine's timing, key `""`, every step at
 /// its virtual time.

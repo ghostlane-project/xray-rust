@@ -63,6 +63,8 @@ pub struct Epochs {
     endpoint_seen: Option<Instant>,
     last_reconnect: Option<Instant>,
     windows_reset: bool,
+    /// Counts the writes of the latch ([`Epochs::latch_generation`]).
+    latch_gen: u64,
 }
 
 impl Epochs {
@@ -79,6 +81,7 @@ impl Epochs {
             endpoint_seen: None,
             last_reconnect: None,
             windows_reset: false,
+            latch_gen: 0,
         }
     }
 
@@ -103,6 +106,29 @@ impl Epochs {
     #[must_use]
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+
+    /// How many times the latch was written: bumped by a latch, a move and a
+    /// clear alike, so the same endpoint latched again after a clear is
+    /// another latch (the identity of Go's pointer in `peerEndpoint`). A frame
+    /// from the endpoint already latched writes nothing.
+    #[must_use]
+    pub fn latch_generation(&self) -> u64 {
+        self.latch_gen
+    }
+
+    /// The latch and the generation it was written in.
+    #[must_use]
+    pub fn latched(&self) -> Option<(u64, &str)> {
+        self.endpoint.as_deref().map(|e| (self.latch_gen, e))
+    }
+
+    /// Forgets the latched endpoint alone: the confirmed peer stays (the
+    /// presence watch, once the server has left the room).
+    pub fn clear_latch(&mut self) {
+        self.endpoint = None;
+        self.endpoint_seen = None;
+        self.latch_gen += 1;
     }
 
     /// The local epoch as the peer id the layers above exchange: eight hex
@@ -208,6 +234,7 @@ impl Epochs {
         self.endpoint_seen = Some(now);
         if self.endpoint.as_deref() != Some(from) {
             self.endpoint = Some(from.to_owned());
+            self.latch_gen += 1;
         }
     }
 
@@ -245,6 +272,7 @@ impl Epochs {
     pub fn reset_peer(&mut self) {
         self.endpoint = None;
         self.endpoint_seen = None;
+        self.latch_gen += 1;
         self.peer = 0;
     }
 
@@ -601,5 +629,44 @@ mod tests {
         e.note_reconnect(t0);
         assert!(e.in_reconnect_grace(t0 + Duration::from_secs(19)));
         assert!(!e.in_reconnect_grace(t0 + Duration::from_secs(20)));
+    }
+
+    /// Every write of the latch is a new generation; a frame from the
+    /// endpoint already latched is none.
+    #[test]
+    fn the_latch_generation_counts_the_writes_of_the_latch() {
+        let mut e = Epochs::new(0x4444, false);
+        assert_eq!((e.latch_generation(), e.latched()), (0, None));
+        e.latch_endpoint("srv00001", NOW());
+        let g1 = e.latch_generation();
+        assert_eq!(e.latched(), Some((g1, "srv00001")));
+        // The same endpoint again, frame after frame: nothing is written.
+        e.latch_endpoint("srv00001", NOW());
+        e.latch_endpoint("", NOW());
+        assert_eq!(e.latch_generation(), g1);
+        // A move is a write.
+        e.latch_endpoint("srv00002", NOW());
+        let g2 = e.latch_generation();
+        assert!(g2 > g1);
+        // A clear is a write, and the same name latched after it is another
+        // latch.
+        e.clear_latch();
+        assert_eq!(e.latched(), None);
+        let g3 = e.latch_generation();
+        assert!(g3 > g2);
+        e.latch_endpoint("srv00002", NOW());
+        let g4 = e.latch_generation();
+        assert!(g4 > g3);
+        assert_eq!(e.latched(), Some((g4, "srv00002")));
+        // Forgetting the peer clears the latch too; clear_latch keeps the
+        // confirmed peer.
+        e.confirm_peer("0000beef").unwrap();
+        e.clear_latch();
+        assert_eq!(e.peer_epoch(), 0xbeef);
+        e.latch_endpoint("srv00003", NOW());
+        let g5 = e.latch_generation();
+        e.reset_peer();
+        assert!(e.latch_generation() > g5);
+        assert_eq!((e.latched(), e.peer_epoch()), (None, 0));
     }
 }

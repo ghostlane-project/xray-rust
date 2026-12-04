@@ -792,7 +792,16 @@ impl Shared {
         if nick.is_empty() || nick.len() > MAX_NICK || nick == "focus" || nick == self.nick {
             return;
         }
-        if !from.starts_with(&format!("{}@", self.cfg.room)) {
+        // The room's name is matched whatever its case: a server answers with
+        // the name lower-cased (Prosody lower-cases a room's JID).
+        let room = self.cfg.room.as_bytes();
+        let at = from.as_bytes().get(room.len());
+        if !from
+            .as_bytes()
+            .get(..room.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(room))
+            || at != Some(&b'@')
+        {
             return;
         }
         let mut st = lock(&self.st);
@@ -899,9 +908,14 @@ mod tests {
 
     /// A connection logged in as `abcdef0123456789@meet.example/res`.
     async fn up() -> (Conn, mpsc::Receiver<Incoming>, Server) {
+        up_in(cfg()).await
+    }
+
+    /// [`up`] with the room of `cfg`.
+    async fn up_in(cfg: ConnConfig) -> (Conn, mpsc::Receiver<Incoming>, Server) {
         let (tx, rx, mut server) = pipe();
         let tx: Arc<dyn Tx> = Arc::new(tx);
-        let login = tokio::spawn(Conn::login(tx, rx, cfg(), S(30)));
+        let login = tokio::spawn(Conn::login(tx, rx, cfg, S(30)));
         serve_login(&mut server, "abcdef0123456789@meet.example/res").await;
         let (conn, incoming) = login.await.unwrap().unwrap();
         (conn, incoming, server)
@@ -1161,6 +1175,38 @@ mod tests {
         ));
         settle().await;
         assert_eq!(conn.occupants(), ["u2"]);
+    }
+
+    /// The room is held as the credentials name it (capitals), and the
+    /// server's presence names it lower-cased: the occupant is tracked all
+    /// the same, and another room's is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_named_in_capitals_is_tracked_from_lower_case_presence() {
+        let room = format!("ABCDEFGHIJKL_{}", "0123456789abcdef".repeat(4));
+        let lower = room.to_ascii_lowercase();
+        let mut c = cfg();
+        c.room = room.clone();
+        c.muc_domain = "muc.meet.jitsi".into();
+        let (conn, _inc, server) = up_in(c).await;
+        for from in [
+            format!("{lower}@muc.meet.jitsi/srv00001"),
+            format!("{room}@muc.meet.jitsi/srv00002"),
+            // Another room, and a room that only starts with ours.
+            "other@muc.meet.jitsi/zz".to_owned(),
+            format!("{lower}x@muc.meet.jitsi/zz2"),
+            lower.clone(),
+        ] {
+            server.say(&format!("<presence from='{from}' xmlns='jabber:client'/>"));
+        }
+        settle().await;
+        let mut occ = conn.occupants();
+        occ.sort();
+        assert_eq!(occ, ["srv00001", "srv00002"]);
+        server.say(&format!(
+            "<presence from='{lower}@muc.meet.jitsi/srv00001' type='unavailable' xmlns='jabber:client'/>"
+        ));
+        settle().await;
+        assert_eq!(conn.occupants(), ["srv00002"]);
     }
 
     #[tokio::test(start_paused = true)]
