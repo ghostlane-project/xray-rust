@@ -1015,6 +1015,43 @@ mod tests {
         assert_eq!(direct.provider_base, "http://127.0.0.1:9");
     }
 
+    /// `provider_base` is a test seam: only a loopback host takes the guest
+    /// calls, and a refusal names no URL.
+    #[test]
+    fn a_provider_base_reaches_only_a_loopback_host() {
+        let with = |base: &str| Config {
+            provider_base: base.to_owned(),
+            ..Config::from_json(br#"{"url":"https://sfu.example/x","key":"k"}"#).unwrap()
+        };
+        assert_eq!(with("").checked_provider_base(), Ok(None));
+        for good in [
+            "http://127.0.0.1:9",
+            "https://127.0.0.1:9/x",
+            "http://127.1.2.3",
+            "http://[::1]:9",
+            "http://localhost:9/api",
+            "http://LOCALHOST:9",
+        ] {
+            assert_eq!(with(good).checked_provider_base(), Ok(Some(good)), "{good}");
+        }
+        for bad in [
+            "https://acme.ktalk.ru",
+            "http://10.0.0.1",
+            "http://127.0.0.1.example",
+            "http://localhost.example:9",
+            "http://127.0.0.1@acme.ktalk.ru",
+            "http://acme.ktalk.ru#@127.0.0.1",
+            "http://[::2]:9",
+            "ftp://127.0.0.1:9",
+            "127.0.0.1:9",
+        ] {
+            let err = with(bad).checked_provider_base().unwrap_err();
+            assert_eq!(err, ConfigError::ProviderBase, "{bad}");
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains("ktalk") && !shown.contains("10.0.0"), "{shown}");
+        }
+    }
+
     /// The config the Go gate writes for a carrier's fake (the overlay's
     /// `rustConfig`, `zz_rust_carriers_test.go`) is one this client reads:
     /// the file is what Go's `TestRustConfigCarriesTheCarriersTestFields`

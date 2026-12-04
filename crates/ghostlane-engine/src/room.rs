@@ -1077,7 +1077,34 @@ mod carried {
                     && found.path.as_deref() == Some("$.provider_base")));
                 assert!(found.0.iter().all(|found| !found.message.contains("ktalk")));
             }
-            for good in ["http://127.0.0.1:9", "https://127.0.0.1:9/x"] {
+            for bad in [
+                "https://acme.ktalk.ru",
+                "http://10.0.0.1",
+                "http://127.0.0.1.example",
+                "http://127.0.0.1@acme.ktalk.ru",
+            ] {
+                let spec = json!({
+                    "provider": "none",
+                    "transport": "datachannel",
+                    "rooms": ["tcp://127.0.0.1:7000/room"],
+                    "key": "6b".repeat(32),
+                    "provider_base": bad
+                });
+                let (half, found) = read(&spec);
+                assert!(half.is_none(), "a base off loopback was accepted");
+                assert!(found.0.iter().any(|found| found.severity == Severity::Error
+                    && found.path.as_deref() == Some("$.provider_base")));
+                assert!(found
+                    .0
+                    .iter()
+                    .all(|found| !found.message.contains("ktalk") && !found.message.contains("10.0.0")));
+            }
+            for good in [
+                "http://127.0.0.1:9",
+                "https://127.0.0.1:9/x",
+                "http://[::1]:9",
+                "http://localhost:9",
+            ] {
                 let spec = json!({
                     "provider": "none",
                     "transport": "datachannel",
