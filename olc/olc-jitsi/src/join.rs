@@ -26,10 +26,48 @@ use crate::configjs::{
     FALLBACK_CONFIG, FALLBACK_XMPP_DOMAIN, GRACE, MAX_BODY, PAUSE,
 };
 use crate::ice::{convert_ice, IceServer, Service};
+use crate::signal::{check_signal_url, Target};
+use crate::withhold::Withhold;
 use crate::xmpp::bosh;
 use crate::xmpp::conn::{
     BoxFut, Conn, ConnConfig, ConnError, FocusInfo, Incoming, Rx, Tx, CLOSE_WAIT,
 };
+
+/// What ends a join before it is done: the session's closing flag. A join
+/// that is stopped leaves nothing behind (a room it entered is left first).
+pub type Stop = tokio::sync::watch::Receiver<bool>;
+
+/// What a stopped join says; the session reads it as its own close.
+pub const STOPPED: &str = "jitsi: session closed";
+
+/// Resolves once `stop` is set; never when its sender is gone.
+async fn wait_stopped(rx: &mut Stop) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// `f`, or `None` once `stop` is set (checked first, so a stop already set
+/// runs nothing of `f`).
+async fn until_stopped<T>(
+    stop: &Option<Stop>,
+    f: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(rx) = stop else {
+        return Some(f.await);
+    };
+    let mut rx = rx.clone();
+    tokio::select! {
+        biased;
+        () = wait_stopped(&mut rx) => None,
+        v = f => Some(v),
+    }
+}
 
 /// The WebSocket's read limit (`SetReadLimit(1 << 20)`).
 pub const WS_READ_LIMIT: usize = 1 << 20;
@@ -65,8 +103,8 @@ impl Default for Limits {
     }
 }
 
-/// One join's settings.
-#[derive(Debug, Clone)]
+/// One join's settings. `Debug` shows no host, room or signalling URL.
+#[derive(Clone)]
 pub struct JoinConfig {
     /// The web host.
     pub host: String,
@@ -86,6 +124,32 @@ pub struct JoinConfig {
     pub limits: Limits,
     /// Offer permessage-deflate (as Go does).
     pub deflate: bool,
+    /// The signalling WebSocket URL the credentials carry (Kontur Talk),
+    /// without the room. When set no config.js is asked for: the config is
+    /// the docker-jitsi-meet domains with this as the WebSocket and no BOSH
+    /// (`signalConfig`), and the room is appended to it as to any WebSocket
+    /// URL. [`JoinConfig::ws_url`] then replaces only the scheme, host and
+    /// path, the query staying the signal's.
+    pub signal: Option<String>,
+    /// The XMPP layer writes none of its debug lines naming a JID or a
+    /// stanza (Go turns the library's debug off for Talk): set for a signal
+    /// session, whose every line and error is also cut of the room
+    /// ([`crate::withhold::Withhold`]).
+    pub quiet: bool,
+}
+
+impl std::fmt::Debug for JoinConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinConfig")
+            .field(
+                "signal",
+                &if self.signal.is_some() { "set" } else { "none" },
+            )
+            .field("quiet", &self.quiet)
+            .field("budget", &self.budget)
+            .field("deflate", &self.deflate)
+            .finish_non_exhaustive()
+    }
 }
 
 impl JoinConfig {
@@ -101,6 +165,8 @@ impl JoinConfig {
             ws_url: None,
             limits: Limits::default(),
             deflate: true,
+            signal: None,
+            quiet: false,
         }
     }
 }
@@ -295,45 +361,74 @@ async fn try_once(
 /// The library's `Dial`, then the focus, the services and the room, all
 /// within `cfg.budget` of the dial's start. A join that fails after the
 /// login closes the connection it logged in on, whatever the failure.
-async fn join_once(cfg: &JoinConfig, fallback: bool) -> (Result<Joined, JoinError>, Discovery) {
+async fn join_once(
+    cfg: &JoinConfig,
+    fallback: bool,
+    stop: &Option<Stop>,
+) -> (Result<Joined, JoinError>, Discovery) {
     let mut disc = Discovery::default();
-    let body = if fallback {
-        FALLBACK_CONFIG.to_owned()
+    let jc = if let Some(signal) = &cfg.signal {
+        // `signalConfig`: the service has no config.js, and hands out the
+        // URL the library dials. Nothing is asked of the host.
+        disc.found = FALLBACK_XMPP_DOMAIN.to_owned();
+        let mut jc = JitsiConfig::from_body(&cfg.host, FALLBACK_CONFIG);
+        jc.websocket.clone_from(signal);
+        jc
     } else {
-        let base = cfg
-            .config_base
-            .clone()
-            .unwrap_or_else(|| format!("https://{}", cfg.host));
-        match fetch_config(&base, &cfg.host, cfg.limits).await {
-            Ok((body, domain)) => {
-                disc.found = domain;
-                body
+        let body = if fallback {
+            FALLBACK_CONFIG.to_owned()
+        } else {
+            let base = cfg
+                .config_base
+                .clone()
+                .unwrap_or_else(|| format!("https://{}", cfg.host));
+            match until_stopped(stop, fetch_config(&base, &cfg.host, cfg.limits)).await {
+                None => return (Err(JoinError(STOPPED.into())), disc),
+                Some(Ok((body, domain))) => {
+                    disc.found = domain;
+                    body
+                }
+                Some(Err(e)) => {
+                    disc.failure = e;
+                    String::new()
+                }
             }
-            Err(e) => {
-                disc.failure = e;
-                String::new()
-            }
-        }
+        };
+        JitsiConfig::from_body(&cfg.host, &body)
     };
-    let jc = JitsiConfig::from_body(&cfg.host, &body);
-    let ws_url = match &cfg.ws_url {
-        Some(u) => {
-            let sep = if u.contains('?') { '&' } else { '?' };
-            format!("{u}{sep}room={}", cfg.room)
-        }
-        None => jc.websocket_url(&cfg.host, &cfg.room),
+    let ws_url = match (&cfg.signal, &cfg.ws_url) {
+        (Some(signal), Some(u)) => with_room(&replace_origin(signal, u), &cfg.room),
+        (None, Some(u)) => with_room(u, &cfg.room),
+        (_, None) => jc.websocket_url(&cfg.host, &cfg.room),
     };
-    let result = join_steps(cfg, &jc, &ws_url)
-        .await
-        .map(|(conn, incoming, focus, services)| Joined {
-            conn,
-            incoming,
-            ice: convert_ice(&services),
-            focus,
-            discovery: disc.clone(),
-            fell_back: fallback,
-        });
+    let result =
+        join_steps(cfg, &jc, &ws_url, stop)
+            .await
+            .map(|(conn, incoming, focus, services)| Joined {
+                conn,
+                incoming,
+                ice: convert_ice(&services),
+                focus,
+                discovery: disc.clone(),
+                fell_back: fallback,
+            });
     (result, disc)
+}
+
+/// `url` with the room appended by the library's rule.
+fn with_room(url: &str, room: &str) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}room={room}")
+}
+
+/// `signal` with the scheme, host and path of `seam` (a test's fake) and
+/// its own query.
+fn replace_origin(signal: &str, seam: &str) -> String {
+    let base = seam.split('?').next().unwrap_or(seam);
+    match signal.split_once('?') {
+        Some((_, query)) => format!("{base}?{query}"),
+        None => base.to_owned(),
+    }
 }
 
 /// The connection of a join, what its read loop hands on, the focus's answer
@@ -349,16 +444,58 @@ async fn join_steps(
     cfg: &JoinConfig,
     jc: &JitsiConfig,
     ws_url: &str,
+    stop: &Option<Stop>,
 ) -> Result<Entered, JoinError> {
     let deadline = Instant::now() + cfg.budget;
-    let (conn, incoming) = dial_and_login(cfg, jc, ws_url, deadline).await?;
-    match enter_room(&conn, &cfg.nick, deadline).await {
-        Ok((focus, services)) => Ok((conn, incoming, focus, services)),
-        Err(e) => {
-            let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
+    // Stopped before the login: nothing is logged in, nothing to leave.
+    let Some(login) = until_stopped(stop, dial_and_login(cfg, jc, ws_url, deadline)).await else {
+        return Err(JoinError(STOPPED.into()));
+    };
+    let (conn, incoming) = login?;
+    let close = |conn: Conn| async move {
+        let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
+    };
+    let prelude = until_stopped(stop, allocate(&conn, deadline)).await;
+    let (focus, services) = match prelude {
+        None => {
+            close(conn).await;
+            return Err(JoinError(STOPPED.into()));
+        }
+        Some(Err(e)) => {
+            close(conn).await;
+            return Err(e);
+        }
+        Some(Ok(done)) => done,
+    };
+    // The presence goes out in this step: a stop in it leaves the room
+    // before it closes, or the server keeps the occupant.
+    match until_stopped(stop, enter_muc(&conn, &cfg.nick, deadline)).await {
+        None => {
+            leave_and_close(conn, stop.clone()).await;
+            Err(JoinError(STOPPED.into()))
+        }
+        Some(Err(e)) => {
+            close(conn).await;
             Err(e)
         }
+        Some(Ok(())) => Ok((conn, incoming, focus, services)),
     }
+}
+
+/// Leaves the room (its echo awaited for up to 5 s, unless `stop` ends the
+/// wait: the leave is out by then) and closes the connection, as `Close`
+/// does.
+pub(crate) async fn leave_and_close(conn: Conn, stop: Option<Stop>) {
+    let leave = crate::stanza::leave(&conn.room_jid());
+    if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+        // Stopped already: the leave goes out, its echo is not waited for.
+        let _ = conn.send(&leave).await;
+    } else if let Some(Err(_)) =
+        until_stopped(&stop, conn.leave_muc_wait(Duration::from_secs(5))).await
+    {
+        let _ = conn.send(&leave).await;
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, conn.close()).await;
 }
 
 /// What is left until `deadline`.
@@ -390,7 +527,9 @@ async fn dial_and_login(
         // The library's order: BOSH when the WebSocket did not dial and
         // config.js names one.
         Err(e) => {
-            olc_net::debug!("jitsi: the WebSocket did not dial ({e}); BOSH instead");
+            if !(cfg.quiet || cfg.signal.is_some()) {
+                olc_net::debug!("jitsi: the WebSocket did not dial ({e}); BOSH instead");
+            }
             login_bosh(&jc.bosh, cc, deadline).await
         }
     };
@@ -410,23 +549,23 @@ async fn within<T>(
     }
 }
 
-/// The focus, the services and the room on a connection that is logged in
-/// (`j.go:515-529`). On a failure the connection is the caller's to close.
-async fn enter_room(
-    conn: &Conn,
-    nick: &str,
-    deadline: Instant,
-) -> Result<(FocusInfo, Vec<Service>), JoinError> {
+/// The focus and the services on a connection that is logged in
+/// (`j.go:515-523`). On a failure the connection is the caller's to close.
+async fn allocate(conn: &Conn, deadline: Instant) -> Result<(FocusInfo, Vec<Service>), JoinError> {
     let focus = within(deadline, conn.allocate_focus(left(deadline)))
         .await
         .map_err(|e| JoinError(format!("allocate focus: {e}")))?;
     let services = within(deadline, conn.discover_services(left(deadline)))
         .await
         .map_err(|e| JoinError(format!("discover services: {e}")))?;
+    Ok((focus, services))
+}
+
+/// The room (`j.go:524-529`).
+async fn enter_muc(conn: &Conn, nick: &str, deadline: Instant) -> Result<(), JoinError> {
     within(deadline, conn.join_muc(nick, left(deadline)))
         .await
-        .map_err(|e| JoinError(format!("join muc: {e}")))?;
-    Ok((focus, services))
+        .map_err(|e| JoinError(format!("join muc: {e}")))
 }
 
 /// `dialBOSH`: the session at the URL config.js names, and the login over
@@ -501,16 +640,49 @@ async fn dial_ws(
 /// The engine's text: `jitsi join muc: <cause>` and, when discovery failed,
 /// ` (config.js unavailable: <why>)`.
 pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
-    let (first, disc) = join_once(cfg, false).await;
+    join_muc_until(cfg, None).await
+}
+
+/// [`join_muc`] that `stop` ends: a join stopped before its login ends at
+/// once, one stopped after it closes the connection (leaving the room first
+/// when its presence may be out). The error is [`STOPPED`].
+///
+/// # Errors
+/// [`join_muc`]'s, or [`STOPPED`].
+pub async fn join_muc_until(cfg: &JoinConfig, stop: Option<Stop>) -> Result<Joined, JoinError> {
+    // Every text a signal session's join returns is cut of its space, room
+    // and token, whatever the transport quoted.
+    let w = Withhold::of(&Target::of(cfg));
+    join_muc_inner(cfg, stop, &w)
+        .await
+        .map_err(|e| JoinError(w.text(&e.0)))
+}
+
+async fn join_muc_inner(
+    cfg: &JoinConfig,
+    stop: Option<Stop>,
+    w: &Withhold,
+) -> Result<Joined, JoinError> {
+    if let Some(signal) = &cfg.signal {
+        // The engine checks the URL where it takes it (`New`); a config
+        // that did not come through it is refused here, before any dial.
+        if let Err(e) = check_signal_url(signal) {
+            return Err(JoinError(format!("jitsi join muc: {e}")));
+        }
+    }
+    let (first, disc) = join_once(cfg, false, &stop).await;
+    if first.as_ref().err().is_some_and(|e| e.0 == STOPPED) {
+        return first;
+    }
     let failed = !disc.failure.is_empty();
     let retry = should_retry_with_fallback(first.as_ref().err().map(|e| e.0.as_str()), failed);
     let result = if retry {
         olc_net::info!(
             "jitsi: server refused XMPP domain {}, config.js unavailable ({}); retrying with {FALLBACK_XMPP_DOMAIN}",
-            cfg.host,
-            disc.failure
+            w.space(&cfg.host),
+            w.text(&disc.failure)
         );
-        join_once(cfg, true).await.0
+        join_once(cfg, true, &stop).await.0
     } else {
         first
     };
@@ -519,6 +691,7 @@ pub async fn join_muc(cfg: &JoinConfig) -> Result<Joined, JoinError> {
             j.discovery = disc;
             Ok(j)
         }
+        Err(e) if e.0 == STOPPED => Err(e),
         Err(e) if failed => Err(JoinError(format!(
             "jitsi join muc: {e} (config.js unavailable: {})",
             disc.failure
@@ -564,6 +737,20 @@ pub(crate) mod tests {
         /// words is read and never answered: a focus that does not say, a
         /// room that does not echo.
         pub no_answer: Option<(usize, &'static str)>,
+        /// From the connection of this index on, the answer to the room's
+        /// join presence waits for the gate (`notify_one`), a MUC that is
+        /// slow to say a client is in.
+        pub hold_join: Option<(usize, Arc<tokio::sync::Notify>)>,
+        /// The `<service/>` elements the services answer holds instead of
+        /// the one `turn` asks for.
+        pub services: Option<String>,
+        /// The upgrades of these indexes (0 the first the fake sees, the end
+        /// excluded) are answered 403 and no other: refused dials among the
+        /// good ones.
+        pub refuse_range: Option<(usize, usize)>,
+        /// The reason phrase of a refused upgrade, which the client quotes
+        /// in its error: a server that names the room in its refusal.
+        pub refuse_reason: Option<String>,
     }
 
     impl Default for Opts {
@@ -576,6 +763,10 @@ pub(crate) mod tests {
                 bosh: None,
                 bosh_status: None,
                 no_answer: None,
+                hold_join: None,
+                services: None,
+                refuse_range: None,
+                refuse_reason: None,
             }
         }
     }
@@ -595,6 +786,10 @@ pub(crate) mod tests {
         /// Whether the client's side of each socket has ended, per
         /// connection: nothing more can come on it.
         pub gone: Vec<bool>,
+        /// Whether each connection's client is an occupant of the room: its
+        /// join presence was read and no leave has been since. A closed
+        /// socket is no leave (the server keeps a session it may resume).
+        pub occupants: Vec<bool>,
     }
 
     pub(crate) struct Fake {
@@ -703,13 +898,15 @@ pub(crate) mod tests {
         if !head.starts_with("GET /xmpp-websocket") {
             return;
         }
-        if opts.refuse_ws {
+        let nth = opts
+            .refuse_range
+            .is_some_and(|(from, to)| (from..to).contains(&seen.lock().unwrap().upgrades.len()));
+        if opts.refuse_ws || nth {
             seen.lock().unwrap().upgrades.push(head);
-            let _ = sock
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            let reason = opts.refuse_reason.as_deref().unwrap_or("Forbidden");
+            let resp =
+                format!("HTTP/1.1 403 {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes()).await;
             return;
         }
         let key = head
@@ -722,6 +919,7 @@ pub(crate) mod tests {
             s.upgrades.push(head.clone());
             s.said.push(Vec::new());
             s.gone.push(false);
+            s.occupants.push(false);
             s.said.len() - 1
         };
         let accept = {
@@ -806,7 +1004,8 @@ pub(crate) mod tests {
             f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
         }
         f.extend_from_slice(&payload);
-        ws.sock.write_all(&f).await.unwrap();
+        // A client that is gone is not the fake's failure.
+        let _ = ws.sock.write_all(&f).await;
     }
 
     async fn hear(ws: &mut Wsc) -> Option<String> {
@@ -871,6 +1070,9 @@ pub(crate) mod tests {
                 ws.compressed_seen = false;
             }
             record(&t);
+            if t.starts_with("<presence ") {
+                seen.lock().unwrap().occupants[index] = !t.contains("type=\"unavailable\"");
+            }
             if opts
                 .no_answer
                 .is_some_and(|(from, words)| index >= from && t.contains(words))
@@ -895,10 +1097,10 @@ pub(crate) mod tests {
             } else if t.contains("focus_1") {
                 say(ws, "<iq id='focus_1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>").await;
             } else if t.contains("disco_1") {
-                let turn = if opts.turn {
-                    "<service type='turn' host='turn.example' port='3478' transport='udp' username='u' password='p'/>"
-                } else {
-                    ""
+                let turn = match (&opts.services, opts.turn) {
+                    (Some(s), _) => s.as_str(),
+                    (None, true) => "<service type='turn' host='turn.example' port='3478' transport='udp' username='u' password='p'/>",
+                    (None, false) => "",
                 };
                 say(ws, &format!("<iq id='disco_1' type='result' xmlns='jabber:client'><services xmlns='urn:xmpp:extdisco:2'>{turn}<service type='stun' host='stun.example'/></services></iq>")).await;
             } else if t.starts_with("<presence ") {
@@ -910,6 +1112,11 @@ pub(crate) mod tests {
                 if t.contains("type=\"unavailable\"") {
                     say(ws, &format!("<presence from='{to}' type='unavailable' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><status code='110'/></x></presence>")).await;
                     continue;
+                }
+                if let Some((from, gate)) = &opts.hold_join {
+                    if index >= *from {
+                        gate.notified().await;
+                    }
                 }
                 say(ws, &format!("<presence from='{to}' xmlns='jabber:client'><x xmlns='http://jabber.org/protocol/muc#user'><status code='110'/></x></presence>")).await;
                 if let Some(h) = &opts.after_join {
@@ -934,6 +1141,153 @@ pub(crate) mod tests {
             budget: Duration::from_secs(10),
         };
         c
+    }
+
+    const TALK_ROOM: &str =
+        "abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TALK_SIGNAL: &str =
+        "wss://acme.ktalk.ru/jitsi/xmpp-websocket?sessionToken=tok-0123456789abcdef";
+
+    /// A join as a Talk session has it: the signalling URL in the config, the
+    /// fake standing in for its host.
+    fn talk(fake: &Fake) -> JoinConfig {
+        let mut c = quick(fake, "acme.ktalk.ru");
+        c.room = TALK_ROOM.to_owned();
+        c.signal = Some(TALK_SIGNAL.to_owned());
+        c
+    }
+
+    #[tokio::test]
+    async fn a_plain_session_still_asks_for_config_js() {
+        let f = fake(
+            vec![(200, "application/javascript", DOCKER.into())],
+            "meet.jitsi",
+        )
+        .await;
+        let j = join_muc(&quick(&f, "web.example")).await.unwrap();
+        assert_eq!(f.seen.lock().unwrap().config.len(), 1);
+        assert_eq!(j.discovery.found, "meet.jitsi");
+        let up = f.seen.lock().unwrap().upgrades[0].clone();
+        assert!(
+            up.starts_with("GET /xmpp-websocket?room=secret-room HTTP/1.1"),
+            "{up}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_session_asks_no_config_js() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        let j = join_muc(&talk(&f)).await.unwrap();
+        let s = f.seen.lock().unwrap();
+        assert!(s.config.is_empty(), "config.js was asked: {:?}", s.config);
+        assert!(
+            s.said[0][0].contains("to=\"meet.jitsi\""),
+            "{}",
+            s.said[0][0]
+        );
+        drop(s);
+        assert!(j.focus.ready);
+        assert_eq!(j.discovery.failure, "");
+        assert!(!j.fell_back);
+    }
+
+    #[tokio::test]
+    async fn the_signal_url_is_dialed_with_the_room_appended() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        join_muc(&talk(&f)).await.unwrap();
+        let up = f.seen.lock().unwrap().upgrades[0].clone();
+        let first = up.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "GET /xmpp-websocket?sessionToken=tok-0123456789abcdef&room={TALK_ROOM} HTTP/1.1"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_signal_url_dials_nothing() {
+        let f = fake(Vec::new(), "meet.jitsi").await;
+        let mut c = talk(&f);
+        c.signal = Some("ws://acme.ktalk.ru/x?sessionToken=tok-0123456789abcdef".into());
+        let e = join_muc(&c).await.unwrap_err();
+        assert_eq!(e.0, "jitsi join muc: jitsi signalling URL refused");
+        assert!(f.seen.lock().unwrap().upgrades.is_empty());
+    }
+
+    #[test]
+    fn debug_hides_the_signal_the_host_and_the_room() {
+        let c = JoinConfig {
+            signal: Some(TALK_SIGNAL.into()),
+            room: TALK_ROOM.into(),
+            ..JoinConfig::new("acme.ktalk.ru", TALK_ROOM, "n", Duration::from_secs(1))
+        };
+        let shown = format!("{c:?}");
+        for secret in ["acme", "abcdefghijkl", "tok-0123", "sessionToken"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// The upgrade's headers are the library's (`conn.go:148-162`), each
+    /// once, for a plain and a signal session, with the extension line when
+    /// deflate is on.
+    #[tokio::test]
+    async fn the_websocket_carries_the_librarys_headers() {
+        for signal in [false, true] {
+            for deflate in [false, true] {
+                let f = fake(
+                    vec![(200, "application/javascript", DOCKER.into())],
+                    "meet.jitsi",
+                )
+                .await;
+                let mut c = if signal {
+                    talk(&f)
+                } else {
+                    quick(&f, "web.example")
+                };
+                c.deflate = deflate;
+                join_muc(&c).await.unwrap();
+                let up = f.seen.lock().unwrap().upgrades[0].clone();
+                let lines: Vec<&str> = up.lines().skip(1).filter(|l| !l.is_empty()).collect();
+                let mut names: Vec<String> = lines
+                    .iter()
+                    .map(|l| l.split(':').next().unwrap().to_ascii_lowercase())
+                    .collect();
+                names.sort();
+                let mut want: Vec<&str> = vec![
+                    "user-agent",
+                    "origin",
+                    "accept",
+                    "accept-language",
+                    "cache-control",
+                    "pragma",
+                    "sec-fetch-dest",
+                    "sec-fetch-mode",
+                    "sec-fetch-site",
+                    "sec-websocket-protocol",
+                    // The handshake's own.
+                    "host",
+                    "connection",
+                    "upgrade",
+                    "sec-websocket-key",
+                    "sec-websocket-version",
+                ];
+                if deflate {
+                    want.push("sec-websocket-extensions");
+                }
+                want.sort_unstable();
+                assert_eq!(names, want, "signal {signal} deflate {deflate}:\n{up}");
+                for (name, value) in [
+                    ("Accept: ", "*/*"),
+                    ("Accept-Language: ", "en-US,en;q=0.9"),
+                    ("Cache-Control: ", "no-cache"),
+                    ("Pragma: ", "no-cache"),
+                    ("Sec-WebSocket-Protocol: ", "xmpp"),
+                ] {
+                    assert!(lines.contains(&format!("{name}{value}").as_str()), "{up}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

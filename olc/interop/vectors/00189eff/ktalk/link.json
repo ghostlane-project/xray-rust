@@ -1,0 +1,181 @@
+{
+ "pin": "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e",
+ "generator": "internal/auth/ktalk/zz_vectors_test.go",
+ "sources": [
+  "internal/auth/ktalk/ktalk.go (parseLink, roomRE, labelRE)"
+ ],
+ "cases": [
+  {
+   "input": "acme.ktalk.ru/abcdefghijkl",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "HTTPS://acme.ktalk.ru/abcdefghijkl",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "http://acme.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl/",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl//",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl?utm_source=x",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl#top",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "acme.ktalk.ru/abcdefghijkl?next=https://x",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abcdefghijkl#https://x",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme.ktalk.ru:8443/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://user@acme.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://user:pw@acme.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://ACME.KTalk.RU/abcdefghijkl",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://a.ktalk.ru/abcdefghijkl",
+   "host": "a.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ktalk.ru/abcdefghijkl",
+   "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://-acme.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme-.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme-2.ktalk.ru/abcdefghijkl",
+   "host": "acme-2.ktalk.ru",
+   "room": "abcdefghijkl"
+  },
+  {
+   "input": "https://acme_x.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://a.b.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acmektalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.example.org/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru.example.org/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "ftp://acme.ktalk.ru/abcdefghijkl",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/rr",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/rrr",
+   "host": "acme.ktalk.ru",
+   "room": "rrr"
+  },
+  {
+   "input": "https://acme.ktalk.ru/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "host": "acme.ktalk.ru",
+   "room": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+  },
+  {
+   "input": "https://acme.ktalk.ru/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/ab_cd-ef",
+   "host": "acme.ktalk.ru",
+   "room": "ab_cd-ef"
+  },
+  {
+   "input": "https://acme.ktalk.ru/ab.cd",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/abc/def",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru/",
+   "error": "invalid"
+  },
+  {
+   "input": "https://acme.ktalk.ru",
+   "error": "invalid"
+  },
+  {
+   "input": "",
+   "error": "required"
+  },
+  {
+   "input": "   ",
+   "error": "required"
+  },
+  {
+   "input": "  https://acme.ktalk.ru/abcdefghijkl  ",
+   "host": "acme.ktalk.ru",
+   "room": "abcdefghijkl"
+  }
+ ]
+}

@@ -13,6 +13,7 @@ ghostlane-runtime = { path = "../../crates/ghostlane-runtime" }
 libc.workspace = true
 olc-dion = { path = "../olc-dion" }
 olc-jitsi = { path = "../olc-jitsi" }
+olc-ktalk = { path = "../olc-ktalk" }
 olc-mtslink = { path = "../olc-mtslink" }
 olc-muxconn = { path = "../olc-muxconn" }
 olc-net = { path = "../olc-net" }
@@ -43,6 +44,9 @@ shaped-tls = ["olc-net/shaped-tls"]
 # censored network needs it. Built on a GitHub runner: it needs cmake and
 # libclang.
 boring = ["olc-salutejazz/boring"]
+# A test build only: the Jitsi carrier's relay-only test hook
+# (`OLCRTC_TEST_ICE_RELAY=turns443`). No shipped build enables it.
+ice-test-relay = ["olc-jitsi/ice-test-relay"]
 # A test build only: the signalling's TLS (wss:// and https://) trusts the
 # one certificate OLC_TLS_TEST_PIN names (olc-net's `tls-test-pin`): a lab's
 # deployment under the lab's own CA. The shipped client is built without it.

@@ -23,13 +23,23 @@ pub mod link;
 #[cfg(test)]
 mod live_replay;
 pub mod nick;
+pub mod presence;
+pub mod reissue;
 pub mod relaywin;
 pub mod room;
+pub mod seq;
 pub mod session;
 #[cfg(test)]
 mod session_e2e;
+pub mod signal;
 pub mod stanza;
 #[cfg(test)]
+mod talk_e2e;
+#[cfg(test)]
+mod testlog;
+pub mod turnhosts;
+#[cfg(test)]
 mod vectors;
+pub mod withhold;
 pub mod xml;
 pub mod xmpp;

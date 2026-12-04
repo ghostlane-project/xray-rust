@@ -170,7 +170,9 @@ func zzLiveVectors(t *testing.T) {
 
 	wire := &zzLiveWire{}
 	jSess := zzLiveSession(wire, zzLiveRoom, zzLiveJID)
-	pc, err := s.newConferencePeerConnection(jSess)
+	att := s.newAttempt()
+	t.Cleanup(func() { att.cancel(nil) })
+	pc, err := s.newConferencePeerConnection(jSess, att)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2146,6 +2146,7 @@ dependencies = [
  "libc",
  "olc-dion",
  "olc-jitsi",
+ "olc-ktalk",
  "olc-mtslink",
  "olc-muxconn",
  "olc-net",
@@ -2223,12 +2224,14 @@ dependencies = [
  "ghostlane-atomic64",
  "olc-interop",
  "olc-net",
+ "olc-relaywin",
  "olc-rtc",
  "rand 0.8.6",
  "serde_json",
  "sha1",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2239,6 +2242,20 @@ dependencies = [
  "serde_json",
  "socket2",
  "tokio",
+]
+
+[[package]]
+name = "olc-ktalk"
+version = "0.10.0"
+dependencies = [
+ "olc-interop",
+ "olc-net",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2297,6 +2314,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-relaywin"
+version = "0.10.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "olc-rtc"
 version = "0.10.0"
 dependencies = [
@@ -2331,6 +2355,7 @@ version = "0.10.0"
 dependencies = [
  "ghostlane-atomic64",
  "olc-net",
+ "olc-relaywin",
  "olc-rtc",
  "rand 0.8.6",
  "serde",

@@ -102,6 +102,32 @@ pub fn load_engine(name: &str) -> Value {
     file["cases"].clone()
 }
 
+/// The bytes of a vector file that has no envelope (`name` relative to
+/// [`engine_vectors_dir`]), after checking them against the sidecar
+/// `<name without .json>.pin.json`: an engine envelope (read with
+/// [`load_engine`], so its pin is checked) whose `cases.sha256` is the SHA-256
+/// of the bytes.
+///
+/// # Panics
+/// When the file or its sidecar is missing or unreadable, the sidecar names
+/// another pin or holds no digest, or the digest is not the file's.
+#[must_use]
+pub fn load_engine_raw(name: &str) -> Vec<u8> {
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    let sidecar = load_engine(&format!("{stem}.pin.json"));
+    let want = sidecar["sha256"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{stem}.pin.json holds no sha256"));
+    let path = engine_vectors_dir().join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert_eq!(
+        sha256_hex(&bytes),
+        want,
+        "{name} does not match its pin file ({stem}.pin.json)"
+    );
+    bytes
+}
+
 /// Lowercase hex.
 #[must_use]
 pub fn hex(bytes: &[u8]) -> String {

@@ -1,0 +1,1219 @@
+{
+ "pin": "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e",
+ "generator": "internal/engine/jitsi/zz_vectors_talk_test.go",
+ "sources": [
+  "internal/relaywin/relaywin.go",
+  "internal/engine/jitsi/relaywindow.go (defaultRelayTiming)"
+ ],
+ "cases": [
+  {
+   "name": "a_fast_leg_grows_to_the_cap",
+   "steps": [
+    {
+     "op": {
+      "op": "sent",
+      "n": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 1000,
+      "size": 65536,
+      "on": false,
+      "in_flight": 1000
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "moved": true,
+      "turned_on": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 66536,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 0
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 66536,
+      "at_ms": 100
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 100
+     },
+     "want": {
+      "due": true,
+      "counter": 132072,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 100
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 132072,
+      "at_ms": 200
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 200
+     },
+     "want": {
+      "due": true,
+      "counter": 197608,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 200
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 197608,
+      "at_ms": 300
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 300
+     },
+     "want": {
+      "due": true,
+      "counter": 263144,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 300
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 263144,
+      "at_ms": 400
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 400
+     },
+     "want": {
+      "due": true,
+      "counter": 328680,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 400
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 328680,
+      "at_ms": 500
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 500
+     },
+     "want": {
+      "due": true,
+      "counter": 394216,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 500
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 394216,
+      "at_ms": 600
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 600
+     },
+     "want": {
+      "due": true,
+      "counter": 459752,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 600
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 459752,
+      "at_ms": 700
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 700
+     },
+     "want": {
+      "due": true,
+      "counter": 525288,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 700
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 525288,
+      "at_ms": 800
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 800
+     },
+     "want": {
+      "due": true,
+      "counter": 590824,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 800
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 590824,
+      "at_ms": 900
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 900
+     },
+     "want": {
+      "due": true,
+      "counter": 656360,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 900
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 656360,
+      "at_ms": 1000
+     },
+     "want": {
+      "moved": true,
+      "size": 196608,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 1000
+     },
+     "want": {
+      "due": true,
+      "counter": 721896,
+      "size": 196608,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 1000
+     },
+     "want": {
+      "ok": true,
+      "size": 196608,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 721896,
+      "at_ms": 1100
+     },
+     "want": {
+      "moved": true,
+      "size": 196608,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 1100
+     },
+     "want": {
+      "due": true,
+      "counter": 787432,
+      "size": 196608,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 1100
+     },
+     "want": {
+      "ok": true,
+      "size": 196608,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 787432,
+      "at_ms": 1200
+     },
+     "want": {
+      "moved": true,
+      "size": 196608,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "size",
+      "at_ms": 1300
+     },
+     "want": {
+      "size": 196608,
+      "on": true,
+      "in_flight": 0
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_slow_leg_settles_at_its_rate_times_the_horizon",
+   "steps": [
+    {
+     "op": {
+      "op": "sent",
+      "n": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 1000,
+      "size": 65536,
+      "on": false,
+      "in_flight": 1000
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "moved": true,
+      "turned_on": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 65536,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 66536,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 0
+     },
+     "want": {
+      "ok": false,
+      "size": 65536,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 9192,
+      "at_ms": 1000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 1000
+     },
+     "want": {
+      "due": true,
+      "counter": 74728,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 1000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 17384,
+      "at_ms": 2000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 2000
+     },
+     "want": {
+      "due": true,
+      "counter": 82920,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 2000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 25576,
+      "at_ms": 3000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 3000
+     },
+     "want": {
+      "due": true,
+      "counter": 91112,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 3000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 33768,
+      "at_ms": 4000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 4000
+     },
+     "want": {
+      "due": true,
+      "counter": 99304,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 4000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 41960,
+      "at_ms": 5000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 5000
+     },
+     "want": {
+      "due": true,
+      "counter": 107496,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 5000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 50152,
+      "at_ms": 6000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 6000
+     },
+     "want": {
+      "due": true,
+      "counter": 115688,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 6000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 58344,
+      "at_ms": 7000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 7000
+     },
+     "want": {
+      "due": true,
+      "counter": 123880,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 7000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 66536,
+      "at_ms": 8000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 8000
+     },
+     "want": {
+      "due": true,
+      "counter": 132072,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 8000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 74728,
+      "at_ms": 9000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 9000
+     },
+     "want": {
+      "due": true,
+      "counter": 140264,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 9000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 82920,
+      "at_ms": 10000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 10000
+     },
+     "want": {
+      "due": true,
+      "counter": 148456,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 10000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 91112,
+      "at_ms": 11000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 11000
+     },
+     "want": {
+      "due": true,
+      "counter": 156648,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 11000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 99304,
+      "at_ms": 12000
+     },
+     "want": {
+      "moved": true,
+      "size": 24576,
+      "on": true,
+      "in_flight": 57344
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 8192,
+      "at_ms": 12000
+     },
+     "want": {
+      "due": true,
+      "counter": 164840,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 12000
+     },
+     "want": {
+      "ok": false,
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    },
+    {
+     "op": {
+      "op": "size",
+      "at_ms": 12000
+     },
+     "want": {
+      "size": 24576,
+      "on": true,
+      "in_flight": 65536
+     }
+    }
+   ]
+  },
+  {
+   "name": "the_first_sized_window_is_64_kib",
+   "steps": [
+    {
+     "op": {
+      "op": "size",
+      "at_ms": 0
+     },
+     "want": {
+      "size": 196608,
+      "on": false,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 1,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 1,
+      "size": 65536,
+      "on": false,
+      "in_flight": 1
+     }
+    },
+    {
+     "op": {
+      "op": "size",
+      "at_ms": 0
+     },
+     "want": {
+      "size": 65536,
+      "on": false,
+      "in_flight": 1
+     }
+    }
+   ]
+  },
+  {
+   "name": "an_interval_without_a_held_sender_is_not_measured",
+   "steps": [
+    {
+     "op": {
+      "op": "sent",
+      "n": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "due": true,
+      "counter": 1000,
+      "size": 65536,
+      "on": false,
+      "in_flight": 1000
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 1000,
+      "at_ms": 0
+     },
+     "want": {
+      "moved": true,
+      "turned_on": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 10,
+      "at_ms": 500
+     },
+     "want": {
+      "size": 65536,
+      "on": true,
+      "in_flight": 10
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 500
+     },
+     "want": {
+      "ok": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 10
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 1010,
+      "at_ms": 1500
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "sent",
+      "n": 10,
+      "at_ms": 2000
+     },
+     "want": {
+      "size": 65536,
+      "on": true,
+      "in_flight": 10
+     }
+    },
+    {
+     "op": {
+      "op": "room",
+      "at_ms": 2000
+     },
+     "want": {
+      "ok": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 10
+     }
+    },
+    {
+     "op": {
+      "op": "echo",
+      "counter": 1020,
+      "at_ms": 3000
+     },
+     "want": {
+      "moved": true,
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    },
+    {
+     "op": {
+      "op": "size",
+      "at_ms": 3000
+     },
+     "want": {
+      "size": 65536,
+      "on": true,
+      "in_flight": 0
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "olc-ktalk"
+description = "The olcRTC Kontur Talk guest session, ported from the Go engine at its Kontur Talk pin (internal/auth/ktalk): the room link, the browser identity and the three calls that give the Jitsi conference id and the signalling URL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+olc-net = { path = "../olc-net" }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+olc-interop = { path = "../interop/oracle-client" }
+tokio = { workspace = true, features = ["test-util"] }

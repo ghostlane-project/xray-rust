@@ -136,6 +136,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     rows.extend(vkcalls_rows());
     rows.extend(dion_rows());
     rows.extend(jitsi_rows());
+    rows.extend(ktalk_rows());
     #[cfg(feature = "boring")]
     rows.extend(turns_rows());
     rows
@@ -213,6 +214,53 @@ fn jitsi_rows() -> [Row; 9] {
             burst: 400 << 10,
             formula: "derived, not measured: miniz_oxide's compressor (made at the first message \
                       of 128 bytes or more) and the 32 KiB inflate window",
+        },
+    ]
+}
+
+/// The guest credentials a Talk link keeps for its rejoin and the join in
+/// progress: the space's host (a DNS name, at most 253 bytes), the token
+/// (`tokenRE`, at most 512), the conference id (read from an answer of at
+/// most [`olc_ktalk::api::BODY_LIMIT`]), and the signalling URL (the scheme,
+/// the host, the path and the query with the token escaped to three bytes a
+/// byte at most). The join's copy and the refresh's are the two that can
+/// exist at once.
+const KTALK_CREDENTIALS: usize =
+    253 + 512 + olc_ktalk::api::BODY_LIMIT + (8 + 253 + 64 + 14 + 3 * 512);
+
+/// Kontur Talk's rows, beside Jitsi's: what the guest session and the
+/// sequenced frames hold. The caps are the crates' bounds.
+fn ktalk_rows() -> [Row; 3] {
+    use olc_jitsi::frame::MAX_MESSAGE;
+    use olc_jitsi::seq::MAX_STREAMS;
+    [
+        Row {
+            layer: "Kontur Talk guest-session answer (one call at a time)",
+            cap: olc_ktalk::api::BODY_LIMIT,
+            burst: 1 << 10,
+            formula: "olc_ktalk's BODY_LIMIT (1 MiB): the three calls run one after another, \
+                      each answer read up to the limit and dropped when decoded; a longer \
+                      answer fails the call; the answers are a few hundred bytes",
+        },
+        Row {
+            layer: "Kontur Talk sequence lanes and streams",
+            cap: MAX_STREAMS * (12 + 21 + MAX_MESSAGE),
+            // A client has one lane and hears one server.
+            burst: 12 + 21 + 2 * 64,
+            formula: "MAX_STREAMS (256) x (a lane of 12 bytes, a client's lane being under \
+                      the empty name, + a stream of 21 bytes + the endpoint's name, which \
+                      comes inside a bridge message: at most MAX_MESSAGE, 16 KiB); the oldest \
+                      entry goes when a table is full",
+        },
+        Row {
+            layer: "Kontur Talk guest credentials (kept for the rejoin)",
+            cap: 2 * KTALK_CREDENTIALS,
+            // The service's: a host, a token, a 77-byte conference id and
+            // the URL, held twice at the rejoin.
+            burst: 2 * (253 + 512 + 77 + 600),
+            formula: "twice KTALK_CREDENTIALS: host (253), token (512), the conference id \
+                      (at most BODY_LIMIT) and the signalling URL (at most 1.8 KiB), the join's \
+                      copy and the refresh's while both exist; zeroed on drop",
         },
     ]
 }
@@ -599,6 +647,51 @@ mod tests {
         assert_eq!((SEND_BACKLOG_PACKETS, SEND_PACKET_MAX), (256, 1200));
         assert!(row.cap <= 512 << 10, "{}", row.cap);
         assert_eq!(row.burst, READ_BUF);
+    }
+
+    /// Talk's rows are the crates' constants, each burst is under its cap.
+    #[test]
+    fn ktalk_rows_fit_the_budget() {
+        let rows = budget();
+        let talk: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("Kontur Talk"))
+            .collect();
+        assert_eq!(talk.len(), 3);
+        let row = |name: &str| *talk.iter().find(|r| r.layer.contains(name)).unwrap();
+        assert_eq!(row("answer").cap, olc_ktalk::api::BODY_LIMIT);
+        assert_eq!(olc_ktalk::api::BODY_LIMIT, 1 << 20);
+        assert_eq!(olc_jitsi::seq::MAX_STREAMS, 256);
+        assert_eq!(
+            row("lanes and streams").cap,
+            olc_jitsi::seq::MAX_STREAMS * (12 + 21 + olc_jitsi::frame::MAX_MESSAGE)
+        );
+        assert_eq!(row("credentials").cap, 2 * KTALK_CREDENTIALS);
+        for r in &talk {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
+        let burst: usize = talk.iter().map(|r| r.burst).sum();
+        assert!(burst <= 16 << 10, "{burst}");
+        let cap: usize = talk.iter().map(|r| r.cap).sum();
+        assert!(cap <= 8 << 20, "{cap}");
+    }
+
+    /// A datachannel record at its largest (the smux frame at the data
+    /// channel's payload size, the record's header and the seal's tag)
+    /// rides in one Talk frame.
+    #[test]
+    fn the_largest_datachannel_record_fits_a_talk_frame() {
+        let record = olc_smux::DATACHANNEL_MAX_PAYLOAD + olc_wire::record::WIRE_OVERHEAD;
+        assert!(
+            record <= olc_jitsi::frame::SEQ_MAX_BODY,
+            "{record} > {}",
+            olc_jitsi::frame::SEQ_MAX_BODY
+        );
+        assert_eq!(
+            olc_jitsi::frame::SEQ_MAX_BODY,
+            olc_jitsi::frame::MAX_MESSAGE - olc_jitsi::frame::SEQ_HEADER
+        );
     }
 
     /// DION's rows are the crate's constants, and each burst is under its cap.

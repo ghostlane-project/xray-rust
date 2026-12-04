@@ -45,3 +45,6 @@ rooms = ["dep:olc-ffi", "dep:olc-net", "dep:olc-rtc"]
 # The rooms' DTLS from BoringSSL (olc-ffi's `boring`); the shipped engine is
 # built with it. Needs cmake and libclang.
 boring = ["rooms", "olc-ffi/boring"]
+# A test build only: the Jitsi carrier's relay-only test hook (olc-ffi's
+# `ice-test-relay`). No shipped build enables it.
+ice-test-relay = ["rooms", "olc-ffi/ice-test-relay"]

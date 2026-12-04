@@ -99,6 +99,7 @@ type State struct {
 type Hub struct {
 	plain, tlsLn net.Listener
 	srv          *http.Server
+	mux          *http.ServeMux
 	udp          net.PacketConn
 	api          *webrtc.API
 	cert         tls.Certificate
@@ -206,6 +207,7 @@ func Start() (*Hub, error) {
 	mux.HandleFunc("/config.js", h.serveConfig)
 	mux.HandleFunc("/xmpp-websocket", h.serveWS)
 	mux.HandleFunc(boshPath, h.serveBOSH)
+	h.mux = mux
 	h.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = h.srv.Serve(h.plain) }()
 	go func() { _ = h.srv.Serve(h.tlsLn) }()
@@ -243,6 +245,16 @@ func (h *Hub) Base() string { return "http://" + h.plain.Addr().String() }
 
 // WSURL is the plain WebSocket URL (the Rust client's ws_url).
 func (h *Hub) WSURL() string { return "ws://" + h.plain.Addr().String() + "/xmpp-websocket" }
+
+// Handle adds a handler to both listeners: what a deployment in front of the
+// Jitsi stack serves of its own (the Kontur Talk fake's guest-session API,
+// internal/engine/ktalkfake).
+func (h *Hub) Handle(pattern string, handler http.Handler) { h.mux.Handle(pattern, handler) }
+
+// ServeWebSocket serves the XMPP WebSocket of the room r's query names
+// (`room`), as /xmpp-websocket does: for a front that checks its own
+// credentials first and names the room itself.
+func (h *Hub) ServeWebSocket(w http.ResponseWriter, r *http.Request) { h.serveWS(w, r) }
 
 // FixJID makes the next connection's bound JID user part `user` (at least 8
 // characters: its first 8 are the client's nick); fixed JIDs are used in the
@@ -368,6 +380,9 @@ type Room struct {
 	state   State
 	sids    int
 	sidn    map[string]int // sessions offered, by nick
+	// dropNick and dropArmed: DropNextToClient's pending drop (zz_bridge.go).
+	dropNick  string
+	dropArmed bool
 }
 
 // Name is the room's name.
@@ -415,6 +430,25 @@ func (r *Room) Occupants() []string {
 		out = append(out, c.nick)
 	}
 	return out
+}
+
+// Kick ends the XMPP connection of the member nick from the server's side,
+// as a Prosody that drops a guest does; false when no member has that nick.
+func (r *Room) Kick(nick string) bool {
+	r.mu.Lock()
+	var found *conn
+	for _, c := range r.members {
+		if c.nick == nick {
+			found = c
+			break
+		}
+	}
+	r.mu.Unlock()
+	if found == nil {
+		return false
+	}
+	found.hangUp()
+	return true
 }
 
 func (r *Room) closeAll() {

@@ -62,6 +62,9 @@ pub struct Epochs {
     endpoint: Option<String>,
     endpoint_seen: Option<Instant>,
     last_reconnect: Option<Instant>,
+    windows_reset: bool,
+    /// Counts the writes of the latch ([`Epochs::latch_generation`]).
+    latch_gen: u64,
 }
 
 impl Epochs {
@@ -77,6 +80,8 @@ impl Epochs {
             endpoint: None,
             endpoint_seen: None,
             last_reconnect: None,
+            windows_reset: false,
+            latch_gen: 0,
         }
     }
 
@@ -101,6 +106,29 @@ impl Epochs {
     #[must_use]
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
+    }
+
+    /// How many times the latch was written: bumped by a latch, a move and a
+    /// clear alike, so the same endpoint latched again after a clear is
+    /// another latch (the identity of Go's pointer in `peerEndpoint`). A frame
+    /// from the endpoint already latched writes nothing.
+    #[must_use]
+    pub fn latch_generation(&self) -> u64 {
+        self.latch_gen
+    }
+
+    /// The latch and the generation it was written in.
+    #[must_use]
+    pub fn latched(&self) -> Option<(u64, &str)> {
+        self.endpoint.as_deref().map(|e| (self.latch_gen, e))
+    }
+
+    /// Forgets the latched endpoint alone: the confirmed peer stays (the
+    /// presence watch, once the server has left the room).
+    pub fn clear_latch(&mut self) {
+        self.endpoint = None;
+        self.endpoint_seen = None;
+        self.latch_gen += 1;
     }
 
     /// The local epoch as the peer id the layers above exchange: eight hex
@@ -140,28 +168,59 @@ impl Epochs {
         let Some((sender, receiver, body)) = self.parse(payload) else {
             return DROPPED;
         };
-        let mut reset_windows = false;
-        if self.require_targeted {
-            if receiver != self.local {
-                return DROPPED;
-            }
-            if self.peer != 0 && sender != self.peer {
-                return DROPPED;
-            }
-        } else if self.peer == 0 {
-            self.peer = sender;
-        } else if self.peer != sender {
-            // A peer epoch change is fresh peer state, not a reason to
-            // reconnect: a fresh peer starts a fresh relay window.
-            self.peer = sender;
-            reset_windows = true;
+        if !self.accept(from, sender, receiver, now) {
+            return DROPPED;
         }
-        if !self.require_targeted || self.peer != 0 {
-            self.latch_endpoint(from, now);
-        }
+        let reset_windows = self.take_windows_reset();
+        self.latch_delivered(from, now);
         Received {
             body: Some(body.to_vec()),
             reset_windows,
+        }
+    }
+
+    /// The acceptance rules on the two epochs of a frame whose header the
+    /// caller has read, whatever the frame's magic (`parseEpochFrame`'s
+    /// epoch checks and `acceptEpochFrame`): a frame from epoch 0 or from
+    /// ourselves, or addressed to another epoch than ours, is refused; a
+    /// session that requires a targeted peer also refuses what is not
+    /// addressed to it and what is not from its confirmed peer; any other
+    /// learns the sender as the peer, and a changed peer is noted for
+    /// [`Epochs::take_windows_reset`]. It never moves the latch: the caller
+    /// does that once the frame is delivered ([`Epochs::latch_delivered`]).
+    ///
+    /// `from` and `now` are the call shape of [`Epochs::receive`] and unused
+    /// here, the latch being the caller's.
+    pub fn accept(&mut self, _from: &str, sender: u32, receiver: u32, _now: Instant) -> bool {
+        if sender == 0 || sender == self.local {
+            return false;
+        }
+        if receiver != 0 && receiver != self.local {
+            return false;
+        }
+        if self.require_targeted {
+            return receiver == self.local && (self.peer == 0 || sender == self.peer);
+        }
+        if self.peer != 0 && self.peer != sender {
+            // A peer epoch change is fresh peer state, not a reason to
+            // reconnect: a fresh peer starts a fresh relay window.
+            self.windows_reset = true;
+        }
+        self.peer = sender;
+        true
+    }
+
+    /// Whether a peer change was accepted since the last call: the relay
+    /// windows start over. Clears the note.
+    pub fn take_windows_reset(&mut self) -> bool {
+        std::mem::take(&mut self.windows_reset)
+    }
+
+    /// Moves the latch for a delivered frame from `from`: only once a peer
+    /// is bound, for a session that requires a targeted peer.
+    pub fn latch_delivered(&mut self, from: &str, now: Instant) {
+        if !self.require_targeted || self.peer != 0 {
+            self.latch_endpoint(from, now);
         }
     }
 
@@ -175,6 +234,7 @@ impl Epochs {
         self.endpoint_seen = Some(now);
         if self.endpoint.as_deref() != Some(from) {
             self.endpoint = Some(from.to_owned());
+            self.latch_gen += 1;
         }
     }
 
@@ -212,6 +272,7 @@ impl Epochs {
     pub fn reset_peer(&mut self) {
         self.endpoint = None;
         self.endpoint_seen = None;
+        self.latch_gen += 1;
         self.peer = 0;
     }
 
@@ -386,6 +447,42 @@ mod tests {
         assert_eq!(e.endpoint(), Some("server"));
     }
 
+    /// `accept` is the rules on two epochs, with no header and no latch.
+    #[test]
+    fn accept_judges_two_epochs_and_never_latches() {
+        let mut e = Epochs::new(0x4444, false);
+        assert!(!e.accept("a", 0, 0, NOW()), "sender 0");
+        assert!(!e.accept("a", 0x4444, 0, NOW()), "our own");
+        assert!(!e.accept("a", 0x1111, 0x9999, NOW()), "another receiver");
+        assert!(e.accept("a", 0x1111, 0, NOW()));
+        assert_eq!(e.peer_epoch(), 0x1111);
+        assert_eq!(e.endpoint(), None, "the caller latches");
+        assert!(!e.take_windows_reset(), "the first peer is learned");
+        assert!(e.accept("a", 0x2222, 0x4444, NOW()));
+        assert!(
+            e.take_windows_reset(),
+            "a changed peer starts the windows over"
+        );
+        assert!(!e.take_windows_reset(), "and it is noted once");
+        let mut t = Epochs::new(0x4444, true);
+        assert!(
+            !t.accept("a", 0x1111, 0, NOW()),
+            "targeted: not addressed to us"
+        );
+        assert!(t.accept("a", 0x1111, 0x4444, NOW()));
+        assert_eq!(t.peer_epoch(), 0, "targeted: nothing is learned");
+        t.confirm_peer("00001111").unwrap();
+        assert!(
+            !t.accept("a", 0x2222, 0x4444, NOW()),
+            "not the confirmed peer"
+        );
+        t.latch_delivered("srv", NOW());
+        assert_eq!(t.endpoint(), Some("srv"));
+        let mut unbound = Epochs::new(0x4444, true);
+        unbound.latch_delivered("srv", NOW());
+        assert_eq!(unbound.endpoint(), None, "no peer is bound yet");
+    }
+
     #[test]
     fn confirming_a_peer() {
         let mut e = Epochs::new(7, true);
@@ -532,5 +629,44 @@ mod tests {
         e.note_reconnect(t0);
         assert!(e.in_reconnect_grace(t0 + Duration::from_secs(19)));
         assert!(!e.in_reconnect_grace(t0 + Duration::from_secs(20)));
+    }
+
+    /// Every write of the latch is a new generation; a frame from the
+    /// endpoint already latched is none.
+    #[test]
+    fn the_latch_generation_counts_the_writes_of_the_latch() {
+        let mut e = Epochs::new(0x4444, false);
+        assert_eq!((e.latch_generation(), e.latched()), (0, None));
+        e.latch_endpoint("srv00001", NOW());
+        let g1 = e.latch_generation();
+        assert_eq!(e.latched(), Some((g1, "srv00001")));
+        // The same endpoint again, frame after frame: nothing is written.
+        e.latch_endpoint("srv00001", NOW());
+        e.latch_endpoint("", NOW());
+        assert_eq!(e.latch_generation(), g1);
+        // A move is a write.
+        e.latch_endpoint("srv00002", NOW());
+        let g2 = e.latch_generation();
+        assert!(g2 > g1);
+        // A clear is a write, and the same name latched after it is another
+        // latch.
+        e.clear_latch();
+        assert_eq!(e.latched(), None);
+        let g3 = e.latch_generation();
+        assert!(g3 > g2);
+        e.latch_endpoint("srv00002", NOW());
+        let g4 = e.latch_generation();
+        assert!(g4 > g3);
+        assert_eq!(e.latched(), Some((g4, "srv00002")));
+        // Forgetting the peer clears the latch too; clear_latch keeps the
+        // confirmed peer.
+        e.confirm_peer("0000beef").unwrap();
+        e.clear_latch();
+        assert_eq!(e.peer_epoch(), 0xbeef);
+        e.latch_endpoint("srv00003", NOW());
+        let g5 = e.latch_generation();
+        e.reset_peer();
+        assert!(e.latch_generation() > g5);
+        assert_eq!((e.latched(), e.peer_epoch()), (None, 0));
     }
 }

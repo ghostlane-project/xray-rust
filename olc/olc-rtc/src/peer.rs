@@ -804,6 +804,17 @@ impl Peer {
         }
     }
 
+    /// The kind of the pair media goes on, as the driver keeps it: `None`
+    /// until media went out on the nominated pair. No address is exposed.
+    #[must_use]
+    pub fn path_kind(&self) -> Option<PathKind> {
+        lock(&self.sh.path).map(|(kind, _)| match kind {
+            "relay" => PathKind::Relay,
+            "tcp" => PathKind::Tcp,
+            _ => PathKind::DirectUdp,
+        })
+    }
+
     /// Whether the driver has ended.
     #[must_use]
     pub fn is_ended(&self) -> bool {
@@ -1597,6 +1608,18 @@ fn feed_udp<E>(sh: &Shared, now: Instant, r: Result<Receive<'_>, E>) -> Result<b
     feed(sh, now, r)
 }
 
+/// The kind of path media goes on: what [`Peer::path_kind`] says of the
+/// nominated pair. No address is part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// Through a TURN allocation.
+    Relay,
+    /// The host socket: a host or server-reflexive pair.
+    DirectUdp,
+    /// An ICE-TCP connection.
+    Tcp,
+}
+
 /// The kind of path media went on last ([`note_path`]), or `none yet`.
 fn path_kind(sh: &Shared) -> &'static str {
     lock(&sh.path).map_or("none yet", |(kind, _)| kind)
@@ -1927,6 +1950,59 @@ mod tests {
             a.close();
             b.close();
             server.close().await.unwrap();
+        })
+        .await;
+    }
+
+    /// The kind a peer reports is the nominated pair's: a relay through a
+    /// TURN allocation, a direct one through the host socket; none before
+    /// media went out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_path_kind_is_the_nominated_pairs() {
+        bounded(async {
+            crate::init();
+            // Through the in-process TURN server.
+            let (server, entry) = crate::testing::turn_server().await;
+            let mut ca = config("a", 1 << 20);
+            ca.turn = vec![entry];
+            ca.relay_only = true;
+            let (a, mut a_rx) = Peer::start(&ca).unwrap();
+            let (b, mut b_rx) = Peer::start(&config("b", 1 << 20)).unwrap();
+            assert_eq!(a.path_kind(), None, "nothing went out yet");
+            let id = negotiate(&a, &b);
+            a.gather().unwrap();
+            let cb = Candidate::from_sdp_string(&b.add_host_candidate().unwrap()).unwrap();
+            a.add_remote_candidate(cb);
+            let line = loop {
+                match a_rx.recv().await {
+                    Some(PeerEvent::LocalCandidate(line)) => break line,
+                    Some(PeerEvent::Closed(r)) => panic!("a closed: {r}"),
+                    None => panic!("a's queue ended"),
+                    Some(_) => {}
+                }
+            };
+            b.add_remote_candidate(Candidate::from_sdp_string(&line).unwrap());
+            both_open(&mut a_rx, &mut b_rx).await;
+            send_through(&a, &mut b_rx, id, 5, 1_000).await;
+            assert_eq!(a.path_kind(), Some(PathKind::Relay));
+            a.close();
+            b.close();
+            server.close().await.unwrap();
+
+            // Host candidates only.
+            let (a, mut a_rx) = Peer::start(&config("a", 1 << 20)).unwrap();
+            let (b, mut b_rx) = Peer::start(&config("b", 1 << 20)).unwrap();
+            let id = negotiate(&a, &b);
+            let host = a.gather().unwrap().expect("a host candidate");
+            let ca = Candidate::from_sdp_string(&host).unwrap();
+            let cb = Candidate::from_sdp_string(&b.add_host_candidate().unwrap()).unwrap();
+            a.add_remote_candidate(cb);
+            b.add_remote_candidate(ca);
+            both_open(&mut a_rx, &mut b_rx).await;
+            send_through(&a, &mut b_rx, id, 5, 1_000).await;
+            assert_eq!(a.path_kind(), Some(PathKind::DirectUdp));
+            a.close();
+            b.close();
         })
         .await;
     }

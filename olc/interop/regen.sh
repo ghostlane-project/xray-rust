@@ -48,6 +48,9 @@ pkgs=(
 	./internal/engine/dion
 	# Jitsi: the room link, and the engine's pure parts.
 	./internal/auth/jitsi
+	# Kontur Talk: the guest session (internal/auth/ktalk); its wire and relay
+	# half is in internal/engine/jitsi below (TestZZVectorsTalk).
+	./internal/auth/ktalk
 	./internal/engine/jitsi
 	./internal/engine/jitsifake
 	./internal/engine
@@ -77,6 +80,12 @@ expected=(
 	jitsi/room.json jitsi/nick.json jitsi/configjs.json jitsi/frames.json jitsi/epoch.json
 	# The fake's half (internal/engine/jitsifake): what the engine says to a room.
 	jitsi/transcript.json jitsi/handshake.json jitsi/offer.json jitsi/accept.json jitsi/relaywin.json
+	# Kontur Talk (engine pin only): the room link, the guest's requests, the
+	# status classes and the credentials (internal/auth/ktalk), the wire's
+	# contract copied as the engine keeps it with its sidecar, the engine's
+	# constants and texts, and the sized relay window's scripts.
+	ktalk/link.json ktalk/requests.json ktalk/classes.json ktalk/credentials.json
+	jitsi/ktalk_frames.json jitsi/ktalk_frames.pin.json jitsi/talk_constants.json jitsi/relay_sized.json
 	# The same engine over BOSH, its WebSocket refused (zz_vectors_bosh_test.go).
 	jitsi/bosh.json
 	# A real deployment's session-initiate, kept as it arrived, through the
@@ -116,7 +125,7 @@ for run in 1 2; do
 	rm -rf "$out"
 	mkdir -p "$out"
 	OLC_VECTORS_OUT=$out OLC_VECTORS_PIN=$OLC_PIN GOFLAGS=-mod=readonly \
-		go test -count=1 -tags "$OLC_GO_TAGS" -run '^TestZZVectors$' "${pkgs[@]}"
+		go test -count=1 -tags "$OLC_GO_TAGS" -run '^TestZZVectors(Talk)?$' "${pkgs[@]}"
 done
 cd "$OLC_INTEROP"
 olc_guard "$engine"

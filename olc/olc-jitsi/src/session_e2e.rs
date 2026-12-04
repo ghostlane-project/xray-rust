@@ -35,7 +35,7 @@ use crate::jingle::parse::parse_stanza;
 use crate::jingle::sdp::to_sdp;
 use crate::join::tests::{fake_with, gone, AfterJoin, Fake, Opts};
 use crate::join::{JoinConfig, Limits};
-use crate::relaywin::Timing;
+use crate::relaywin::default_timing;
 use crate::session::{Session, SessionConfig, CHANNEL_LABEL, CHANNEL_PROTOCOL};
 
 const MIDS: [&str; 3] = ["audio", "video", "data"];
@@ -72,7 +72,7 @@ fn config(name: &'static str) -> PeerConfig {
     }
 }
 
-async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
+pub(crate) async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
     for _ in 0..500 {
         if f() {
             return;
@@ -84,15 +84,15 @@ async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
 
 /// The JVB: a peer that offers audio, video and data, and the loop that plays
 /// the bridge's part on the client's channel.
-struct Jvb {
+pub(crate) struct Jvb {
     peer: Peer,
     pending: Option<SdpPendingOffer>,
     old_mids: Vec<String>,
-    offer: String,
+    pub(crate) offer: String,
     events: Option<mpsc::Receiver<PeerEvent>>,
 }
 
-fn jvb() -> Jvb {
+pub(crate) fn jvb() -> Jvb {
     olc_rtc::init();
     let (peer, events) = Peer::start(&config("jvb")).unwrap();
     let (offer, pending) = peer.with_rtc(|rtc| {
@@ -123,7 +123,7 @@ fn jvb() -> Jvb {
 }
 
 /// The offer as the focus's `session-initiate`.
-fn initiate(offer: &str) -> String {
+pub(crate) fn initiate(offer: &str) -> String {
     format!(
         "<iq from='secret-room@muc.meet.jitsi/focus' to='x@meet.jitsi/res' id='si1' type='set' xmlns='jabber:client'>\
          <jingle xmlns='urn:xmpp:jingle:1' action='session-initiate' initiator='secret-room@muc.meet.jitsi/focus' sid='sid-e2e'>{}</jingle></iq>",
@@ -132,17 +132,17 @@ fn initiate(offer: &str) -> String {
 }
 
 /// The bridge side of one peer connection, once the client has answered.
-struct Side {
-    peer: Peer,
-    frames: mpsc::UnboundedReceiver<Message>,
-    chan: Arc<Mutex<Option<ChannelId>>>,
+pub(crate) struct Side {
+    pub(crate) peer: Peer,
+    pub(crate) frames: mpsc::UnboundedReceiver<Message>,
+    pub(crate) chan: Arc<Mutex<Option<ChannelId>>>,
     seen_cfg: Arc<Mutex<Option<(String, String)>>>,
     video_in: Arc<AtomicU64>,
 }
 
 /// Takes the client's `session-accept` as the answer of `jvb` and plays the
 /// bridge: the hello is answered, the client's frames are handed to the test.
-async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
+pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
     let j = parse_stanza(accept).unwrap();
     let candidates: Vec<String> = j
         .contents
@@ -238,9 +238,9 @@ impl Side {
     }
 }
 
-const DOCKER: &str = "var config = {};\nconfig.hosts = {};\nconfig.hosts.domain = 'meet.jitsi';\nconfig.hosts.muc = 'muc.meet.jitsi';\n";
+pub(crate) const DOCKER: &str = "var config = {};\nconfig.hosts = {};\nconfig.hosts.domain = 'meet.jitsi';\nconfig.hosts.muc = 'muc.meet.jitsi';\n";
 
-type Pool = Arc<Mutex<Vec<Option<Jvb>>>>;
+pub(crate) type Pool = Arc<Mutex<Vec<Option<Jvb>>>>;
 
 /// A Jicofo that offers a new bridge peer's offer each time a client joins.
 async fn fake_jicofo(pool: &Pool, offers: bool) -> Fake {
@@ -304,7 +304,9 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
             r.fetch_add(1, Ordering::Relaxed);
         }),
         times,
-        timing: Timing::default(),
+        timing: default_timing(),
+        frame: crate::seq::FrameMode::Plain,
+        refresh: None,
     })
     .await
     .expect("the join");
@@ -312,7 +314,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
 }
 
 /// Waits for connection `index`'s `session-accept` and returns it.
-async fn accept_of(f: &Fake, index: usize) -> String {
+pub(crate) async fn accept_of(f: &Fake, index: usize) -> String {
     for _ in 0..500 {
         {
             let s = f.seen.lock().unwrap();
@@ -342,7 +344,7 @@ async fn accept_of(f: &Fake, index: usize) -> String {
     panic!("NOACCEPT on connection {index}: {}", shown.join(" "));
 }
 
-fn take_jvb(pool: &Pool, index: usize) -> Jvb {
+pub(crate) fn take_jvb(pool: &Pool, index: usize) -> Jvb {
     pool.lock().unwrap()[index]
         .take()
         .expect("the connection's bridge peer")

@@ -1,5 +1,5 @@
 {
- "pin": "ae7455145c62294094c551569fae4165823b6ed2",
+ "pin": "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e",
  "generator": "internal/engine/dion/zz_vectors_test.go",
  "sources": [
   "internal/engine/dion/offer.go:20-175 (the layout, the channels, the offer)",
