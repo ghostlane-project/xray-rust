@@ -14,6 +14,7 @@
 package jitsifake
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -293,6 +294,9 @@ func (r *Room) relay(from *session, to string, out []byte) {
 	}
 	r.mu.Unlock()
 	for _, o := range targets {
+		if r.dropThis(o, out) {
+			continue
+		}
 		if o.pending.Load()+int64(len(out)) > Window {
 			r.mu.Lock()
 			r.state.Dropped++
@@ -312,6 +316,47 @@ func (r *Room) relay(from *session, to string, out []byte) {
 			r.mu.Unlock()
 		}
 	}
+}
+
+// DropNextToClient makes the bridge not forward the next numbered data frame
+// (an OLR2 frame of kind data with a sequence number) toward the client: the
+// member that joined last when this is called, the server being in the room
+// first. The frame is counted in State.Dropped; the loss is the one Kontur
+// Talk's relay has, and nothing above the bridge repairs it.
+func (r *Room) DropNextToClient() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n := len(r.members); n > 0 {
+		r.dropNick, r.dropArmed = r.members[n-1].nick, true
+	}
+}
+
+// dropThis says whether the armed drop takes this frame for this receiver.
+func (r *Room) dropThis(to *session, out []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.dropArmed || to.c.nick != r.dropNick || !numberedFrame(out) {
+		return false
+	}
+	r.dropArmed = false
+	r.state.Dropped++
+	return true
+}
+
+// numberedFrame is a bridge message whose payload is an OLR2 data frame with
+// a sequence number.
+func numberedFrame(msg []byte) bool {
+	var m struct {
+		Payload struct {
+			Raw string `json:"raw"`
+		} `json:"msgPayload"`
+	}
+	if json.Unmarshal(msg, &m) != nil {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(m.Payload.Raw)
+	return err == nil && len(raw) >= 17 && string(raw[:4]) == "OLR2" && raw[12] == 0 &&
+		(raw[13] != 0 || raw[14] != 0 || raw[15] != 0 || raw[16] != 0)
 }
 
 // CloseBridges closes every participant's peer connection, as a bridge that

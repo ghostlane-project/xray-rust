@@ -129,8 +129,8 @@ is a complete build at a pinned commit.
   tags are upstream's) and no crates or packages published from here.
 - What works in the Ghostlane apps today is what the
   [app repository](https://github.com/ghostlane-project/ghostlane) says.
-- The olcRTC client on this branch reaches four meeting services: Sber
-  SaluteJazz, VK Calls, MTS Link and DION.
+- The olcRTC client on this branch reaches five meeting services: Sber
+  SaluteJazz, VK Calls, MTS Link, DION and Kontur Talk.
 - No independent security audit: upstream says so of the proxy core in its
   [security policy](SECURITY.md), and none is recorded here for what we added.
 
