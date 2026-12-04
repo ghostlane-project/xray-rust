@@ -1246,14 +1246,16 @@ impl Session {
 
     /// `signalEnded`: the session is over for good; said once.
     fn end(&self, reason: &str) {
-        if !self.ended.swap(true, Ordering::AcqRel) {
-            let _ = self.news.try_send(EngineEvent::Ended(reason.to_owned()));
-        }
+        // Closed first: whoever reads `Ended` finds the session closed.
+        let first = !self.ended.swap(true, Ordering::AcqRel);
         self.closed.store(true, Ordering::Release);
         self.stopped.send_replace(true);
         // Go leaves the last generation to `Close`; nothing can use it
         // once the session is closed, so it goes now.
         self.teardown(None);
+        if first {
+            let _ = self.news.try_send(EngineEvent::Ended(reason.to_owned()));
+        }
     }
 
     /// `Close`: leaves the room and frees the peer connection, its
