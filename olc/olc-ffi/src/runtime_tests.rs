@@ -858,7 +858,9 @@ fn ordered_rules_are_validated_before_replacing_the_mobile_list() {
     let rt = OlcrtcRuntime::with_runner(blocking_ready(), SHORT);
     let text = "[block]\ndomain:ads.example\n[proxy]\n192.0.2.0/24";
     rt.set_direct_rules(text.into()).unwrap();
-    assert!(rt.set_direct_rules("[typo]\ndomain:example".into()).is_err());
+    assert!(rt
+        .set_direct_rules("[typo]\ndomain:example".into())
+        .is_err());
     assert_eq!(rt.shared.lock().defaults.direct_rules, text);
     rt.set_direct_rules(String::new()).unwrap();
     assert!(rt.shared.lock().defaults.direct_rules.is_empty());

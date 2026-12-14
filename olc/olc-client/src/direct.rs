@@ -866,7 +866,11 @@ mod tests {
     #[test]
     fn ranges_merge_and_bad_lines_name_their_number() {
         let r = rules(&["10.0.0.0/24", "10.0.1.0/24", "10.0.0.5"]);
-        assert_eq!(r.groups[0].ranges.len(), 1, "adjacent and overlapping ranges fold");
+        assert_eq!(
+            r.groups[0].ranges.len(),
+            1,
+            "adjacent and overlapping ranges fold"
+        );
         assert!(r.match_ip("10.0.1.255".parse().unwrap()));
         assert!(Rules::parse(&["# only a comment"]).unwrap().is_none());
         let err = Rules::parse(&["domain:a", "nonsense here"]).unwrap_err();
