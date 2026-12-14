@@ -696,7 +696,8 @@ impl OlcrtcRuntime {
         self.set(|d| d.udp_disabled = !enabled);
     }
 
-    /// `SetDirectRules`: what the next start dials directly; parsed now.
+    /// `SetDirectRules`: legacy direct lists or ordered `[direct]`, `[proxy]`
+    /// and `[block]` groups for the next start. Parsed before replacing the list.
     ///
     /// # Errors
     /// The first line that is not a rule.

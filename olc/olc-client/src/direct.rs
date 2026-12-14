@@ -44,10 +44,24 @@ const TLS_RANDOM_LEN: usize = 32;
 const EXT_SERVER_NAME: usize = 0;
 const SNI_HOST_NAME: usize = 0;
 
-/// The rules (`route.Rules`): exact names, name suffixes and merged address
-/// ranges.
+/// Where a matching group sends traffic.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    #[default]
+    Direct,
+    Proxy,
+    Block,
+}
+
+/// A legacy direct list or ordered groups. Never merge ranges across groups.
 #[derive(Debug, Default, Clone)]
 pub struct Rules {
+    groups: Vec<Group>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Group {
+    action: Action,
     full: HashSet<String>,
     suffix: HashSet<String>,
     /// Disjoint, sorted by `(family, lo)`.
@@ -96,12 +110,16 @@ fn normalize(name: &str) -> String {
 impl Rules {
     /// Reads one rule per line (`route.Parse`): `domain:<name>`,
     /// `full:<name>`, an address or a CIDR prefix; blank lines and `#`
-    /// comments are skipped. No rules is `None`.
+    /// comments are skipped. Bare entries are direct. A line containing
+    /// `[direct]`, `[proxy]` or `[block]` starts a group. First match wins.
+    /// Lines prefixed with `#@olc-v1 ` carry the same syntax but are
+    /// comments to older mobile clients. No rules is `None`.
     ///
     /// # Errors
     /// The line that is not a rule, as Go words it.
     pub fn parse<S: AsRef<str>>(lines: &[S]) -> Result<Option<Self>, String> {
-        let mut r = Self::default();
+        let mut groups = Vec::new();
+        let mut group = Group::default();
         let text = lines
             .iter()
             .map(AsRef::as_ref)
@@ -109,17 +127,99 @@ impl Rules {
             .join("\n");
         for (n, raw) in text.split('\n').enumerate() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+            let line = line.strip_prefix("#@olc-v1 ").unwrap_or(line).trim();
+            let action = match line {
+                "" => continue,
+                _ if line.starts_with('#') => continue,
+                "[direct]" => Action::Direct,
+                "[proxy]" => Action::Proxy,
+                "[block]" => Action::Block,
+                _ => {
+                    group
+                        .add(line)
+                        .map_err(|e| format!("route: bad rule: line {}: {line:?}: {e}", n + 1))?;
+                    continue;
+                }
+            };
+            if action != group.action {
+                group.finish(&mut groups);
+                group = Group {
+                    action,
+                    ..Group::default()
+                };
             }
-            r.add(line)
-                .map_err(|e| format!("route: bad rule: line {}: {line:?}: {e}", n + 1))?;
         }
-        if r.names == 0 && r.prefixes == 0 {
-            return Ok(None);
+        group.finish(&mut groups);
+        Ok((!groups.is_empty()).then_some(Self { groups }))
+    }
+
+    pub(crate) fn domain_action(&self, name: &str) -> Option<Action> {
+        let name = normalize(name);
+        self.groups
+            .iter()
+            .find(|g| g.matches_name(&name))
+            .map(|g| g.action)
+    }
+
+    fn ip_action(&self, ip: IpAddr) -> Option<Action> {
+        self.groups
+            .iter()
+            .find(|g| g.matches_ip(ip))
+            .map(|g| g.action)
+    }
+
+    pub(crate) fn host_action(&self, host: &str) -> Option<Action> {
+        let bare = host.strip_prefix('[').unwrap_or(host);
+        let bare = bare.strip_suffix(']').unwrap_or(bare);
+        match parse_addr(bare) {
+            Some(ip) => self.ip_action(ip),
+            None => self.domain_action(host),
         }
-        r.merge();
-        Ok(Some(r))
+    }
+
+    /// Whether the winning name rule dials directly.
+    pub fn match_domain(&self, name: &str) -> bool {
+        self.domain_action(name) == Some(Action::Direct)
+    }
+
+    /// Whether the winning prefix dials directly.
+    pub fn match_ip(&self, ip: IpAddr) -> bool {
+        self.ip_action(ip) == Some(Action::Direct)
+    }
+
+    /// Whether this literal or name is direct.
+    pub fn match_host(&self, host: &str) -> bool {
+        self.host_action(host) == Some(Action::Direct)
+    }
+
+    /// A tun may present both an IP and a name. Check both inside each
+    /// group, so a later prefix cannot preempt an earlier name (or vice versa).
+    fn after_sniff(&self, addr: &str, host: &str) -> (Action, bool) {
+        let ip = parse_addr(addr);
+        let name = normalize(host);
+        for group in &self.groups {
+            let by_name = group.matches_name(&name);
+            if by_name || ip.is_some_and(|a| group.matches_ip(a)) {
+                return (group.action, by_name);
+            }
+        }
+        (Action::Proxy, false)
+    }
+
+    /// The one line a log prints about the rules (`Summary`).
+    pub fn summary(&self) -> String {
+        let names: usize = self.groups.iter().map(|g| g.names).sum();
+        let prefixes: usize = self.groups.iter().map(|g| g.prefixes).sum();
+        format!("{names} names, {prefixes} prefixes")
+    }
+}
+
+impl Group {
+    fn finish(mut self, groups: &mut Vec<Self>) {
+        if self.names != 0 || self.prefixes != 0 {
+            self.merge();
+            groups.push(self);
+        }
     }
 
     fn add(&mut self, line: &str) -> Result<(), &'static str> {
@@ -216,15 +316,14 @@ impl Rules {
 
     /// One of the exact names, or under one of the suffixes
     /// (`MatchDomain`).
-    pub fn match_domain(&self, name: &str) -> bool {
-        let name = normalize(name);
+    fn matches_name(&self, name: &str) -> bool {
         if name.is_empty() {
             return false;
         }
-        if self.full.contains(&name) {
+        if self.full.contains(name) {
             return true;
         }
-        let mut rest = name.as_str();
+        let mut rest = name;
         loop {
             if self.suffix.contains(rest) {
                 return true;
@@ -238,7 +337,7 @@ impl Rules {
 
     /// In one of the prefixes; an IPv4-mapped address as its IPv4
     /// (`MatchIP`).
-    pub fn match_ip(&self, ip: IpAddr) -> bool {
+    fn matches_ip(&self, ip: IpAddr) -> bool {
         let (family, v) = key(ip);
         let idx = self
             .ranges
@@ -248,21 +347,6 @@ impl Rules {
             r.family == family && r.hi >= v
         }
     }
-
-    /// A literal by prefix, anything else by name (`MatchHost`).
-    pub fn match_host(&self, host: &str) -> bool {
-        let bare = host.strip_prefix('[').unwrap_or(host);
-        let bare = bare.strip_suffix(']').unwrap_or(bare);
-        match parse_addr(bare) {
-            Some(ip) => self.match_ip(ip),
-            None => self.match_domain(host),
-        }
-    }
-
-    /// The one line a log prints about the rules (`Summary`).
-    pub fn summary(&self) -> String {
-        format!("{} names, {} prefixes", self.names, self.prefixes)
-    }
 }
 
 /// Where a CONNECT goes, decided from its target alone.
@@ -270,6 +354,8 @@ impl Rules {
 pub enum Route {
     /// Through the tunnel.
     Tunnel,
+    /// Refused by the client's routing policy.
+    Block,
     /// Dialed here; the rule that matched.
     Direct(&'static str),
     /// Reply first and read a name off the first bytes.
@@ -282,16 +368,27 @@ pub fn classify(rules: Option<&Rules>, host: &str) -> Route {
         return Route::Tunnel;
     };
     if let Some(ip) = parse_addr(host) {
-        return if rules.match_ip(ip) {
-            Route::Direct("prefix")
-        } else {
-            Route::Sniff
-        };
+        let mut earlier_names = false;
+        for group in &rules.groups {
+            if group.matches_ip(ip) {
+                // A name from an earlier group may override this prefix.
+                if earlier_names {
+                    return Route::Sniff;
+                }
+                return match group.action {
+                    Action::Direct => Route::Direct("prefix"),
+                    Action::Proxy => Route::Tunnel,
+                    Action::Block => Route::Block,
+                };
+            }
+            earlier_names |= group.names != 0;
+        }
+        return Route::Sniff;
     }
-    if rules.match_domain(host) {
-        Route::Direct("name")
-    } else {
-        Route::Tunnel
+    match rules.domain_action(host) {
+        Some(Action::Direct) => Route::Direct("name"),
+        Some(Action::Block) => Route::Block,
+        Some(Action::Proxy) | None => Route::Tunnel,
     }
 }
 
@@ -568,29 +665,37 @@ impl Inner {
             return;
         }
         job.replied = true;
-        let prep = {
+        let Some(rules) = &self.rules else {
+            return;
+        };
+        // A speculative CONNECT would disclose a blocked destination to
+        // the exit. Keep the original race only for direct-only lists.
+        let race = rules.groups.iter().all(|g| g.action == Action::Direct);
+        let prep = race.then(|| {
             let me = self.clone();
             let (host, port) = (job.host.clone(), job.port);
             tokio::spawn(async move { me.prepare_tunnel(&host, port).await })
-        };
+        });
         let (host, head) = sniff_head(&mut conn).await;
         job.head = head;
-        if !host.is_empty() && self.rules.as_ref().is_some_and(|r| r.match_domain(&host)) {
-            // The direct path won: whatever the tunnel has by now is closed.
-            prep.abort();
-            let given = std::mem::replace(&mut job.host, host.into_bytes());
-            // Boxed: a sniffed connection mostly goes through the tunnel,
-            // and its task holds the direct path's state only when taken.
-            Box::pin(self.dial_direct(conn, job, "sniffed name", Some(given))).await;
+        let (action, by_name) = rules.after_sniff(&host_text(&job.host), &host);
+        if action != Action::Proxy {
+            if let Some(prep) = prep {
+                prep.abort();
+            }
+            // The SOCKS reply has gone out. A block closes the socket
+            // without replaying the buffered bytes in either direction.
+            if action == Action::Direct {
+                let reason = if by_name { "sniffed name" } else { "prefix" };
+                let fallback = by_name.then(|| std::mem::replace(&mut job.host, host.into_bytes()));
+                Box::pin(self.dial_direct(conn, job, reason, fallback)).await;
+            }
             return;
         }
-        if !host.is_empty() {
-            crate::debug!(
-                "sniffed {host} for {}:{}: not a direct name",
-                host_text(&job.host),
-                job.port
-            );
-        }
+        let Some(prep) = prep else {
+            Box::pin(self.tunnel_when_ready(conn, job)).await;
+            return;
+        };
         match prep.await {
             Ok(Ok(stream)) => self.pump_tunnel(conn, stream, job).await,
             Ok(Err(code)) => job.fail(&mut conn, code).await,
@@ -653,6 +758,57 @@ mod tests {
     }
 
     #[test]
+    fn ordered_groups_keep_exceptions_before_a_wider_rule() {
+        let r = rules(&[
+            "[direct]",
+            "full:personal.ads.example",
+            "[block]",
+            "domain:ads.example",
+            "2001:db8:1::/48",
+            "[proxy]",
+            "domain:pay.example",
+            "203.0.113.128/25",
+            "[direct]",
+            "domain:example",
+            "203.0.113.0/24",
+            "2001:db8::/32",
+        ]);
+        assert!(r.match_domain("PERSONAL.ADS.EXAMPLE."));
+        assert_eq!(classify(Some(&r), "sub.ads.example"), Route::Block);
+        assert_eq!(classify(Some(&r), "pay.example"), Route::Tunnel);
+        assert_eq!(r.domain_action("x.pay.example"), Some(Action::Proxy));
+        assert!(r.match_domain("other.example"));
+        assert_eq!(r.host_action("[2001:db8:1::5]"), Some(Action::Block));
+        assert!(r.match_host("2001:db8:2::5"));
+        assert_eq!(r.host_action("::ffff:203.0.113.130"), Some(Action::Proxy));
+        assert!(r.match_host("203.0.113.10"));
+        assert_eq!(r.host_action("other.test"), None);
+    }
+
+    #[test]
+    fn a_prior_name_can_override_a_prefix_after_sniffing() {
+        let r = rules(&["[block]", "domain:ads.test", "[direct]", "203.0.113.0/24"]);
+        let addr = "203.0.113.10";
+        assert_eq!(classify(Some(&r), addr), Route::Sniff);
+        assert_eq!(r.after_sniff(addr, "ads.test"), (Action::Block, true));
+        assert_eq!(r.after_sniff(addr, ""), (Action::Direct, false));
+        assert_eq!(r.after_sniff("192.0.2.9", ""), (Action::Proxy, false));
+
+        let r = rules(&["[proxy]", "203.0.113.0/24", "[direct]", "domain:ads.test"]);
+        assert_eq!(classify(Some(&r), addr), Route::Tunnel);
+        assert_eq!(r.after_sniff(addr, "ads.test"), (Action::Proxy, false));
+    }
+
+    #[test]
+    fn an_unknown_action_is_an_error_and_empty_sections_do_nothing() {
+        let err = Rules::parse(&["[block]\ndomain:ads.test\n[unknown]"]).unwrap_err();
+        assert!(err.contains("line 3"));
+        assert!(Rules::parse(&["[proxy]", "[block]"]).unwrap().is_none());
+        let r = rules(&["[block]", "192.0.2.5", "[direct]", "192.0.2.5"]);
+        assert_eq!(classify(Some(&r), "192.0.2.5"), Route::Block);
+    }
+
+    #[test]
     fn names_and_prefixes_match_as_gos() {
         let r = rules(&[
             "domain:Example.RU.",
@@ -689,9 +845,28 @@ mod tests {
     }
 
     #[test]
+    fn mobile_annotations_override_only_the_legacy_fallback() {
+        let text = concat!(
+            "#@olc-v1 [proxy]\n#@olc-v1 domain:pay.example.org\n",
+            "#@olc-v1 [block]\n#@olc-v1 domain:ads.example.org\n",
+            "#@olc-v1 [direct]\n#@olc-v1 domain:example.org\n#@olc-v1 domain:legacy.test\n",
+            "domain:legacy.test\n# ordinary comment\n",
+        );
+        let r = rules(&[text]);
+        assert_eq!(classify(Some(&r), "pay.example.org"), Route::Tunnel);
+        assert_eq!(classify(Some(&r), "ads.example.org"), Route::Block);
+        assert!(r.match_host("other.example.org"));
+        assert!(r.match_host("legacy.test"));
+        let plain: Vec<_> = text.lines().filter(|s| !s.starts_with('#')).collect();
+        let old = rules(&plain);
+        assert!(old.match_host("legacy.test"));
+        assert!(!old.match_host("other.example.org"));
+    }
+
+    #[test]
     fn ranges_merge_and_bad_lines_name_their_number() {
         let r = rules(&["10.0.0.0/24", "10.0.1.0/24", "10.0.0.5"]);
-        assert_eq!(r.ranges.len(), 1, "adjacent and overlapping ranges fold");
+        assert_eq!(r.groups[0].ranges.len(), 1, "adjacent and overlapping ranges fold");
         assert!(r.match_ip("10.0.1.255".parse().unwrap()));
         assert!(Rules::parse(&["# only a comment"]).unwrap().is_none());
         let err = Rules::parse(&["domain:a", "nonsense here"]).unwrap_err();

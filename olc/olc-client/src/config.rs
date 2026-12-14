@@ -176,7 +176,7 @@ pub struct Config {
     /// Liveness of the control stream; zero fields take Go's defaults.
     #[serde(default)]
     pub liveness: Liveness,
-    /// Names and prefixes dialed directly instead of through the tunnel.
+    /// Direct destinations or ordered groups (see [`crate::direct::Rules::parse`]).
     #[serde(default)]
     pub direct: Vec<String>,
     /// Debug lines on.

@@ -1098,6 +1098,80 @@ mod tests {
         (run, inner, link)
     }
 
+    /// Exercise the same SOCKS entry points as the phone, with no live exit.
+    /// A blocked packet must neither wait for the room nor allocate a flow.
+    #[tokio::test]
+    async fn blocked_connect_sniff_and_framed_udp_stay_local() {
+        use crate::socks::cmd;
+        use crate::tunnel::rep;
+        use crate::udp::{decode_fwd_frame, encode_fwd_frame, Addr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn request(addr: SocketAddr, command: u8, ip: u8, code: u8) -> TcpStream {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            conn.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0; 2];
+            conn.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            conn.write_all(&[5, command, 0, 1, 192, 0, 2, ip, 0, 80])
+                .await
+                .unwrap();
+            let mut response = [0; 10];
+            conn.read_exact(&mut response).await.unwrap();
+            assert_eq!(response[1], code);
+            conn
+        }
+
+        bounded(async {
+            let (hub, url) = TestHub::start("local-block").await;
+            let stop = CancellationToken::new();
+            let mut cfg = testhub::config(&url);
+            cfg.direct = vec!["[block]\n192.0.2.1\ndomain:ads.example".into()];
+            cfg.udp_disabled = false;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let run = tokio::spawn(Client::run_inner(
+                cfg,
+                stop.clone(),
+                |_| {},
+                None,
+                move |inner| {
+                    let _ = tx.send(inner.clone());
+                },
+            ));
+            let _m = hub.accept().await;
+            let inner = rx.await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serving = tokio::spawn(inner.clone().accept_loop(listener));
+            drop(request(addr, cmd::CONNECT, 1, rep::NOT_ALLOWED).await);
+            let mut http = request(addr, cmd::CONNECT, 2, rep::SUCCESS).await;
+            http.write_all(b"GET / HTTP/1.1\r\nHost: ads.example\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(http.read(&mut [0; 1]).await.unwrap(), 0);
+            assert_eq!(inner.parked.load(Ordering::Relaxed), 0);
+
+            let mut udp = request(addr, cmd::FWD_UDP, 3, rep::SUCCESS).await;
+            let blocked = Addr::parse(b"192.0.2.1");
+            let resolver = Addr::parse(b"192.0.2.53");
+            let query = crate::resolver::build_query(42, "ads.example", 1).unwrap();
+            let mut frames = encode_fwd_frame(&blocked, 443, b"discard").unwrap();
+            frames.extend(encode_fwd_frame(&resolver, 53, &query).unwrap());
+            udp.write_all(&frames).await.unwrap();
+            let mut buf = vec![0; encode_fwd_frame(&resolver, 53, &query).unwrap().len()];
+            udp.read_exact(&mut buf).await.unwrap();
+            let (answer, _) = decode_fwd_frame(&buf).unwrap().unwrap();
+            assert_eq!(answer.port, 53);
+            assert_eq!(&answer.payload[..4], &[0, 42, 0x81, 5]);
+            assert_eq!(inner.flows.counts(), (0, 0));
+            stop.cancel();
+            serving.await.unwrap();
+            let _ = run.await;
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_run_the_conference_ended_leaves_nothing_behind() {
         bounded(async {
