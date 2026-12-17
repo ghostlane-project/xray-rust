@@ -14,7 +14,7 @@
 //! Bounded: at most [`MAX_IN_FLIGHT`] queries, each ending within
 //! [`QUERY_DEADLINE`]; past the cap a query takes the lane.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -33,6 +33,25 @@ pub const DNS_PORT: u16 = 53;
 pub const MAX_MESSAGE: usize = 65535;
 /// One query end to end (`dnsQueryDeadline`).
 pub const QUERY_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How many lost lookups the ordinary log shows; the rest go to the debug
+/// log. A lookup that never comes back is otherwise silent (the resolver
+/// asks again), and a report without the debug switch could not say why
+/// names failed while fixed addresses worked.
+const LOST_SHOWN: u32 = 8;
+static LOST: AtomicU32 = AtomicU32::new(0);
+
+/// A lost lookup: in the ordinary log for the first [`LOST_SHOWN`], then in
+/// the debug log.
+fn lost(path: &str, why: &dyn std::fmt::Display) {
+    let n = LOST.fetch_add(1, Ordering::Relaxed);
+    if n < LOST_SHOWN {
+        crate::info!("{path}: a lookup was lost ({why}); {} so far", n + 1);
+    } else {
+        crate::debug!("{path}: a lookup was lost ({why})");
+    }
+}
+
 /// Queries at once (`dnsMaxInFlight`).
 pub const MAX_IN_FLIGHT: usize = 64;
 
@@ -195,8 +214,12 @@ impl Inner {
         tokio::spawn(async move {
             let _slot = slot;
             tokio::select! {
-                () = assoc.cancelled() => {}
-                _ = tokio::time::timeout(QUERY_DEADLINE, query_over_stream(&session, &host, &query, &reply)) => {}
+                () = assoc.cancelled() => lost("dns over the stream", &"its association closed first"),
+                r = tokio::time::timeout(QUERY_DEADLINE, query_over_stream(&session, &host, &query, &reply)) => {
+                    if r.is_err() {
+                        lost("dns over the stream", &"no answer in 5 s");
+                    }
+                }
             }
         });
         true
@@ -252,31 +275,34 @@ impl Inner {
             };
             match answer {
                 Ok(Ok(resp)) => deliver_dns(&reply, &from, &resp),
-                Ok(Err(e)) => crate::debug!("dns direct: {e}"),
-                Err(_) => crate::debug!("dns direct: context deadline exceeded"),
+                Ok(Err(e)) => lost("dns direct", &e),
+                Err(_) => lost("dns direct", &"no answer in 5 s"),
             }
         });
         true
     }
 }
 
-/// `dnsQueryOverStream`: every failure is a silent drop; the resolver
-/// retries.
+/// `dnsQueryOverStream`: every failure drops the lookup and the resolver
+/// asks again; the first few are shown in the ordinary log ([`lost`]).
 async fn query_over_stream(session: &Session, host: &[u8], query: &[u8], reply: &Reply) {
     let mut stream: Stream = match session.open_stream().await {
         Ok(s) => s,
         Err(e) => {
-            crate::debug!("dns over the stream: open failed: {e}");
+            lost("dns over the stream", &format_args!("open failed: {e}"));
             return;
         }
     };
     if let Err(e) = send_connect(&mut stream, host, DNS_PORT).await {
-        crate::debug!("dns over the stream: {e}");
+        lost("dns over the stream", &e);
         return;
     }
     match exchange_tcp(&mut stream, query).await {
         Ok(resp) => deliver_dns(reply, &Addr::parse(host), &resp),
-        Err(e) => crate::debug!("dns over the stream: sid={} {e}", stream.id()),
+        Err(e) => lost(
+            "dns over the stream",
+            &format_args!("sid={} {e}", stream.id()),
+        ),
     }
 }
 
