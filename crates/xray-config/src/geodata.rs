@@ -1274,7 +1274,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn geodata_resolved_check_takes_a_directory_not_in_resolved_form() {
+        use std::io::ErrorKind;
         use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        use super::open_file_beneath_resolved;
 
         let root = unique_temp_dir("resolved-root");
         let real = root.join("real");
@@ -1285,11 +1289,6 @@ mod tests {
         symlink(&outside, real.join("escaped.dat")).unwrap();
         let configured = root.join("configured");
         symlink(&real, &configured).unwrap();
-
-        use std::io::ErrorKind;
-        use std::path::Path;
-
-        use super::open_file_beneath_resolved;
 
         let mut file = open_file_beneath_resolved(&configured, Path::new("inside.dat")).unwrap();
         let mut body = Vec::new();
