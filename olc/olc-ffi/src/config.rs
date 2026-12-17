@@ -27,13 +27,14 @@ pub const CARRIED_TRANSPORTS: &[&str] = &[TRANSPORT_DATACHANNEL, TRANSPORT_VP8];
 /// `providerNone`: the room is an engine's URL, dialed directly.
 pub const PROVIDER_NONE: &str = "none";
 /// The providers this build carries: the client's (SaluteJazz, MTS Link,
-/// VK Calls, DION, Jitsi, Kontur Talk) and `none`; `set_provider` refuses any other, as Go refuses
+/// VK Calls, VK Teams, DION, Jitsi, Kontur Talk) and `none`; `set_provider` refuses any other, as Go refuses
 /// one it was built without (telemost, wbstream, max are not ported).
 pub const PROVIDERS: &[&str] = &[
     PROVIDER_NONE,
     olc_client::config::PROVIDER_SALUTEJAZZ,
     olc_client::config::PROVIDER_MTSLINK,
     olc_client::config::PROVIDER_VKCALLS,
+    olc_client::config::PROVIDER_MYTEAM,
     olc_client::config::PROVIDER_DION,
     olc_client::config::PROVIDER_JITSI,
     olc_client::config::PROVIDER_KTALK,
@@ -317,6 +318,7 @@ fn direct_engine(name: &str) -> bool {
             | olc_client::config::ENGINE_INTEROP_P2P
             | olc_client::config::ENGINE_MTSLINK
             | olc_client::config::ENGINE_VKCALLS
+            | olc_client::config::ENGINE_MYTEAM
             | olc_client::config::ENGINE_DION
             | olc_client::config::ENGINE_JITSI
     )
@@ -645,6 +647,29 @@ mod tests {
         assert_eq!(
             c.validate().unwrap_err().to_string(),
             "invalid mobile runtime configuration: transport \"datachannel\" for engine \"dion\""
+        );
+        c.provider = "zoom".into();
+        c.transport = "vp8channel".into();
+        assert!(c.validate().is_err(), "zoom is not carried");
+    }
+
+    /// VK Teams is a provider the runtime takes, on vp8channel alone, and a
+    /// direct engine; a service the build does not carry is still refused.
+    #[test]
+    fn set_provider_takes_myteam() {
+        assert!(PROVIDERS.contains(&"myteam"));
+        assert!(direct_engine("myteam"));
+        assert!(!direct_engine("zoom"));
+        let mut c = RuntimeConfig::default();
+        c.key_hex = "00".repeat(32);
+        c.provider = "myteam".into();
+        c.transport = "vp8channel".into();
+        c.room = "https://calls.myteam.mail.ru/join/0FakeMyteamLink01".into();
+        assert_eq!(c.validate(), Ok(()));
+        c.transport = "datachannel".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "invalid mobile runtime configuration: transport \"datachannel\" for engine \"myteam\""
         );
         c.provider = "zoom".into();
         c.transport = "vp8channel".into();

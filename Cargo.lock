@@ -2149,6 +2149,7 @@ dependencies = [
  "olc-ktalk",
  "olc-mtslink",
  "olc-muxconn",
+ "olc-myteam",
  "olc-net",
  "olc-rtc",
  "olc-salutejazz",
@@ -2287,6 +2288,27 @@ dependencies = [
  "olc-wire",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "olc-myteam"
+version = "0.10.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ghostlane-atomic64",
+ "h2",
+ "http",
+ "olc-net",
+ "olc-rtc",
+ "olc-vp8channel",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha1",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -30,6 +30,9 @@ pub const ENGINE_INTEROP_P2P: &str = "interop-p2p";
 pub const ENGINE_MTSLINK: &str = "mtslink";
 /// The VK Calls carrier's engine: a video track its SFU forwards as VP8.
 pub const ENGINE_VKCALLS: &str = "vkcalls";
+/// The VK Teams carrier's engine: a video track its SFU forwards as VP8,
+/// over the same okcalls backend VK Calls rides.
+pub const ENGINE_MYTEAM: &str = "myteam";
 /// The DION carrier's engine (dion.vc): a video track carrying the transport
 /// over the call's screen-share line.
 pub const ENGINE_DION: &str = "dion";
@@ -50,6 +53,15 @@ pub const PROVIDER_MTSLINK: &str = "mtslink";
 /// VK Calls' auth provider: `url` is the call's join link
 /// (`https://vk.com/call/join/<id>`).
 pub const PROVIDER_VKCALLS: &str = "vkcalls";
+/// VK Teams' auth provider: `url` is the call's join link
+/// (`https://calls.myteam.mail.ru/join/<hash>`, also
+/// `https://myteam.mail.ru/webim/vkcalls.html?saas=1&call_id=<hash>` or a
+/// bare hash), and a guest's join comes from the Myteam guest chain.
+pub const PROVIDER_MYTEAM: &str = "myteam";
+/// The same carrier as [`PROVIDER_MYTEAM`], under the Go line's name
+/// (`vkteams`): one carrier, both names, so a Go-side link or config lands
+/// on this provider too.
+pub const PROVIDER_VKTEAMS: &str = "vkteams";
 /// DION's auth provider: `url` is the event link
 /// `https://dion.vc/event/<slug>` (also a bare slug or `dion://<slug>`), and a
 /// guest's join comes from the service's guest registration.
@@ -84,13 +96,13 @@ pub struct Config {
     pub url: String,
     /// The engine (`engine.name`): [`ENGINE_INTEROP_PIPE`] when empty, or
     /// [`ENGINE_SALUTEJAZZ`], [`ENGINE_INTEROP_P2P`], [`ENGINE_MTSLINK`],
-    /// [`ENGINE_VKCALLS`], [`ENGINE_DION`], [`ENGINE_JITSI`]; a provider's own engine when it
+    /// [`ENGINE_VKCALLS`], [`ENGINE_MYTEAM`], [`ENGINE_DION`], [`ENGINE_JITSI`]; a provider's own engine when it
     /// names one.
     #[serde(default)]
     pub engine: String,
     /// The auth provider (`auth.provider`): [`PROVIDER_NONE`] when empty, or
     /// [`PROVIDER_SALUTEJAZZ`], [`PROVIDER_MTSLINK`], [`PROVIDER_VKCALLS`],
-    /// [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`].
+    /// [`PROVIDER_MYTEAM`], [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`].
     #[serde(default)]
     pub provider: String,
     /// `engine.Credentials.Extra` for a carrier's engine joined without its
@@ -269,13 +281,13 @@ pub enum ConfigError {
     Rule(String),
     /// An engine the port does not carry.
     #[error(
-        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi and ktalk (datachannel) and interop-p2p, mtslink, vkcalls and dion (vp8channel)"
+        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi and ktalk (datachannel) and interop-p2p, mtslink, vkcalls, myteam (also under the vkteams name) and dion (vp8channel)"
     )]
     Engine(String),
     /// A provider the port does not carry, or one whose engine is not the
     /// one named.
     #[error(
-        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, dion, jitsi and ktalk"
+        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, myteam (also under the vkteams name), dion, jitsi and ktalk"
     )]
     Provider(String),
     /// `ice_local_ip` is not an address.
@@ -408,11 +420,11 @@ impl Config {
     /// How a log line names `room`. A SaluteJazz room (`<code>:<password>`)
     /// by its code alone, never its password (Go's mobile runtime prints the
     /// whole reference); a reference that does not split as one by none of
-    /// it, since it may be the password alone. An MTS Link or VK Calls
-    /// room by its host alone: an MTS join link names the owner's account
-    /// and the event (Go's gate withholds both ids), a VK join link is the
-    /// call's whole secret, and an engine's own URL carries the guest's
-    /// tokens. A room under a provider or engine the client does not know is
+    /// it, since it may be the password alone. An MTS Link, VK Calls or VK
+    /// Teams room by its host alone: an MTS join link names the owner's
+    /// account and the event (Go's gate withholds both ids), a VK Calls or
+    /// VK Teams join link is the call's whole secret, and an engine's own URL
+    /// carries the guest's tokens. A room under a provider or engine the client does not know is
     /// `<hidden>`. Another engine's room is an address and is named as it is.
     #[must_use]
     pub fn room_label(&self, room: &str) -> String {
@@ -437,17 +449,24 @@ impl Config {
         }
     }
 
-    /// Whether the settings name MTS Link, VK Calls, DION, Jitsi or Kontur
-    /// Talk, by provider or by engine (it reads both, so settings that would
-    /// be refused still hide their room). A Jitsi room's name is its whole
-    /// secret, and so is a DION link's slug and a Talk room's link.
+    /// Whether the settings name MTS Link, VK Calls, VK Teams, DION, Jitsi
+    /// or Kontur Talk, by provider or by engine (it reads both, so settings
+    /// that would be refused still hide their room). A Jitsi room's name is
+    /// its whole secret, and so is a DION link's slug, a Talk room's link
+    /// and a VK Teams join link.
     fn is_video_carrier(&self) -> bool {
         [self.provider.as_str(), self.engine.as_str()]
             .iter()
             .any(|n| {
                 matches!(
                     *n,
-                    ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION | ENGINE_JITSI | PROVIDER_KTALK
+                    ENGINE_MTSLINK
+                        | ENGINE_VKCALLS
+                        | ENGINE_MYTEAM
+                        | PROVIDER_VKTEAMS
+                        | ENGINE_DION
+                        | ENGINE_JITSI
+                        | PROVIDER_KTALK
                 )
             })
     }
@@ -479,6 +498,13 @@ impl Config {
             PROVIDER_VKCALLS if self.engine.is_empty() || self.engine == ENGINE_VKCALLS => {
                 Ok(ENGINE_VKCALLS)
             }
+            PROVIDER_MYTEAM | PROVIDER_VKTEAMS
+                if self.engine.is_empty()
+                    || self.engine == ENGINE_MYTEAM
+                    || self.engine == PROVIDER_VKTEAMS =>
+            {
+                Ok(ENGINE_MYTEAM)
+            }
             PROVIDER_DION if self.engine.is_empty() || self.engine == ENGINE_DION => {
                 Ok(ENGINE_DION)
             }
@@ -500,7 +526,7 @@ impl Config {
     pub fn engine_carries_video(engine: &str) -> bool {
         matches!(
             engine,
-            ENGINE_INTEROP_P2P | ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION
+            ENGINE_INTEROP_P2P | ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION
         )
     }
 
@@ -751,6 +777,10 @@ mod tests {
         for (provider, engine) in [
             (PROVIDER_MTSLINK, ENGINE_MTSLINK),
             (PROVIDER_VKCALLS, ENGINE_VKCALLS),
+            (PROVIDER_MYTEAM, ENGINE_MYTEAM),
+            // The Go line's name for the same carrier: the alias resolves to
+            // the myteam engine, bare and beside an explicit engine.
+            (PROVIDER_VKTEAMS, ENGINE_MYTEAM),
             (PROVIDER_DION, ENGINE_DION),
         ] {
             let by_provider = cfg(&format!(
@@ -1008,7 +1038,7 @@ mod tests {
         let mts = "https://my.mts-link.ru/j/100200300/400500600700";
         let vk = "https://vk.com/call/join/AbCdEfGh1234567";
         let sfu = "https://sfu7.mts-link.example/rtc/room/555666777/join?userId=888999&joinToken=jt0secret&publishToken=pt0secret";
-        let cases: [(&str, &str, &str, &[&str]); 6] = [
+        let cases: [(&str, &str, &str, &[&str]); 7] = [
             (
                 r#""provider":"mtslink""#,
                 mts,
@@ -1026,6 +1056,12 @@ mod tests {
                 vk,
                 "vk.com/<hidden>",
                 &["AbCdEfGh1234567", "call/join"],
+            ),
+            (
+                r#""provider":"myteam""#,
+                "https://calls.myteam.mail.ru/join/0FakeMyteamLink01",
+                "calls.myteam.mail.ru/<hidden>",
+                &["0FakeMyteamLink01", "/join/"],
             ),
             (
                 r#""engine":"mtslink""#,

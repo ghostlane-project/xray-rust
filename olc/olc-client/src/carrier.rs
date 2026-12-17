@@ -1,8 +1,8 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The carriers whose engines carry video (MTS Link, VK Calls, DION), as the
-//! link reaches them: what a join is given ([`CarrierJoin`], Go's
+//! The carriers whose engines carry video (MTS Link, VK Calls, VK Teams,
+//! DION), as the link reaches them: what a join is given ([`CarrierJoin`], Go's
 //! `builtin.Config` as far as `resolveCredentials` and `engineConfig` read
 //! it) and who makes the engine ([`VideoCarriers`]).
 //!
@@ -42,7 +42,8 @@ pub enum JoinError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CarrierJoin {
     /// The engine: [`crate::config::ENGINE_MTSLINK`],
-    /// [`crate::config::ENGINE_VKCALLS`] or [`crate::config::ENGINE_DION`].
+    /// [`crate::config::ENGINE_VKCALLS`], [`crate::config::ENGINE_MYTEAM`]
+    /// or [`crate::config::ENGINE_DION`].
     pub engine: String,
     /// The room goes through the carrier's auth provider (`Provider.Issue`,
     /// again before each rejoin): `room` is the room's join link as given,
@@ -142,7 +143,7 @@ pub trait VideoCarriers: Send + Sync {
     fn join(&self, join: CarrierJoin) -> JoinFuture<'_>;
 }
 
-/// The carriers this build has: MTS Link, VK Calls and DION.
+/// The carriers this build has: MTS Link, VK Calls, VK Teams and DION.
 ///
 /// MTS Link's session is [`olc_mtslink::session`] (M6.4), VK Calls' is
 /// [`olc_vkcalls::engine`] (M7.8). A carrier adds its crate to this one's
@@ -170,6 +171,7 @@ impl VideoCarriers for BuiltIn {
                 .await
                 .map_err(|e| JoinError::Carrier(Box::new(e))),
                 crate::config::ENGINE_VKCALLS => vkcalls(&join).await,
+                crate::config::ENGINE_MYTEAM => myteam(&join).await,
                 ENGINE_DION => dion(&join).await,
                 _ => Err(JoinError::NotBuilt(join.engine.clone())),
             }
@@ -209,6 +211,29 @@ async fn vkcalls(join: &CarrierJoin) -> Result<Joined, JoinError> {
         ice_servers: join
             .extra
             .get(olc_vkcalls::auth::KEY_ICE_SERVERS)
+            .map_or("", String::as_str),
+        provider_base: join.provider_base.as_deref(),
+        name: &join.name,
+        host_ip: join.host_ip,
+        relay_only: join.relay_only,
+        max_joins: join.max_joins,
+        frame_interval: join.frame_interval,
+    })
+    .await
+    .map_err(|e| JoinError::Carrier(Box::new(e)))
+}
+
+/// VK Teams: the guest's six-step chain when the room goes through the
+/// provider (and again for every rejoin and every guest that flips a fresh
+/// room), else the signalling endpoint as given; then the session.
+async fn myteam(join: &CarrierJoin) -> Result<Joined, JoinError> {
+    olc_myteam::engine::join(olc_myteam::engine::Join {
+        via_provider: join.via_provider,
+        room: &join.room,
+        token: &join.token,
+        ice_servers: join
+            .extra
+            .get(olc_myteam::auth::KEY_ICE_SERVERS)
             .map_or("", String::as_str),
         provider_base: join.provider_base.as_deref(),
         name: &join.name,

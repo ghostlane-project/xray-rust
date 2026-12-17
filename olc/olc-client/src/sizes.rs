@@ -134,6 +134,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     });
     rows.extend(mtslink_rows());
     rows.extend(vkcalls_rows());
+    rows.extend(myteam_rows());
     rows.extend(dion_rows());
     rows.extend(jitsi_rows());
     rows.extend(ktalk_rows());
@@ -468,6 +469,96 @@ fn vkcalls_rows() -> [Row; 8] {
     ]
 }
 
+/// VK Teams' rows: what a session of `olc-myteam` holds beside its peer
+/// connection. The caps are the crate's bounds; the bursts are counted with a
+/// live call's offer ([`olc_myteam::engine::LIVE_OFFER`]) and one camera
+/// forwarded. The rows are VK Calls' own: the carrier is that machinery under
+/// the Myteam profile.
+fn myteam_rows() -> [Row; 8] {
+    use olc_myteam::auth::REPLY_LIMIT;
+    use olc_myteam::engine::{
+        CONTROL_HELD, KEPT_HELD, LIVE_OFFER, OFFER_TEXTS, PEER_HELD, READERS_MAX, RESEND_HELD,
+    };
+    use olc_myteam::recruit::MAX_RECRUITS;
+    use olc_myteam::signaling::{FRAME_MAX, NOTIFICATION_BYTES, READ_PEAK};
+    use olc_rtc::turn::{SEND_BUF, STREAM_QUEUE, STREAM_READ};
+    use olc_vp8channel::rtp_reader::READER_HELD;
+    [
+        Row {
+            layer: "VK Teams signalling socket",
+            cap: READ_PEAK + NOTIFICATION_BYTES + 2 * FRAME_MAX,
+            // One offer being read, one waiting, one answer being written.
+            burst: 4 * LIVE_OFFER + LIVE_OFFER + 2 * LIVE_OFFER,
+            formula: "READ_PEAK (4 x READ_LIMIT (512 KiB), while a frame is decoded) + \
+                      NOTIFICATION_BYTES (1 MiB waiting, 16 at most) + 2 x FRAME_MAX \
+                      (256 KiB: a command frame and its copy while it is written)",
+        },
+        Row {
+            layer: "VK Teams offer being answered (only while it is)",
+            cap: OFFER_TEXTS,
+            burst: 4 * LIVE_OFFER,
+            formula: "4 x READ_LIMIT: the offer, its view, the text the stack is given \
+                      and the answer; only the answer outlives the call, until it is sent",
+        },
+        Row {
+            layer: "VK Teams track readers",
+            cap: READERS_MAX * READER_HELD,
+            // One camera forwarded, its reader full.
+            burst: READER_HELD,
+            formula: "READERS_MAX (9, one per SSRC, the least recently fed replaced) x \
+                      olc_vp8channel's READER_HELD, in capacities: 257 packet buffers of \
+                      MAX_RETAINED_PAYLOAD (2 KiB each; a longer packet is dropped before \
+                      the reader) behind a gap, the two lists they are in (16 KiB), and \
+                      the one frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most; a frame \
+                      buffer over FRAME_KEPT (64 KiB) is released once its frame was read",
+        },
+        Row {
+            layer: "VK Teams resend cache",
+            cap: RESEND_HELD,
+            burst: RESEND_HELD,
+            formula: "RESEND_PACKETS (257) x 1200 bytes, each kept RESEND_AGE (300 ms)",
+        },
+        Row {
+            layer: "VK Teams control route",
+            cap: CONTROL_HELD,
+            burst: 4 << 10,
+            formula: "(REGISTRY_MAX (256) + PARTICIPANTS_MAX (256)) x (an entry of 64 bytes \
+                      + its blob of the layout frame, under 256)",
+        },
+        Row {
+            layer: "VK Teams guests and their credentials (only during a join)",
+            cap: MAX_RECRUITS * READ_PEAK + REPLY_LIMIT,
+            // None once the room is joined.
+            burst: 0,
+            formula: "MAX_RECRUITS (2) sockets x READ_PEAK while a fresh room is flipped + \
+                      one reply of the provider's chain at REPLY_LIMIT (256 KiB)",
+        },
+        Row {
+            layer: "VK Teams peer connection (the service's TURN relays, SCTP, events)",
+            cap: PEER_HELD,
+            // Two relays over TCP with their queues full, nothing half read.
+            burst: 2 * (STREAM_QUEUE * SEND_BUF + STREAM_READ),
+            formula: "MAX_ALLOCATIONS (6) relays x (STREAM_QUEUE (16) x SEND_BUF (2112) + \
+                      STREAM_READ (4 KiB) + a message not whole yet (65,556)) + \
+                      STREAM_INBOUND (8) x STREAM_READ waiting for the driver + \
+                      SCTP_BUFFERED (64 KiB unacknowledged on the service channels) + \
+                      INBOUND_BYTES (256 KiB: one data message at its largest) + \
+                      EVENT_QUEUE (64) events; str0m's own state is not in it",
+        },
+        Row {
+            layer: "VK Teams rejoin (what the session keeps to join again with)",
+            cap: KEPT_HELD,
+            // An endpoint of some 300 bytes, two ICE servers, a join link.
+            burst: 2 << 10,
+            formula: "the endpoint (TOKEN_MAX, 4 KiB) + the ICE servers' text \
+                      (ICE_JSON_MAX, 102 KiB: 34 texts of 512 bytes, each byte written \
+                      as six at worst) + the link, an account token and a test's base \
+                      (MAX_ROOM_LINK, 2 KiB each) + MAX_NAME (256) + the handshake's \
+                      headers (512); credentials or a link past a bound make no session",
+        },
+    ]
+}
+
 /// TURN over TLS's rows (the `boring` build only): what a `turns:`
 /// connection holds beside the plain TCP relay's own queue (its bound is
 /// `olc_rtc::turn`'s), and the sessions kept for resumption.
@@ -719,6 +810,40 @@ mod tests {
         assert!(burst <= 9 << 18, "{burst}");
         let cap: usize = dion.iter().map(|r| r.cap).sum();
         assert!(cap <= 20 << 20, "{cap}");
+    }
+
+    /// Myteam's rows are VK Calls' own under the Myteam profile: the same
+    /// eight layers, the figures pinned to the crates' constants.
+    #[test]
+    fn the_myteam_rows_follow_the_constants() {
+        use olc_myteam::engine::{READERS_MAX, RESEND_HELD};
+        use olc_myteam::signaling::{FRAME_MAX, NOTIFICATION_BYTES, READ_PEAK};
+        use olc_vp8channel::rtp_reader as reader;
+        let rows = budget();
+        let mt: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("VK Teams"))
+            .collect();
+        assert_eq!(mt.len(), 8);
+        assert_eq!(READERS_MAX, 9);
+        assert_eq!(RESEND_HELD, 257 * 1200);
+        assert_eq!(NOTIFICATION_BYTES, 1 << 20);
+        assert_eq!(FRAME_MAX, 256 << 10);
+        assert_eq!(READ_PEAK, 2 << 20);
+        let row = |name: &str| *mt.iter().find(|r| r.layer.contains(name)).unwrap();
+        assert_eq!(
+            row("signalling socket").cap,
+            READ_PEAK + NOTIFICATION_BYTES + 2 * FRAME_MAX
+        );
+        assert_eq!(row("resend cache").cap, RESEND_HELD);
+        assert_eq!(row("track readers").cap, 9 * reader::READER_HELD);
+        for r in &mt {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
+        // A call as it runs fits the engine's budget like VK Calls' does.
+        let burst: usize = mt.iter().map(|r| r.burst).sum();
+        assert!(burst <= 9 << 18, "{burst}");
     }
 
     /// VK Calls' rows are the crate's constants multiplied (task M7.10):

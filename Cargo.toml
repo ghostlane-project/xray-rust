@@ -27,6 +27,7 @@ members = [
     "olc/olc-ktalk",
     "olc/olc-mtslink",
     "olc/olc-vkcalls",
+    "olc/olc-myteam",
     "olc/olc-dion",
     "olc/olc-client",
     "olc/olc-ffi",

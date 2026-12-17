@@ -285,7 +285,7 @@ mod carried {
 
     fn carrier_transport(provider: &str) -> &'static str {
         match provider {
-            "mtslink" | "vkcalls" | "dion" => "vp8channel",
+            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" => "vp8channel",
             _ => "datachannel",
         }
     }
@@ -293,7 +293,7 @@ mod carried {
     /// The interop engines that carry a video track, and so vp8channel.
     fn engine_transport(engine: &str) -> &'static str {
         match engine {
-            "mtslink" | "vkcalls" | "dion" | "interop-p2p" => "vp8channel",
+            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" | "interop-p2p" => "vp8channel",
             _ => "datachannel",
         }
     }
@@ -1023,6 +1023,25 @@ mod carried {
             let mut spec = fake_room();
             let room = spec.get_mut("room").unwrap();
             room["provider"] = json!("dion");
+            room["transport"] = json!("vp8channel");
+            room.as_object_mut().unwrap().remove("engine");
+            assert!(check(room)
+                .iter()
+                .all(|found| found.severity != Severity::Error));
+            room["transport"] = json!("datachannel");
+            assert!(check(room)
+                .iter()
+                .any(|found| found.severity == Severity::Error
+                    && found.path.as_deref() == Some("$.transport")));
+        }
+
+        #[test]
+        fn myteam_runs_vp8channel() {
+            assert_eq!(carrier_transport("myteam"), "vp8channel");
+            assert_eq!(engine_transport("myteam"), "vp8channel");
+            let mut spec = fake_room();
+            let room = spec.get_mut("room").unwrap();
+            room["provider"] = json!("myteam");
             room["transport"] = json!("vp8channel");
             room.as_object_mut().unwrap().remove("engine");
             assert!(check(room)

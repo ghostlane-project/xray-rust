@@ -16,6 +16,7 @@ olc-jitsi = { path = "../olc-jitsi" }
 olc-ktalk = { path = "../olc-ktalk" }
 olc-mtslink = { path = "../olc-mtslink" }
 olc-muxconn = { path = "../olc-muxconn" }
+olc-myteam = { path = "../olc-myteam" }
 olc-net = { path = "../olc-net" }
 olc-rtc = { path = "../olc-rtc" }
 olc-salutejazz = { path = "../olc-salutejazz" }

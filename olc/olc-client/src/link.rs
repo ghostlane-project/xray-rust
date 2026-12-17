@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarriers};
 use crate::config::{
     Config, ConfigError, ENGINE_DION, ENGINE_INTEROP_P2P, ENGINE_INTEROP_PIPE, ENGINE_JITSI,
-    ENGINE_MTSLINK, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI, PROVIDER_KTALK,
-    PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
+    ENGINE_MTSLINK, ENGINE_MYTEAM, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI,
+    PROVIDER_KTALK, PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
 };
 use crate::lane::Lane;
 use crate::pipe::PipeLink;
@@ -221,7 +221,7 @@ impl Link {
                         .await?;
                 Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
             }
-            ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_DION => {
+            ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION => {
                 let join = CarrierJoin::from_config(cfg, engine)?;
                 let joined = carriers.join(join).await.map_err(|e| match e {
                     JoinError::NotBuilt(engine) => LinkError::NotBuilt(engine),
@@ -517,6 +517,8 @@ mod tests {
                 r#"{"url":"https://my.mts-link.ru/j/1/2","key":"k","transport":"datachannel","engine":"mtslink"}"#,
                 r#"{"url":"https://vk.com/call/join/x","key":"k","provider":"vkcalls"}"#,
                 r#"{"url":"https://vk.com/call/join/x","key":"k","transport":"datachannel","engine":"vkcalls"}"#,
+                r#"{"url":"https://calls.myteam.mail.ru/join/x","key":"k","provider":"myteam"}"#,
+                r#"{"url":"https://calls.myteam.mail.ru/join/x","key":"k","transport":"datachannel","engine":"myteam"}"#,
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","provider":"dion"}"#,
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"datachannel","engine":"dion"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","provider":"jitsi"}"#,
@@ -796,6 +798,12 @@ mod tests {
                     Carrier::Vp8,
                 ),
                 (
+                    r#"{"url":"https://calls.myteam.mail.ru/join/AbCdEf","key":"k","transport":"vp8channel","provider":"myteam"}"#,
+                    ENGINE_MYTEAM,
+                    true,
+                    Carrier::Vp8,
+                ),
+                (
                     r#"{"url":"wss://signal.example/ws?token=t","key":"k","transport":"vp8channel","engine":"vkcalls"}"#,
                     ENGINE_VKCALLS,
                     false,
@@ -887,6 +895,20 @@ mod tests {
                 err.to_string(),
                 "vkcalls: auth provider rejected the request: \
                  vkcalls: account token is not supported for guest issue"
+            );
+            assert!(!err.to_string().contains("AbCdEf"));
+            let json = r#"{"url":"https://calls.myteam.mail.ru/join/AbCdEf","key":"k","transport":"vp8channel","provider":"myteam","token":"account"}"#;
+            let Err(err) = pick(json).await else {
+                panic!("a refused join connected");
+            };
+            assert!(
+                matches!(&err, LinkError::Carrier { engine, .. } if engine == ENGINE_MYTEAM),
+                "{err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "myteam: auth provider rejected the request: \
+                 myteam: account token is not supported for guest issue"
             );
             assert!(!err.to_string().contains("AbCdEf"));
         })
