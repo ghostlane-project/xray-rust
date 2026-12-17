@@ -426,9 +426,22 @@ fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
 
 #[cfg(not(unix))]
 fn open_file_beneath(root: &Path, requested: &Path) -> io::Result<File> {
-    let candidate = root.join(requested);
-    let resolved = candidate.canonicalize()?;
-    if !resolved.starts_with(root) {
+    open_file_beneath_resolved(root, requested)
+}
+
+/// The check by resolved paths, both sides in the same form: the directory is
+/// resolved too before the file's path is compared with it. On Windows
+/// `canonicalize` gives a verbatim path (`\\?\C:\...`) while a configured
+/// directory (the working directory, the executable's) is a plain one
+/// (`C:\...`); compared as they were, no file was ever beneath its directory
+/// and every geodata file was refused as escaping it (ghostlane#324). Also
+/// built for tests on Unix, where a directory reached through a symlink shows
+/// the same mismatch.
+#[cfg(any(not(unix), test))]
+fn open_file_beneath_resolved(root: &Path, requested: &Path) -> io::Result<File> {
+    let root = root.canonicalize()?;
+    let resolved = root.join(requested).canonicalize()?;
+    if !resolved.starts_with(&root) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "geodata path escapes configured directory",
@@ -1252,6 +1265,35 @@ mod tests {
         let error = loader.open_file("escaped.dat").unwrap_err();
 
         assert!(matches!(error, GeodataError::InvalidPath { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// ghostlane#324: the directory as configured need not be in its resolved
+    /// form (on Windows it never is); a file beneath it is still beneath it,
+    /// and a file outside it is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn geodata_resolved_check_takes_a_directory_not_in_resolved_form() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("resolved-root");
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("inside.dat"), [7_u8]).unwrap();
+        let outside = root.join("outside.dat");
+        fs::write(&outside, [0_u8]).unwrap();
+        symlink(&outside, real.join("escaped.dat")).unwrap();
+        let configured = root.join("configured");
+        symlink(&real, &configured).unwrap();
+
+        let mut file = open_file_beneath_resolved(&configured, Path::new("inside.dat")).unwrap();
+        let mut body = Vec::new();
+        file.read_to_end(&mut body).unwrap();
+        assert_eq!(body, [7_u8]);
+        let error = open_file_beneath_resolved(&configured, Path::new("escaped.dat")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let missing = open_file_beneath_resolved(&configured, Path::new("missing.dat")).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
         fs::remove_dir_all(root).unwrap();
     }
 
