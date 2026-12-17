@@ -1286,13 +1286,19 @@ mod tests {
         let configured = root.join("configured");
         symlink(&real, &configured).unwrap();
 
+        use std::io::ErrorKind;
+        use std::path::Path;
+
+        use super::open_file_beneath_resolved;
+
         let mut file = open_file_beneath_resolved(&configured, Path::new("inside.dat")).unwrap();
         let mut body = Vec::new();
         file.read_to_end(&mut body).unwrap();
         assert_eq!(body, [7_u8]);
         let error = open_file_beneath_resolved(&configured, Path::new("escaped.dat")).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        let missing = open_file_beneath_resolved(&configured, Path::new("missing.dat")).unwrap_err();
+        let missing =
+            open_file_beneath_resolved(&configured, Path::new("missing.dat")).unwrap_err();
         assert_eq!(missing.kind(), ErrorKind::NotFound);
         fs::remove_dir_all(root).unwrap();
     }
