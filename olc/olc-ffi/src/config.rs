@@ -28,13 +28,16 @@ pub const CARRIED_TRANSPORTS: &[&str] = &[TRANSPORT_DATACHANNEL, TRANSPORT_VP8];
 pub const PROVIDER_NONE: &str = "none";
 /// The providers this build carries: the client's (SaluteJazz, MTS Link,
 /// VK Calls, VK Teams, DION, Jitsi, Kontur Talk) and `none`; `set_provider` refuses any other, as Go refuses
-/// one it was built without (telemost, wbstream, max are not ported).
+/// one it was built without (telemost, wbstream, max are not ported). VK Teams
+/// answers to both of its names, `myteam` and `vkteams`, as the client does: a
+/// line names the carrier `vkteams`, and the app hands that name on as it is.
 pub const PROVIDERS: &[&str] = &[
     PROVIDER_NONE,
     olc_client::config::PROVIDER_SALUTEJAZZ,
     olc_client::config::PROVIDER_MTSLINK,
     olc_client::config::PROVIDER_VKCALLS,
     olc_client::config::PROVIDER_MYTEAM,
+    olc_client::config::PROVIDER_VKTEAMS,
     olc_client::config::PROVIDER_DION,
     olc_client::config::PROVIDER_JITSI,
     olc_client::config::PROVIDER_KTALK,
@@ -674,6 +677,30 @@ mod tests {
         c.provider = "zoom".into();
         c.transport = "vp8channel".into();
         assert!(c.validate().is_err(), "zoom is not carried");
+    }
+
+    /// `vkteams`, the name a line gives VK Teams, is the same carrier as
+    /// `myteam`: the runtime takes it, runs the myteam engine on vp8channel
+    /// alone, and hands the name on to the client, which resolves it. The
+    /// 1.0.531 apps refused it at `set_provider` ("unsupported provider").
+    #[test]
+    fn set_provider_takes_vkteams_the_lines_name() {
+        assert!(PROVIDERS.contains(&"vkteams"));
+        let mut c = RuntimeConfig::default();
+        c.key_hex = "00".repeat(32);
+        c.provider = "vkteams".into();
+        c.transport = "vp8channel".into();
+        c.room = "https://calls.myteam.mail.ru/join/0FakeMyteamLink01".into();
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(
+            c.client_config("device".into(), false).engine_name(),
+            Ok(olc_client::config::ENGINE_MYTEAM)
+        );
+        c.transport = "datachannel".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "invalid mobile runtime configuration: transport \"datachannel\" for engine \"myteam\""
+        );
     }
 
     /// A fake carrier's engine is dialed with the credentials in the room
