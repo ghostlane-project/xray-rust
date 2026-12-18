@@ -17,6 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub mod rep {
     /// Succeeded.
     pub const SUCCESS: u8 = 0;
+    /// Connection not allowed by ruleset (RFC 1928, section 6).
+    pub const NOT_ALLOWED: u8 = 2;
     /// No way out: no session, or too many requests wait for one.
     pub const NETWORK_UNREACHABLE: u8 = 3;
     /// The target could not be reached.
