@@ -245,16 +245,7 @@ impl Inner {
         dg: &Datagram<'_>,
         assoc: &CancellationToken,
     ) -> bool {
-        let Some(rules) = &self.rules else {
-            return false;
-        };
-        if dg.port != DNS_PORT || !crate::resolver::has_servers() {
-            return false;
-        }
-        let Some(name) = question_name(dg.payload) else {
-            return false;
-        };
-        if !rules.match_domain(&name) {
+        if !crate::resolver::has_servers() {
             return false;
         }
         let Some(slot) = self.take_dns_slot() else {
@@ -306,6 +297,37 @@ async fn query_over_stream(session: &Session, host: &[u8], query: &[u8], reply: 
     }
 }
 
+/// Return REFUSED locally. Echo a single uncompressed question only,
+/// dropping EDNS and any other records. Never forward a blocked query.
+pub(crate) fn refuse(reply: &Reply, dg: &Datagram<'_>) {
+    if let Some(response) = refused_response(dg.payload) {
+        deliver_dns(reply, &Addr::parse(&dg.host), &response);
+    }
+}
+
+fn refused_response(query: &[u8]) -> Option<Vec<u8>> {
+    if query.get(4..6)? != [0, 1] {
+        return None;
+    }
+    let mut at = 12;
+    loop {
+        let len = *query.get(at)?;
+        if len > 63 {
+            return None;
+        }
+        at += 1;
+        if len == 0 {
+            break;
+        }
+        at += usize::from(len);
+    }
+    let mut answer = query.get(..at + 4)?.to_vec();
+    answer[2] = 0x80 | (query[2] & 0x79); // QR, original opcode and RD.
+    answer[3] = 5; // REFUSED.
+    answer[6..12].fill(0);
+    Some(answer)
+}
+
 /// An answer back as if it came down the lane; cut to what a `FWD_UDP`
 /// client reads.
 fn deliver_dns(reply: &Reply, from: &Addr, resp: &[u8]) {
@@ -330,6 +352,22 @@ mod tests {
 
     fn query(name: &str) -> Vec<u8> {
         crate::resolver::build_query(7, name, 1).unwrap()
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_question_and_omits_extra_records() {
+        let mut q = query("Ads.Example");
+        let end = q.len();
+        q[11] = 1;
+        q.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let response = refused_response(&q).unwrap();
+        assert_eq!(&response[..2], &q[..2]);
+        assert_eq!(&response[2..6], &[0x81, 5, 0, 1]);
+        assert_eq!(&response[6..12], &[0; 6]);
+        assert_eq!(&response[12..], &q[12..end]);
+        assert!(refused_response(&q[..end - 1]).is_none());
+        q[12] = 0xc0;
+        assert!(refused_response(&q).is_none());
     }
 
     #[test]

@@ -44,6 +44,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::Inner;
+use crate::direct::{Action, Rules};
+use crate::dns::{question_name, DNS_PORT};
 use crate::socks::{atyp, go_ip_string, host_text, Request};
 use crate::tunnel::{rep, reply};
 
@@ -972,10 +974,26 @@ impl Inner {
         dg: &Datagram<'_>,
         assoc: &CancellationToken,
     ) {
-        if self.try_dns_direct(reply, dg, assoc) || self.try_dns_over_stream(reply, dg, assoc) {
+        let (target, question) = datagram_actions(self.rules.as_ref(), dg);
+        if question == Some(Action::Block) {
+            crate::dns::refuse(reply, dg);
             return;
         }
-        if self.try_direct_udp(owner, client, reply, dg, assoc).await {
+        if target == Some(Action::Block) {
+            return;
+        }
+        if question == Some(Action::Direct) && self.try_dns_direct(reply, dg, assoc) {
+            return;
+        }
+        if self.try_dns_over_stream(reply, dg, assoc) {
+            return;
+        }
+        // A proxy question still belongs to the lane if the stream is full,
+        // even when the resolver address itself is on the direct list.
+        if target == Some(Action::Direct)
+            && question != Some(Action::Proxy)
+            && self.try_direct_udp(owner, client, reply, dg, assoc).await
+        {
             return;
         }
         let key = FlowKey {
@@ -1075,13 +1093,6 @@ impl Inner {
         dg: &Datagram<'_>,
         assoc: &CancellationToken,
     ) -> bool {
-        if !self
-            .rules
-            .as_ref()
-            .is_some_and(|r| r.match_host(&host_text(&dg.host)))
-        {
-            return false;
-        }
         let key = FlowKey {
             owner,
             client,
@@ -1268,9 +1279,61 @@ async fn read_direct_flow(
     }
 }
 
+/// The packet destination and (for DNS) the name being looked up. Both
+/// SOCKS UDP and hev's framed datagrams pass through this decision.
+fn datagram_actions(rules: Option<&Rules>, dg: &Datagram<'_>) -> (Option<Action>, Option<Action>) {
+    let Some(rules) = rules else {
+        return (None, None);
+    };
+    let target = rules.host_action(&host_text(&dg.host));
+    let question = if dg.port == DNS_PORT {
+        question_name(dg.payload).and_then(|name| rules.domain_action(&name))
+    } else {
+        None
+    };
+    (target, question)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_udp_destinations_and_dns_questions() {
+        let rules = Rules::parse(&[
+            "[block]",
+            "domain:ads.example",
+            "2001:db8::/32",
+            "[proxy]",
+            "domain:private.example",
+            "[direct]",
+            "domain:example",
+            "192.0.2.1",
+        ])
+        .unwrap();
+        for (name, action) in [
+            ("ads.example", Action::Block),
+            ("private.example", Action::Proxy),
+            ("public.example", Action::Direct),
+        ] {
+            let payload = crate::resolver::build_query(1, name, 1).unwrap();
+            let mut dg = Datagram {
+                host: b"192.0.2.1".to_vec(),
+                port: DNS_PORT,
+                payload: &payload,
+            };
+            assert_eq!(
+                datagram_actions(rules.as_ref(), &dg),
+                (Some(Action::Direct), Some(action))
+            );
+            dg.port = 443;
+            dg.host = b"2001:db8::1".to_vec();
+            assert_eq!(
+                datagram_actions(rules.as_ref(), &dg),
+                (Some(Action::Block), None)
+            );
+        }
+    }
 
     #[test]
     fn socks_udp_packets_parse_and_build_as_gos() {

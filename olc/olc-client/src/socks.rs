@@ -434,7 +434,7 @@ impl Inner {
     }
 
     /// `serveConnect`.
-    async fn serve_connect(self: &Arc<Self>, conn: TcpStream, req: Request) {
+    async fn serve_connect(self: &Arc<Self>, mut conn: TcpStream, req: Request) {
         let job = Job {
             host: req.addr,
             port: req.port,
@@ -442,13 +442,14 @@ impl Inner {
         };
         match classify(self.rules.as_ref(), &host_text(&job.host)) {
             Route::Direct(reason) => Box::pin(self.dial_direct(conn, job, reason, None)).await,
+            Route::Block => job.fail(&mut conn, rep::NOT_ALLOWED).await,
             Route::Sniff => self.sniff_then_route(conn, job).await,
             Route::Tunnel => self.tunnel_when_ready(conn, job).await,
         }
     }
 
     /// `tunnelWhenReady`.
-    async fn tunnel_when_ready(self: &Arc<Self>, mut conn: TcpStream, job: Job) {
+    pub(crate) async fn tunnel_when_ready(self: &Arc<Self>, mut conn: TcpStream, job: Job) {
         match self.prepare_tunnel(&job.host, job.port).await {
             Ok(stream) => self.pump_tunnel(conn, stream, job).await,
             Err(code) => job.fail(&mut conn, code).await,
