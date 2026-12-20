@@ -188,15 +188,22 @@ impl Lane {
         self.kick.notify_one();
     }
 
+    /// Whether a message opens, without queueing it.
+    pub(crate) fn verify(&self, record: &mut [u8]) -> bool {
+        let mut st = self.lock();
+        !st.closed && st.rx.verify(record)
+    }
+
     /// Opens one transport message into the queue (`Push`), waiting while
-    /// the queue is full. Returns at once on a closed lane.
-    pub async fn push(&self, record: &mut [u8]) {
+    /// the queue is full. Returns at once on a closed lane. True when the
+    /// record opened.
+    pub async fn push(&self, record: &mut [u8]) -> bool {
         loop {
             let space = self.space.notified();
             {
                 let mut st = self.lock();
                 if st.closed {
-                    return;
+                    return false;
                 }
                 match st.rx.push(record) {
                     Push::Busy => {}
@@ -205,15 +212,16 @@ impl Lane {
                             drop(st);
                             w.wake();
                         }
-                        return;
+                        return true;
                     }
                     Push::Dropped(err) => {
                         note_decrypt_failure(&mut st, &self.stats, record.len(), &err);
-                        return;
+                        return false;
                     }
                     Push::Oversized(n) => {
                         crate::info!("muxconn: dropped an oversized record of {n} bytes");
-                        return;
+                        // It opened, so it was genuine.
+                        return true;
                     }
                 }
             }

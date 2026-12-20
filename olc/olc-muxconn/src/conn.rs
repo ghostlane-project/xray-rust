@@ -313,6 +313,18 @@ impl Receiver {
         Push::Taken(opened.len())
     }
 
+    /// Whether `record` opens under this lane's key, without queueing it. It
+    /// uses up the record's counter, so the same record is not pushed after.
+    pub fn verify(&mut self, record: &mut [u8]) -> bool {
+        match self.keys.open_in_place(self.lane, record) {
+            Ok(_) => true,
+            Err(e) => {
+                self.stats.note_open_failure(e);
+                false
+            }
+        }
+    }
+
     /// Moves queued bytes into `out` and returns how many; 0 when the queue
     /// is empty. Like Go's `Read`, one call drains as many records as fit.
     pub fn read(&mut self, out: &mut [u8]) -> usize {

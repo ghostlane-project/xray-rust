@@ -135,6 +135,9 @@ impl Transport {
 
     /// `handleIncomingFrame`: a frame the track reader assembled.
     pub fn handle_incoming_frame(&self, frame: &[u8]) -> Inbound {
+        if frame.len() > crate::wire::MAX_INBOUND_FRAME {
+            return Inbound::Oversize;
+        }
         let (verdict, reconnect) = {
             let mut c = self.core();
             let v = c.handle_incoming_frame(frame, now());
@@ -205,14 +208,19 @@ impl Transport {
         loop {
             let mut n = pin!(notify.notified());
             n.as_mut().enable();
-            {
+            let (got, reconnect, closed) = {
                 let mut c = self.core();
-                if let Some(m) = f(&mut c) {
-                    return Some(m);
-                }
-                if c.is_closed() {
-                    return None;
-                }
+                let got = f(&mut c);
+                (got, c.take_reconnect(), c.is_closed())
+            };
+            if let Some(reason) = reconnect {
+                self.inner.stream.reconnect(reason);
+            }
+            if let Some(m) = got {
+                return Some(m);
+            }
+            if closed {
+                return None;
             }
             n.await;
         }

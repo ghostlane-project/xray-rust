@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::epoch::Epochs;
+use crate::epoch::{Admitted, Epochs};
 use crate::frame::{parse_seq_frame, SeqKind, SEQ_HEADER};
 
 /// The reason of a reconnect asked for a gap (`requestReconnect`).
@@ -202,6 +202,11 @@ pub enum Admit {
     Dropped,
 }
 
+/// The state of one stream, held back by [`Streams::judge`] until
+/// [`Streams::store`].
+#[derive(Debug, Clone, Copy)]
+pub struct StreamNote(Stream);
+
 /// What a receiver knows of its senders, one stream per sending endpoint, at
 /// most [`MAX_STREAMS`]: the one unseen longest goes first.
 #[derive(Debug, Default)]
@@ -220,14 +225,62 @@ impl Streams {
     /// duplicate is a gap. A broken stream answers [`Admit::Dropped`] until
     /// a new sender epoch.
     pub fn admit(&mut self, endpoint: &str, sender: u32, receiver: u32, seq: u32) -> Admit {
+        let (admit, note) = self.judge(endpoint, sender, receiver, seq);
+        if let Some(st) = note {
+            self.store(endpoint, st);
+        }
+        admit
+    }
+
+    /// [`Streams::admit`]'s decision without its effects: what it says, and
+    /// the state of the stream it would leave (`None` when it touches no
+    /// stream). Nothing moves until [`Streams::store`].
+    #[must_use]
+    pub fn judge(
+        &self,
+        endpoint: &str,
+        sender: u32,
+        receiver: u32,
+        seq: u32,
+    ) -> (Admit, Option<StreamNote>) {
         if seq == 0 {
-            return Admit::Unsequenced;
+            return (Admit::Unsequenced, None);
         }
         let known = self.streams.get(endpoint).copied();
         if known.is_some_and(|st| st.broken && st.sender == sender) {
-            return Admit::Dropped;
+            return (Admit::Dropped, None);
         }
-        if known.is_none() && self.streams.len() >= MAX_STREAMS {
+        let fresh = known.is_none_or(|k| k.sender != sender || k.receiver != receiver);
+        let (mut st, ok) = if fresh {
+            // The receiver was there for every frame addressed to it, so such
+            // a stream starts at 1; one sent before the sender knew us may
+            // begin anywhere.
+            (
+                Stream {
+                    sender,
+                    receiver,
+                    ..Stream::default()
+                },
+                receiver == 0 || seq == 1,
+            )
+        } else {
+            let k = known.unwrap_or_default();
+            (k, seq == next_seq(k.last))
+        };
+        if ok {
+            st.last = seq;
+            (Admit::Deliver, Some(StreamNote(st)))
+        } else {
+            st.broken = true;
+            let last = st.last;
+            (Admit::Gap { last }, Some(StreamNote(st)))
+        }
+    }
+
+    /// Writes the state [`Streams::judge`] left for `endpoint`.
+    pub fn store(&mut self, endpoint: &str, note: StreamNote) {
+        let mut st = note.0;
+        if !self.streams.contains_key(endpoint) && self.streams.len() >= MAX_STREAMS {
             let oldest = self
                 .streams
                 .iter()
@@ -237,30 +290,9 @@ impl Streams {
                 self.streams.remove(&k);
             }
         }
-        let st = self.streams.entry(endpoint.to_owned()).or_default();
-        let fresh = known.is_none_or(|k| k.sender != sender || k.receiver != receiver);
-        let ok = if fresh {
-            // The receiver was there for every frame addressed to it, so such
-            // a stream starts at 1; one sent before the sender knew us may
-            // begin anywhere.
-            *st = Stream {
-                sender,
-                receiver,
-                ..Stream::default()
-            };
-            receiver == 0 || seq == 1
-        } else {
-            seq == next_seq(st.last)
-        };
         self.tick += 1;
         st.seen = self.tick;
-        if ok {
-            st.last = seq;
-            Admit::Deliver
-        } else {
-            st.broken = true;
-            Admit::Gap { last: st.last }
-        }
+        self.streams.insert(endpoint.to_owned(), st);
     }
 
     /// Forgets every stream: the local epoch changed (`resetSeq`).
@@ -280,15 +312,63 @@ pub enum Rx {
     /// Not for this session, or already dealt with: nothing to do.
     Drop,
     /// Accepted: the body is `payload[body]`, empty for an announce or a
-    /// keepalive (nothing to pass up). The latch has moved.
+    /// keepalive (nothing to pass up). Nothing has moved yet: the latch, the
+    /// peer and the stream take the frame only through [`Pending::commit`],
+    /// once the body has opened.
     Deliver {
         /// Where the body is in the payload.
         body: Range<usize>,
+        /// What the frame changes once it is known to be genuine.
+        pending: Pending,
     },
     /// The session starts over; the reason is [`REASON_GAP`] (the caller logs
     /// [`CLIENT_GAP_LINE`]) or [`REASON_RESET`]. Nothing more is delivered
-    /// from that stream.
+    /// from that stream. Only from the endpoint latched for the peer.
     Reconnect(&'static str),
+    /// A number missing from an endpoint that is not the latched one: the
+    /// session starts over only if the body opens (the caller commits
+    /// `pending` and asks for the rejoin then); a header alone is not proof.
+    Suspect {
+        /// Where the body is in the payload.
+        body: Range<usize>,
+        /// What the frame changes once it is known to be genuine.
+        pending: Pending,
+        /// The reason of the rejoin.
+        reason: &'static str,
+    },
+}
+
+/// What a frame changes once it is known to be genuine.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending {
+    adm: Admitted,
+    stream: Option<StreamNote>,
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, other: &Self) -> bool {
+        self.adm == other.adm
+    }
+}
+
+impl Eq for Pending {}
+
+impl Pending {
+    /// Only the stream's state: a gap from the latched endpoint breaks its
+    /// stream at once, as the latched peer's frames are already trusted.
+    pub(crate) fn commit_stream(self, rx: &mut ClientRx<'_>, from: &str) {
+        if let Some(note) = self.stream {
+            rx.streams.store(from, note);
+        }
+    }
+
+    /// The frame's body opened: the stream, the peer and the latch take it.
+    pub fn commit(self, rx: &mut ClientRx<'_>, from: &str, now: Instant) {
+        if let Some(note) = self.stream {
+            rx.streams.store(from, note);
+        }
+        rx.epochs.commit(&self.adm, from, now);
+    }
 }
 
 /// The parts of a client session the receive rules read and move.
@@ -304,11 +384,16 @@ pub struct ClientRx<'a> {
 /// after the window frames), in the Wire rules' order: a frame that is no
 /// valid `OLR2` frame is dropped; a reset is judged next, before the epoch
 /// rules, and acted on only from the confirmed peer, naming our own epoch,
-/// and from the latched endpoint when there is one; a data frame goes
-/// through the epoch rules ([`Epochs::accept`]) and only a frame they accept
-/// is admitted by number ([`Streams::admit`]), so a stale frame touches no
-/// stream and is never a gap; the latch moves only for a delivered frame.
-pub fn receive(rx: &mut ClientRx<'_>, from: &str, payload: &[u8], now: Instant) -> Rx {
+/// and from the latched endpoint when there is one (a reset has no record to
+/// open, and a server answers a gap before it has sent a frame the client could
+/// latch; the rule stays the engine's); a data frame goes through the epoch
+/// rules ([`Epochs::judge`]) and only a frame they accept is judged by number
+/// ([`Streams::judge`]), so a stale frame touches no stream and is never a
+/// gap. A header is plaintext, so a frame changes nothing here but the
+/// stream of a gap from the latched endpoint: a delivered frame returns what
+/// it would change ([`Pending`]) for the caller to commit once its body has
+/// opened, and a gap from any other endpoint is a [`Rx::Suspect`].
+pub fn receive(rx: &mut ClientRx<'_>, from: &str, payload: &[u8], _now: Instant) -> Rx {
     let Some(f) = parse_seq_frame(payload) else {
         return Rx::Drop;
     };
@@ -322,23 +407,29 @@ pub fn receive(rx: &mut ClientRx<'_>, from: &str, payload: &[u8], now: Instant) 
         }
         return Rx::Reconnect(REASON_RESET);
     }
-    if !rx
-        .epochs
-        .accept(from, f.sender_epoch, f.receiver_epoch, now)
-    {
+    let Some(adm) = rx.epochs.judge(f.sender_epoch, f.receiver_epoch) else {
         return Rx::Drop;
-    }
-    match rx
+    };
+    let (admit, note) = rx
         .streams
-        .admit(from, f.sender_epoch, f.receiver_epoch, f.seq)
-    {
-        Admit::Unsequenced | Admit::Deliver => {}
-        Admit::Gap { .. } => return Rx::Reconnect(REASON_GAP),
-        Admit::Dropped => return Rx::Drop,
-    }
-    rx.epochs.latch_delivered(from, now);
-    Rx::Deliver {
-        body: SEQ_HEADER..payload.len(),
+        .judge(from, f.sender_epoch, f.receiver_epoch, f.seq);
+    let pending = Pending { adm, stream: note };
+    let body = SEQ_HEADER..payload.len();
+    match admit {
+        Admit::Unsequenced | Admit::Deliver => Rx::Deliver { body, pending },
+        Admit::Gap { .. } => {
+            if rx.epochs.endpoint() == Some(from) {
+                pending.commit_stream(rx, from);
+                Rx::Reconnect(REASON_GAP)
+            } else {
+                Rx::Suspect {
+                    body,
+                    pending,
+                    reason: REASON_GAP,
+                }
+            }
+        }
+        Admit::Dropped => Rx::Drop,
     }
 }
 
@@ -446,16 +537,37 @@ mod tests {
         // A plain frame is not ours.
         let plain = crate::frame::encode_frame(b"x", 5, 10).unwrap();
         assert_eq!(receive(&mut rx, "srv", &plain, now), Rx::Drop);
-        // A delivered frame latches its endpoint.
+        // A delivered frame moves nothing until its body has opened.
         let got = receive(&mut rx, "srv", &make(5, 10, 1, b"ab"), now);
-        assert_eq!(got, Rx::Deliver { body: 17..19 });
+        let Rx::Deliver { body, pending } = got else {
+            panic!("not delivered: {got:?}");
+        };
+        assert_eq!(body, 17..19);
+        assert_eq!(rx.epochs.endpoint(), None);
+        assert_eq!(rx.streams.len(), 0);
+        pending.commit(&mut rx, "srv", now);
         assert_eq!(rx.epochs.endpoint(), Some("srv"));
-        // A gap latches nothing new and asks once.
-        assert_eq!(
-            receive(&mut rx, "other", &make(5, 10, 3, b"x"), now),
-            Rx::Reconnect(REASON_GAP)
+        assert_eq!(rx.streams.len(), 1);
+        // A gap from another endpoint is a suspect, not yet an action; the
+        // latch stays.
+        let got = receive(&mut rx, "other", &make(5, 10, 3, b"x"), now);
+        assert!(
+            matches!(
+                got,
+                Rx::Suspect {
+                    reason: REASON_GAP,
+                    ..
+                }
+            ),
+            "{got:?}"
         );
         assert_eq!(rx.epochs.endpoint(), Some("srv"));
+        assert_eq!(rx.streams.len(), 1, "the suspect broke no stream");
+        // A gap from the latched endpoint is acted on.
+        assert_eq!(
+            receive(&mut rx, "srv", &make(5, 10, 3, b"x"), now),
+            Rx::Reconnect(REASON_GAP)
+        );
         // A reset from the confirmed peer but not from the latched endpoint.
         let reset = encode_seq_frame(&SeqFrame {
             kind: SeqKind::Reset,

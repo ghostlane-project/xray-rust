@@ -27,7 +27,8 @@ use crate::frame::{
 };
 use crate::relaywin::{window_frame_bytes, Action, RelayWindow, Room, Timing};
 use crate::seq::{
-    receive as seq_receive, ClientRx, FrameMode, Lanes, Rx, Streams, CLIENT_GAP_LINE, REASON_GAP,
+    receive as seq_receive, ClientRx, FrameMode, Lanes, Pending, Rx, Streams, CLIENT_GAP_LINE,
+    REASON_GAP,
 };
 use crate::xmpp::conn::BoxFut;
 
@@ -86,7 +87,10 @@ pub trait Wire: Send + Sync + 'static {
 pub type OnData = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// What receives the peer's data and may wait.
-pub type OnDataAsync = Arc<dyn Fn(Vec<u8>) -> BoxFut<'static, ()> + Send + Sync>;
+/// It answers whether the record opened: only then did a genuine peer send it.
+/// The flag says whether to queue the record (true) or only to check that it
+/// opens, handing nothing up (false).
+pub type OnDataAsync = Arc<dyn Fn(Vec<u8>, bool) -> BoxFut<'static, bool> + Send + Sync>;
 
 /// Asks for a rejoin with a reason; true when it was queued.
 pub type OnReconnect = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -110,6 +114,20 @@ pub struct BridgeConfig {
     /// `OLR2`, in which a data frame is numbered as it goes on the bridge
     /// and a gap or a reset in what comes in starts the session over.
     pub frame: FrameMode,
+}
+
+/// A frame the epoch rules accepted, waiting for its record to open.
+struct Delivery {
+    from: String,
+    data: Vec<u8>,
+    commit: Commit,
+    /// A rejoin to ask for once the frame is committed.
+    reconnect: Option<&'static str>,
+}
+
+enum Commit {
+    Plain(crate::epoch::Admitted),
+    Seq(Pending),
 }
 
 struct Core {
@@ -259,9 +277,16 @@ impl Bridge {
     /// rejoin is asked for unless the loop is of an older bridge
     /// (`deliverBridgeMessageGen`). The data goes to [`BridgeConfig::on_data`].
     pub fn deliver(&self, gen: u64, msg: Option<&Message>) -> bool {
-        let (go_on, data) = self.process(gen, msg);
-        if let Some(d) = data {
-            (self.sh.cfg.on_data)(&d);
+        let (go_on, delivery) = self.process(gen, msg);
+        if let Some(d) = delivery {
+            // A gap delivers no body here, as the engine's receive: nothing is
+            // handed up before a rejoin.
+            if !d.data.is_empty() && d.reconnect.is_none() {
+                (self.sh.cfg.on_data)(&d.data);
+            }
+            // This callback cannot tell whether the record is genuine: the
+            // frame counts as delivered.
+            self.commit(gen, d);
         }
         go_on
     }
@@ -269,20 +294,34 @@ impl Bridge {
     /// [`Bridge::deliver`] for a receiver that may wait: the data goes to
     /// [`BridgeConfig::on_data_async`] when there is one, and the receive
     /// loop reads no further message until it returns (the inbound
-    /// back-pressure of Go's blocking `OnData`).
+    /// back-pressure of Go's blocking `OnData`). The latch, the peer and the
+    /// stream take the frame only once that callback says the record opened;
+    /// a frame with no data, or that does not open, changes none of them.
     pub async fn deliver_async(&self, gen: u64, msg: Option<&Message>) -> bool {
-        let (go_on, data) = self.process(gen, msg);
-        if let Some(d) = data {
+        let (go_on, delivery) = self.process(gen, msg);
+        if let Some(d) = delivery {
             match &self.sh.cfg.on_data_async {
-                Some(f) => f(d).await,
-                None => (self.sh.cfg.on_data)(&d),
+                Some(f) => {
+                    // A record that belongs to a gap is only checked: it is
+                    // not handed up before the rejoin it asks for.
+                    let queue = d.reconnect.is_none();
+                    if !d.data.is_empty() && f(d.data.clone(), queue).await {
+                        self.commit(gen, d);
+                    }
+                }
+                None => {
+                    if !d.data.is_empty() && d.reconnect.is_none() {
+                        (self.sh.cfg.on_data)(&d.data);
+                    }
+                    self.commit(gen, d);
+                }
             }
         }
         go_on
     }
 
-    /// The decision of [`Bridge::deliver`] and the data it has to hand over.
-    fn process(&self, gen: u64, msg: Option<&Message>) -> (bool, Option<Vec<u8>>) {
+    /// The decision of [`Bridge::deliver`] and the delivery it has to make.
+    fn process(&self, gen: u64, msg: Option<&Message>) -> (bool, Option<Delivery>) {
         let Some(m) = msg else {
             if !self.is_closed() {
                 self.request_reconnect(gen, "jitsi bridge closed");
@@ -300,26 +339,31 @@ impl Bridge {
         if self.sh.cfg.frame == FrameMode::Sequenced {
             return self.process_seq(gen, &m.from, &raw);
         }
-        let (body, reset) = {
-            let mut c = lock(&self.sh.core);
-            let got = c.epochs.receive(&m.from, &raw, Instant::now().into_std());
-            if got.reset_windows {
-                c.win.reset();
-            }
-            (got.body, got.reset_windows)
+        let judged = {
+            let c = lock(&self.sh.core);
+            c.epochs
+                .receive_judged(&raw)
+                .map(|(adm, body)| (adm, body.to_vec()))
         };
-        if reset {
-            self.sh.relay_wake.notify_waiters();
-        }
-        (true, body.filter(|b| !b.is_empty()))
+        let delivery = judged.map(|(adm, data)| Delivery {
+            from: m.from.clone(),
+            data,
+            commit: Commit::Plain(adm),
+            reconnect: None,
+        });
+        (true, delivery)
     }
 
-    /// A Talk session's data message: the receive rules of the numbered
-    /// frames ([`seq_receive`]); a peer that changed restarts the relay
-    /// windows (the caller of the epoch rules moves them), and a gap or a
-    /// reset asks for a rejoin.
-    fn process_seq(&self, gen: u64, from: &str, raw: &[u8]) -> (bool, Option<Vec<u8>>) {
-        let (rx, reset) = {
+    /// Takes a frame whose record opened (or that carries none to open, for
+    /// the callback that cannot tell): the peer, the latch and the stream
+    /// move, a changed peer restarts the relay windows, and a suspect gap
+    /// asks for a rejoin. A rejoin since the frame came voids it.
+    fn commit(&self, gen: u64, d: Delivery) {
+        if self.sh.generation.load(Ordering::Acquire) != gen {
+            return;
+        }
+        let now = Instant::now().into_std();
+        let reset = {
             let mut c = lock(&self.sh.core);
             let Core {
                 epochs,
@@ -327,32 +371,71 @@ impl Bridge {
                 win,
                 ..
             } = &mut *c;
-            let rx = seq_receive(
-                &mut ClientRx { epochs, streams },
-                from,
-                raw,
-                Instant::now().into_std(),
-            );
+            match d.commit {
+                Commit::Plain(adm) => epochs.commit(&adm, &d.from, now),
+                // A gap breaks its stream and latches nobody.
+                Commit::Seq(p) if d.reconnect.is_some() => {
+                    p.commit_stream(&mut ClientRx { epochs, streams }, &d.from);
+                }
+                Commit::Seq(p) => p.commit(&mut ClientRx { epochs, streams }, &d.from, now),
+            }
             let reset = epochs.take_windows_reset();
             if reset {
                 win.reset();
             }
-            (rx, reset)
+            reset
         };
         if reset {
             self.sh.relay_wake.notify_waiters();
         }
-        match rx {
-            Rx::Drop => (true, None),
-            Rx::Deliver { body } => (true, Some(raw[body].to_vec()).filter(|b| !b.is_empty())),
+        if let Some(reason) = d.reconnect {
+            if reason == REASON_GAP {
+                olc_net::info!("{CLIENT_GAP_LINE}");
+            }
+            self.request_reconnect(gen, reason);
+        }
+    }
+
+    /// A Talk session's data message: the receive rules of the numbered
+    /// frames ([`seq_receive`]); a gap or a reset from the latched endpoint
+    /// asks for a rejoin at once, a gap from another endpoint only once its
+    /// record has opened.
+    fn process_seq(&self, gen: u64, from: &str, raw: &[u8]) -> (bool, Option<Delivery>) {
+        let rx = {
+            let mut c = lock(&self.sh.core);
+            let Core {
+                epochs, streams, ..
+            } = &mut *c;
+            seq_receive(
+                &mut ClientRx { epochs, streams },
+                from,
+                raw,
+                Instant::now().into_std(),
+            )
+        };
+        let (body, pending, reconnect) = match rx {
+            Rx::Drop => return (true, None),
+            Rx::Deliver { body, pending } => (body, pending, None),
+            Rx::Suspect {
+                body,
+                pending,
+                reason,
+            } => (body, pending, Some(reason)),
             Rx::Reconnect(reason) => {
                 if reason == REASON_GAP {
                     olc_net::info!("{CLIENT_GAP_LINE}");
                 }
                 self.request_reconnect(gen, reason);
-                (true, None)
+                return (true, None);
             }
-        }
+        };
+        let delivery = Delivery {
+            from: from.to_owned(),
+            data: raw[body].to_vec(),
+            commit: Commit::Seq(pending),
+            reconnect,
+        };
+        (true, Some(delivery))
     }
 
     /// Asks for a rejoin whatever generation is live (`requestReconnect`): a
@@ -410,7 +493,9 @@ impl Bridge {
     /// [`PeerIdError`].
     pub fn confirm_peer(&self, id: &str) -> Result<(), PeerIdError> {
         let mut c = lock(&self.sh.core);
-        if c.epochs.confirm_peer(id)? {
+        let changed = c.epochs.confirm_peer(id)?;
+        c.epochs.latch_opened(Instant::now().into_std());
+        if changed {
             c.win.reset();
             drop(c);
             self.sh.relay_wake.notify_waiters();
@@ -805,6 +890,132 @@ mod tests {
             data,
             reconnects,
         }
+    }
+
+    /// A bridge whose receiver opens a record only while `opens` is true: the
+    /// stand-in for the AEAD under the lane.
+    fn rig_gated(frame: FrameMode, targeted: bool, opens: &Arc<AtomicBool>) -> Rig {
+        let gate = opens.clone();
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let reconnects = Arc::new(Mutex::new(Vec::new()));
+        let (d, r) = (data.clone(), reconnects.clone());
+        let bridge = Bridge::new(BridgeConfig {
+            on_data: Arc::new(|_| {}),
+            on_data_async: Some(Arc::new(move |b: Vec<u8>, queue: bool| {
+                let (open, d) = (gate.load(Ordering::SeqCst), d.clone());
+                Box::pin(async move {
+                    if open && queue {
+                        d.lock().unwrap().push(b);
+                    }
+                    open
+                })
+            })),
+            on_reconnect: Arc::new(move |why| {
+                r.lock().unwrap().push(why.to_owned());
+                true
+            }),
+            require_targeted_peer: targeted,
+            timing: crate::relaywin::default_timing(),
+            frame,
+        });
+        let wire = Arc::new(FakeWire::default());
+        bridge.set_wire(Some(wire.clone()));
+        Rig {
+            bridge,
+            wire,
+            data,
+            reconnects,
+        }
+    }
+
+    fn latched_endpoint(r: &Rig) -> Option<String> {
+        lock(&r.bridge.sh.core).epochs.endpoint().map(str::to_owned)
+    }
+
+    /// The latch moves only for a frame whose record opened: a frame with the
+    /// right epochs from another endpoint leaves it, the peer, and the relay
+    /// window's echoer where they were; a peer that comes back under another
+    /// endpoint id is followed by its first genuine frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_does_not_open_moves_nothing() {
+        let opens = Arc::new(AtomicBool::new(true));
+        let r = rig_gated(FrameMode::Plain, true, &opens);
+        r.bridge.mark_ready();
+        r.bridge.confirm_peer("0000b0b0").unwrap();
+        let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+        assert!(
+            r.bridge
+                .deliver_async(gen, Some(&from_peer(0xb0b0, local, b"real", "srv00001")))
+                .await
+        );
+        assert_eq!(latched_endpoint(&r).as_deref(), Some("srv00001"));
+        let (latch_gen, target) = {
+            let c = lock(&r.bridge.sh.core);
+            (
+                c.epochs.latch_generation(),
+                c.epochs.send_target(Instant::now().into_std()).to_owned(),
+            )
+        };
+        assert_eq!(target, "srv00001");
+        // The epochs are in every frame, the key is not: a frame with the
+        // right epochs from another endpoint whose record does not open.
+        opens.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            r.bridge
+                .deliver_async(
+                    gen,
+                    Some(&from_peer(0xb0b0, local, b"unopened", "other001")),
+                )
+                .await;
+        }
+        {
+            let c = lock(&r.bridge.sh.core);
+            assert_eq!(c.epochs.endpoint(), Some("srv00001"));
+            assert_eq!(c.epochs.latch_generation(), latch_gen, "no latch write");
+            assert_eq!(c.epochs.echoer_epoch("other001"), 0, "no echo from it");
+            assert_eq!(c.epochs.echoer_epoch("srv00001"), 0xb0b0);
+        }
+        assert_eq!(r.data.lock().unwrap().as_slice(), [b"real".to_vec()]);
+        // The server came back under a new endpoint id: its first genuine
+        // frame moves the latch.
+        opens.store(true, Ordering::SeqCst);
+        r.bridge
+            .deliver_async(gen, Some(&from_peer(0xb0b0, local, b"again", "srv00002")))
+            .await;
+        assert_eq!(latched_endpoint(&r).as_deref(), Some("srv00002"));
+    }
+
+    /// An announce has no record to open: it latches nobody.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_frame_does_not_latch() {
+        let opens = Arc::new(AtomicBool::new(true));
+        let r = rig_gated(FrameMode::Plain, true, &opens);
+        r.bridge.mark_ready();
+        r.bridge.confirm_peer("0000b0b0").unwrap();
+        let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+        r.bridge
+            .deliver_async(gen, Some(&from_peer(0xb0b0, local, b"", "other001")))
+            .await;
+        assert_eq!(latched_endpoint(&r), None);
+    }
+
+    /// A session that learns its peer from the frames learns it from a
+    /// genuine one only.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_does_not_open_teaches_no_peer() {
+        let opens = Arc::new(AtomicBool::new(false));
+        let r = rig_gated(FrameMode::Plain, false, &opens);
+        r.bridge.mark_ready();
+        let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+        r.bridge
+            .deliver_async(gen, Some(&from_peer(0x7777, local, b"x", "other001")))
+            .await;
+        assert_eq!((r.bridge.peer_epoch(), latched_endpoint(&r)), (0, None));
+        opens.store(true, Ordering::SeqCst);
+        r.bridge
+            .deliver_async(gen, Some(&from_peer(0x7777, local, b"x", "srv00001")))
+            .await;
+        assert_eq!(r.bridge.peer_epoch(), 0x7777);
     }
 
     async fn settle() {
@@ -1637,6 +1848,108 @@ mod tests {
                 [b"x".to_vec(), b"y".to_vec()]
             );
             assert!(r.reconnects.lock().unwrap().is_empty());
+        }
+
+        /// A gap judged from a header alone is no reason to rejoin: a frame of
+        /// the right epochs whose record does not open, from any endpoint but
+        /// the latched one, leaves the stream, the latch and the session be.
+        #[tokio::test(start_paused = true)]
+        async fn a_gap_whose_record_does_not_open_does_not_restart_the_session() {
+            let opens = Arc::new(AtomicBool::new(true));
+            let r = rig_gated(FrameMode::Sequenced, true, &opens);
+            r.bridge.mark_ready();
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            // Before any genuine frame: nobody is latched.
+            opens.store(false, Ordering::SeqCst);
+            for seq in [9, 9, 4] {
+                r.bridge
+                    .deliver_async(gen, Some(&data_from(SERVER, local, seq, b"f", "other001")))
+                    .await;
+            }
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            assert_eq!(endpoint(&r), None);
+            // The real server's first frame still starts its stream at 1, and
+            // it latches.
+            opens.store(true, Ordering::SeqCst);
+            r.bridge
+                .deliver_async(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)))
+                .await;
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            // Latched now: a gap from another endpoint whose record does not open is not acted on.
+            opens.store(false, Ordering::SeqCst);
+            r.bridge
+                .deliver_async(gen, Some(&data_from(SERVER, local, 40, b"f", "other001")))
+                .await;
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            // A reset from an endpoint other than the latched one is dropped.
+            r.bridge
+                .deliver_async(gen, Some(&reset_from(SERVER, local, 7, "other001")))
+                .await;
+            assert!(r.reconnects.lock().unwrap().is_empty());
+        }
+
+        /// From the handshake on, a Reset counts only from the endpoint the
+        /// Welcome came from: the opened frame that carried it is latched by
+        /// `confirm_peer`, and another endpoint's Reset in that window does
+        /// nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_reset_after_the_handshake_counts_only_from_the_welcomes_endpoint() {
+            let opens = Arc::new(AtomicBool::new(true));
+            let r = rig_gated(FrameMode::Sequenced, true, &opens);
+            r.bridge.mark_ready();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            // The Welcome opens while no peer is bound.
+            r.bridge
+                .deliver_async(gen, Some(&data_from(SERVER, local, 1, b"welcome", SRV1)))
+                .await;
+            assert_eq!(endpoint(&r), None, "nobody is bound yet");
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            assert_eq!(endpoint(&r).as_deref(), Some(SRV1));
+            // Before the server's next frame: a Reset from another endpoint.
+            r.bridge
+                .deliver_async(gen, Some(&reset_from(SERVER, local, 7, "other001")))
+                .await;
+            assert!(r.reconnects.lock().unwrap().is_empty());
+            // The Welcome's endpoint is still believed.
+            r.bridge
+                .deliver_async(gen, Some(&reset_from(SERVER, local, 7, SRV1)))
+                .await;
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_RESET]);
+        }
+
+        /// A server that restarts its stream under a new endpoint id, mid
+        /// numbering, is a gap that counts once its record opens.
+        #[tokio::test(start_paused = true)]
+        async fn a_genuine_gap_from_another_endpoint_restarts_the_session() {
+            let opens = Arc::new(AtomicBool::new(true));
+            let r = rig_gated(FrameMode::Sequenced, true, &opens);
+            r.bridge.mark_ready();
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            r.bridge
+                .deliver_async(gen, Some(&data_from(SERVER, local, 1, b"a", SRV1)))
+                .await;
+            r.bridge
+                .deliver_async(gen, Some(&data_from(SERVER, local, 57, b"b", SRV2)))
+                .await;
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
+            assert_eq!(
+                r.data.lock().unwrap().as_slice(),
+                [b"a".to_vec()],
+                "the record of the gap is checked, not handed up"
+            );
+            // From the latched endpoint a gap needs no second proof.
+            let r = seq_rig(true);
+            r.bridge.mark_ready();
+            r.bridge.confirm_peer("0000b0b0").unwrap();
+            let (gen, local) = (r.bridge.generation(), r.bridge.local_epoch());
+            for seq in [1, 3] {
+                r.bridge
+                    .deliver(gen, Some(&data_from(SERVER, local, seq, b"a", SRV1)));
+            }
+            assert_eq!(r.reconnects.lock().unwrap().as_slice(), [REASON_GAP]);
         }
 
         /// The caller of the epoch rules moves the relay windows: a frame of

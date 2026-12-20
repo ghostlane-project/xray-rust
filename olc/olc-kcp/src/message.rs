@@ -70,8 +70,9 @@ pub fn send(session: &mut Session, msg: &[u8], now: Instant) -> Result<(), SendE
 pub struct TooLarge(pub u32);
 
 /// `kcpRuntime.readLoop` (`kcp.go:192-215`) as a state machine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Reader {
+    limit: usize,
     hdr: [u8; LEN_PREFIX],
     hdr_have: usize,
     need: usize,
@@ -79,11 +80,39 @@ pub struct Reader {
     dead: bool,
 }
 
+impl Default for Reader {
+    fn default() -> Self {
+        Self::with_limit(MAX_MESSAGE)
+    }
+}
+
 impl Reader {
-    /// A reader at a message boundary.
+    /// A reader at a message boundary, taking messages up to [`MAX_MESSAGE`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A reader that takes messages of at most `limit` bytes (never more than
+    /// [`MAX_MESSAGE`]): a length past it ends the reader as one past the
+    /// engine's cap does. The prefix is not authenticated, so a caller that
+    /// knows the largest message its peer sends keeps the limit near it.
+    #[must_use]
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: limit.min(MAX_MESSAGE),
+            hdr: [0; LEN_PREFIX],
+            hdr_have: 0,
+            need: 0,
+            body: Vec::new(),
+            dead: false,
+        }
+    }
+
+    /// A length over the limit arrived: nothing is read from this session again.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.dead
     }
 
     /// The next whole message, `Ok(None)` when the session has no more bytes
@@ -107,7 +136,7 @@ impl Reader {
                     self.hdr_have = 0;
                     continue;
                 }
-                if size as usize > MAX_MESSAGE {
+                if size as usize > self.limit {
                     self.dead = true;
                     return Err(TooLarge(size));
                 }

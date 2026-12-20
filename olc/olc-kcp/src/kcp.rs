@@ -595,7 +595,10 @@ impl Kcp {
             if regular {
                 self.rmt_wnd = u32::from(wnd);
             }
-            if self.parse_una(una) > 0 {
+            // The peer's `una` is the next number it expects, never past the
+            // next one this side would send: a larger value acknowledges what
+            // was never sent, and taking it would drop segments still owed.
+            if itimediff(una, self.snd_nxt) <= 0 && self.parse_una(una) > 0 {
                 flush_segments |= 1;
             }
             self.shrink_buf();

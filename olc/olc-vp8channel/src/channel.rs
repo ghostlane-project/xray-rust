@@ -29,8 +29,8 @@ use crate::log::{debug, info};
 use crate::vp9;
 use crate::wire::{
     binding_token, datagram_frame, epoch_header, format_peer_id, parse_epoch_header, parse_peer_id,
-    random_epoch, split_datagram_batch_payload, split_datagram_payload, split_kcp_payload,
-    EpochHeader, TooLarge, CONTROL_EPOCH_FLAG, EPOCH_HDR_LEN, MAX_PAYLOAD_SIZE,
+    random_epoch, split_datagram_batch_bounded, split_datagram_payload, split_kcp_payload,
+    EpochHeader, TooLarge, CONTROL_EPOCH_FLAG, EPOCH_HDR_LEN, MAX_INBOUND_FRAME, MAX_PAYLOAD_SIZE,
 };
 use crate::writer::{SampleSink, Tick, Writer, DATAGRAM_QUEUE};
 
@@ -122,6 +122,10 @@ pub enum Inbound {
     ControlKeepalive,
     /// A control frame not addressed to our control epoch.
     ControlNotOurs,
+    /// Longer than any frame the transport sends: dropped unread.
+    Oversize,
+    /// A control frame from another source than the confirmed peer's.
+    ControlOtherPeer,
     /// Handed to the control plane.
     Control,
     /// An OLUB batch: this many of its datagrams were delivered.
@@ -471,12 +475,20 @@ impl Channel {
 
     /// The next data message, as `readLoop` hands it to `OnData`.
     pub fn read_data(&mut self) -> Option<Vec<u8>> {
-        self.data.read()
+        let m = self.data.read();
+        if m.is_none() && self.data.take_ended() {
+            self.reconnect_wanted = Some("oversize message on the data plane");
+        }
+        m
     }
 
     /// The next control message.
     pub fn read_control(&mut self) -> Option<Vec<u8>> {
-        self.control.read()
+        let m = self.control.read();
+        if m.is_none() && self.control.take_ended() {
+            self.reconnect_wanted = Some("oversize message on the control plane");
+        }
+        m
     }
 
     /// The KCP timers: flushes what is due; when to come back.
@@ -575,6 +587,9 @@ impl Channel {
 
     /// `handleIncomingFrame`: a whole frame off the track.
     pub fn handle_incoming_frame(&mut self, frame: &[u8], now: Instant) -> Inbound {
+        if frame.len() > MAX_INBOUND_FRAME {
+            return Inbound::Oversize;
+        }
         let Some(h) = parse_epoch_header(frame) else {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -613,10 +628,16 @@ impl Channel {
             if h.dst != self.control_epoch() {
                 return Inbound::ControlNotOurs;
             }
+            // Once the handshake bound the peer, its control plane is the one
+            // epoch the data plane's peer has: the headers are not signed, so
+            // another source is not taken.
+            if self.peer_confirmed && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG) {
+                return Inbound::ControlOtherPeer;
+            }
             deliver_kcp_payload(&mut self.control, payload, now, ns);
             return Inbound::Control;
         }
-        if let Some(packets) = split_datagram_batch_payload(payload) {
+        if let Some(packets) = split_datagram_batch_bounded(payload) {
             let mut n = 0;
             for packet in packets {
                 if let Some(d) = split_datagram_payload(packet) {
