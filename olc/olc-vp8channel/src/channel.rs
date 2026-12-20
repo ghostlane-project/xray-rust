@@ -122,6 +122,8 @@ pub enum Inbound {
     ControlKeepalive,
     /// A control frame not addressed to our control epoch.
     ControlNotOurs,
+    /// A control frame from another source than the confirmed peer's.
+    ControlOtherPeer,
     /// Handed to the control plane.
     Control,
     /// An OLUB batch: this many of its datagrams were delivered.
@@ -471,12 +473,20 @@ impl Channel {
 
     /// The next data message, as `readLoop` hands it to `OnData`.
     pub fn read_data(&mut self) -> Option<Vec<u8>> {
-        self.data.read()
+        let m = self.data.read();
+        if m.is_none() && self.data.take_ended() {
+            self.reconnect_wanted = Some("oversize message on the data plane");
+        }
+        m
     }
 
     /// The next control message.
     pub fn read_control(&mut self) -> Option<Vec<u8>> {
-        self.control.read()
+        let m = self.control.read();
+        if m.is_none() && self.control.take_ended() {
+            self.reconnect_wanted = Some("oversize message on the control plane");
+        }
+        m
     }
 
     /// The KCP timers: flushes what is due; when to come back.
@@ -612,6 +622,12 @@ impl Channel {
             }
             if h.dst != self.control_epoch() {
                 return Inbound::ControlNotOurs;
+            }
+            // Once the handshake bound the peer, its control plane is the one
+            // epoch the data plane's peer has: the headers are not signed, so
+            // another source is not taken.
+            if self.peer_confirmed && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG) {
+                return Inbound::ControlOtherPeer;
             }
             deliver_kcp_payload(&mut self.control, payload, now, ns);
             return Inbound::Control;

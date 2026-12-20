@@ -585,3 +585,64 @@ fn itimediff_wraps_as_go() {
     assert_eq!(itimediff(1, u32::MAX), 2);
     assert_eq!(itimediff(u32::MAX, 1), -2);
 }
+
+/// A packet of one header-only segment of command `cmd` that acknowledges up
+/// to `una`.
+fn header_only(cmd: u8, una: u32) -> Vec<u8> {
+    let mut p = vec![0u8; IKCP_OVERHEAD];
+    p[0..4].copy_from_slice(&1u32.to_le_bytes());
+    p[4] = cmd;
+    p[6..8].copy_from_slice(&32u16.to_le_bytes());
+    p[16..20].copy_from_slice(&una.to_le_bytes());
+    p
+}
+
+#[test]
+fn an_una_past_what_was_sent_acknowledges_nothing() {
+    let mut k = Kcp::new(1);
+    k.set_stream(true);
+    k.wnd_size(32, 32);
+    k.nodelay(1, 10, 2, 1);
+    k.send(&[7; 3000]);
+    let mut out = Vec::new();
+    k.flush(FlushType::Full, 0, &mut |p: &[u8]| out.push(p.to_vec()));
+    assert_eq!(k.wait_snd(), 3, "three segments sent, none acknowledged");
+    // The header names no segment of ours: nothing was sent that far.
+    k.input(&header_only(IKCP_CMD_WINS, 5000), true, false, 10, &mut |_| {});
+    assert_eq!(k.wait_snd(), 3, "a forged una dropped what is still owed");
+    // Up to what was sent is the peer's to say.
+    k.input(&header_only(IKCP_CMD_WINS, 2), true, false, 10, &mut |_| {});
+    assert_eq!(k.wait_snd(), 1);
+    k.input(&header_only(IKCP_CMD_WINS, 3), true, false, 10, &mut |_| {});
+    assert_eq!(k.wait_snd(), 0, "una equal to the next number acknowledges all");
+}
+
+#[test]
+fn a_reader_with_a_limit_ends_at_a_longer_prefix_and_takes_one_at_it() {
+    let now = Instant::now();
+    let limit = 8 * 1024;
+    let mut a = Session::new(Config::vp8channel_constrained(), now);
+    let mut b = Session::new(Config::vp8channel_constrained(), now);
+    message::send(&mut a, &pattern(limit, 3), now).unwrap();
+    for step in 0..5 {
+        let at = now + Duration::from_millis(step * 20);
+        a.update(at);
+        for p in drain(&mut a) {
+            b.input(&p, at);
+        }
+    }
+    let mut r = Reader::with_limit(limit);
+    assert_eq!(r.next(&mut b).unwrap(), Some(pattern(limit, 3)));
+    assert!(!r.is_dead());
+    let mut c = Session::new(Config::vp8channel_constrained(), now);
+    let mut d = Session::new(Config::vp8channel_constrained(), now);
+    c.write(&[&(limit as u32 + 1).to_be_bytes()], now).unwrap();
+    for p in drain(&mut c) {
+        d.input(&p, now);
+    }
+    let mut r = Reader::with_limit(limit);
+    assert!(r.next(&mut d).is_err());
+    assert!(r.is_dead());
+    // The limit never goes past the engine's cap.
+    assert!(Reader::with_limit(usize::MAX).next(&mut d).is_ok());
+}

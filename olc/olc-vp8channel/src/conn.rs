@@ -61,6 +61,13 @@ pub struct Packet {
     pub queued: i64,
 }
 
+/// The largest message a plane takes off its KCP stream. The peer's records
+/// are at most the transport's message cap, 61,440 bytes (a smux frame of at
+/// most 32 KiB in a record of at most 32,820 on a data plane); twice that and
+/// a little more is room for any of them, and the length prefix, which no
+/// key covers, can no longer ask for megabytes.
+pub const MAX_INBOUND_MESSAGE: usize = 128 * 1024;
+
 /// Why a message was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
@@ -83,6 +90,8 @@ pub struct Conn {
     reader: message::Reader,
     /// A message over the cap ended Go's `readLoop`: nothing more is read.
     read_dead: bool,
+    /// [`Plane::take_ended`] has not told the channel yet.
+    end_unreported: bool,
     /// When the peer last answered (`lastAck`), channel clock; 0 never.
     pub last_ack: i64,
     hold_every: i64,
@@ -188,8 +197,9 @@ impl Plane {
             id,
             sess: Session::new(self.kcp, self.origin),
             hdr,
-            reader: message::Reader::new(),
+            reader: message::Reader::with_limit(MAX_INBOUND_MESSAGE),
             read_dead: false,
+            end_unreported: false,
             last_ack: 0,
             hold_every: 0,
             probe_at: 0,
@@ -373,9 +383,18 @@ impl Plane {
             Ok(m) => m,
             Err(_) => {
                 rt.read_dead = true;
+                rt.end_unreported = true;
                 None
             }
         }
+    }
+
+    /// Whether the reader has ended since the last call: a length prefix over
+    /// [`MAX_INBOUND_MESSAGE`] arrived, and the plane reads nothing more.
+    pub fn take_ended(&mut self) -> bool {
+        self.rt
+            .as_mut()
+            .is_some_and(|rt| std::mem::take(&mut rt.end_unreported))
     }
 
     /// `probe`: the newest push held back, once per hold interval, so the
