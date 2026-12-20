@@ -7,7 +7,7 @@
 //! returns, so their layout is tested on any host; only the system calls are
 //! `cfg(windows)`.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 /// One socket of a table: its local side and the pid that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,21 +88,75 @@ pub fn parse_table(table: Table, buffer: &[u8]) -> Vec<OwnerRow> {
     rows
 }
 
-/// The pid owning the socket at `local`: the row of that port bound to that
-/// address, else the one bound to the unspecified address of its family (a
-/// UDP socket usually is). Two sockets on one port are told apart by the
-/// address; none is guessed.
+/// What a table says about one local port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// No row of that port at any address asked about.
+    Miss,
+    /// One process owns it.
+    One(u32),
+    /// Several processes hold the port at the address that matched (two
+    /// sockets sharing a port with `SO_REUSEADDR`): whose flow it is cannot
+    /// be told, and none is guessed.
+    Ambiguous,
+}
+
+/// The first of `tiers` (an address each) that any row of `port` is bound to
+/// decides: one distinct pid is [`Pick::One`], more is [`Pick::Ambiguous`].
+/// A later tier is never asked once an earlier one has rows.
+pub fn pick_tiers(rows: &[OwnerRow], port: u16, tiers: &[IpAddr]) -> Pick {
+    for tier in tiers {
+        let mut pids: Vec<u32> = rows
+            .iter()
+            .filter(|row| row.port == port && row.addr == *tier)
+            .map(|row| row.pid)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        match pids.as_slice() {
+            [] => {}
+            [pid] => return Pick::One(*pid),
+            _ => return Pick::Ambiguous,
+        }
+    }
+    Pick::Miss
+}
+
+fn unspecified(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+/// The socket at `local` in a table of its own family: the rows bound to that
+/// address, else those bound to the unspecified address of its family (a UDP
+/// socket usually is).
+pub fn pick_row(rows: &[OwnerRow], local: SocketAddr) -> Pick {
+    pick_tiers(rows, local.port(), &[local.ip(), unspecified(local.ip())])
+}
+
+/// An IPv4 flow in the IPv6 table: a socket of the other family with
+/// `IPV6_V6ONLY` off (the JVM's default, .NET's `DualMode`) sends IPv4 and is
+/// listed there, as `::ffff:<ip>` or as `::`.
+pub fn pick_dual_stack(rows: &[OwnerRow], local: SocketAddrV4) -> Pick {
+    pick_tiers(
+        rows,
+        local.port(),
+        &[
+            IpAddr::V6(local.ip().to_ipv6_mapped()),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ],
+    )
+}
+
+/// The pid owning the socket at `local`, or `None` when none does or several
+/// do.
 pub fn pick_owner(rows: &[OwnerRow], local: SocketAddr) -> Option<u32> {
-    let port = local.port();
-    let ip = local.ip();
-    rows.iter()
-        .find(|row| row.port == port && row.addr == ip)
-        .or_else(|| {
-            rows.iter().find(|row| {
-                row.port == port && row.addr.is_unspecified() && row.addr.is_ipv4() == ip.is_ipv4()
-            })
-        })
-        .map(|row| row.pid)
+    match pick_row(rows, local) {
+        Pick::One(pid) => Some(pid),
+        Pick::Miss | Pick::Ambiguous => None,
+    }
 }
 
 /// The executable of the process `pid`, and `pid` itself.
@@ -118,7 +172,7 @@ pub use system::find_owner;
 
 #[cfg(windows)]
 mod system {
-    use super::{parse_table, pick_owner, OwnerImage, Table};
+    use super::{parse_table, pick_dual_stack, pick_row, OwnerImage, Pick, Table};
     use std::io;
     use std::net::SocketAddr;
 
@@ -226,8 +280,20 @@ mod system {
             (false, true) => (AF_INET6, Table::Udp6),
         };
         let rows = parse_table(table, &read_table(udp, family)?);
-        Ok(pick_owner(&rows, local)
-            .and_then(|pid| image_path(pid).map(|path| OwnerImage { pid, path })))
+        let mut pick = pick_row(&rows, local);
+        if let (Pick::Miss, SocketAddr::V4(v4)) = (pick, local) {
+            let (family, table) = if udp {
+                (AF_INET6, Table::Udp6)
+            } else {
+                (AF_INET6, Table::Tcp6)
+            };
+            let rows6 = parse_table(table, &read_table(udp, family)?);
+            pick = pick_dual_stack(&rows6, v4);
+        }
+        Ok(match pick {
+            Pick::One(pid) => image_path(pid).map(|path| OwnerImage { pid, path }),
+            Pick::Miss | Pick::Ambiguous => None,
+        })
     }
 }
 
@@ -348,6 +414,58 @@ mod tests {
         // An unspecified IPv4 row does not own an IPv6 flow.
         assert_eq!(pick_owner(&rows, "[fd00::2]:6000".parse().unwrap()), None);
         assert_eq!(pick_owner(&rows, "10.0.0.2:7000".parse().unwrap()), None);
+    }
+
+    fn row(addr: &str, port: u16, pid: u32) -> OwnerRow {
+        OwnerRow {
+            addr: addr.parse().unwrap(),
+            port,
+            pid,
+        }
+    }
+
+    #[test]
+    fn two_owners_of_one_udp_port_are_nobodys() {
+        // mDNS: a browser and a launcher both bind 0.0.0.0:5353.
+        let rows = [row("0.0.0.0", 5353, 10), row("0.0.0.0", 5353, 11)];
+        let local = "198.18.0.1:5353".parse().unwrap();
+        assert_eq!(pick_row(&rows, local), Pick::Ambiguous);
+        assert_eq!(pick_owner(&rows, local), None);
+        // The same pid twice is one owner.
+        let twice = [row("0.0.0.0", 5353, 10), row("0.0.0.0", 5353, 10)];
+        assert_eq!(pick_owner(&twice, local), Some(10));
+    }
+
+    #[test]
+    fn tcp_rows_sharing_a_local_port_are_nobodys() {
+        let rows = [row("198.18.0.1", 50000, 20), row("198.18.0.1", 50000, 21)];
+        assert_eq!(pick_owner(&rows, "198.18.0.1:50000".parse().unwrap()), None);
+        // An exact owner decides before the wildcard ones are looked at.
+        let mixed = [
+            row("198.18.0.1", 50000, 20),
+            row("0.0.0.0", 50000, 21),
+            row("0.0.0.0", 50000, 22),
+        ];
+        assert_eq!(
+            pick_owner(&mixed, "198.18.0.1:50000".parse().unwrap()),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn a_dual_stack_socket_is_found_in_the_v6_table() {
+        let local: SocketAddrV4 = "198.18.0.1:50000".parse().unwrap();
+        // TCP: the row names the mapped address.
+        let tcp = [row("::ffff:198.18.0.1", 50000, 30), row("::", 50000, 31)];
+        assert_eq!(pick_dual_stack(&tcp, local), Pick::One(30));
+        // UDP: bound to `::`.
+        let udp = [row("::", 50000, 32)];
+        assert_eq!(pick_dual_stack(&udp, local), Pick::One(32));
+        // Two at the matching tier: nobody. Another port or address: a miss.
+        let two = [row("::", 50000, 32), row("::", 50000, 33)];
+        assert_eq!(pick_dual_stack(&two, local), Pick::Ambiguous);
+        let other = [row("::ffff:10.0.0.9", 50000, 34), row("::", 50001, 35)];
+        assert_eq!(pick_dual_stack(&other, local), Pick::Miss);
     }
 
     #[cfg(windows)]

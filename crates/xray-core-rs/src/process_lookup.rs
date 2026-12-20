@@ -3,21 +3,14 @@
 //! A SOCKS inbound that reads `userCarriesSource` is told where the program
 //! stands (see `xray_proxy::inbound::ProgramSide`); this module asks the
 //! system who owns that socket. Only Windows can answer; elsewhere nothing is
-//! found and a `process` rule never matches. Answers are kept for a few
-//! seconds per source, and the system call runs off the reactor threads.
+//! found and a `process` rule never matches. Nothing is cached: the
+//! system call runs for every flow, off the reactor threads.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use xray_config::ProcessImage;
 use xray_proxy::inbound::ProgramSide;
-
-/// How long an answer, found or not, is kept for the same source.
-const KEEP: Duration = Duration::from_secs(3);
-/// Past this many sources the cache is emptied rather than grown.
-const MAX_KEPT: usize = 4096;
 
 /// Asks the system for the owner of a local socket.
 pub(crate) trait ProcessFinder: Send + Sync + std::fmt::Debug {
@@ -56,12 +49,12 @@ impl ProcessFinder for SystemFinder {
     }
 }
 
-type Kept = HashMap<(bool, SocketAddr), (Instant, Option<Arc<ProcessImage>>)>;
-
+/// Asks the system, for every flow: an attribution is never kept past the
+/// flow it was made for, because a port goes to another program the moment
+/// its socket closes.
 #[derive(Debug)]
 pub(crate) struct ProcessLookup {
     finder: Arc<dyn ProcessFinder>,
-    kept: Mutex<Kept>,
 }
 
 impl Default for ProcessLookup {
@@ -72,53 +65,28 @@ impl Default for ProcessLookup {
 
 impl ProcessLookup {
     pub(crate) fn new(finder: Arc<dyn ProcessFinder>) -> Self {
-        Self {
-            finder,
-            kept: Mutex::new(HashMap::new()),
-        }
+        Self { finder }
     }
 
     pub(crate) fn supported(&self) -> bool {
         self.finder.supported()
     }
 
-    /// The program at `side`, from the cache or the system.
+    /// The program at `side` now, read on the blocking pool.
     pub(crate) async fn find(&self, side: ProgramSide) -> Option<Arc<ProcessImage>> {
-        let key = (side.udp, side.addr);
-        if let Some(answer) = self.cached(key) {
-            return answer;
-        }
         let finder = Arc::clone(&self.finder);
-        let found = tokio::task::spawn_blocking(move || finder.find(key.0, key.1))
+        tokio::task::spawn_blocking(move || finder.find(side.udp, side.addr))
             .await
             .ok()
             .flatten()
-            .map(Arc::new);
-        let mut kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if kept.len() >= MAX_KEPT {
-            kept.clear();
-        }
-        kept.insert(key, (Instant::now(), found.clone()));
-        found
-    }
-
-    fn cached(&self, key: (bool, SocketAddr)) -> Option<Option<Arc<ProcessImage>>> {
-        let kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.get(&key)
-            .filter(|(at, _)| at.elapsed() < KEEP)
-            .map(|(_, answer)| answer.clone())
+            .map(Arc::new)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug, Default)]
@@ -142,26 +110,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_is_kept_per_source_and_a_miss_too() {
-        let mut fake = Fake::default();
-        fake.answers.insert(
-            (false, "10.0.0.2:5000".parse().unwrap()),
+    async fn every_flow_reads_the_system_afresh() {
+        let source: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let fake = Arc::new(Fake::default());
+        let lookup = ProcessLookup::new(fake.clone());
+        assert!(lookup.find(side(false, "10.0.0.2:5000")).await.is_none());
+        assert!(lookup.find(side(false, "10.0.0.2:5000")).await.is_none());
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 2, "a miss is not kept");
+        let mut changing = Fake::default();
+        changing.answers.insert(
+            (false, source),
             ProcessImage {
                 pid: 7,
                 path: "C:\\Apps\\a.exe".into(),
             },
         );
-        let fake = Arc::new(fake);
-        let lookup = ProcessLookup::new(fake.clone());
+        let changing = Arc::new(changing);
+        let lookup = ProcessLookup::new(changing.clone());
         for _ in 0..3 {
-            let found = lookup.find(side(false, "10.0.0.2:5000")).await.unwrap();
-            assert_eq!(found.path, "C:\\Apps\\a.exe");
-            assert!(lookup.find(side(false, "10.0.0.2:5001")).await.is_none());
+            assert_eq!(
+                lookup.find(side(false, "10.0.0.2:5000")).await.unwrap().pid,
+                7
+            );
         }
-        assert_eq!(fake.asked.load(Ordering::SeqCst), 2);
-        // The same address on the other protocol is another source.
-        assert!(lookup.find(side(true, "10.0.0.2:5000")).await.is_none());
-        assert_eq!(fake.asked.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            changing.asked.load(Ordering::SeqCst),
+            3,
+            "an answer is not kept either"
+        );
     }
 
     #[tokio::test]

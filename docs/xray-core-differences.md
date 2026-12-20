@@ -208,7 +208,7 @@ matches only a flow whose program is known: the engine asks the system's TCP
 and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`, both address
 families) for the socket's owner and `QueryFullProcessImageNameW` for its
 image, off the runtime's reactor threads and only when some rule has `process`.
-Answers are kept for three seconds per source. On other systems the lookup
+Nothing is cached: the table is read for every new flow, and a flow of a UDP association that was silent for over a second asks again, ending the association's flows when another program holds the port now. A port with several owners (a shared UDP port) is unknown, and an IPv4 flow from a dual-stack IPv6 socket is looked for in the IPv6 table (`::ffff:<ip>`, then `::`). On other systems the lookup
 finds nothing and the engine says so once in its log. The table layouts are
 tested on any host (`crates/xray-transport/src/process_owner.rs`); the lookup
 itself is tested on Windows. `self/` and `xray/` are not read.

@@ -1322,6 +1322,7 @@ async fn handle_socks_udp_in_tcp(
     let mut flows = HashMap::<(SocketAddr, Target), SocksUdpFlowEntry>::new();
     let mut flow_tasks = JoinSet::new();
     let mut activity_sequence = 0u64;
+    let mut watch = ProgramWatch::default();
     'association: loop {
         received.reserve(SOCKS_UDP_IN_TCP_READ_RESERVE);
         tokio::select! {
@@ -1357,6 +1358,12 @@ async fn handle_socks_udp_in_tcp(
                         continue;
                     }
                     let client_target = datagram.target.clone();
+                    if watch.changed(&outbound_router, user.as_ref(), &runtime_logger).await {
+                        // Another program holds the socket: no flow of the last one's is carried on.
+                        for (_, entry) in flows.drain() {
+                            entry.abort_handle.abort();
+                        }
+                    }
                     dispatch_socks_udp_datagram(
                         &mut flows,
                         &mut flow_tasks,
@@ -1394,6 +1401,51 @@ async fn handle_socks_udp_in_tcp(
     }
     flow_tasks.abort_all();
     while flow_tasks.join_next().await.is_some() {}
+}
+
+/// How long a `FWD_UDP` association is silent before the program behind it is
+/// asked for again.
+const PROGRAM_RECHECK_IDLE: Duration = Duration::from_secs(1);
+
+/// Whose datagrams an association carries, kept honest. hev keeps one UDP
+/// session per program-side source for as long as it lives, and a port goes to
+/// another program the moment its socket closes, so the program a `process`
+/// rule judged is read again whenever the association comes back after being
+/// idle. When it is another one, `changed` says so and the caller ends the
+/// association's flows, so each is routed afresh as a new flow is.
+#[derive(Default)]
+struct ProgramWatch {
+    seen: Option<Arc<xray_config::ProcessImage>>,
+    at: Option<tokio::time::Instant>,
+}
+
+impl ProgramWatch {
+    /// Costs nothing without a `process` rule or a login naming the program's side.
+    async fn changed(
+        &mut self,
+        router: &OutboundRouter,
+        user: Option<&InboundUser>,
+        logger: &RuntimeLogger,
+    ) -> bool {
+        if user.and_then(InboundUser::program_side).is_none() || !router.sniffed_routing().process {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        match self.at.replace(now) {
+            // The first datagram: the baseline the later ones are held to.
+            None => {
+                self.seen = router.program_of(user, logger).await;
+                false
+            }
+            Some(at) if now.duration_since(at) > PROGRAM_RECHECK_IDLE => {
+                let program = router.program_of(user, logger).await;
+                let changed = program != self.seen;
+                self.seen = program;
+                changed
+            }
+            Some(_) => false,
+        }
+    }
 }
 
 /// The frame that carries `payload` from `source` to a `FWD_UDP` client whose
@@ -2699,6 +2751,80 @@ mod size_tests;
 
 #[cfg(test)]
 mod tests {
+    /// The association keeps its program honest: the owner of the socket's port
+    /// changes while the association is idle, and the next datagram says so.
+    #[tokio::test(start_paused = true)]
+    async fn an_association_notices_another_program_after_it_was_idle() {
+        use crate::process_lookup::ProcessFinder;
+        use std::sync::Mutex;
+        use xray_proxy::inbound::{InboundUser, ProgramSide};
+
+        #[derive(Debug)]
+        struct Owner(Mutex<Option<xray_config::ProcessImage>>);
+        impl ProcessFinder for Owner {
+            fn find(&self, _: bool, _: SocketAddr) -> Option<xray_config::ProcessImage> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+        let program = |path: &str| xray_config::ProcessImage {
+            pid: 1,
+            path: path.to_owned(),
+        };
+        let owner = Arc::new(Owner(Mutex::new(Some(program("/opt/app/a")))));
+        let config = xray_config::parse_xray_json(
+            &serde_json::json!({
+                "inbounds": [],
+                "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "routing": {"rules": [{"process": ["/opt/app/"], "outboundTag": "direct"}]},
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .config;
+        let router = crate::outbound::OutboundRouter::new(Arc::new(config))
+            .with_process_finder(owner.clone());
+        let logger = crate::RuntimeLogger::disabled();
+        let user = InboundUser::from_email("u").with_program_side(ProgramSide {
+            udp: true,
+            addr: "10.0.0.2:5000".parse().unwrap(),
+        });
+        let mut watch = super::ProgramWatch::default();
+        let step = |millis| tokio::time::advance(std::time::Duration::from_millis(millis));
+
+        assert!(
+            !watch.changed(&router, Some(&user), &logger).await,
+            "the first datagram sets the baseline"
+        );
+        step(500).await;
+        assert!(!watch.changed(&router, Some(&user), &logger).await);
+        // Another program takes the port; the association is still busy, so it is not asked.
+        *owner.0.lock().unwrap() = Some(program("/usr/bin/other"));
+        step(500).await;
+        assert!(
+            !watch.changed(&router, Some(&user), &logger).await,
+            "no read while busy"
+        );
+        // After more than a second of silence the owner is read, and it is not the same.
+        step(1_500).await;
+        assert!(
+            watch.changed(&router, Some(&user), &logger).await,
+            "the next datagram after idle ends the flows"
+        );
+        step(1_500).await;
+        assert!(
+            !watch.changed(&router, Some(&user), &logger).await,
+            "the same owner again is no change"
+        );
+        // The socket is gone and nobody holds the port: also a change.
+        *owner.0.lock().unwrap() = None;
+        step(1_500).await;
+        assert!(watch.changed(&router, Some(&user), &logger).await);
+        // Without a login naming the side, nothing is read.
+        let plain = InboundUser::from_email("u");
+        step(5_000).await;
+        assert!(!watch.changed(&router, Some(&plain), &logger).await);
+    }
+
     use std::collections::HashMap;
     use std::mem::size_of;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

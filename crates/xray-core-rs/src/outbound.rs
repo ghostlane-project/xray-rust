@@ -3086,6 +3086,15 @@ impl OutboundRouter {
         self.process_lookup.find(user?.program_side()?).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_process_finder(
+        mut self,
+        finder: Arc<dyn crate::process_lookup::ProcessFinder>,
+    ) -> Self {
+        self.process_lookup = crate::process_lookup::ProcessLookup::new(finder);
+        self
+    }
+
     pub fn graph(&self) -> &OutboundGraph {
         self.factory.graph()
     }
