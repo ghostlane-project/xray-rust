@@ -83,8 +83,22 @@ struct Engine {
 
 impl Engine {
     fn spawn(arguments: &[&str]) -> Self {
-        let mut child = Command::new(ENGINE)
-            .args(arguments)
+        Self::spawn_command(Command::new(ENGINE).args(arguments))
+    }
+
+    /// The engine allowed one CPU (`taskset`), as a one-CPU container or
+    /// machine runs it: its runtime then has one worker.
+    #[cfg(target_os = "linux")]
+    fn spawn_on_one_cpu(arguments: &[&str]) -> Self {
+        Self::spawn_command(
+            Command::new("taskset")
+                .args(["-c", "0", ENGINE])
+                .args(arguments),
+        )
+    }
+
+    fn spawn_command(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -428,6 +442,33 @@ fn a_fetch_goes_through_the_spawned_program_by_its_line() {
     assert!(status.success(), "{status}");
     let rest = engine.rest();
     assert_eq!(last_ended(&rest).0, EndReason::StdinClosed);
+}
+
+/// A process allowed one CPU runs the runtime on one worker; a fetch through
+/// the line must still finish, and the engine must still stop on a closed
+/// stdin, with nothing on the worker waiting for a task that needs it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fetch_goes_through_the_engine_on_one_cpu() {
+    if Command::new("taskset").arg("--version").output().is_err() {
+        eprintln!("taskset is not installed: skipped");
+        return;
+    }
+    let scratch = Scratch::new("onecpu");
+    let origin = origin();
+    let line = LineServer::start();
+    let session = core_line(line.address, &json!({}));
+    let mut engine =
+        Engine::spawn_on_one_cpu(&["run", "--session", &scratch.session(&session, 0o600)]);
+
+    let proxy = engine.ready();
+    assert_eq!(fetch(proxy, origin), body(), "the origin's body, whole");
+    assert_eq!(line.carried.load(Ordering::SeqCst), 1);
+
+    drop(engine.stdin.take());
+    let status = engine.exit(GONE_WITHIN);
+    assert!(status.success(), "{status}");
+    assert_eq!(last_ended(&engine.rest()).0, EndReason::StdinClosed);
 }
 
 #[test]
