@@ -47,6 +47,15 @@ pub struct Received {
     pub reset_windows: bool,
 }
 
+/// An acceptance that has not been committed: what the epoch rules decided
+/// about a frame, held back until the record the frame carried has opened
+/// (a frame's header is plaintext, so anyone in the room can write one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admitted {
+    /// The peer epoch the frame teaches, for a session that learns it.
+    learn: Option<u32>,
+}
+
 const DROPPED: Received = Received {
     body: None,
     reset_windows: false,
@@ -160,54 +169,94 @@ impl Epochs {
 
     /// A data message's payload from endpoint `from` (the part of
     /// `deliverBridgeMessageGen` after the window frames): the magic, the
-    /// acceptance rules, the latch.
+    /// acceptance rules, the latch. The state moves at once: for a caller
+    /// that cannot tell whether the body is genuine; a client that opens the
+    /// body first uses [`Epochs::receive_judged`] and [`Epochs::commit`].
     pub fn receive(&mut self, from: &str, payload: &[u8], now: Instant) -> Received {
-        if payload.len() < MAGIC.len() || payload[..MAGIC.len()] != MAGIC {
-            return DROPPED;
-        }
-        let Some((sender, receiver, body)) = self.parse(payload) else {
+        let Some((adm, body)) = self.receive_judged(payload) else {
             return DROPPED;
         };
-        if !self.accept(from, sender, receiver, now) {
-            return DROPPED;
-        }
+        let body = body.to_vec();
+        self.commit(&adm, from, now);
         let reset_windows = self.take_windows_reset();
-        self.latch_delivered(from, now);
         Received {
-            body: Some(body.to_vec()),
+            body: Some(body),
             reset_windows,
+        }
+    }
+
+    /// [`Epochs::receive`]'s decision without its effects: the magic, the
+    /// header and the acceptance rules, judged on what the session holds now.
+    /// Nothing moves until [`Epochs::commit`].
+    #[must_use]
+    pub fn receive_judged<'a>(&self, payload: &'a [u8]) -> Option<(Admitted, &'a [u8])> {
+        if payload.len() < MAGIC.len() || payload[..MAGIC.len()] != MAGIC {
+            return None;
+        }
+        let (sender, receiver, body) = self.parse(payload)?;
+        Some((self.judge(sender, receiver)?, body))
+    }
+
+    /// The acceptance rules on the two epochs of a frame, without moving
+    /// anything: `None` is a refusal. A frame from epoch 0 or from ourselves,
+    /// or addressed to another epoch than ours, is refused; a session that
+    /// requires a targeted peer also refuses what is not addressed to it and
+    /// what is not from its confirmed peer.
+    #[must_use]
+    pub fn judge(&self, sender: u32, receiver: u32) -> Option<Admitted> {
+        if sender == 0 || sender == self.local {
+            return None;
+        }
+        if receiver != 0 && receiver != self.local {
+            return None;
+        }
+        if self.require_targeted {
+            return (receiver == self.local && (self.peer == 0 || sender == self.peer))
+                .then_some(Admitted { learn: None });
+        }
+        Some(Admitted {
+            learn: Some(sender),
+        })
+    }
+
+    /// Carries out an acceptance for a frame from endpoint `from` whose body
+    /// is genuine: a session that learns its peer learns it (a changed peer
+    /// is noted for [`Epochs::take_windows_reset`]), and the latch moves
+    /// ([`Epochs::latch_delivered`]).
+    pub fn commit(&mut self, adm: &Admitted, from: &str, now: Instant) {
+        self.learn(adm);
+        self.latch_delivered(from, now);
+    }
+
+    fn learn(&mut self, adm: &Admitted) {
+        if let Some(sender) = adm.learn {
+            if self.peer != 0 && self.peer != sender {
+                // A peer epoch change is fresh peer state, not a reason to
+                // reconnect: a fresh peer starts a fresh relay window.
+                self.windows_reset = true;
+            }
+            self.peer = sender;
         }
     }
 
     /// The acceptance rules on the two epochs of a frame whose header the
     /// caller has read, whatever the frame's magic (`parseEpochFrame`'s
-    /// epoch checks and `acceptEpochFrame`): a frame from epoch 0 or from
-    /// ourselves, or addressed to another epoch than ours, is refused; a
-    /// session that requires a targeted peer also refuses what is not
-    /// addressed to it and what is not from its confirmed peer; any other
-    /// learns the sender as the peer, and a changed peer is noted for
+    /// epoch checks and `acceptEpochFrame`): see [`Epochs::judge`]. Any
+    /// session that does not require a targeted peer learns the sender as
+    /// the peer, and a changed peer is noted for
     /// [`Epochs::take_windows_reset`]. It never moves the latch: the caller
     /// does that once the frame is delivered ([`Epochs::latch_delivered`]).
     ///
     /// `from` and `now` are the call shape of [`Epochs::receive`] and unused
     /// here, the latch being the caller's.
     pub fn accept(&mut self, _from: &str, sender: u32, receiver: u32, _now: Instant) -> bool {
-        if sender == 0 || sender == self.local {
-            return false;
+        match self.judge(sender, receiver) {
+            Some(adm) => {
+                self.learn(&adm);
+                true
+            }
+            None => false,
         }
-        if receiver != 0 && receiver != self.local {
-            return false;
-        }
-        if self.require_targeted {
-            return receiver == self.local && (self.peer == 0 || sender == self.peer);
-        }
-        if self.peer != 0 && self.peer != sender {
-            // A peer epoch change is fresh peer state, not a reason to
-            // reconnect: a fresh peer starts a fresh relay window.
-            self.windows_reset = true;
-        }
-        self.peer = sender;
-        true
     }
 
     /// Whether a peer change was accepted since the last call: the relay

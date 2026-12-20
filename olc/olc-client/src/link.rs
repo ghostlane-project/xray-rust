@@ -16,7 +16,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use olc_net::link::{DataSink, DatagramSink, LinkEvent, SinkFuture};
+use olc_net::link::{DataSink, DatagramSink, LinkEvent, OpenedFuture, SinkFuture};
 use tokio::sync::mpsc;
 
 use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarriers};
@@ -180,6 +180,12 @@ async fn ktalk_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkE
 
 impl DataSink for Lane {
     fn push<'a>(&'a self, record: &'a mut [u8]) -> SinkFuture<'a> {
+        Box::pin(async move {
+            Lane::push(self, record).await;
+        })
+    }
+
+    fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
         Box::pin(Lane::push(self, record))
     }
 }

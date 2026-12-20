@@ -615,7 +615,7 @@ fn delivered(out: &[Rx], frames: &[Vec<u8>]) -> Vec<String> {
     out.iter()
         .zip(frames)
         .filter_map(|(rx, frame)| match rx {
-            Rx::Deliver { body } if !body.is_empty() => Some(hex_of(&frame[body.clone()])),
+            Rx::Deliver { body, .. } if !body.is_empty() => Some(hex_of(&frame[body.clone()])),
             _ => None,
         })
         .collect()
@@ -653,7 +653,20 @@ fn every_client_stream_row_delivers_what_the_engine_delivers() {
         let row_name = s(&row["name"]);
         let out: Vec<Rx> = frames
             .iter()
-            .map(|f| seq::receive(&mut rx, endpoint, f, now))
+            .map(|f| match seq::receive(&mut rx, endpoint, f, now) {
+                // The vectors' frames are the engine's own: every record opens.
+                got @ Rx::Deliver { pending, .. } => {
+                    pending.commit(&mut rx, endpoint, now);
+                    got
+                }
+                Rx::Suspect {
+                    pending, reason, ..
+                } => {
+                    pending.commit(&mut rx, endpoint, now);
+                    Rx::Reconnect(reason)
+                }
+                other => other,
+            })
             .collect();
         assert_eq!(
             delivered(&out, &frames),

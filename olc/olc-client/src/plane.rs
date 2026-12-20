@@ -29,7 +29,7 @@ use olc_muxconn::{
     DecryptStats, Features, Push, Receiver, Sender, Stats, DECRYPT_LOG_INTERVAL,
     WRITE_READY_TIMEOUT,
 };
-use olc_net::link::{DataSink, SinkFuture};
+use olc_net::link::{DataSink, OpenedFuture, SinkFuture};
 use olc_wire::record::{KeySet, Lane as RecordLane};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -187,14 +187,15 @@ impl PlaneLane {
     }
 
     /// Opens one transport message into the queue (`Push`), waiting while
-    /// the queue is full. Returns at once on a closed lane.
-    pub async fn push(&self, record: &mut [u8]) {
+    /// the queue is full. Returns at once on a closed lane. True when the
+    /// record opened.
+    pub async fn push(&self, record: &mut [u8]) -> bool {
         loop {
             let space = self.space.notified();
             {
                 let mut st = self.lock();
                 if st.closed {
-                    return;
+                    return false;
                 }
                 match st.rx.push(record) {
                     Push::Busy => {}
@@ -203,15 +204,16 @@ impl PlaneLane {
                             drop(st);
                             w.wake();
                         }
-                        return;
+                        return true;
                     }
                     Push::Dropped(err) => {
                         note_decrypt_failure(&mut st, &self.stats, record.len(), &err);
-                        return;
+                        return false;
                     }
                     Push::Oversized(n) => {
                         crate::info!("muxconn: dropped an oversized record of {n} bytes");
-                        return;
+                        // It opened, so it was genuine.
+                        return true;
                     }
                 }
             }
@@ -222,6 +224,12 @@ impl PlaneLane {
 
 impl DataSink for PlaneLane {
     fn push<'a>(&'a self, record: &'a mut [u8]) -> SinkFuture<'a> {
+        Box::pin(async move {
+            PlaneLane::push(self, record).await;
+        })
+    }
+
+    fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
         Box::pin(PlaneLane::push(self, record))
     }
 }

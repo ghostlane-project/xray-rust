@@ -86,8 +86,9 @@ impl Link {
         let on_data_async: OnDataAsync = Arc::new(move |mut record: Vec<u8>| {
             let s = sink.read().unwrap_or_else(PoisonError::into_inner).clone();
             Box::pin(async move {
-                if let Some(s) = s {
-                    s.push(&mut record).await;
+                match s {
+                    Some(s) => s.push_opened(&mut record).await,
+                    None => false,
                 }
             })
         });

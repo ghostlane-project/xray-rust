@@ -22,6 +22,9 @@ pub enum LinkEvent {
 /// A future a sink returns.
 pub type SinkFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
+/// A future a sink returns that says whether the message opened.
+pub type OpenedFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
 /// Where a link hands each reliable message (`OnData`): the client's data
 /// lane. The push may wait (the lane's queue is full); the link reads no
 /// further message of that channel until it returns, which is the inbound
@@ -29,6 +32,18 @@ pub type SinkFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub trait DataSink: Send + Sync {
     /// Takes one message; it may decrypt it in place.
     fn push<'a>(&'a self, record: &'a mut [u8]) -> SinkFuture<'a>;
+
+    /// [`DataSink::push`], answering whether the message opened (it was
+    /// genuine): a link may change its own state, such as the endpoint it
+    /// sends to, only for a message that did. The default never says so, so
+    /// a sink that cannot tell leaves the link's state alone.
+    fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
+        let pushed = self.push(record);
+        Box::pin(async move {
+            pushed.await;
+            false
+        })
+    }
 }
 
 /// Where a link hands each lossy message (`OnDatagram`): never waits.
