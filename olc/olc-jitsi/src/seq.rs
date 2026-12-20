@@ -552,7 +552,13 @@ mod tests {
         // latch stays.
         let got = receive(&mut rx, "other", &make(5, 10, 3, b"x"), now);
         assert!(
-            matches!(got, Rx::Suspect { reason: REASON_GAP, .. }),
+            matches!(
+                got,
+                Rx::Suspect {
+                    reason: REASON_GAP,
+                    ..
+                }
+            ),
             "{got:?}"
         );
         assert_eq!(rx.epochs.endpoint(), Some("srv"));

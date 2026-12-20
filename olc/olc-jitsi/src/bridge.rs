@@ -27,7 +27,8 @@ use crate::frame::{
 };
 use crate::relaywin::{window_frame_bytes, Action, RelayWindow, Room, Timing};
 use crate::seq::{
-    receive as seq_receive, ClientRx, FrameMode, Lanes, Pending, Rx, Streams, CLIENT_GAP_LINE, REASON_GAP,
+    receive as seq_receive, ClientRx, FrameMode, Lanes, Pending, Rx, Streams, CLIENT_GAP_LINE,
+    REASON_GAP,
 };
 use crate::xmpp::conn::BoxFut;
 
@@ -957,12 +958,13 @@ mod tests {
                 .deliver_async(gen, Some(&from_peer(0xb0b0, local, b"forged", "evil0001")))
                 .await;
         }
-        let c = lock(&r.bridge.sh.core);
-        assert_eq!(c.epochs.endpoint(), Some("srv00001"));
-        assert_eq!(c.epochs.latch_generation(), latch_gen, "no latch write");
-        assert_eq!(c.epochs.echoer_epoch("evil0001"), 0, "no echo from it");
-        assert_eq!(c.epochs.echoer_epoch("srv00001"), 0xb0b0);
-        drop(c);
+        {
+            let c = lock(&r.bridge.sh.core);
+            assert_eq!(c.epochs.endpoint(), Some("srv00001"));
+            assert_eq!(c.epochs.latch_generation(), latch_gen, "no latch write");
+            assert_eq!(c.epochs.echoer_epoch("evil0001"), 0, "no echo from it");
+            assert_eq!(c.epochs.echoer_epoch("srv00001"), 0xb0b0);
+        }
         assert_eq!(r.data.lock().unwrap().as_slice(), [b"real".to_vec()]);
         // The server came back under a new endpoint id: its first genuine
         // frame moves the latch.

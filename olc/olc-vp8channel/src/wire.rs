@@ -162,6 +162,42 @@ pub fn split_datagram_batch_payload(payload: &[u8]) -> Option<Vec<&[u8]>> {
     Some(packets)
 }
 
+/// The most a frame off the track can be: the transport sends samples of at
+/// most [`MAX_PAYLOAD_SIZE`] (the VP9 dress is taken off before the frame is
+/// handed in), so twice that is room for any frame of a current peer, and a
+/// longer one is dropped before it is parsed or locked for.
+pub const MAX_INBOUND_FRAME: usize = 2 * MAX_PAYLOAD_SIZE;
+
+/// The most datagrams taken from one batch. The writer packs at most its batch
+/// size (64 by default) into a sample; the datagram lane is lossy, so a batch
+/// of more than this loses its tail and nothing else.
+pub const MAX_DATAGRAMS_PER_FRAME: usize = 256;
+
+/// [`split_datagram_batch_payload`] for the receive path: the same rule on
+/// what a batch is (one malformed entry refuses it whole), but at most
+/// [`MAX_DATAGRAMS_PER_FRAME`] entries are returned, so a frame of many tiny
+/// entries costs the scan and not a call per entry.
+#[must_use]
+pub fn split_datagram_batch_bounded(payload: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut rest = payload.strip_prefix(&DATAGRAM_BATCH_MAGIC)?;
+    let mut packets = Vec::new();
+    while !rest.is_empty() {
+        if rest.len() < BATCH_LEN_LEN {
+            return None;
+        }
+        let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+        rest = &rest[BATCH_LEN_LEN..];
+        if size == 0 || rest.len() < size {
+            return None;
+        }
+        if packets.len() < MAX_DATAGRAMS_PER_FRAME {
+            packets.push(&rest[..size]);
+        }
+        rest = &rest[size..];
+    }
+    Some(packets)
+}
+
 /// A datagram too large for one sample (`ErrTrafficPayloadTooLarge`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooLarge;

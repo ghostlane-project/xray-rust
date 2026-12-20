@@ -29,8 +29,8 @@ use crate::log::{debug, info};
 use crate::vp9;
 use crate::wire::{
     binding_token, datagram_frame, epoch_header, format_peer_id, parse_epoch_header, parse_peer_id,
-    random_epoch, split_datagram_batch_payload, split_datagram_payload, split_kcp_payload,
-    EpochHeader, TooLarge, CONTROL_EPOCH_FLAG, EPOCH_HDR_LEN, MAX_PAYLOAD_SIZE,
+    random_epoch, split_datagram_batch_bounded, split_datagram_payload, split_kcp_payload,
+    EpochHeader, TooLarge, CONTROL_EPOCH_FLAG, EPOCH_HDR_LEN, MAX_INBOUND_FRAME, MAX_PAYLOAD_SIZE,
 };
 use crate::writer::{SampleSink, Tick, Writer, DATAGRAM_QUEUE};
 
@@ -122,6 +122,8 @@ pub enum Inbound {
     ControlKeepalive,
     /// A control frame not addressed to our control epoch.
     ControlNotOurs,
+    /// Longer than any frame the transport sends: dropped unread.
+    Oversize,
     /// A control frame from another source than the confirmed peer's.
     ControlOtherPeer,
     /// Handed to the control plane.
@@ -585,6 +587,9 @@ impl Channel {
 
     /// `handleIncomingFrame`: a whole frame off the track.
     pub fn handle_incoming_frame(&mut self, frame: &[u8], now: Instant) -> Inbound {
+        if frame.len() > MAX_INBOUND_FRAME {
+            return Inbound::Oversize;
+        }
         let Some(h) = parse_epoch_header(frame) else {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -632,7 +637,7 @@ impl Channel {
             deliver_kcp_payload(&mut self.control, payload, now, ns);
             return Inbound::Control;
         }
-        if let Some(packets) = split_datagram_batch_payload(payload) {
+        if let Some(packets) = split_datagram_batch_bounded(payload) {
             let mut n = 0;
             for packet in packets {
                 if let Some(d) = split_datagram_payload(packet) {

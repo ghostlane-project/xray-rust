@@ -119,6 +119,23 @@ pub fn frame_interval(cfg: &Config) -> Duration {
     Duration::from_nanos(u64::try_from(ns).unwrap_or(1).max(1))
 }
 
+/// What the transport calls with each datagram off the track. A datagram is
+/// a sealed record, so one shorter than a record's fixed overhead is nothing
+/// a peer sent: it is dropped before the sink's lock, a copy or an attempt to
+/// open it.
+fn datagram_handler(sinks: Arc<Mutex<Sinks>>) -> olc_vp8channel::channel::DatagramSink {
+    Box::new(move |d: &[u8]| {
+        if d.len() < olc_wire::record::WIRE_OVERHEAD {
+            return;
+        }
+        let sink = locked(&sinks).datagram.clone();
+        if let Some(sink) = sink {
+            let mut owned = d.to_vec();
+            sink(&mut owned);
+        }
+    })
+}
+
 impl Vp8Link {
     /// Starts the transport over an engine that has joined its room. The
     /// link owns the engine from here: [`Vp8Link::close`] leaves the room.
@@ -131,14 +148,7 @@ impl Vp8Link {
         let carrier = engine.carrier();
         let ccfg = channel_config(cfg, carrier);
         let sinks = Arc::new(Mutex::new(Sinks::default()));
-        let dsinks = sinks.clone();
-        let on_datagram: olc_vp8channel::channel::DatagramSink = Box::new(move |d: &[u8]| {
-            let sink = locked(&dsinks).datagram.clone();
-            if let Some(sink) = sink {
-                let mut owned = d.to_vec();
-                sink(&mut owned);
-            }
-        });
+        let on_datagram = datagram_handler(sinks.clone());
         let stream: Arc<dyn Stream> = engine.clone();
         let (transport, mut t_rx, task) = Transport::start(&ccfg, stream, Some(on_datagram));
         {
@@ -401,6 +411,22 @@ mod tests {
 
     use super::*;
     use crate::testing::bounded;
+
+    #[test]
+    fn a_datagram_shorter_than_a_record_goes_no_further() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let sinks = Arc::new(Mutex::new(Sinks::default()));
+        locked(&sinks).datagram = Some(Arc::new(move |d: &mut [u8]| {
+            locked(&log).push(d.len());
+        }));
+        let mut handler = datagram_handler(sinks);
+        let min = olc_wire::record::WIRE_OVERHEAD;
+        for len in [0, 1, 5, min - 1, min, min + 1, 1500] {
+            handler(&vec![0u8; len]);
+        }
+        assert_eq!(*locked(&seen), [min, min + 1, 1500]);
+    }
 
     /// What the fake engine says its readers hold.
     const FAKE_RTP_HELD: usize = 4321;

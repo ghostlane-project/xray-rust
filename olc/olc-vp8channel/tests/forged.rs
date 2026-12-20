@@ -10,12 +10,24 @@ use std::time::{Duration, Instant};
 use olc_kcp::link;
 use olc_kcp::message;
 use olc_kcp::session::{Config as KcpConfig, Session};
-use olc_vp8channel::wire::{epoch_header, CONTROL_EPOCH_FLAG};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use olc_vp8channel::wire::{
+    append_batch_packet, epoch_header, CONTROL_EPOCH_FLAG, MAX_DATAGRAMS_PER_FRAME,
+    MAX_INBOUND_FRAME, MAX_PAYLOAD_SIZE,
+};
 use olc_vp8channel::{Carrier, Channel, Config, Inbound, Options};
 
 const LOCAL: u32 = 0x0000_1111;
 const PEER: u32 = 0x0000_2222;
 const STRANGER: u32 = 0x0000_3333;
+
+// Room for twice the transport's message cap (61,440) and no more than a
+// megabyte; a frame, twice the transport's sample.
+const _: () = assert!(olc_vp8channel::conn::MAX_INBOUND_MESSAGE >= 2 * 61_440);
+const _: () = assert!(olc_vp8channel::conn::MAX_INBOUND_MESSAGE < 1 << 20);
+const _: () = assert!(MAX_INBOUND_FRAME >= 2 * MAX_PAYLOAD_SIZE);
 
 fn config() -> Config {
     Config {
@@ -62,7 +74,10 @@ fn once_a_peer_is_confirmed_its_control_plane_is_the_only_one_taken() {
     message::send(&mut peer, b"hello", t0).unwrap();
     let packet = drain(&mut peer).remove(0);
     // Before the handshake the control plane takes any source.
-    let first = ch.handle_incoming_frame(&frame(token, STRANGER | CONTROL_EPOCH_FLAG, control, &packet), t0);
+    let first = ch.handle_incoming_frame(
+        &frame(token, STRANGER | CONTROL_EPOCH_FLAG, control, &packet),
+        t0,
+    );
     assert!(matches!(first, Inbound::Control), "{first:?}");
     let (mut ch, t0) = confirmed();
     let forged = frame(token, STRANGER | CONTROL_EPOCH_FLAG, control, &packet);
@@ -81,8 +96,6 @@ fn once_a_peer_is_confirmed_its_control_plane_is_the_only_one_taken() {
 /// and asks for a rejoin.
 #[test]
 fn the_length_prefix_is_bounded_and_an_oversize_one_asks_for_a_rejoin() {
-    assert!(olc_vp8channel::conn::MAX_INBOUND_MESSAGE >= 2 * 61_440);
-    assert!(olc_vp8channel::conn::MAX_INBOUND_MESSAGE < 1 << 20);
     let (mut ch, t0) = confirmed();
     let token = ch.token();
     let mut peer = Session::new(KcpConfig::vp8channel_constrained(), t0);
@@ -123,4 +136,53 @@ fn the_length_prefix_is_bounded_and_an_oversize_one_asks_for_a_rejoin() {
     );
     assert!(ch.read_data().is_none(), "and it stays ended");
     assert!(ch.take_reconnect().is_none(), "asked once");
+}
+
+/// No frame a peer sends is longer than the transport's sample, so a longer
+/// one is dropped unread: not parsed, not counted as the peer's.
+#[test]
+fn a_frame_longer_than_any_sample_is_dropped_unread() {
+    let t0 = Instant::now();
+    let mut ch = Channel::with_epoch(&config(), t0, LOCAL);
+    ch.connect(t0);
+    let mut f = epoch_header(ch.token(), STRANGER, LOCAL).to_vec();
+    f.resize(MAX_INBOUND_FRAME + 1, 0);
+    assert!(matches!(
+        ch.handle_incoming_frame(&f, t0),
+        Inbound::Oversize
+    ));
+    assert!(!ch.peer_seen(), "a frame that was never read says nothing");
+    f.truncate(MAX_INBOUND_FRAME);
+    assert!(!matches!(
+        ch.handle_incoming_frame(&f, t0),
+        Inbound::Oversize
+    ));
+}
+
+/// A batch holds as many datagrams as the writer packs (64 by default): a
+/// frame of more hands up the first of them, and the scan is all the rest costs.
+#[test]
+fn a_datagram_batch_is_capped() {
+    let (mut ch, t0) = confirmed();
+    let token = ch.token();
+    let got = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::clone(&got);
+    ch.set_datagram_sink(Some(Box::new(move |_| {
+        sink.fetch_add(1, Ordering::Relaxed);
+    })));
+    let batch = |entries: usize| {
+        let mut f = epoch_header(token, PEER, LOCAL).to_vec();
+        f.extend_from_slice(b"OLUB");
+        for _ in 0..entries {
+            append_batch_packet(&mut f, b"OLUD0123456789");
+        }
+        f
+    };
+    ch.handle_incoming_frame(&batch(64), t0);
+    assert_eq!(got.load(Ordering::Relaxed), 64, "a writer's own batch");
+    got.store(0, Ordering::Relaxed);
+    let many = batch(3000);
+    assert!(many.len() <= MAX_INBOUND_FRAME);
+    ch.handle_incoming_frame(&many, t0);
+    assert_eq!(got.load(Ordering::Relaxed), MAX_DATAGRAMS_PER_FRAME);
 }

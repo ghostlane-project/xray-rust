@@ -608,13 +608,23 @@ fn an_una_past_what_was_sent_acknowledges_nothing() {
     k.flush(FlushType::Full, 0, &mut |p: &[u8]| out.push(p.to_vec()));
     assert_eq!(k.wait_snd(), 3, "three segments sent, none acknowledged");
     // The header names no segment of ours: nothing was sent that far.
-    k.input(&header_only(IKCP_CMD_WINS, 5000), true, false, 10, &mut |_| {});
+    k.input(
+        &header_only(IKCP_CMD_WINS, 5000),
+        true,
+        false,
+        10,
+        &mut |_| {},
+    );
     assert_eq!(k.wait_snd(), 3, "a forged una dropped what is still owed");
     // Up to what was sent is the peer's to say.
     k.input(&header_only(IKCP_CMD_WINS, 2), true, false, 10, &mut |_| {});
     assert_eq!(k.wait_snd(), 1);
     k.input(&header_only(IKCP_CMD_WINS, 3), true, false, 10, &mut |_| {});
-    assert_eq!(k.wait_snd(), 0, "una equal to the next number acknowledges all");
+    assert_eq!(
+        k.wait_snd(),
+        0,
+        "una equal to the next number acknowledges all"
+    );
 }
 
 #[test]

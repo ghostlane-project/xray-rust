@@ -135,6 +135,9 @@ impl Transport {
 
     /// `handleIncomingFrame`: a frame the track reader assembled.
     pub fn handle_incoming_frame(&self, frame: &[u8]) -> Inbound {
+        if frame.len() > crate::wire::MAX_INBOUND_FRAME {
+            return Inbound::Oversize;
+        }
         let (verdict, reconnect) = {
             let mut c = self.core();
             let v = c.handle_incoming_frame(frame, now());
