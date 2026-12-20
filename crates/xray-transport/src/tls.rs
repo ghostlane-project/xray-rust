@@ -1226,41 +1226,53 @@ pub(crate) fn without_ml_dsa(mut provider: crypto::CryptoProvider) -> crypto::Cr
             && id.starts_with(&ML_DSA_OID_PREFIX)
             && (17..=19).contains(&id[ML_DSA_OID_PREFIX.len()])
     }
-    // Built once: the lists live as long as the process.
+    // Filtered once per provider (keyed by where its lists live): a list lives
+    // as long as the process.
     type Algorithm = &'static dyn rustls::pki_types::SignatureVerificationAlgorithm;
     type Mapping = (rustls::SignatureScheme, &'static [Algorithm]);
-    static FILTERED: std::sync::OnceLock<(Vec<Algorithm>, Vec<Mapping>)> =
-        std::sync::OnceLock::new();
+    type Filtered = ((usize, usize), &'static [Algorithm], &'static [Mapping]);
+    static FILTERED: std::sync::Mutex<Vec<Filtered>> = std::sync::Mutex::new(Vec::new());
     let algorithms = provider.signature_verification_algorithms;
-    let (all, mapping) = FILTERED.get_or_init(|| {
-        let all = algorithms
-            .all
-            .iter()
-            .copied()
-            .filter(|algorithm| {
-                !is_ml_dsa_oid(algorithm.signature_alg_id().as_ref())
-                    && !is_ml_dsa_oid(algorithm.public_key_alg_id().as_ref())
-            })
-            .collect();
-        let mapping = algorithms
-            .mapping
-            .iter()
-            .filter(|(scheme, _)| {
-                !matches!(
-                    scheme,
-                    rustls::SignatureScheme::ML_DSA_44
-                        | rustls::SignatureScheme::ML_DSA_65
-                        | rustls::SignatureScheme::ML_DSA_87
-                )
-            })
-            .copied()
-            .collect();
-        (all, mapping)
-    });
-    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
-        all: all.as_slice(),
-        mapping: mapping.as_slice(),
+    let key = (
+        algorithms.all.as_ptr() as usize,
+        algorithms.mapping.as_ptr() as usize,
+    );
+    let mut cache = FILTERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (all, mapping) = match cache.iter().find(|entry| entry.0 == key) {
+        Some(entry) => (entry.1, entry.2),
+        None => {
+            let all: Vec<Algorithm> = algorithms
+                .all
+                .iter()
+                .copied()
+                .filter(|algorithm| {
+                    !is_ml_dsa_oid(algorithm.signature_alg_id().as_ref())
+                        && !is_ml_dsa_oid(algorithm.public_key_alg_id().as_ref())
+                })
+                .collect();
+            let mapping: Vec<Mapping> = algorithms
+                .mapping
+                .iter()
+                .filter(|(scheme, _)| {
+                    !matches!(
+                        scheme,
+                        rustls::SignatureScheme::ML_DSA_44
+                            | rustls::SignatureScheme::ML_DSA_65
+                            | rustls::SignatureScheme::ML_DSA_87
+                    )
+                })
+                .copied()
+                .collect();
+            let all: &'static [Algorithm] = Box::leak(all.into_boxed_slice());
+            let mapping: &'static [Mapping] = Box::leak(mapping.into_boxed_slice());
+            cache.push((key, all, mapping));
+            (all, mapping)
+        }
     };
+    provider.signature_verification_algorithms =
+        rustls::crypto::WebPkiSupportedAlgorithms { all, mapping };
     provider
 }
 
@@ -1334,10 +1346,33 @@ mod ml_dsa_tests {
                 .signature_verification_algorithms
                 .all
                 .iter()
-                .all(|algorithm| !algorithm.signature_alg_id().as_ref().starts_with(&[
-                    6, 9, 96, 134, 72, 1, 101, 3, 4, 3
-                ])));
+                .all(|algorithm| !algorithm
+                    .signature_alg_id()
+                    .as_ref()
+                    .starts_with(&[6, 9, 96, 134, 72, 1, 101, 3, 4, 3])));
         }
+    }
+    #[test]
+    fn the_filter_is_made_per_provider() {
+        let schemes = |provider: &crypto::CryptoProvider| {
+            provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .map(|(scheme, _)| *scheme)
+                .collect::<Vec<_>>()
+        };
+        let aws = without_ml_dsa(crypto::aws_lc_rs::default_provider());
+        let ring = without_ml_dsa(crypto::ring::default_provider());
+        let aws_again = without_ml_dsa(crypto::aws_lc_rs::default_provider());
+        assert_eq!(schemes(&aws), BEFORE);
+        assert_eq!(schemes(&aws_again), BEFORE);
+        assert_eq!(
+            schemes(&ring),
+            schemes(&crypto::ring::default_provider()),
+            "a second provider keeps its own list"
+        );
+        assert_ne!(schemes(&ring), schemes(&aws));
     }
 }
 

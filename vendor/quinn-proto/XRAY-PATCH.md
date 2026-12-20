@@ -274,8 +274,8 @@ passes in the reconstruction, compiled with the workspace's `-Dwarnings`
 ## Rebased from 0.11.16 onto 0.11.19
 
 0.11.16 is affected by RUSTSEC-2026-0338, 0339, 0340, 0341, 0342, 0523 and
-0524, fixed in 0.11.17 to 0.11.19 (`scripts/check-vendored-advisories.sh`
-checks the base release against the advisory database). The local changes
+0524, fixed in 0.11.17 to 0.11.19 (the base release was checked against the
+RustSec advisory database by hand). The local changes
 above were moved onto the 0.11.19 archive with a three-way merge from
 0.11.16: four files conflicted, on imports, on the renamed `try_populate_acks`
 and on `RttEstimator::new`, which upstream made `pub(crate)`.
