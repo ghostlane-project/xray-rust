@@ -188,6 +188,10 @@ impl DataSink for Lane {
     fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
         Box::pin(Lane::push(self, record))
     }
+
+    fn verify_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
+        Box::pin(async move { Lane::verify(self, record) })
+    }
 }
 
 impl Link {

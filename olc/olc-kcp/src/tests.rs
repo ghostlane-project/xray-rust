@@ -615,7 +615,11 @@ fn an_una_past_what_was_sent_acknowledges_nothing() {
         10,
         &mut |_| {},
     );
-    assert_eq!(k.wait_snd(), 3, "a forged una dropped what is still owed");
+    assert_eq!(
+        k.wait_snd(),
+        3,
+        "an una past what was sent dropped what is still owed"
+    );
     // Up to what was sent is the peer's to say.
     k.input(&header_only(IKCP_CMD_WINS, 2), true, false, 10, &mut |_| {});
     assert_eq!(k.wait_snd(), 1);

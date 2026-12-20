@@ -74,6 +74,10 @@ pub struct Epochs {
     windows_reset: bool,
     /// Counts the writes of the latch ([`Epochs::latch_generation`]).
     latch_gen: u64,
+    /// The endpoint of the last record that opened while no peer was bound
+    /// (the handshake's Welcome): [`Epochs::confirm_peer`] latches it, so
+    /// that from the handshake on a Reset counts only from that endpoint.
+    opened_from: Option<String>,
 }
 
 impl Epochs {
@@ -91,6 +95,7 @@ impl Epochs {
             last_reconnect: None,
             windows_reset: false,
             latch_gen: 0,
+            opened_from: None,
         }
     }
 
@@ -103,6 +108,7 @@ impl Epochs {
     /// A new local epoch, for a rebuilt session.
     pub fn set_local(&mut self, epoch: u32) {
         self.local = epoch;
+        self.opened_from = None;
     }
 
     /// The peer's epoch, 0 before there is one.
@@ -270,6 +276,8 @@ impl Epochs {
     pub fn latch_delivered(&mut self, from: &str, now: Instant) {
         if !self.require_targeted || self.peer != 0 {
             self.latch_endpoint(from, now);
+        } else if !from.is_empty() {
+            self.opened_from = Some(from.to_owned());
         }
     }
 
@@ -316,9 +324,22 @@ impl Epochs {
         Ok(changed)
     }
 
+    /// Latches the endpoint of the record that opened while no peer was
+    /// bound, the handshake's Welcome. A bridge calls it right after
+    /// [`Epochs::confirm_peer`]: from then on a Reset counts only from the
+    /// endpoint that Welcome came from, not from anyone who knows the epochs.
+    /// The engine's own `ConfirmPeer` latches nothing, so this is a call of
+    /// its own.
+    pub fn latch_opened(&mut self, now: Instant) {
+        if let Some(from) = self.opened_from.take() {
+            self.latch_endpoint(&from, now);
+        }
+    }
+
     /// Forgets the peer and the latch (`ResetPeer`); the caller starts the
     /// relay window over.
     pub fn reset_peer(&mut self) {
+        self.opened_from = None;
         self.endpoint = None;
         self.endpoint_seen = None;
         self.latch_gen += 1;

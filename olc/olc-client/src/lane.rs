@@ -188,6 +188,12 @@ impl Lane {
         self.kick.notify_one();
     }
 
+    /// Whether a message opens, without queueing it.
+    pub(crate) fn verify(&self, record: &mut [u8]) -> bool {
+        let mut st = self.lock();
+        !st.closed && st.rx.verify(record)
+    }
+
     /// Opens one transport message into the queue (`Push`), waiting while
     /// the queue is full. Returns at once on a closed lane. True when the
     /// record opened.

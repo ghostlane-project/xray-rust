@@ -1,9 +1,9 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Frames whose headers say whatever the sender likes: no key covers a
-//! vp8channel header or a KCP header, so what a frame may change rests on
-//! who the handshake bound, and on bounds that hold for any input.
+//! Frames whose headers no key covers: a vp8channel header and a KCP header
+//! are plain, so what a frame may change rests on who the handshake bound,
+//! and on bounds that hold for any input.
 
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use olc_vp8channel::{Carrier, Channel, Config, Inbound, Options};
 
 const LOCAL: u32 = 0x0000_1111;
 const PEER: u32 = 0x0000_2222;
-const STRANGER: u32 = 0x0000_3333;
+const OTHER: u32 = 0x0000_3333;
 
 // Room for twice the transport's message cap (61,440) and no more than a
 // megabyte; a frame, twice the transport's sample.
@@ -31,7 +31,7 @@ const _: () = assert!(MAX_INBOUND_FRAME >= 2 * MAX_PAYLOAD_SIZE);
 
 fn config() -> Config {
     Config {
-        channel_id: "forged".into(),
+        channel_id: "headers".into(),
         room_url: String::new(),
         options: Options::with_defaults(30, 1),
         constrained: false,
@@ -75,13 +75,13 @@ fn once_a_peer_is_confirmed_its_control_plane_is_the_only_one_taken() {
     let packet = drain(&mut peer).remove(0);
     // Before the handshake the control plane takes any source.
     let first = ch.handle_incoming_frame(
-        &frame(token, STRANGER | CONTROL_EPOCH_FLAG, control, &packet),
+        &frame(token, OTHER | CONTROL_EPOCH_FLAG, control, &packet),
         t0,
     );
     assert!(matches!(first, Inbound::Control), "{first:?}");
     let (mut ch, t0) = confirmed();
-    let forged = frame(token, STRANGER | CONTROL_EPOCH_FLAG, control, &packet);
-    let got = ch.handle_incoming_frame(&forged, t0);
+    let from_other = frame(token, OTHER | CONTROL_EPOCH_FLAG, control, &packet);
+    let got = ch.handle_incoming_frame(&from_other, t0);
     assert!(!matches!(got, Inbound::Control), "taken: {got:?}");
     assert!(ch.read_control().is_none(), "nothing reached the plane");
     let real = frame(token, PEER | CONTROL_EPOCH_FLAG, control, &packet);
@@ -145,7 +145,7 @@ fn a_frame_longer_than_any_sample_is_dropped_unread() {
     let t0 = Instant::now();
     let mut ch = Channel::with_epoch(&config(), t0, LOCAL);
     ch.connect(t0);
-    let mut f = epoch_header(ch.token(), STRANGER, LOCAL).to_vec();
+    let mut f = epoch_header(ch.token(), OTHER, LOCAL).to_vec();
     f.resize(MAX_INBOUND_FRAME + 1, 0);
     assert!(matches!(
         ch.handle_incoming_frame(&f, t0),

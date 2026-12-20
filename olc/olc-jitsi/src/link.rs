@@ -83,11 +83,12 @@ impl Link {
         };
         let data: Arc<RwLock<Option<Arc<dyn DataSink>>>> = Arc::default();
         let sink = data.clone();
-        let on_data_async: OnDataAsync = Arc::new(move |mut record: Vec<u8>| {
+        let on_data_async: OnDataAsync = Arc::new(move |mut record: Vec<u8>, queue: bool| {
             let s = sink.read().unwrap_or_else(PoisonError::into_inner).clone();
             Box::pin(async move {
                 match s {
-                    Some(s) => s.push_opened(&mut record).await,
+                    Some(s) if queue => s.push_opened(&mut record).await,
+                    Some(s) => s.verify_opened(&mut record).await,
                     None => false,
                 }
             })

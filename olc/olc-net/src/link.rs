@@ -35,15 +35,13 @@ pub trait DataSink: Send + Sync {
 
     /// [`DataSink::push`], answering whether the message opened (it was
     /// genuine): a link may change its own state, such as the endpoint it
-    /// sends to, only for a message that did. The default never says so, so
-    /// a sink that cannot tell leaves the link's state alone.
-    fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
-        let pushed = self.push(record);
-        Box::pin(async move {
-            pushed.await;
-            false
-        })
-    }
+    /// sends to, only for a message that did. Required, so that a sink
+    /// cannot leave that state unmoved by omission.
+    fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a>;
+
+    /// Whether the message opens, without taking it: nothing is queued and
+    /// the sink's reader sees nothing of it.
+    fn verify_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a>;
 }
 
 /// Where a link hands each lossy message (`OnDatagram`): never waits.

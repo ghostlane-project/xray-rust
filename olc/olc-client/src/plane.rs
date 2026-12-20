@@ -232,6 +232,13 @@ impl DataSink for PlaneLane {
     fn push_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
         Box::pin(PlaneLane::push(self, record))
     }
+
+    fn verify_opened<'a>(&'a self, record: &'a mut [u8]) -> OpenedFuture<'a> {
+        Box::pin(async move {
+            let mut st = self.lock();
+            !st.closed && st.rx.verify(record)
+        })
+    }
 }
 
 /// Go's `noteDecryptFailure` (as the batched lane logs it).
