@@ -874,6 +874,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_direction_writes_what_the_reader_has_ready_in_one_write() {
+        const TOTAL: usize = 4 * 1024 * 1024;
+        // A reader that gives at most 16 KiB at a time, as a TLS session
+        // does, and is always ready.
+        let reader_io = ChunkedReadIo {
+            remaining: TOTAL,
+            chunk_size: 16 * 1024,
+        };
+        let (mut reader, _unused_writer) = tokio::io::split(reader_io);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let writer_io = RecordingIo {
+            state: state.clone(),
+        };
+        let (_unused_reader, mut writer) = tokio::io::split(writer_io);
+        let (activity_tx, _activity_rx) = mpsc::channel(1);
+
+        let copied = copy_direction(&mut reader, &mut writer, activity_tx, 128 * 1024)
+            .await
+            .unwrap();
+
+        assert_eq!(copied as usize, TOTAL);
+        let state = state.lock().unwrap();
+        assert_eq!(state.bytes_written, TOTAL);
+        // The first writes follow the doubling (4, 8, 16, 32 and 64 KiB:
+        // 124 KiB in five writes), the rest are 128 KiB each: 3,972 KiB make
+        // 32 writes, 37 in all. One write per 16 KiB piece would be 256.
+        assert!(
+            state.write_lengths.len() <= 40,
+            "{} writes: {:?}",
+            state.write_lengths.len(),
+            state.write_lengths
+        );
+        assert!(state.write_lengths.iter().all(|len| *len <= 128 * 1024));
+    }
+
+    #[tokio::test]
     async fn copy_direction_keeps_buffer_at_configured_cap_when_small() {
         let reader_io = ChunkedReadIo {
             remaining: 8 * 1024,

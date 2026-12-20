@@ -714,11 +714,14 @@ mod tests {
             expected.len() as u64
         );
         // Vision read 8 KiB at most past the response header: the block and
-        // the raw bytes behind it. Those were copied, everything else spliced.
+        // the raw bytes behind it. Those were copied, and so was the rest of
+        // the read that was taking them out when they ran out (a read takes
+        // what the stream has ready, up to its size, here 8 KiB). Everything
+        // else was spliced.
         assert!(block_end < 8 * 1024);
         let copied_first = expected.len() as u64 - spliced();
         assert!(
-            (701..=8 * 1024).contains(&copied_first),
+            (701..=16 * 1024).contains(&copied_first),
             "{copied_first} bytes were copied"
         );
     }
