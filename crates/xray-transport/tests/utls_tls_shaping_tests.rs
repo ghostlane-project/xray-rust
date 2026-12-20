@@ -2059,11 +2059,11 @@ mod utls_tls_shaping_tests {
         (addr, served)
     }
 
-    /// Chrome 156 offers ML-DSA 44, 65 and 87, which the provider now verifies.
-    /// A server whose ECDSA certificate signs its CertificateVerify with
-    /// ML-DSA has a signature that cannot belong to that key, so it is
-    /// refused: the signature is still checked, even by a dial that skips the
-    /// certificate checks (`allow_insecure`). The same server completes a
+    /// Chrome 156 offers ML-DSA 44, 65 and 87, which no provider here
+    /// implements. A server that signs its CertificateVerify with one is
+    /// refused with an illegal_parameter alert, even by a dial that skips the
+    /// certificate checks (`allow_insecure`): the signature is still checked,
+    /// and one nothing can check is no signature. The same server completes a
     /// handshake with a hello that offers no ML-DSA.
     #[tokio::test]
     async fn a_server_signing_with_ml_dsa_is_refused() {
@@ -2075,19 +2075,20 @@ mod utls_tls_shaping_tests {
         let TransportError::Tls(error) = error else {
             panic!("a TLS error, not {error:?}");
         };
-        let inner = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-        assert!(
-            matches!(inner, Some(rustls::Error::InvalidCertificate(_)))
-                && format!("{error}").contains("UnsupportedSignatureAlgorithmForPublicKeyContext"),
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+            Some(&rustls::Error::PeerMisbehaved(
+                rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme
+            )),
             "{error}"
         );
         let refused = served
             .await
             .expect("the server task must finish")
             .expect_err("the client ends the handshake");
-        assert!(refused.contains("fatal alert"), "{refused}");
+        assert!(refused.contains("IllegalParameter"), "{refused}");
 
         let (addr, served) = spawn_ml_dsa_signing_tls_server().await;
         dial_shaped("hellochrome_133", addr)

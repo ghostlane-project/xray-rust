@@ -677,6 +677,11 @@ fn reality_client_config(
     Ok(config)
 }
 
+#[cfg(test)]
+pub(crate) fn reality_crypto_provider_for_test() -> CryptoProvider {
+    reality_crypto_provider()
+}
+
 fn reality_crypto_provider() -> CryptoProvider {
     let mut provider = crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![
@@ -686,7 +691,7 @@ fn reality_crypto_provider() -> CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP256R1,
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
-    provider
+    crate::tls::without_ml_dsa(provider)
 }
 
 /// Exercises the ServerHello capture without exposing it in normal builds.

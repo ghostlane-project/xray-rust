@@ -1208,6 +1208,62 @@ fn shaping_crypto_provider() -> crypto::CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP256R1,
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
+    without_ml_dsa(provider)
+}
+
+/// Takes the ML-DSA signature schemes and algorithms out of what a provider
+/// offers and verifies.
+///
+/// aws-lc-rs now verifies ML-DSA. The shaped hellos and REALITY have always
+/// run without it: a hello's signature_algorithms list stays what it was, and
+/// a server that signs with ML-DSA is refused as one that signed with a scheme
+/// the client does not offer.
+pub(crate) fn without_ml_dsa(mut provider: crypto::CryptoProvider) -> crypto::CryptoProvider {
+    // DER of the ML-DSA-44/65/87 algorithm identifiers: 2.16.840.1.101.3.4.3.17 to .19
+    const ML_DSA_OID_PREFIX: [u8; 10] = [6, 9, 96, 134, 72, 1, 101, 3, 4, 3];
+    fn is_ml_dsa_oid(id: &[u8]) -> bool {
+        id.len() == ML_DSA_OID_PREFIX.len() + 1
+            && id.starts_with(&ML_DSA_OID_PREFIX)
+            && (17..=19).contains(&id[ML_DSA_OID_PREFIX.len()])
+    }
+    // Built once: the lists live as long as the process.
+    static FILTERED: std::sync::OnceLock<(
+        Vec<&'static dyn rustls::pki_types::SignatureVerificationAlgorithm>,
+        Vec<(
+            rustls::SignatureScheme,
+            &'static [&'static dyn rustls::pki_types::SignatureVerificationAlgorithm],
+        )>,
+    )> = std::sync::OnceLock::new();
+    let algorithms = provider.signature_verification_algorithms;
+    let (all, mapping) = FILTERED.get_or_init(|| {
+        let all = algorithms
+            .all
+            .iter()
+            .copied()
+            .filter(|algorithm| {
+                !is_ml_dsa_oid(algorithm.signature_alg_id().as_ref())
+                    && !is_ml_dsa_oid(algorithm.public_key_alg_id().as_ref())
+            })
+            .collect();
+        let mapping = algorithms
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| {
+                !matches!(
+                    scheme,
+                    rustls::SignatureScheme::ML_DSA_44
+                        | rustls::SignatureScheme::ML_DSA_65
+                        | rustls::SignatureScheme::ML_DSA_87
+                )
+            })
+            .copied()
+            .collect();
+        (all, mapping)
+    });
+    provider.signature_verification_algorithms = rustls::crypto::WebPkiSupportedAlgorithms {
+        all: all.as_slice(),
+        mapping: mapping.as_slice(),
+    };
     provider
 }
 
@@ -1242,6 +1298,50 @@ fn insecure_rustls_client_config(
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth()
         })
+}
+
+#[cfg(test)]
+mod ml_dsa_tests {
+    use super::*;
+    use rustls::SignatureScheme as S;
+
+    /// The signature_algorithms list a hello without a plan offered before
+    /// aws-lc-rs verified ML-DSA (rustls 0.23.40's provider, in its order).
+    const BEFORE: [S; 10] = [
+        S::ECDSA_NISTP384_SHA384,
+        S::ECDSA_NISTP256_SHA256,
+        S::ECDSA_NISTP521_SHA512,
+        S::ED25519,
+        S::RSA_PSS_SHA512,
+        S::RSA_PSS_SHA384,
+        S::RSA_PSS_SHA256,
+        S::RSA_PKCS1_SHA512,
+        S::RSA_PKCS1_SHA384,
+        S::RSA_PKCS1_SHA256,
+    ];
+
+    #[test]
+    fn a_shaped_or_reality_provider_offers_the_signature_schemes_it_always_did() {
+        for provider in [
+            shaping_crypto_provider(),
+            crate::reality_rustls::reality_crypto_provider_for_test(),
+        ] {
+            let offered: Vec<_> = provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .map(|(scheme, _)| *scheme)
+                .collect();
+            assert_eq!(offered, BEFORE);
+            assert!(provider
+                .signature_verification_algorithms
+                .all
+                .iter()
+                .all(|algorithm| !algorithm.signature_alg_id().as_ref().starts_with(&[
+                    6, 9, 96, 134, 72, 1, 101, 3, 4, 3
+                ])));
+        }
+    }
 }
 
 #[cfg(test)]
