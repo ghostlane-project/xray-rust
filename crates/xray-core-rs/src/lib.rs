@@ -35,6 +35,7 @@ mod http;
 mod http_forward;
 mod outbound;
 mod policy;
+mod process_lookup;
 mod reverse;
 mod runtime_log;
 mod runtime_stats_log;

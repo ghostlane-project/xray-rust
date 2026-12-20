@@ -576,6 +576,7 @@ async fn ip_on_demand_checks_origin_conditions_in_xray_core_order() {
     };
     let elsewhere = Some("192.0.2.1:5000".parse().unwrap());
     let route = |source, user| xray_config::RouteContext {
+        process: None,
         attributes: None,
         protocol: None,
         inbound_tag: Some("socks-in"),
@@ -614,6 +615,7 @@ async fn ip_on_demand_checks_the_sniffed_protocol() {
         async move {
             let resolver = Resolver::new(vec!["203.0.113.7".parse().unwrap()]);
             let route = xray_config::RouteContext {
+                process: None,
                 protocol,
                 ..xray_config::RouteContext::inbound(Some("socks-in"))
             };
@@ -646,6 +648,7 @@ async fn ip_on_demand_checks_attributes_before_the_lookup() {
         async move {
             let resolver = Resolver::new(vec!["203.0.113.7".parse().unwrap()]);
             let route = xray_config::RouteContext {
+                process: None,
                 attributes: attributes.as_ref(),
                 ..xray_config::RouteContext::inbound(Some("socks-in"))
             };
@@ -740,6 +743,7 @@ async fn loopbacks_route_again_from_their_inbound_tag() {
     );
     // The user stays, as Xray-core's loopback copies the inbound.
     let alice = xray_config::RouteContext {
+        process: None,
         user: Some("alice"),
         ..socks
     };
@@ -755,6 +759,7 @@ async fn loopbacks_route_again_from_their_inbound_tag() {
     let mut get = xray_config::ContentAttributes::default();
     get.set(":method", "GET".to_owned());
     let sniffed = xray_config::RouteContext {
+        process: None,
         protocol: Some("tls"),
         attributes: Some(&get),
         ..socks
@@ -938,4 +943,113 @@ async fn negated_cidr_and_negated_geoip_match_separately() {
         selected_tag(&router, &ip_target("8.8.8.8"), &resolver).await,
         "ip"
     );
+}
+
+/// A rule's `process` is judged on the program the router's lookup finds for
+/// the flow's own side; a flow with no side, an unknown program, or no
+/// `process` rule at all asks the system nothing.
+#[tokio::test]
+async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
+    use crate::process_lookup::{ProcessFinder, ProcessLookup};
+    use std::collections::HashMap;
+    use xray_proxy::inbound::{InboundUser, ProgramSide};
+
+    #[derive(Debug)]
+    struct Fake {
+        asked: AtomicUsize,
+        known: HashMap<(bool, std::net::SocketAddr), xray_config::ProcessImage>,
+    }
+    impl ProcessFinder for Fake {
+        fn find(
+            &self,
+            udp: bool,
+            local: std::net::SocketAddr,
+        ) -> Option<xray_config::ProcessImage> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.known.get(&(udp, local)).cloned()
+        }
+    }
+    let side = |udp, addr: &str| ProgramSide {
+        udp,
+        addr: addr.parse().unwrap(),
+    };
+    let listed = side(false, "10.0.0.2:50000");
+    let other = side(false, "10.0.0.2:50001");
+    let unknown = side(false, "10.0.0.2:50002");
+    let finder = Arc::new(Fake {
+        asked: AtomicUsize::new(0),
+        known: HashMap::from([
+            (
+                (false, listed.addr),
+                xray_config::ProcessImage {
+                    pid: 1,
+                    path: "/opt/app/run".to_owned(),
+                },
+            ),
+            (
+                (false, other.addr),
+                xray_config::ProcessImage {
+                    pid: 2,
+                    path: "/usr/bin/other".to_owned(),
+                },
+            ),
+        ]),
+    });
+    let config = config(json!({"rules": [
+        {"process": ["/opt/app/"], "outboundTag": "second"}
+    ]}));
+    let router = OutboundRouter::new(Arc::new(config));
+    let mut router = router;
+    router.process_lookup = ProcessLookup::new(finder.clone());
+    let logger = crate::RuntimeLogger::disabled();
+    let route_of = |side: Option<ProgramSide>| {
+        let router = &router;
+        let logger = &logger;
+        async move {
+            let user = side.map(|side| InboundUser::from_email("user").with_program_side(side));
+            let program = router.program_of(user.as_ref(), logger).await;
+            let route = xray_config::RouteContext {
+                process: program.as_deref(),
+                ..xray_config::RouteContext::inbound(Some("socks-in"))
+            };
+            let node = router
+                .select_configured_node_with_resolver(&route, &target(), &Resolver::new(Vec::new()))
+                .await
+                .unwrap();
+            router.graph().node(node).unwrap().tag().unwrap().to_owned()
+        }
+    };
+    assert_eq!(route_of(Some(listed)).await, "second");
+    assert_eq!(route_of(Some(other)).await, "default");
+    assert_eq!(route_of(Some(unknown)).await, "default");
+    // A flow that names no side is not looked up, and does not match.
+    let asked = finder.asked.load(Ordering::SeqCst);
+    assert_eq!(route_of(None).await, "default");
+    assert_eq!(finder.asked.load(Ordering::SeqCst), asked);
+}
+
+#[tokio::test]
+async fn without_a_process_rule_the_system_is_never_asked() {
+    use crate::process_lookup::{ProcessFinder, ProcessLookup};
+    use xray_proxy::inbound::{InboundUser, ProgramSide};
+
+    #[derive(Debug)]
+    struct Never;
+    impl ProcessFinder for Never {
+        fn find(&self, _: bool, _: std::net::SocketAddr) -> Option<xray_config::ProcessImage> {
+            panic!("no rule names a process");
+        }
+    }
+    let config =
+        config(json!({"rules": [{"domain": ["full:example.test"], "outboundTag": "domain"}]}));
+    let mut router = OutboundRouter::new(Arc::new(config));
+    router.process_lookup = ProcessLookup::new(Arc::new(Never));
+    let user = InboundUser::from_email("user").with_program_side(ProgramSide {
+        udp: false,
+        addr: "10.0.0.2:50000".parse().unwrap(),
+    });
+    assert!(router
+        .program_of(Some(&user), &crate::RuntimeLogger::disabled())
+        .await
+        .is_none());
 }

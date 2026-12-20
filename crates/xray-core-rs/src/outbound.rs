@@ -2965,6 +2965,9 @@ pub(crate) struct SniffedRouting {
     /// A rule has `attrs`, so inbounds sniff TCP flows for what Xray-core's
     /// HTTP sniffer records.
     pub attributes: bool,
+    /// A rule has `process`, so a flow's program is looked up (not sniffed:
+    /// it lives here beside the other things a flow is asked for).
+    pub process: bool,
 }
 
 impl SniffedRouting {
@@ -2972,6 +2975,10 @@ impl SniffedRouting {
         Self {
             protocol: routing.rules.iter().any(|rule| rule.protocols.is_some()),
             attributes: routing.rules.iter().any(|rule| rule.attributes.is_some()),
+            process: routing
+                .rules
+                .iter()
+                .any(|rule| rule.origin.process.is_some()),
         }
     }
 
@@ -3022,6 +3029,7 @@ pub struct OutboundRouter {
     routing_update_lock: Mutex<()>,
     default_is_dns: bool,
     default_requires_selection: bool,
+    process_lookup: crate::process_lookup::ProcessLookup,
 }
 
 impl OutboundRouter {
@@ -3050,7 +3058,41 @@ impl OutboundRouter {
             routing_update_lock: Mutex::new(()),
             default_is_dns,
             default_requires_selection,
+            process_lookup: crate::process_lookup::ProcessLookup::default(),
         }
+    }
+
+    /// The program a flow comes from, for a rule's `process`: only when some
+    /// rule has one and the login named where the program stands. A rule
+    /// that cannot match on this system is said once in the log.
+    pub(crate) async fn program_of(
+        &self,
+        user: Option<&xray_proxy::inbound::InboundUser>,
+        logger: &crate::RuntimeLogger,
+    ) -> Option<Arc<xray_config::ProcessImage>> {
+        if !self.sniffed_routing().process {
+            return None;
+        }
+        if !self.process_lookup.supported() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                logger.warning(|| {
+                    "a routing rule names a process, which this system cannot look up: it never matches"
+                        .to_owned()
+                });
+            });
+            return None;
+        }
+        self.process_lookup.find(user?.program_side()?).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_finder(
+        mut self,
+        finder: Arc<dyn crate::process_lookup::ProcessFinder>,
+    ) -> Self {
+        self.process_lookup = crate::process_lookup::ProcessLookup::new(finder);
+        self
     }
 
     pub fn graph(&self) -> &OutboundGraph {
@@ -3597,6 +3639,7 @@ impl OutboundRouter {
                 return Ok(node);
             };
             let again = RouteContext {
+                process: None,
                 inbound_tag: Some(inbound_tag),
                 protocol: None,
                 attributes: None,

@@ -4471,6 +4471,7 @@ fn runtime_config_with_password_socks_inbound() -> CoreConfig {
         .unwrap()]),
         udp: true,
         udp_address: None,
+        user_carries_source: false,
     });
     config
 }
@@ -13802,6 +13803,127 @@ async fn socks_freedom_fragment_cuts_selected_writes_into_raw_pieces() {
         drop(client);
         core.stop().await.unwrap();
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn config_with_user_carries_source(carries: bool) -> CoreConfig {
+    let mut config = runtime_config_with_password_socks_inbound();
+    if let InboundProtocol::Socks(settings) = &mut config.inbounds[0].protocol {
+        settings.user_carries_source = carries;
+    }
+    config
+}
+
+async fn socks5_connect_reply(client: &mut TcpStream, target: SocketAddr) -> Option<u8> {
+    let SocketAddr::V4(v4) = target else {
+        panic!("IPv4 loopback target");
+    };
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&v4.ip().octets());
+    request.extend_from_slice(&v4.port().to_be_bytes());
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    match client.read_exact(&mut reply).await {
+        Ok(_) => Some(reply[1]),
+        Err(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn socks_user_carries_source_checks_the_user_alone_and_tunnels() {
+    timeout(Duration::from_secs(3), async {
+        let (echo_addr, echo_handle) = spawn_echo_server().await;
+        let mut core = Core::new(config_with_user_carries_source(true)).unwrap();
+        core.start().await.unwrap();
+        let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
+
+        // The login that names the program's side is the account `synthetic-user`.
+        let mut client = TcpStream::connect(socks_addr).await.unwrap();
+        assert_eq!(
+            socks5_password_login(
+                &mut client,
+                b"synthetic-user~t~51000~10.0.0.2",
+                b"synthetic-pass"
+            )
+            .await,
+            0
+        );
+        assert_eq!(socks5_connect_reply(&mut client, echo_addr).await, Some(0));
+        assert_echoes(&mut client, b"hello with a side").await;
+
+        // The plain login still works, and a wrong password still fails.
+        let mut plain = TcpStream::connect(socks_addr).await.unwrap();
+        assert_eq!(
+            socks5_password_login(&mut plain, b"synthetic-user", b"synthetic-pass").await,
+            0
+        );
+        let mut wrong = TcpStream::connect(socks_addr).await.unwrap();
+        assert_eq!(
+            socks5_password_login(&mut wrong, b"synthetic-user~u~5353~::1", b"wrong-pass").await,
+            0xff
+        );
+        drop((client, plain, wrong));
+        core.stop().await.unwrap();
+        echo_handle.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn socks_without_user_carries_source_takes_the_whole_login() {
+    timeout(Duration::from_secs(3), async {
+        let mut core = Core::new(config_with_user_carries_source(false)).unwrap();
+        core.start().await.unwrap();
+        let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
+        let mut client = TcpStream::connect(socks_addr).await.unwrap();
+        assert_eq!(
+            socks5_password_login(
+                &mut client,
+                b"synthetic-user~t~51000~10.0.0.2",
+                b"synthetic-pass"
+            )
+            .await,
+            0xff
+        );
+        core.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Where the system cannot name a flow's program, a `process` rule matches
+/// nothing: the flow falls to the default way, which here goes nowhere.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_process_rule_never_matches_where_the_system_cannot_look_up() {
+    timeout(Duration::from_secs(5), async {
+        let (echo_addr, echo_handle) = spawn_echo_server().await;
+        let mut config =
+            runtime_config_with_routed_freedom_outbound(allocate_unused_loopback_port());
+        config.routing.rules[0].inbound_tags.clear();
+        config.routing.rules[0].origin.process =
+            Some(xray_config::RoutingProcesses::new(["/"], false));
+        config.inbounds[0].protocol = InboundProtocol::Socks(SocksInboundSettings {
+            auth: SocksInboundAuth::Password(vec![SocksAccount::new(b"u", b"p").unwrap()]),
+            user_carries_source: true,
+            ..Default::default()
+        });
+        let mut core = Core::new(config).unwrap();
+        core.start().await.unwrap();
+        let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
+        let mut client = TcpStream::connect(socks_addr).await.unwrap();
+        assert_eq!(
+            socks5_password_login(&mut client, b"u~t~51000~127.0.0.1", b"p").await,
+            0
+        );
+        let reply = socks5_connect_reply(&mut client, echo_addr).await;
+        assert_ne!(reply, Some(0), "the flow must not have been routed direct");
+        drop(client);
+        core.stop().await.unwrap();
+        echo_handle.abort();
     })
     .await
     .unwrap();

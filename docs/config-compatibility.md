@@ -3989,6 +3989,13 @@ config, where Xray-core panics. UDP flows and flows sniffing does not read as
 HTTP have no attributes and match no `attrs`. When a rule has `attrs`, TCP
 flows are sniffed for it as for `protocol`.
 
+`process` lists the programs a flow may come from: a name without a separator
+(the executable's name, `.exe` dropped), an absolute path, or a path ending in
+a separator (every file under it). On Windows case is ignored and `/` and `\`
+are alike. It matches only a flow whose program is known, which needs a SOCKS
+inbound with `settings.userCarriesSource` and Windows; anywhere else it matches
+nothing. See [the differences](xray-core-differences.md#which-program-a-flow-comes-from-usercarriessource-process).
+
 `localOS` limits a rule to operating systems named as Go's `runtime.GOOS`,
 compared case-insensitively: `darwin` on macOS, `ios` on iOS, its simulators
 and Mac Catalyst, `android`, `linux`, `windows`. Go has no tvOS, watchOS or

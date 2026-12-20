@@ -28,6 +28,13 @@ impl Parser<'_> {
                     .unwrap_or(true),
             },
             udp_address: self.parse_socks_inbound_udp_address(settings, &path),
+            user_carries_source: self
+                .optional_bool_at(
+                    settings,
+                    "userCarriesSource",
+                    format!("{path}.userCarriesSource"),
+                )
+                .unwrap_or(false),
         }
     }
 

@@ -1664,6 +1664,7 @@ impl TunRuntimeContext {
     /// The route of an app's flow: the TUN inbound and the app's address.
     fn app_route(&self, client: Option<SocketAddr>) -> xray_config::RouteContext<'_> {
         xray_config::RouteContext {
+            process: None,
             source: client,
             ..xray_config::RouteContext::inbound(self.inbound_tag.as_deref())
         }
@@ -3159,6 +3160,7 @@ async fn bridge_tcp_flow(
     if let TcpBridgeDestination::Standard(restored) = &destination {
         let client_target = &restored.target;
         let route = xray_config::RouteContext {
+            process: None,
             protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
             attributes: attributes.as_ref(),
             ..context.app_route(client)
@@ -3422,6 +3424,7 @@ async fn bridge_tcp_flow_inner(
         // A query sent on to a configured DNS server is the built-in DNS's
         // own, with no app behind it.
         let route = xray_config::RouteContext {
+            process: None,
             source: source
                 .filter(|_| dns_upstream.is_none())
                 .map(|source| source.addr),
@@ -4808,6 +4811,7 @@ async fn bridge_udp_flow(
     let route_target = sniffed_target.route_target;
     let dial_target = sniffed_target.dial_target;
     let route = xray_config::RouteContext {
+        process: None,
         source: Some(key.client.socket_addr()),
         protocol: sniffed_target
             .protocol

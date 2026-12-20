@@ -1203,3 +1203,102 @@ async fn socks4a_domains_read_through_go_parse_address() {
         assert_eq!(target, expected, "{}", String::from_utf8_lossy(name));
     }
 }
+
+async fn login_as(
+    login: &[u8],
+    pass: &[u8],
+    read_program_side: bool,
+) -> (
+    [u8; 2],
+    Result<Option<xray_proxy::inbound::InboundUser>, SocksParseError>,
+) {
+    use xray_proxy::inbound::negotiate_socks5_reading_program_side;
+    let (mut client, server) = tokio::io::duplex(512);
+    let server_task = tokio::spawn(async move {
+        negotiate_socks5_reading_program_side(server, &password_auth(), read_program_side).await
+    });
+    client.write_all(&[5, 1, 2]).await.unwrap();
+    let mut selection = [0; 2];
+    client.read_exact(&mut selection).await.unwrap();
+    client
+        .write_all(&password_request(login, pass))
+        .await
+        .unwrap();
+    let mut status = [0; 2];
+    client.read_exact(&mut status).await.unwrap();
+    (status, server_task.await.unwrap())
+}
+
+#[tokio::test]
+async fn a_login_naming_the_programs_side_is_checked_as_the_user_alone() {
+    let (status, user) =
+        login_as(b"synthetic-user~t~51000~10.0.0.2", b"synthetic-pass", true).await;
+    assert_eq!(status, [1, 0]);
+    let user = user.unwrap().unwrap();
+    assert_eq!(user.as_str(), "synthetic-user");
+    let side = user.program_side().unwrap();
+    assert!(!side.udp);
+    assert_eq!(side.addr, "10.0.0.2:51000".parse().unwrap());
+}
+
+#[tokio::test]
+async fn a_udp_login_with_an_ipv6_side_is_read() {
+    let (status, user) = login_as(b"first-user~u~5353~fd00::2", b"first-pass", true).await;
+    assert_eq!(status, [1, 0]);
+    let side = user.unwrap().unwrap().program_side().unwrap();
+    assert!(side.udp);
+    assert_eq!(side.addr, "[fd00::2]:5353".parse().unwrap());
+}
+
+#[tokio::test]
+async fn without_the_setting_the_whole_login_is_the_user() {
+    let (status, user) =
+        login_as(b"synthetic-user~t~51000~10.0.0.2", b"synthetic-pass", false).await;
+    assert_eq!(status, [1, 0xff]);
+    assert_eq!(user, Err(SocksParseError::AuthenticationFailed));
+}
+
+#[tokio::test]
+async fn a_plain_login_has_no_side_and_a_wrong_user_still_fails() {
+    let (status, user) = login_as(b"synthetic-user", b"synthetic-pass", true).await;
+    assert_eq!(status, [1, 0]);
+    assert!(user.unwrap().unwrap().program_side().is_none());
+    let (status, _) = login_as(b"other~t~51000~10.0.0.2", b"synthetic-pass", true).await;
+    assert_eq!(status, [1, 0xff]);
+}
+
+#[test]
+fn only_a_well_formed_suffix_is_a_program_side() {
+    use xray_proxy::inbound::split_program_side;
+    for bad in [
+        &b"user"[..],
+        b"user~t~80",
+        b"user~x~80~10.0.0.2",
+        b"user~t~0~10.0.0.2",
+        b"user~t~65536~10.0.0.2",
+        b"user~t~+80~10.0.0.2",
+        b"user~t~80~example.com",
+        b"user~t~80~[::1]",
+        b"user~t~~10.0.0.2",
+        b"~~",
+    ] {
+        assert!(
+            split_program_side(bad).is_none(),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // A user that holds `~` itself keeps it; only the last three parts are the side.
+    let (user, side) = split_program_side(b"a~b~c~t~443~192.0.2.1").unwrap();
+    assert_eq!(user, b"a~b~c");
+    assert_eq!(side.addr, "192.0.2.1:443".parse().unwrap());
+    // An empty user is still a user: the account check decides.
+    assert_eq!(split_program_side(b"~u~1~::1").unwrap().0, b"");
+}
+
+#[tokio::test]
+async fn a_plain_user_with_tildes_is_taken_whole() {
+    // "a~b" is not a side: no suffix of three parts.
+    let (status, _) = login_as(b"a~b", b"x", true).await;
+    assert_eq!(status, [1, 0xff]);
+}

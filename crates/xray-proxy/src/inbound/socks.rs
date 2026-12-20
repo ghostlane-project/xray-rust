@@ -127,17 +127,73 @@ impl fmt::Debug for SocksAccount {
 /// The account name a client authenticated with, which Xray-core gives
 /// routing as the user's email. It is a credential: never log it.
 #[derive(Clone, PartialEq, Eq)]
-pub struct InboundUser(Zeroizing<String>);
+pub struct InboundUser(Zeroizing<String>, Option<ProgramSide>);
+
+/// Where a flow's program stands on the tunnel side, as a tunnel helper
+/// names it in its login (`<user>~<t|u>~<port>~<ip>`): the key the program
+/// owning the flow is looked up by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramSide {
+    /// A UDP flow (`u`) or a TCP one (`t`).
+    pub udp: bool,
+    /// The program's own socket address.
+    pub addr: SocketAddr,
+}
+
+/// Splits `<user>~<t|u>~<port>~<ip>` into the user and the program's side.
+/// The suffix is read from the right, so a user may hold `~`. Anything that
+/// is not that shape (a bad protocol letter, a port that is not 1..=65535, an
+/// address that is not an IP literal) is no hint: the caller takes the whole
+/// text as the user.
+pub fn split_program_side(login: &[u8]) -> Option<(&[u8], ProgramSide)> {
+    let mut parts = login.rsplitn(4, |byte| *byte == b'~');
+    let ip = std::str::from_utf8(parts.next()?).ok()?;
+    let port = std::str::from_utf8(parts.next()?).ok()?;
+    let kind = parts.next()?;
+    let user = parts.next()?;
+    let udp = match kind {
+        b"t" => false,
+        b"u" => true,
+        _ => return None,
+    };
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    let ip = ip.parse::<IpAddr>().ok()?;
+    Some((
+        user,
+        ProgramSide {
+            udp,
+            addr: SocketAddr::new(ip, port),
+        },
+    ))
+}
 
 impl InboundUser {
     pub(crate) fn new(user: &[u8]) -> Self {
-        Self(Zeroizing::new(String::from_utf8_lossy(user).into_owned()))
+        Self(
+            Zeroizing::new(String::from_utf8_lossy(user).into_owned()),
+            None,
+        )
+    }
+
+    /// This user as a login that named where its program stands.
+    #[must_use]
+    pub const fn with_program_side(mut self, side: ProgramSide) -> Self {
+        self.1 = Some(side);
+        self
+    }
+
+    /// The program's side the login carried, when the inbound reads one.
+    pub const fn program_side(&self) -> Option<ProgramSide> {
+        self.1
     }
 
     /// A user Xray-core names by email, such as the one a VLESS reverse
     /// proxy's outbound gives the connections its server opens.
     pub fn from_email(email: &str) -> Self {
-        Self(Zeroizing::new(email.to_owned()))
+        Self(Zeroizing::new(email.to_owned()), None)
     }
 
     /// The name, its invalid UTF-8 replaced.
@@ -197,8 +253,24 @@ where
 /// RFC 1929 sub-negotiation. Only the method matching `auth` is ever selected.
 /// Returns the user the client authenticated as, if `auth` has accounts.
 pub async fn negotiate_socks5<S>(
+    stream: S,
+    auth: &SocksInboundAuth,
+) -> Result<Option<InboundUser>, SocksParseError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    negotiate_socks5_reading_program_side(stream, auth, false).await
+}
+
+/// [`negotiate_socks5`] for an inbound whose clients may name the program
+/// that owns a flow in their login (`<user>~<t|u>~<port>~<ip>`, see
+/// [`split_program_side`]). With `read_program_side`, a login of that shape
+/// is checked as `<user>` alone and the side travels on the returned
+/// [`InboundUser`]; any other login is taken whole, as without it.
+pub async fn negotiate_socks5_reading_program_side<S>(
     mut stream: S,
     auth: &SocksInboundAuth,
+    read_program_side: bool,
 ) -> Result<Option<InboundUser>, SocksParseError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -238,7 +310,9 @@ where
     match auth {
         SocksInboundAuth::NoAuth => Ok(None),
         SocksInboundAuth::Password(accounts) => {
-            verify_password(&mut stream, accounts).await.map(Some)
+            verify_password(&mut stream, accounts, read_program_side)
+                .await
+                .map(Some)
         }
     }
 }
@@ -248,14 +322,22 @@ where
 async fn verify_password<S>(
     stream: &mut S,
     accounts: &[SocksAccount],
+    read_program_side: bool,
 ) -> Result<InboundUser, SocksParseError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     stream.read_u8().await.map_err(|_| SocksParseError::Io)?;
-    let user = read_credential(stream).await?;
+    let login = read_credential(stream).await?;
     let pass = read_credential(stream).await?;
-    let accepted = accounts_admit(accounts, &user, &pass);
+    let (user, side) = match read_program_side
+        .then(|| split_program_side(&login))
+        .flatten()
+    {
+        Some((user, side)) => (user, Some(side)),
+        None => (&login[..], None),
+    };
+    let accepted = accounts_admit(accounts, user, &pass);
     let status = if accepted {
         PASSWORD_AUTH_SUCCESS
     } else {
@@ -266,7 +348,9 @@ where
         .await
         .map_err(|_| SocksParseError::Io)?;
     if accepted {
-        Ok(InboundUser::new(&user))
+        let mut user = InboundUser::new(user);
+        user.1 = side;
+        Ok(user)
     } else {
         Err(SocksParseError::AuthenticationFailed)
     }
