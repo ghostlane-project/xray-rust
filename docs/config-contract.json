@@ -1320,6 +1320,7 @@
         "localIP",
         "localPort",
         "user",
+        "process",
         "protocol",
         "attrs",
         "localOS",
@@ -1328,7 +1329,7 @@
         "ruleTag"
       ],
       "id": "ROUTING_RULE",
-      "notes": "Read as Xray-core v26.10.31 reads it. type is not read. A nonempty outboundTag wins over balancerTag. inboundTag, domain, domains, ip and localOS take an array or a comma-separated string; domains replaces domain when both are given. network names other than tcp and udp match nothing, and any port given sets a condition, so 0, \"\" or a reversed range matches no port. A rule with no condition is refused. sourceIP (or source), sourcePort, localIP and localPort match the peer and the address the connection arrived on; user matches a SOCKS account by name or regexp:. protocol matches a prefix of the sniffed protocol: http1, tls, quic, bittorrent or fakedns. attrs maps lowercased attribute names, such as an HTTP request's :method, :path and headers, to regular expressions their values must match; a pattern that does not compile is refused. Domain/geodata, port selectors and aggregate budgets are validated. localOS matches the running platform as Go's runtime.GOOS names it: darwin on macOS, ios on Apple mobile platforms, android, linux, windows."
+      "notes": "Read as Xray-core v26.10.31 reads it. type is not read. A nonempty outboundTag wins over balancerTag. inboundTag, domain, domains, ip and localOS take an array or a comma-separated string; domains replaces domain when both are given. network names other than tcp and udp match nothing, and any port given sets a condition, so 0, \"\" or a reversed range matches no port. A rule with no condition is refused. sourceIP (or source), sourcePort, localIP and localPort match the peer and the address the connection arrived on; user matches a SOCKS account by name or regexp:. protocol matches a prefix of the sniffed protocol: http1, tls, quic, bittorrent or fakedns. attrs maps lowercased attribute names, such as an HTTP request's :method, :path and headers, to regular expressions their values must match; a pattern that does not compile is refused. Domain/geodata, port selectors and aggregate budgets are validated. localOS matches the running platform as Go's runtime.GOOS names it: darwin on macOS, ios on Apple mobile platforms, android, linux, windows. process names the programs a flow may come from, an array of strings: a name without a separator matches the executable's name (a trailing .exe dropped), an absolute path that file, a path ending in a separator every file under it; case is ignored and / and \\ are alike on Windows only. It reads only a flow whose program the inbound names (a SOCKS inbound with userCarriesSource) and the system can find, which is Windows alone; elsewhere, and for any flow whose program is unknown, it matches nothing."
     },
     {
       "context": "$.inbounds[].sniffing",
@@ -1402,10 +1403,11 @@
         "udp",
         "ip",
         "userLevel",
-        "allowUnauthenticatedLan"
+        "allowUnauthenticatedLan",
+        "userCarriesSource"
       ],
       "id": "SOCKS_SETTINGS",
-      "notes": "auth is noauth (default) or password; other values are refused, where Xray-core reads them as noauth. users is Xray-core's other name for accounts, which replaces it unless null. password requires 1..64 accounts and makes the inbound offer only RFC 1929 username/password; accounts must be empty or absent with noauth. udp false refuses UDP ASSOCIATE with REP 0x07 as Xray-core does; an absent or null udp keeps it enabled, unlike Xray-core. ip is ignored; userLevel is parsed."
+      "notes": "auth is noauth (default) or password; other values are refused, where Xray-core reads them as noauth. users is Xray-core's other name for accounts, which replaces it unless null. password requires 1..64 accounts and makes the inbound offer only RFC 1929 username/password; accounts must be empty or absent with noauth. udp false refuses UDP ASSOCIATE with REP 0x07 as Xray-core does; an absent or null udp keeps it enabled, unlike Xray-core. ip is ignored; userLevel is parsed. userCarriesSource (a boolean, default false) makes a login of the form `<user>~<t|u>~<port>~<ip>` count as `<user>` and name where the flow's program stands, for a rule's process."
     },
     {
       "context": "$.outbounds[].settings (socks)",
