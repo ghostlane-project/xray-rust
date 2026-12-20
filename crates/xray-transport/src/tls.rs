@@ -1227,13 +1227,10 @@ pub(crate) fn without_ml_dsa(mut provider: crypto::CryptoProvider) -> crypto::Cr
             && (17..=19).contains(&id[ML_DSA_OID_PREFIX.len()])
     }
     // Built once: the lists live as long as the process.
-    static FILTERED: std::sync::OnceLock<(
-        Vec<&'static dyn rustls::pki_types::SignatureVerificationAlgorithm>,
-        Vec<(
-            rustls::SignatureScheme,
-            &'static [&'static dyn rustls::pki_types::SignatureVerificationAlgorithm],
-        )>,
-    )> = std::sync::OnceLock::new();
+    type Algorithm = &'static dyn rustls::pki_types::SignatureVerificationAlgorithm;
+    type Mapping = (rustls::SignatureScheme, &'static [Algorithm]);
+    static FILTERED: std::sync::OnceLock<(Vec<Algorithm>, Vec<Mapping>)> =
+        std::sync::OnceLock::new();
     let algorithms = provider.signature_verification_algorithms;
     let (all, mapping) = FILTERED.get_or_init(|| {
         let all = algorithms
