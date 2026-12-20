@@ -70,6 +70,7 @@ pub(crate) async fn forward_plain_request(
         attributes.set(name, String::from_utf8_lossy(&value).into_owned());
     }
     let route = RouteContext {
+        process: None,
         inbound_tag: context.inbound_tag,
         source: inbound.peer_addr().ok(),
         local: inbound.local_addr().ok(),

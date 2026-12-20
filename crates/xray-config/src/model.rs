@@ -419,6 +419,9 @@ pub struct RouteContext<'a> {
     pub protocol: Option<&'a str>,
     /// What the flow carries for `attrs`, such as an HTTP request's headers.
     pub attributes: Option<&'a ContentAttributes>,
+    /// The program the flow comes from, when the inbound named where it
+    /// stands and the system's tables know it.
+    pub process: Option<&'a ProcessImage>,
 }
 
 impl<'a> RouteContext<'a> {
@@ -431,6 +434,7 @@ impl<'a> RouteContext<'a> {
             user: None,
             protocol: None,
             attributes: None,
+            process: None,
         }
     }
 }
@@ -545,6 +549,8 @@ pub struct RoutingOrigin {
     pub local_ips: Option<IpMatcherSet>,
     pub local_ports: Option<Vec<RoutingPortRange>>,
     pub users: Option<RoutingUsers>,
+    /// `process`: the programs the flow may come from.
+    pub process: Option<RoutingProcesses>,
 }
 
 impl RoutingOrigin {
@@ -554,6 +560,7 @@ impl RoutingOrigin {
             && self.local_ips.is_none()
             && self.local_ports.is_none()
             && self.users.is_none()
+            && self.process.is_none()
     }
 
     /// `sourcePort`, `localPort` and `user`, which Xray-core checks before
@@ -565,6 +572,10 @@ impl RoutingOrigin {
                 .users
                 .as_ref()
                 .is_none_or(|users| users.matches(route.user))
+            && self
+                .process
+                .as_ref()
+                .is_none_or(|process| process.matches(route.process))
     }
 
     /// `sourceIP` and `localIP`, which Xray-core checks after the
@@ -604,6 +615,83 @@ impl RoutingUsers {
         self.names.iter().any(|name| name == user)
             || self.patterns.iter().any(|pattern| pattern.is_match(user))
     }
+}
+
+/// The program a flow comes from, as the system names it: the image of the
+/// process that owns the flow's local socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessImage {
+    pub pid: u32,
+    /// The full path of the executable.
+    pub path: String,
+}
+
+/// A rule's `process`, read as Xray-core reads it: a name without a
+/// separator matches the executable's name (a trailing `.exe` is dropped from
+/// both), an absolute path matches that file, and a path ending in a
+/// separator matches every file under it. `\` and `/` are alike, and case is
+/// ignored where `fold_case` is set (Windows). A flow whose program is not
+/// known matches none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingProcesses {
+    fold_case: bool,
+    names: Vec<String>,
+    files: Vec<String>,
+    folders: Vec<String>,
+}
+
+impl RoutingProcesses {
+    pub fn new<'a>(entries: impl IntoIterator<Item = &'a str>, fold_case: bool) -> Self {
+        let mut this = Self {
+            fold_case,
+            ..Self::default()
+        };
+        for entry in entries {
+            let text = this.normalize(entry);
+            if text.is_empty() {
+                continue;
+            }
+            if text.ends_with('/') {
+                this.folders.push(text);
+            } else if text.contains('/') {
+                this.files.push(text);
+            } else {
+                this.names.push(strip_exe(&text).to_owned());
+            }
+        }
+        this
+    }
+
+    fn normalize(&self, text: &str) -> String {
+        let text = text.replace('\\', "/");
+        if self.fold_case {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.files.is_empty() && self.folders.is_empty()
+    }
+
+    pub fn matches(&self, process: Option<&ProcessImage>) -> bool {
+        let Some(process) = process else {
+            return false;
+        };
+        let path = self.normalize(&process.path);
+        let name = strip_exe(path.rsplit('/').next().unwrap_or(&path));
+        self.names.iter().any(|entry| entry == name)
+            || self.files.contains(&path)
+            || self
+                .folders
+                .iter()
+                .any(|entry| path.starts_with(entry.as_str()))
+    }
+}
+
+fn strip_exe(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
 }
 
 /// The running platform as Go's `runtime.GOOS` names it, which Xray's
@@ -957,6 +1045,10 @@ pub struct SocksInboundSettings {
     /// `ip`: where the `UDP ASSOCIATE` relay binds and where its reply sends
     /// the client. When unset, the local IP of the client's TCP connection.
     pub udp_address: Option<std::net::IpAddr>,
+    /// `userCarriesSource`: a login of the form `<user>~<t|u>~<port>~<ip>`
+    /// is checked as `<user>`, and names where the flow's program stands, for
+    /// the rules' `process`. Off, every login is taken whole.
+    pub user_carries_source: bool,
 }
 
 impl Default for SocksInboundSettings {
@@ -967,6 +1059,7 @@ impl Default for SocksInboundSettings {
             auth: xray_proxy::inbound::SocksInboundAuth::NoAuth,
             udp: true,
             udp_address: None,
+            user_carries_source: false,
         }
     }
 }

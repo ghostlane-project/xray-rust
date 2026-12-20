@@ -6,7 +6,7 @@ use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
     RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
-    RoutingRule, RoutingRuleTarget, RoutingUsers,
+    RoutingProcesses, RoutingRule, RoutingRuleTarget, RoutingUsers,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -635,12 +635,19 @@ impl Parser<'_> {
             )?
             .map(|list| list.ranges);
         let users = self.routing_users(rule.get("user"), &format!("{rule_path}.user"))?;
+        let process = self
+            .string_list(rule.get("process"), &format!("{rule_path}.process"))?
+            .map(|entries| {
+                RoutingProcesses::new(entries.iter().map(|entry| entry.text), cfg!(windows))
+            })
+            .filter(|process| !process.is_empty());
         Some(RoutingOrigin {
             source_ips,
             source_ports,
             local_ips,
             local_ports,
             users,
+            process,
         })
     }
 

@@ -84,6 +84,8 @@ This establishes the listed tests on the combined tree, not NAT or device proof.
 | #86: mobile SOCKS bootstrap | Android and Apple prepare SOCKS carrier hosts/literals before VPN setup; Apple excludes carrier routes | Integration gap fixed; destination DNS remains at the proxy |
 | SOCKS inbound `udp` | `"udp": false` refuses `UDP ASSOCIATE` without a relay; an absent `udp` keeps it enabled | Explicit `false` matches the reference; the absent default differs and is an open question below |
 | SOCKS inbound `FWD_UDP` | hev-socks5's UDP in the control connection, served while `udp` is on | An extension: the reference answers the command `REP = 0x07`; see below |
+| SOCKS inbound `userCarriesSource` | An opt-in: a login `<user>~<t\|u>~<port>~<ip>` is checked as `<user>` and names where the flow's program stands | An extension for a tun-to-SOCKS client that tells the engine which program a flow came from; see below |
+| Routing `process` | Xray-core's names, absolute paths and folders, matched on a program the inbound named | Windows only: the owner comes from the system's TCP and UDP tables; elsewhere the rule never matches; see below |
 | Policy half-close timeouts | SOCKS and HTTP relays switch from `connIdle` to `downlinkOnly` after the client finished sending and to `uplinkOnly` after the server did; both default to 1 s | Source-derived from the outbound timers (`proxy/freedom/freedom.go`, `proxy/vless/outbound/outbound.go`) and `SessionDefault` in `features/policy/policy.go`; covered by paused-clock unit tests, not by interop. Stricter: the inbound level also bounds each phase, while the reference SOCKS/HTTP inbounds run no timer of their own |
 
 ## Password-protected SOCKS UDP: deliberate restriction
@@ -185,6 +187,31 @@ and the runtime tests in
 [socks_inbound_udp_in_tcp.rs](../crates/xray-core-rs/tests/runtime_data_path_tests/socks_inbound_udp_in_tcp.rs)
 cover the framing, routing, the DNS outbound with fake IP, the size limit and
 the refusals; no test runs hev-socks5-tunnel itself yet.
+
+## Which program a flow comes from (`userCarriesSource`, `process`)
+
+Xray-core's `process` rule finds the program that owns the connection's
+source socket. A tun-to-SOCKS client hands the engine every flow on loopback,
+so the engine sees the client, not the program. With
+`settings.userCarriesSource` a SOCKS inbound reads a login of the form
+`<user>~<t|u>~<port>~<ip>` (`t` TCP, `u` UDP, the program's port, its address
+as text, IPv6 without brackets) as the account `<user>`: the account check
+and a rule's `user` see `<user>` only, and the flow keeps the program's side.
+The suffix is read from the right, so a user may hold `~`; a login without a
+well-formed suffix is taken whole, and without the setting nothing changes.
+
+`process` keeps Xray-core's JSON name and its three forms: a name without a
+separator (the executable's name, `.exe` dropped), an absolute path, and a path
+ending in a separator (every file under it). On Windows case is ignored and `/`
+and `\` are alike; elsewhere the comparison is exact. A rule with `process`
+matches only a flow whose program is known: the engine asks the system's TCP
+and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`, both address
+families) for the socket's owner and `QueryFullProcessImageNameW` for its
+image, off the runtime's reactor threads and only when some rule has `process`.
+Answers are kept for three seconds per source. On other systems the lookup
+finds nothing and the engine says so once in its log. The table layouts are
+tested on any host (`crates/xray-transport/src/process_owner.rs`); the lookup
+itself is tested on Windows. `self/` and `xray/` are not read.
 
 ## SOCKS inbound handshake deadline
 

@@ -45,6 +45,7 @@ pub fn validate_tls_server_name(server_name: &str) -> Result<(), TransportError>
 }
 pub mod httpupgrade_key_fallback;
 mod penetrating_tls;
+pub mod process_owner;
 mod quic_congestion;
 mod quic_receive_batch;
 pub mod reality;

@@ -20,11 +20,11 @@ use xray_config::{
 };
 use xray_proxy::inbound::{
     decode_socks5_udp_in_tcp_frame, encode_socks5_udp_datagram, encode_socks5_udp_in_tcp_frame,
-    negotiate_socks5, parse_socks4_connect, parse_socks5_udp_datagram, read_socks5_command,
-    read_socks5_target, socks5_udp_in_tcp_max_reply, write_socks5_command_not_supported,
-    write_socks5_failure, write_socks5_success, write_socks5_success_with_bind,
-    HttpInboundAccounts, InboundUser, SocksCommand, SocksInboundAuth, SocksParseError,
-    SOCKS4_GRANTED, SOCKS4_REJECTED, SOCKS4_VERSION,
+    negotiate_socks5_reading_program_side, parse_socks4_connect, parse_socks5_udp_datagram,
+    read_socks5_command, read_socks5_target, socks5_udp_in_tcp_max_reply,
+    write_socks5_command_not_supported, write_socks5_failure, write_socks5_success,
+    write_socks5_success_with_bind, HttpInboundAccounts, InboundUser, SocksCommand,
+    SocksInboundAuth, SocksParseError, SOCKS4_GRANTED, SOCKS4_REJECTED, SOCKS4_VERSION,
 };
 use xray_proxy::vless::{encode_xudp_keep_packet, encode_xudp_new_packet, UdpResponseReader};
 use xray_routing::{Target, TargetAddr};
@@ -507,11 +507,13 @@ async fn handle_socks_connection(
             return;
         }
     }
-    let Some(user) = tokio::time::timeout_at(deadline, negotiate_socks5(&mut inbound, auth))
-        .await
-        .ok()
-        .and_then(Result::ok)
-    else {
+    let Some(user) = tokio::time::timeout_at(
+        deadline,
+        negotiate_socks5_reading_program_side(&mut inbound, auth, settings.user_carries_source),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok) else {
         return;
     };
 
@@ -768,7 +770,11 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         sniffing_config,
     );
 
+    let program = outbound_router
+        .program_of(user.as_ref(), &runtime_logger)
+        .await;
     let route = RouteContext {
+        process: program.as_deref(),
         inbound_tag: inbound_tag.as_deref(),
         source: inbound.peer_addr().ok(),
         local: inbound.local_addr().ok(),
@@ -1824,7 +1830,12 @@ async fn bridge_socks_udp_flow(
     let sniffed_protocol = sniffed_target.sniffed_protocol;
     let route_target = sniffed_target.route_target;
     let dial_target = sniffed_target.dial_target;
+    let program = context
+        .outbound_router
+        .program_of(context.user.as_ref(), &context.runtime_logger)
+        .await;
     let route = RouteContext {
+        process: program.as_deref(),
         attributes: None,
         inbound_tag: context.inbound_tag.as_deref(),
         source: context.source(),

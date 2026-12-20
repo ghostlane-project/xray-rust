@@ -11,6 +11,7 @@ pub use xray_vless_encryption::Encryption as VlessEncryption;
 
 pub use diagnostic::{Diagnostic, DiagnosticSeverity};
 pub use model::DnsForwardTarget;
+pub use model::ProcessImage;
 pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     mux_tcp_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
@@ -30,14 +31,14 @@ pub use model::{
     QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings,
     RealitySettings, RealityShortId, RegexMatcher, RouteContext, RoutingAttributes,
     RoutingBalancer, RoutingBalancerStrategy, RoutingConfig, RoutingDomainStrategy,
-    RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin, RoutingPortRange, RoutingRule,
-    RoutingRuleTarget, RoutingUsers, Shadowsocks2022OutboundSettings, SniffingDestination,
-    SocketOptions, StreamSecurity, StreamSettings, StreamTransport, SudokuMask, TargetAddr,
-    TcpFragmentSettings, TlsSettings, TproxyMode, TrojanOutboundSettings, VlessOutboundSettings,
-    VlessReverseSettings, VlessUser, VmessOutboundSettings, WebSocketSettings,
-    WireguardOutboundSettings, WireguardPeerSettings, XhttpDownloadSettings, XhttpMode,
-    XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings,
-    XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_DNS_POLICY_KEY,
+    RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin, RoutingPortRange,
+    RoutingProcesses, RoutingRule, RoutingRuleTarget, RoutingUsers,
+    Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, StreamSecurity,
+    StreamSettings, StreamTransport, SudokuMask, TargetAddr, TcpFragmentSettings, TlsSettings,
+    TproxyMode, TrojanOutboundSettings, VlessOutboundSettings, VlessReverseSettings, VlessUser,
+    VmessOutboundSettings, WebSocketSettings, WireguardOutboundSettings, WireguardPeerSettings,
+    XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement,
+    XhttpRange, XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_DNS_POLICY_KEY,
     DEFAULT_DNS_SERVER_TIMEOUT_MS, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
     DEFAULT_OBSERVATORY_PROBE_URL, LOCAL_OS, MAX_DNS_SERVER_TIMEOUT_MS,
     MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,

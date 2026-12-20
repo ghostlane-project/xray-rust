@@ -4,8 +4,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{json, Value};
 use xray_config::{
-    go_lowercase, parse_xray_json, ContentAttributes, DiagnosticSeverity, Network, RouteContext,
-    RoutingPortRange, RoutingRule, RoutingRuleTarget,
+    go_lowercase, parse_xray_json, ContentAttributes, DiagnosticSeverity, Network, ProcessImage,
+    RouteContext, RoutingPortRange, RoutingProcesses, RoutingRule, RoutingRuleTarget,
 };
 
 fn config(rules: Value) -> String {
@@ -252,6 +252,7 @@ fn domains_replaces_domain_but_both_must_parse() {
 
 fn route<'a>(source: &str, local: &str, user: Option<&'a str>) -> RouteContext<'a> {
     RouteContext {
+        process: None,
         attributes: None,
         protocol: None,
         inbound_tag: Some("socks-in"),
@@ -404,6 +405,7 @@ fn users_are_names_and_patterns() {
 fn protocols_match_the_sniffed_protocol_by_prefix() {
     let applies_to = |rule: &RoutingRule, protocol: Option<&str>| {
         let route = RouteContext {
+            process: None,
             protocol,
             ..RouteContext::inbound(Some("socks-in"))
         };
@@ -445,6 +447,7 @@ fn attributes(entries: &[(&str, &str)]) -> ContentAttributes {
 fn attrs_match_every_named_attribute_by_pattern() {
     let applies_to = |rule: &RoutingRule, attributes: Option<&ContentAttributes>| {
         let route = RouteContext {
+            process: None,
             attributes,
             ..RouteContext::inbound(Some("socks-in"))
         };
@@ -519,4 +522,100 @@ fn names_lowercase_as_go_lowercases_them() {
     // Each character on its own, unlike Rust's `str::to_lowercase`.
     assert_eq!(go_lowercase("İSTANBUL"), "istanbul");
     assert_eq!(go_lowercase("ΟΔΟΣ"), "οδοσ");
+}
+
+fn program(path: &str) -> ProcessImage {
+    ProcessImage {
+        pid: 4242,
+        path: path.to_owned(),
+    }
+}
+
+#[test]
+fn process_matches_a_file_a_folder_and_a_name_ignoring_case_and_separators_on_windows() {
+    let listed = RoutingProcesses::new(
+        [
+            r"C:\Program Files\qBittorrent\qbittorrent.exe",
+            r"D:\Games\Foo\",
+            "curl",
+            "Mixed.EXE",
+        ],
+        true,
+    );
+    let matches = |path: &str| listed.matches(Some(&program(path)));
+    // A file, whatever its case or separators.
+    assert!(matches(r"C:\Program Files\qBittorrent\qbittorrent.exe"));
+    assert!(matches(r"c:\program files\QBITTORRENT\qbittorrent.EXE"));
+    assert!(matches("C:/Program Files/qBittorrent/qbittorrent.exe"));
+    assert!(!matches(r"C:\Program Files\qBittorrent\other.exe"));
+    // A folder: everything under it, subfolders too, but not a sibling that shares the prefix.
+    assert!(matches(r"D:\Games\Foo\foo.exe"));
+    assert!(matches(r"d:/games/foo/bin/helper.exe"));
+    assert!(!matches(r"D:\Games\Foobar\foo.exe"));
+    assert!(!matches(r"D:\Games\Foo.exe"));
+    // A bare name is the executable's name, `.exe` dropped from both.
+    assert!(matches(r"E:\tools\curl.exe"));
+    assert!(matches(r"E:\tools\mixed.exe"));
+    assert!(!matches(r"E:\tools\curling.exe"));
+}
+
+#[test]
+fn process_is_case_sensitive_where_the_system_is() {
+    let listed = RoutingProcesses::new(["/usr/bin/curl", "/opt/app/"], false);
+    assert!(listed.matches(Some(&program("/usr/bin/curl"))));
+    assert!(!listed.matches(Some(&program("/usr/bin/CURL"))));
+    assert!(listed.matches(Some(&program("/opt/app/x/y"))));
+    assert!(!listed.matches(Some(&program("/opt/apple/y"))));
+}
+
+#[test]
+fn an_unknown_program_matches_no_process_rule() {
+    let listed = RoutingProcesses::new([r"C:\Apps\"], true);
+    assert!(!listed.matches(None));
+    assert!(RoutingProcesses::new([""], true).is_empty());
+}
+
+#[test]
+fn a_process_rule_reads_the_context_and_alone_is_a_condition() {
+    let process_rule = rule(json!({
+        "process": ["/opt/app/", "/usr/bin/curl"],
+        "outboundTag": "direct"
+    }));
+    let applies_to = |image: Option<&ProcessImage>| {
+        let route = RouteContext {
+            process: image,
+            ..RouteContext::inbound(Some("socks-in"))
+        };
+        process_rule.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Tcp), Some(443))
+    };
+    assert!(applies_to(Some(&program("/opt/app/run"))));
+    assert!(applies_to(Some(&program("/usr/bin/curl"))));
+    assert!(!applies_to(Some(&program("/usr/bin/wget"))));
+    // A flow whose program is not known does not match.
+    assert!(!applies_to(None));
+    // The rule is also refused when its list holds nothing, like any empty rule.
+    assert_eq!(
+        rejection(json!({"process": [], "outboundTag": "direct"})),
+        "$.routing.rules[0]"
+    );
+    assert_eq!(
+        rejection(json!({"process": [5], "outboundTag": "direct"})),
+        "$.routing.rules[0].process[0]"
+    );
+}
+
+#[test]
+fn process_combines_with_the_other_conditions() {
+    let combined = rule(json!({
+        "process": ["/opt/app/"],
+        "network": "udp",
+        "outboundTag": "direct"
+    }));
+    let image = program("/opt/app/run");
+    let route = RouteContext {
+        process: Some(&image),
+        ..RouteContext::inbound(Some("socks-in"))
+    };
+    assert!(!combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Tcp), Some(443)));
+    assert!(combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Udp), Some(443)));
 }

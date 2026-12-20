@@ -954,6 +954,7 @@ fn parses_socks_inbound_password_accounts_without_leaking_them() {
             ]),
             udp: true,
             udp_address: None,
+            user_carries_source: false,
         })
     );
     assert!(parsed.diagnostics.is_empty());
@@ -7778,6 +7779,7 @@ fn mixed_is_xrays_alias_of_the_socks_inbound() {
             .unwrap()]),
             udp: false,
             udp_address: None,
+            user_carries_source: false,
         })
     );
 }
