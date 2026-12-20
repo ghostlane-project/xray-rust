@@ -10,6 +10,20 @@ long-term supported release series.
 
 ## Unreleased
 
+- Security: the vendored quinn-proto moves from 0.11.16 to 0.11.19 and quinn
+  from 0.11.9 to 0.11.12, keeping the local patches (taken from the upstream
+  0.10.1 rebase; `vendor/quinn-proto/XRAY-PATCH.md` has the details). The
+  older version let a peer grow queues without bound (empty DATAGRAM frames,
+  retired connection IDs), bypass the stream reassembly cap, open a huge
+  number of streams with one frame, panic a connection, and make a client
+  allocate over 10 GiB for a forged Retry token. Initial datagrams are padded
+  to `min_mtu`; ChromeParrot handshakes are unchanged.
+- Security: rustls is the shaped-rustls fork on upstream rustls 0.23.46
+  (brotli certificate decompression is bounded, the server's key exchange
+  group is remembered only after authentication, handshake messages that
+  span a key change are refused, `Debug` of session values no longer prints
+  secrets). No ClientHello byte changes. serde_json is 1.0.157.
+
 - A REALITY dial whose fingerprint has the `X25519MLKEM768` share, and
   whose hello therefore leaves in two TCP segments, is retried once with
   the hello of `hellochrome_120`, which fits one, when not one byte of answer

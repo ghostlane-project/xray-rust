@@ -88,10 +88,10 @@ prost = "0.14"
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex = "1"
-quinn = { version = "=0.11.9", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # Named only for congestion-controller callback types; quinn selects the features.
-quinn-proto = { version = "=0.11.16", default-features = false }
-rustls = { version = "0.23.40", default-features = false, features = ["aws_lc_rs", "brotli", "logging", "ring", "std", "tls12", "zlib"] }
+quinn-proto = { version = "=0.11.19", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "brotli", "logging", "ring", "std", "tls12", "zlib"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
@@ -155,4 +155,4 @@ h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 h2 = { path = "vendor/h2" }
-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "6d024710179fe4b5b79fcf21a1fda9af00b0b1db" }
+rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "34d7882ba9d30ba6f87c0bb1678241314c2f3b0f" }

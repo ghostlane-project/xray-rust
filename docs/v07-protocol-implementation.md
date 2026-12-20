@@ -197,7 +197,7 @@ Live testing uncovered two pinned-Xray behaviors and one compatibility issue:
   discard it when packet overhead makes it too large. Advertising Quinn's usual
   65,535-byte limit lost full-size reply fragments locally. Hysteria now advertises
   Xray's 1,200-byte frame limit while retaining its separate 256 KiB receive queue.
-  A [minimal patch to unchanged Quinn 0.11.16](../vendor/quinn-proto/XRAY-PATCH.md)
+  A [minimal patch to unchanged Quinn 0.11.19](../vendor/quinn-proto/XRAY-PATCH.md)
   exposes that separation. XHTTP/H3 and DoQ leave the optional cap unset.
 
 `scripts/check-hysteria-interop.sh` verifies the exact clean Xray checkout, builds
