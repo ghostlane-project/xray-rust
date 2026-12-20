@@ -85,3 +85,42 @@ jobs:
           cargo test --release --locked -p xray-core-rs --lib size_tests
           cargo test --release --locked -p xray-transport --test size_guards
           cargo test --release --locked -p xray-core-rs --test udp_association_memory
+
+  engine-musl-allocator:
+    # The static Linux engine counts its heap over mimalloc (ghostlane-runtime's
+    # `mimalloc` feature, on for 64-bit Linux musl targets). Nothing else
+    # builds for a musl target on a pull request, so this builds the engine
+    # without its rooms for x86_64 and runs the allocator's tests over it.
+    if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal --target x86_64-unknown-linux-musl
+
+      - name: Select pinned Rust toolchain
+        run: rustup default 1.96.0
+
+      - name: Install the musl C compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends musl-tools
+
+      - name: Allocator tests over mimalloc
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: >
+          cargo test --locked -p ghostlane-runtime --features mimalloc
+          --target x86_64-unknown-linux-musl alloc
+
+      - name: Build the engine for x86_64 musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: >
+          cargo build --locked --release -p ghostlane-engine --no-default-features
+          --target x86_64-unknown-linux-musl

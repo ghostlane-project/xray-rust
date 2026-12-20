@@ -3,6 +3,12 @@
 //! `design.md` D11 keeps the system allocator as it is (on iOS, xzone
 //! malloc); this only wraps it with relaxed atomics so the cores can report
 //! their heap (`memory_stats`) and the memory tests can hold a ceiling.
+//! The one exception is the static Linux engine (64-bit musl targets, with the
+//! `mimalloc` feature): there the counted allocator sits over mimalloc. The
+//! target's own malloc maps a new group of pages for the records one write
+//! seals and unmaps it when they are freed, so every large write costs page
+//! faults, zeroing and a TLB flush. mimalloc keeps and reuses those pages and
+//! returns idle ones to the kernel on its own schedule.
 //! `ghostlane-core` installs it:
 //!
 //! ```ignore
@@ -11,10 +17,43 @@
 //! ```
 
 use ghostlane_atomic64::AtomicU64;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The counting allocator over [`System`].
+/// What [`CountingAlloc`] counts over: mimalloc on the static Linux engine.
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type Under = mimalloc::MiMalloc;
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const UNDER: Under = mimalloc::MiMalloc;
+
+/// What [`CountingAlloc`] counts over: the system allocator everywhere else.
+#[cfg(not(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+type Under = std::alloc::System;
+#[cfg(not(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+const UNDER: Under = std::alloc::System;
+
+/// The counting allocator over the system allocator, or over mimalloc on the
+/// static Linux engine.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CountingAlloc;
 
@@ -31,12 +70,12 @@ fn shrank(by: usize) {
     LIVE.fetch_sub(by, Ordering::Relaxed);
 }
 
-// SAFETY: every call goes to `System` with the caller's arguments; the
+// SAFETY: every call goes to the allocator underneath with the caller's arguments; the
 // counters never touch the memory.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { UNDER.alloc(layout) };
         if !p.is_null() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             grew(layout.size());
@@ -46,7 +85,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { UNDER.alloc_zeroed(layout) };
         if !p.is_null() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             grew(layout.size());
@@ -56,13 +95,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { UNDER.dealloc(ptr, layout) };
         shrank(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { UNDER.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             if new_size >= layout.size() {
                 grew(new_size - layout.size());
