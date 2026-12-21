@@ -1230,6 +1230,7 @@ fn state_io_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_budget::ByteBudgetSettings;
     use crate::stream::XhttpConfigInput;
 
     fn config(window: Option<u32>) -> XhttpConfig {
@@ -1259,6 +1260,16 @@ mod tests {
                 initial: 512 << 10,
                 max: 4 << 20
             }
+        );
+    }
+
+    #[test]
+    fn a_constrained_host_lends_one_download_the_whole_default_window() {
+        let budget =
+            ByteBudget::with_settings(ByteBudgetSettings::for_class(MemoryClass::Constrained));
+        assert!(
+            budget.window_loan_cap()
+                >= (STREAM_WINDOW_SIZE - CONSTRAINED_STREAM_WINDOW_SIZE) as usize
         );
     }
 

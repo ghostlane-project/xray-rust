@@ -94,12 +94,14 @@ pub const MAX_FLOW_FLOOR: usize = 64 * 1024;
 pub const RELAY_RESERVE_DIVISOR: usize = 8;
 
 /// What stream windows may promise their peers beyond the opening windows,
-/// all streams together, in budgets ([`WindowLoan`]): two. On a phone that is
-/// 6 MB: one download at Go's 4 MiB window from a 512 KiB opening one, and
-/// most of a second. Were every such stream to stop reading at once, its
-/// peer could still fill what it was promised, so this and the opening
-/// windows bound what stalled readers hold.
-pub const WINDOW_LOANS_PER_BUDGET: usize = 2;
+/// all streams together ([`WindowLoan`]): five quarters of the budget. On a
+/// phone that is 3.75 MB, what one download needs to reach Go's 4 MiB window
+/// from a 512 KiB opening one. Were every stream that borrowed to stop
+/// reading at once, its peer could still fill what it was promised, so this
+/// and the opening windows bound what stalled readers hold.
+pub const fn window_loan_cap(budget: usize) -> usize {
+    budget.saturating_add(budget / 4)
+}
 
 /// `rate × RTT` in bytes: what a path of `rate_bits_per_second` and
 /// `rtt_millis` holds in flight.
@@ -382,9 +384,9 @@ impl ByteBudget {
     }
 
     /// What may be lent to stream windows together
-    /// ([`WINDOW_LOANS_PER_BUDGET`]).
+    /// ([`window_loan_cap`]).
     pub fn window_loan_cap(&self) -> usize {
-        self.capacity().saturating_mul(WINDOW_LOANS_PER_BUDGET)
+        window_loan_cap(self.capacity())
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, VecDeque<Arc<Waiter>>> {
@@ -1194,16 +1196,16 @@ mod tests {
     #[test]
     fn window_loans_are_shared_capped_and_given_back() {
         let budget = budget(100 * KIB, 4 * KIB);
-        assert_eq!(budget.window_loan_cap(), 200 * KIB);
+        assert_eq!(budget.window_loan_cap(), 125 * KIB);
         let mut first = WindowLoan::new(&budget);
         let mut second = WindowLoan::new(&budget);
-        assert_eq!(first.borrow(150 * KIB), 150 * KIB);
-        assert_eq!(second.borrow(150 * KIB), 50 * KIB, "only what is left");
+        assert_eq!(first.borrow(75 * KIB), 75 * KIB);
+        assert_eq!(second.borrow(75 * KIB), 50 * KIB, "only what is left");
         assert_eq!(second.borrow(KIB), 0);
-        assert_eq!(budget.usage().window_loans, 200 * KIB);
+        assert_eq!(budget.usage().window_loans, 125 * KIB);
         assert_eq!(budget.in_use(), 0, "a promise holds no bytes of B");
         first.repay(30 * KIB);
-        assert_eq!(first.bytes(), 120 * KIB);
+        assert_eq!(first.bytes(), 45 * KIB);
         assert_eq!(second.borrow(KIB), KIB);
         first.repay(usize::MAX);
         assert_eq!(first.bytes(), 0, "never more than was lent");
