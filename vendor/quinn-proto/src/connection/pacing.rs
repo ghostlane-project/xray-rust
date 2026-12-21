@@ -54,12 +54,7 @@ impl Pacer {
             return self.delay(rtt, bytes, mtu, window, now);
         };
         if self.last_rate != Some(rate) || self.last_mtu != mtu {
-            self.capacity = ((u128::from(rate) * RATE_BURST_INTERVAL_NANOS / 1_000_000_000)
-                .min(u128::from(u64::MAX)) as u64)
-                .clamp(
-                    MIN_BURST_SIZE * u64::from(mtu),
-                    MAX_BURST_SIZE * u64::from(mtu),
-                );
+            self.capacity = rate_capacity(rate, mtu);
             self.tokens = self.tokens.min(self.capacity);
             self.last_rate = Some(rate);
             self.last_mtu = mtu;
@@ -189,6 +184,22 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
     capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
 }
 
+/// The credit a rate-paced bucket holds: what the rate carries in
+/// [`RATE_BURST_INTERVAL_NANOS`], and never less than the smallest burst.
+///
+/// It has no ceiling in packets. A wakeup comes one to two milliseconds after
+/// the bucket ran dry, and a bucket that holds less than the rate carries in
+/// that time loses the difference at every wakeup: the connection then
+/// delivers the bucket's size per wakeup whatever rate was asked, and a
+/// controller that measures its rate from deliveries settles there. The
+/// congestion window is checked before the pacer and still bounds what is in
+/// flight.
+fn rate_capacity(rate: u64, mtu: u16) -> u64 {
+    let credit = (u128::from(rate) * RATE_BURST_INTERVAL_NANOS / 1_000_000_000)
+        .min(u128::from(u64::MAX)) as u64;
+    credit.max(MIN_BURST_SIZE * u64::from(mtu))
+}
+
 /// The burst interval
 ///
 /// The capacity will we refilled in 4/5 of that time.
@@ -199,13 +210,14 @@ const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
 
 // BBR supplies an explicit wire rate. Preserve up to four milliseconds of
 // credit when receive processing or the scheduler delays a one-ms wakeup.
-// The common 256-packet ceiling still bounds every burst.
 const RATE_BURST_INTERVAL_NANOS: u128 = 4_000_000;
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
 const MIN_BURST_SIZE: u64 = 10;
 
 /// Creating 256 packets took 1ms in a benchmark, so larger bursts don't make sense.
+///
+/// The ceiling of the window/RTT pacer only; see [`rate_capacity`].
 const MAX_BURST_SIZE: u64 = 256;
 
 #[cfg(test)]
@@ -405,6 +417,23 @@ mod controller_pacing_tests {
     }
 
     #[test]
+    fn the_rate_bucket_follows_the_rate_and_keeps_its_floor() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let mut p = Pacer::new(rtt, 2_000_000, 1000, now);
+        // 2.5 Gbit/s: four milliseconds of it, well past 256 packets.
+        p.delay_with_rate(rtt, 1000, 1000, 2_000_000, Some(312_500_000), now);
+        assert_eq!(p.capacity, 1_250_000);
+        assert!(p.capacity > MAX_BURST_SIZE * 1000);
+        // A slow rate keeps the ten-packet floor.
+        p.delay_with_rate(rtt, 1000, 1000, 2_000_000, Some(100_000), now);
+        assert_eq!(p.capacity, MIN_BURST_SIZE * 1000);
+        // The largest rate does not overflow.
+        p.delay_with_rate(rtt, 1000, 1000, 2_000_000, Some(u64::MAX), now);
+        assert_eq!(p.capacity, (u128::from(u64::MAX) * 4 / 1000) as u64);
+    }
+
+    #[test]
     fn controllers_without_a_rate_keep_legacy_pacing() {
         let now = Instant::now();
         let rtt = Duration::from_millis(50);
@@ -450,6 +479,41 @@ mod packet_wakeup_regression {
         assert!(
             sent >= rate / 5 * 9 / 10,
             "coarse timer lost too much delivery capacity: {sent} bytes in 200 ms"
+        );
+        assert!(
+            sent <= rate / 5 + p.capacity,
+            "pacer must still honor its rate plus initial burst"
+        );
+    }
+
+    #[test]
+    fn a_late_wakeup_keeps_its_credit_at_a_multi_gigabit_rate() {
+        let start = Instant::now();
+        let rtt = Duration::from_micros(200);
+        let mtu = 1452_u16;
+        let window = 8_000_000;
+        // 2.5 Gbit/s.
+        let rate = 312_500_000_u64;
+        let mut p = Pacer::new(rtt, window, mtu, start);
+        let mut now = start;
+        let mut sent = 0_u64;
+        while now < start + Duration::from_millis(200) {
+            if let Some(ready) =
+                p.delay_with_rate(rtt, u64::from(mtu), mtu, window, Some(rate), now)
+            {
+                // A one-millisecond timer on a one-millisecond wheel, and a
+                // connection that is busy when it fires: the wakeup comes at
+                // the first two-millisecond boundary at or after the deadline.
+                let ticks = ready.duration_since(start).as_micros().div_ceil(2000);
+                now = start + Duration::from_micros(ticks as u64 * 2000);
+            } else {
+                p.on_transmit(mtu);
+                sent += u64::from(mtu);
+            }
+        }
+        assert!(
+            sent >= rate / 5 * 9 / 10,
+            "late wakeups lost too much of the requested rate: {sent} bytes in 200 ms"
         );
         assert!(
             sent <= rate / 5 + p.capacity,

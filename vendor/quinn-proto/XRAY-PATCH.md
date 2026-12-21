@@ -115,10 +115,22 @@ alone does not establish performance parity.
 BBR exposes its calculated pacing rate to the transport. The rate-based bucket
 refills from bytes/second, clamps credit after a rate decrease, and schedules
 wakeups for a packet rather than waiting for an entire bucket. Its bounded
-four-millisecond credit accommodates coarse userspace wakeups; the existing
-256-packet cap remains. Other controllers retain their window/RTT pacer.
+four-millisecond credit accommodates coarse userspace wakeups. Other
+controllers retain their window/RTT pacer and its 256-packet cap.
 The four-millisecond experiment alone did not demonstrate a clear speed gain;
 it must not be presented as an independently proven optimization.
+
+The rate-based bucket has no cap in packets (`rate_capacity`): it holds what
+the rate carries in four milliseconds, and never less than ten packets. With
+the 256-packet cap the bucket held less than a wakeup's lateness above about
+700 Mbit/s: a wakeup comes one to two milliseconds after the bucket ran dry,
+the credit past the cap was lost at each one, and the connection delivered
+the cap per wakeup whatever rate the controller asked for. A controller that
+measures its rate from deliveries (BBR) then settled at that figure. quic-go's
+pacer has no such cap either: its burst is the rate times two milliseconds.
+The congestion window is checked before the pacer and still bounds the bytes
+in flight. Two deterministic regressions cover the capacity and a sender
+woken two milliseconds late at 2.5 Gbit/s.
 
 The final source must pass the full selected-feature protocol suite and exact
 vendor reconstruction. Host benchmark results do not replace mobile-device,
