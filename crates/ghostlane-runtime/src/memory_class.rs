@@ -8,6 +8,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::profile_env::Requested;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryClass {
     /// Buffers sized for throughput, as Go's clients size them.
@@ -34,9 +36,20 @@ pub fn set_memory_class(class: Option<MemoryClass>) {
 }
 
 pub fn memory_class() -> MemoryClass {
-    match CLASS.load(Ordering::Relaxed) {
-        STANDARD => MemoryClass::Standard,
-        CONSTRAINED => MemoryClass::Constrained,
+    resolve(
+        CLASS.load(Ordering::Relaxed),
+        crate::profile_env::requested(),
+    )
+}
+
+/// The class for the stored setting: an explicit one first, then what
+/// `GHOSTLANE_RUNTIME_PROFILE` asked for, then the target's default.
+fn resolve(stored: u8, requested: Option<Requested>) -> MemoryClass {
+    match (stored, requested) {
+        (STANDARD, _) => MemoryClass::Standard,
+        (CONSTRAINED, _) => MemoryClass::Constrained,
+        (_, Some(Requested::Phone)) => MemoryClass::Constrained,
+        (_, Some(Requested::Host)) => MemoryClass::Standard,
         _ => target_default(),
     }
 }
@@ -51,5 +64,27 @@ fn target_default() -> MemoryClass {
         MemoryClass::Constrained
     } else {
         MemoryClass::Standard
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_variable_sets_the_default_and_an_explicit_class_wins() {
+        assert_eq!(
+            resolve(TARGET_DEFAULT, Some(Requested::Phone)),
+            MemoryClass::Constrained
+        );
+        assert_eq!(
+            resolve(TARGET_DEFAULT, Some(Requested::Host)),
+            MemoryClass::Standard
+        );
+        assert_eq!(resolve(TARGET_DEFAULT, None), target_default());
+        for requested in [None, Some(Requested::Phone), Some(Requested::Host)] {
+            assert_eq!(resolve(STANDARD, requested), MemoryClass::Standard);
+            assert_eq!(resolve(CONSTRAINED, requested), MemoryClass::Constrained);
+        }
     }
 }

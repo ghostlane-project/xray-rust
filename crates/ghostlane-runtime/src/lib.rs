@@ -23,6 +23,7 @@ pub mod alloc;
 pub mod memory_budget;
 #[allow(missing_docs)]
 pub mod memory_class;
+pub mod profile_env;
 pub mod relief;
 pub mod runtime;
 
