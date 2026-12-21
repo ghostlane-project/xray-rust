@@ -1103,6 +1103,8 @@ impl XhttpTransport {
             if let Some(last) = *last_request {
                 let deadline = last + Duration::from_millis(u64::from(delay_ms));
                 tokio::time::sleep_until(deadline).await;
+                *last_request = Some(interval_anchor(deadline, Instant::now()));
+                return Ok(());
             }
         }
         *last_request = Some(Instant::now());
@@ -3156,6 +3158,77 @@ impl H3DialAttempt {
                 ));
             }
         }
+    }
+}
+
+/// How late a wait for the POST interval may end and still count as on time:
+/// the coarseness of the runtime's timers, which fire on whole milliseconds.
+const PACKET_INTERVAL_TIMER_SLACK: Duration = Duration::from_millis(1);
+
+/// The instant the next POST interval counts from, after a wait for
+/// `deadline` that ended at `now`.
+///
+/// A wait ends a fraction of a millisecond after its deadline, because the
+/// timers are that coarse. Counted from the wake, that lateness was added to
+/// every interval, so an uplink that fills each POST sent them further apart
+/// than the interval asks for. A wake within the timers' coarseness therefore
+/// counts from the deadline, and the intervals average what was asked; two
+/// POSTs then start no closer than the interval less that millisecond. A later wake (a slow upload, a busy or suspended process)
+/// counts from itself, as it always did, so time lost is never made up by a
+/// burst.
+fn interval_anchor(deadline: Instant, now: Instant) -> Instant {
+    if now.saturating_duration_since(deadline) <= PACKET_INTERVAL_TIMER_SLACK {
+        deadline
+    } else {
+        now
+    }
+}
+
+#[cfg(test)]
+mod packet_interval_tests {
+    use super::*;
+
+    #[test]
+    fn a_wake_within_the_timers_coarseness_counts_from_the_deadline() {
+        let deadline = Instant::now();
+        assert_eq!(interval_anchor(deadline, deadline), deadline);
+        let late = deadline + Duration::from_micros(700);
+        assert_eq!(interval_anchor(deadline, late), deadline);
+        let at_the_slack = deadline + PACKET_INTERVAL_TIMER_SLACK;
+        assert_eq!(interval_anchor(deadline, at_the_slack), deadline);
+    }
+
+    #[test]
+    fn a_later_wake_counts_from_itself() {
+        let deadline = Instant::now();
+        let late = deadline + PACKET_INTERVAL_TIMER_SLACK + Duration::from_micros(1);
+        assert_eq!(interval_anchor(deadline, late), late);
+        let much_later = deadline + Duration::from_secs(5);
+        assert_eq!(interval_anchor(deadline, much_later), much_later);
+    }
+
+    #[test]
+    fn a_wake_before_the_deadline_counts_from_the_deadline() {
+        // `sleep_until` never returns early; a clock read that says so is
+        // treated as on time.
+        let deadline = Instant::now() + Duration::from_millis(5);
+        assert_eq!(
+            interval_anchor(deadline, deadline - Duration::from_millis(1)),
+            deadline
+        );
+    }
+
+    #[test]
+    fn late_wakes_do_not_add_up_over_many_intervals() {
+        let interval = Duration::from_millis(30);
+        let start = Instant::now();
+        let mut last = start;
+        for _ in 0..1_000 {
+            let deadline = last + interval;
+            let woke = deadline + Duration::from_micros(800);
+            last = interval_anchor(deadline, woke);
+        }
+        assert_eq!(last.duration_since(start), interval * 1_000);
     }
 }
 
