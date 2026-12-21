@@ -48,13 +48,15 @@ const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 /// this is not an RSS bound (TLS, framing and application buffers add to it).
 const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 
-/// Stream credit goes back once a sixteenth of the opening window has been
-/// read, so the sender keeps at least 15/16 of it. h2 alone waits for half the
+/// A desktop returns stream credit once 4 KiB of it has been read, x/net/http2's
+/// `inflowMinRefresh`: a sender that hears from its reader often sleeps and
+/// wakes less, so it spends less CPU on the same download.
+///
+/// A constrained host returns it a sixteenth of the opening window at a time,
+/// never less than those 4 KiB, so the sender keeps at least 15/16 of the
+/// window and the phone sends fewer WINDOW_UPDATEs. h2 alone waits for half the
 /// remaining window, about 1.4 MB of a 4 MiB one, and at 113 ms that left our
-/// downloads 28% behind Go's (`docs/issue28-client-comparison.md`). Go's
-/// client returns credit every 4 KiB, x/net/http2's `inflowMinRefresh` and the
-/// floor here, but a WINDOW_UPDATE for every read cost a fast download 16% of
-/// its throughput.
+/// downloads 28% behind Go's (`docs/issue28-client-comparison.md`).
 const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
 const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
 
@@ -70,13 +72,24 @@ const BDP_IDLE_SAMPLES: u32 = 3;
 /// The stream receive window an XHTTP H2 connection opens with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H2ReceiveWindow {
-    /// Fixed credit per stream: Go's 4 MiB, or the configured value.
-    Fixed(u32),
+    /// Fixed credit per stream: Go's 4 MiB, or the configured value. `update`
+    /// is the read credit a stream gathers before it goes back to the peer.
+    Fixed { window: u32, update: u32 },
     /// Opens at `initial` and grows for a reader that keeps up, up to `max`.
     Adaptive { initial: u32, max: u32 },
 }
 
 impl H2ReceiveWindow {
+    /// `window` for every stream, its credit returned as a host of `class`
+    /// returns it.
+    pub fn fixed(window: u32, class: MemoryClass) -> Self {
+        let update = match class {
+            MemoryClass::Constrained => sixteenth_of(window),
+            MemoryClass::Standard => MIN_STREAM_WINDOW_UPDATE,
+        };
+        Self::Fixed { window, update }
+    }
+
     /// A configured window stays as configured. Otherwise a constrained host
     /// opens at [`CONSTRAINED_STREAM_WINDOW_SIZE`] and grows to the default.
     pub(crate) fn for_config(config: &XhttpConfig, class: MemoryClass) -> Self {
@@ -87,7 +100,7 @@ impl H2ReceiveWindow {
                     max: config.h2_stream_receive_window,
                 }
             }
-            _ => Self::Fixed(config.h2_stream_receive_window),
+            _ => Self::fixed(config.h2_stream_receive_window, class),
         }
     }
 
@@ -100,13 +113,13 @@ impl H2ReceiveWindow {
                 initial: CONSTRAINED_STREAM_WINDOW_SIZE,
                 max: STREAM_WINDOW_SIZE,
             },
-            MemoryClass::Standard => Self::Fixed(STREAM_WINDOW_SIZE),
+            MemoryClass::Standard => Self::fixed(STREAM_WINDOW_SIZE, class),
         }
     }
 
     fn initial(self) -> u32 {
         match self {
-            Self::Fixed(window)
+            Self::Fixed { window, .. }
             | Self::Adaptive {
                 initial: window, ..
             } => window,
@@ -115,8 +128,15 @@ impl H2ReceiveWindow {
 
     /// The read credit a stream gathers before it goes back to the peer.
     fn update_threshold(self) -> u32 {
-        (self.initial() / STREAM_WINDOW_UPDATE_FRACTION).max(MIN_STREAM_WINDOW_UPDATE)
+        match self {
+            Self::Fixed { update, .. } => update,
+            Self::Adaptive { initial, .. } => sixteenth_of(initial),
+        }
     }
+}
+
+fn sixteenth_of(window: u32) -> u32 {
+    (window / STREAM_WINDOW_UPDATE_FRACTION).max(MIN_STREAM_WINDOW_UPDATE)
 }
 
 /// x/net/http2's `initialMaxConcurrentStreams`: the streams Go's client assumes
@@ -347,7 +367,8 @@ pub async fn connect_h2_with_receive_window(
     stream_receive_window: u32,
 ) -> Result<H2Client, H2Error> {
     let stream_receive_window = h2_stream_receive_window(Some(stream_receive_window))?;
-    connect_h2_with_window(io, read_idle, H2ReceiveWindow::Fixed(stream_receive_window)).await
+    let window = H2ReceiveWindow::fixed(stream_receive_window, MemoryClass::Standard);
+    connect_h2_with_window(io, read_idle, window).await
 }
 
 /// Opens H2 with `window` and optional keepalive; connection credit stays
@@ -396,7 +417,7 @@ pub async fn connect_h2_with_window(
         },
     );
     let bdp = match window {
-        H2ReceiveWindow::Fixed(_) => None,
+        H2ReceiveWindow::Fixed { .. } => None,
         H2ReceiveWindow::Adaptive { initial, max } => ping_pong.map(|ping_pong| BdpPings {
             sampler: Arc::default(),
             ping_pong,
@@ -1225,7 +1246,10 @@ mod tests {
     fn a_standard_host_keeps_gos_fixed_window() {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
-            H2ReceiveWindow::Fixed(4 << 20)
+            H2ReceiveWindow::Fixed {
+                window: 4 << 20,
+                update: 4 << 10
+            }
         );
     }
 
@@ -1242,10 +1266,16 @@ mod tests {
 
     #[test]
     fn a_configured_window_stays_fixed_on_every_host() {
-        for class in [MemoryClass::Standard, MemoryClass::Constrained] {
+        for (class, update) in [
+            (MemoryClass::Standard, 4 << 10),
+            (MemoryClass::Constrained, 512 << 10),
+        ] {
             assert_eq!(
                 H2ReceiveWindow::for_config(&config(Some(8 << 20)), class),
-                H2ReceiveWindow::Fixed(8 << 20)
+                H2ReceiveWindow::Fixed {
+                    window: 8 << 20,
+                    update
+                }
             );
         }
     }
