@@ -813,7 +813,7 @@ fn xhttp_send_window(cwnd: u64, uploading: u64, class: MemoryClass) -> u64 {
 
 /// Counts the connections that sampled a transfer in one direction during
 /// the current or the previous activity period.
-struct TransferActivity {
+pub(super) struct TransferActivity {
     epoch: OnceLock<std::time::Instant>,
     periods: Mutex<ActivityPeriods>,
 }
@@ -826,7 +826,7 @@ struct ActivityPeriods {
 }
 
 impl TransferActivity {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             epoch: OnceLock::new(),
             periods: Mutex::new(ActivityPeriods {
@@ -840,7 +840,7 @@ impl TransferActivity {
     /// Counts the connection whose last period is `last` as transferring at
     /// `now`, and returns how many connections, itself included, transferred
     /// during this period or the previous one.
-    fn mark(&self, last: &AtomicU64, now: std::time::Instant) -> u64 {
+    pub(super) fn mark(&self, last: &AtomicU64, now: std::time::Instant) -> u64 {
         let epoch = *self.epoch.get_or_init(|| now);
         let period =
             now.saturating_duration_since(epoch).as_secs() / TRANSFER_ACTIVITY_PERIOD_SECS + 1;

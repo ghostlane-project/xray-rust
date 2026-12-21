@@ -40,7 +40,7 @@ use super::h2::{connect_h2_with_window, H2Client, H2Error, H2ReceiveWindow, H2Re
 use super::h3::{
     connect_h3_candidates, H3Client, H3ConnectConfig, H3Error, H3QuicConfig, H3ResponseBody,
 };
-use super::packet_pipe::{packet_pipe, PacketPayload, PacketPipeReader};
+use super::packet_pipe::{shared_packet_pipe, uplink_part, PacketPayload, PacketPipeReader};
 use super::padding::draw_range;
 use super::request::{
     compose_packet_request_from, compose_stream_request_from, XhttpRequest, XhttpRequestBase,
@@ -875,14 +875,16 @@ impl XhttpTransport {
         // The pipe holds at most one POST, so a take is at most one POST:
         // Xray's pipe is bounded by `scMaxEachPostBytes` the same way. It
         // holds only the bytes waiting, so an idle or download-only flow
-        // keeps nothing of this size.
+        // keeps nothing of this size. While several uplinks write, each
+        // holds no more than its share of the memory class's upload part.
         let pipe_capacity = usize::try_from(max_packet)
             .map_err(|_| XhttpTransportError::PacketSizeTooLarge)?
             .max(1);
         let response_cap = usize::try_from(self.config.max_buffered_posts)
             .map_err(|_| XhttpTransportError::WorkerLimitTooLarge)?
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
-        let (uplink, worker_input) = packet_pipe(pipe_capacity);
+        let (uplink, worker_input) =
+            shared_packet_pipe(pipe_capacity, uplink_part(crate::byte_budget().capacity));
         let uplink: BoxedWrite = Box::new(uplink);
         let worker_failure = Arc::clone(&failure);
         let response_failure = Arc::clone(&failure);

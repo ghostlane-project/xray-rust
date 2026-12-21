@@ -29,25 +29,96 @@ use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use tokio::io::AsyncWrite;
+
+use super::h3::TransferActivity;
 
 /// The size of every chunk, and of the largest DATA frame an upload sends
 /// (`h2::MAX_UPLOAD_DATA_BYTES` is this constant). A write that is no multiple
 /// of it leaves one partly filled chunk, the last.
 pub(super) const CHUNK_BYTES: usize = 16 * 1024;
 
+/// No uplink's share of the upload memory falls below this, so an uplink
+/// always moves at a useful rate however many upload.
+pub(super) const MIN_UPLINK_SHARE: usize = 64 * 1024;
+
+/// The bytes the pipes of all uploading uplinks share: half the process
+/// budget `B`, so the pipes and the POSTs being sent stay near `B` together.
+pub(super) fn uplink_part(budget_capacity: usize) -> usize {
+    budget_capacity / 2
+}
+
+/// How many bytes one uplink's pipe holds while `uploading` uplinks carry
+/// bytes: its `bound` (the POST bound drawn for it), or an equal part of
+/// `part` when that is less, and never below [`MIN_UPLINK_SHARE`]. A lone
+/// uplink keeps the whole bound.
+pub(super) fn uplink_share(bound: usize, part: usize, uploading: u64) -> usize {
+    let uploading = usize::try_from(uploading.max(1)).unwrap_or(usize::MAX);
+    bound.min((part / uploading).max(MIN_UPLINK_SHARE))
+}
+
+/// Packet-up uplinks that carried bytes in the current or the previous
+/// activity period.
+static PACKET_UPLINKS: TransferActivity = TransferActivity::new();
+
+/// What makes a pipe hold less than its bound while others upload.
+struct Share {
+    activity: &'static TransferActivity,
+    /// The activity period in which this uplink last counted.
+    period: AtomicU64,
+    part: usize,
+}
+
 /// A pipe that holds at most `capacity` bytes; a write past that waits for a
 /// take.
+#[cfg(test)]
 pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReader) {
+    new_pipe(capacity, None)
+}
+
+/// A pipe that holds at most `bound` bytes, or its share of `part` while
+/// other uplinks write: `min(bound, max(MIN_UPLINK_SHARE, part / uploading))`,
+/// judged at each write. An uplink counts as uploading from a write until
+/// the end of the next activity period after it, so a quiet one stops
+/// counting against the others.
+///
+/// A share that falls below what the pipe holds revokes nothing: the writer
+/// waits for the next take, as it does when the pipe is full, and a take
+/// still hands over everything waiting, at most one POST. Together the pipes
+/// hold at most `part` (or the minimum share each, when that is more) once
+/// every uplink has counted; an uplink that filled its pipe before others
+/// began to upload holds up to its bound until its next take. Each pipe may
+/// also hold the spare room of one chunk. No uplink waits on another.
+pub(super) fn shared_packet_pipe(
+    bound: usize,
+    part: usize,
+) -> (PacketPipeWriter, PacketPipeReader) {
+    new_pipe(bound, Some(Share::new(&PACKET_UPLINKS, part)))
+}
+
+impl Share {
+    fn new(activity: &'static TransferActivity, part: usize) -> Self {
+        Self {
+            activity,
+            period: AtomicU64::new(0),
+            part,
+        }
+    }
+}
+
+fn new_pipe(capacity: usize, share: Option<Share>) -> (PacketPipeWriter, PacketPipeReader) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             chunks: VecDeque::new(),
             buffered: 0,
             capacity: capacity.max(1),
+            share,
             writer_closed: false,
             reader_closed: false,
             read_waker: None,
@@ -78,7 +149,9 @@ struct State {
     /// is full; only the last may have room.
     chunks: VecDeque<Vec<u8>>,
     buffered: usize,
+    /// The pipe's bound.
     capacity: usize,
+    share: Option<Share>,
     writer_closed: bool,
     reader_closed: bool,
     read_waker: Option<Waker>,
@@ -91,8 +164,8 @@ impl State {
     /// [`CHUNK_BYTES`] each, whatever the write's size. The bytes buffered
     /// never exceed `capacity`; the room allocated may exceed them by less
     /// than one chunk, the spare room of the last.
-    fn push(&mut self, input: &[u8]) -> usize {
-        let accepted = input.len().min(self.capacity - self.buffered);
+    fn push(&mut self, input: &[u8], room: usize) -> usize {
+        let accepted = input.len().min(room);
         let mut rest = &input[..accepted];
         if let Some(last) = self.chunks.back_mut() {
             let fill = (last.capacity() - last.len()).min(rest.len());
@@ -108,6 +181,20 @@ impl State {
         }
         self.buffered += accepted;
         accepted
+    }
+
+    /// How many more bytes a write may add at `now`, counting the uplink as
+    /// uploading.
+    fn room(&self, now: Instant) -> usize {
+        let cap = match &self.share {
+            None => self.capacity,
+            Some(share) => uplink_share(
+                self.capacity,
+                share.part,
+                share.activity.mark(&share.period, now),
+            ),
+        };
+        cap.saturating_sub(self.buffered)
     }
 
     fn register(slot: &mut Option<Waker>, waker: &Waker) {
@@ -144,11 +231,13 @@ impl PacketPipeWriter {
     }
 }
 
-impl AsyncWrite for PacketPipeWriter {
-    fn poll_write(
-        self: Pin<&mut Self>,
+impl PacketPipeWriter {
+    /// One write at `now`: accepts up to the room the uplink's cap leaves.
+    fn write_at(
+        &self,
         cx: &mut Context<'_>,
         input: &[u8],
+        now: Instant,
     ) -> Poll<io::Result<usize>> {
         let (accepted, reader) = {
             let mut state = self.shared.lock();
@@ -158,17 +247,28 @@ impl AsyncWrite for PacketPipeWriter {
             if input.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            if state.buffered == state.capacity {
+            let room = state.room(now);
+            if room == 0 {
                 State::register(&mut state.write_waker, cx.waker());
                 return Poll::Pending;
             }
-            let accepted = state.push(input);
+            let accepted = state.push(input, room);
             (accepted, state.read_waker.take())
         };
         if let Some(reader) = reader {
             reader.wake();
         }
         Poll::Ready(Ok(accepted))
+    }
+}
+
+impl AsyncWrite for PacketPipeWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.write_at(cx, input, Instant::now())
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -250,8 +350,9 @@ impl Drop for PacketPipeReader {
 ///
 /// As a [`Buf`], [`Buf::copy_to_bytes`] hands out the next bytes as a share
 /// of their chunk when they lie in one, and copies exactly them when they
-/// span two or more. An upload that takes no more than [`Buf::chunk`] at a
-/// time never crosses a chunk's end, so it copies nothing. A chunk is freed
+/// span two or more. The HTTP/2 upload takes what the peer's window grants, at
+/// most [`CHUNK_BYTES`], so a frame that lies in one chunk is a share of it
+/// and a frame that crosses a chunk's end is copied once. A chunk is freed
 /// once every byte of it is handed out and the shares of it are dropped.
 #[derive(Default)]
 pub(super) struct PacketPayload {
@@ -399,6 +500,7 @@ mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
+    use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
 
@@ -761,5 +863,152 @@ mod tests {
         }
         writer.write_all(b"kept").await.unwrap();
         assert_eq!(reader.take().await.unwrap(), b"kept");
+    }
+
+    const CONSTRAINED_PART: usize = 1_500_000;
+    const STANDARD_PART: usize = 7_500_000;
+    const BOUND: usize = 1_000_000;
+
+    fn uplinks() -> &'static TransferActivity {
+        Box::leak(Box::new(TransferActivity::new()))
+    }
+
+    fn pipe_on(
+        activity: &'static TransferActivity,
+        bound: usize,
+        part: usize,
+    ) -> (PacketPipeWriter, PacketPipeReader) {
+        new_pipe(bound, Some(Share::new(activity, part)))
+    }
+
+    /// Makes `count` other uplinks count as uploading at `now`.
+    fn others_upload(activity: &TransferActivity, count: usize, now: Instant) {
+        for _ in 0..count {
+            activity.mark(&AtomicU64::new(0), now);
+        }
+    }
+
+    fn write_now(writer: &PacketPipeWriter, input: &[u8], now: Instant) -> Poll<usize> {
+        let (_wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        writer
+            .write_at(&mut cx, input, now)
+            .map(|written| written.unwrap())
+    }
+
+    fn buffered(writer: &PacketPipeWriter) -> usize {
+        writer.shared.lock().buffered
+    }
+
+    #[test]
+    fn a_lone_uplink_keeps_the_whole_bound_and_twenty_share_the_part() {
+        assert_eq!(uplink_share(BOUND, CONSTRAINED_PART, 0), BOUND);
+        assert_eq!(uplink_share(BOUND, CONSTRAINED_PART, 1), BOUND);
+        assert_eq!(uplink_share(BOUND, CONSTRAINED_PART, 20), 75_000);
+        assert_eq!(uplink_share(BOUND, STANDARD_PART, 1), BOUND);
+        assert_eq!(uplink_share(BOUND, STANDARD_PART, 20), 375_000);
+        assert_eq!(uplink_share(BOUND, STANDARD_PART, 7), 1_071_428.min(BOUND));
+        // Never below the minimum, however many upload.
+        assert_eq!(uplink_share(BOUND, CONSTRAINED_PART, 100), MIN_UPLINK_SHARE);
+        assert_eq!(
+            uplink_share(BOUND, CONSTRAINED_PART, u64::MAX),
+            MIN_UPLINK_SHARE
+        );
+        // A bound smaller than the share wins, even below the minimum.
+        assert_eq!(uplink_share(30_000, CONSTRAINED_PART, 2), 30_000);
+        assert_eq!(uplink_share(30_000, CONSTRAINED_PART, 100), 30_000);
+        assert_eq!(uplink_part(3_000_000), CONSTRAINED_PART);
+        assert_eq!(uplink_part(15_000_000), STANDARD_PART);
+    }
+
+    #[test]
+    fn a_lone_pipe_fills_to_the_post_bound() {
+        let (writer, _reader) = pipe_on(uplinks(), BOUND, CONSTRAINED_PART);
+        let now = Instant::now();
+        let input = vec![7_u8; BOUND + 5];
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(BOUND));
+        assert_eq!(write_now(&writer, &input, now), Poll::Pending);
+    }
+
+    #[test]
+    fn a_pipe_accepts_up_to_its_share_and_no_further() {
+        let activity = uplinks();
+        let (writer, _reader) = pipe_on(activity, BOUND, CONSTRAINED_PART);
+        let now = Instant::now();
+        others_upload(activity, 19, now);
+        let input = vec![1_u8; 200_000];
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(75_000));
+        assert_eq!(write_now(&writer, &input, now), Poll::Pending);
+        assert_eq!(buffered(&writer), 75_000);
+    }
+
+    #[tokio::test]
+    async fn a_share_that_falls_below_what_is_buffered_holds_the_writer_until_a_take() {
+        let activity = uplinks();
+        let (writer, mut reader) = pipe_on(activity, BOUND, CONSTRAINED_PART);
+        let now = Instant::now();
+        let input = vec![3_u8; 400_000];
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(400_000));
+
+        others_upload(activity, 19, now);
+        let (wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(writer.write_at(&mut cx, b"more", now).is_pending());
+        // Nothing buffered is dropped, and nothing more is accepted.
+        assert_eq!(buffered(&writer), 400_000);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        let payload = reader.take_payload().await.unwrap();
+        assert_eq!(payload.remaining(), 400_000);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(75_000));
+    }
+
+    #[tokio::test]
+    async fn twenty_writers_that_never_stop_hold_no_more_than_the_part_together() {
+        let activity = uplinks();
+        let now = Instant::now();
+        let mut pipes: Vec<_> = (0..20)
+            .map(|_| pipe_on(activity, BOUND, CONSTRAINED_PART))
+            .collect();
+        // Every uplink counts once before the measure begins.
+        for (writer, reader) in &mut pipes {
+            assert_eq!(write_now(writer, b"x", now), Poll::Ready(1));
+            reader.take_payload().await.unwrap();
+        }
+        let input = vec![9_u8; CHUNK_BYTES * 3];
+        let mut most = 0;
+        for round in 0..200 {
+            for (writer, _) in &pipes {
+                while write_now(writer, &input, now).is_ready() {}
+            }
+            let total: usize = pipes.iter().map(|(writer, _)| buffered(writer)).sum();
+            most = most.max(total);
+            assert!(
+                total <= CONSTRAINED_PART,
+                "round {round}: {total} bytes held"
+            );
+            // The takes proceed, a few uplinks each round.
+            for (_, reader) in pipes.iter_mut().skip(round % 20).step_by(7) {
+                reader.take_payload().await;
+            }
+        }
+        assert_eq!(most, CONSTRAINED_PART);
+    }
+
+    #[test]
+    fn an_uplink_that_goes_quiet_stops_counting_after_the_activity_period() {
+        let activity = uplinks();
+        let (writer, _reader) = pipe_on(activity, BOUND, CONSTRAINED_PART);
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        others_upload(activity, 19, at(0));
+        assert_eq!(write_now(&writer, b"a", at(10)), Poll::Ready(1));
+        assert_eq!(buffered(&writer), 1);
+        // The others still count for the period after their last bytes.
+        let input = vec![0_u8; 200_000];
+        assert_eq!(write_now(&writer, &input, at(1_100)), Poll::Ready(74_999));
+        // Two periods on, only this uplink counts: it has its whole bound.
+        assert_eq!(write_now(&writer, &input, at(2_500)), Poll::Ready(200_000));
     }
 }
