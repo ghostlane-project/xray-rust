@@ -37,6 +37,8 @@ use std::time::Instant;
 use bytes::{Buf, Bytes};
 use tokio::io::AsyncWrite;
 
+use ghostlane_runtime::memory_budget::ByteBudget;
+
 use super::h3::TransferActivity;
 
 /// The size of every chunk, and of the largest DATA frame an upload sends
@@ -72,7 +74,27 @@ struct Share {
     activity: &'static TransferActivity,
     /// The activity period in which this uplink last counted.
     period: AtomicU64,
-    part: usize,
+    part: PartSource,
+}
+
+/// Where a write reads the bytes the uplinks share.
+enum PartSource {
+    /// A part that never changes.
+    #[cfg(test)]
+    Fixed(usize),
+    /// Half this budget's capacity, read at each write that needs it, so a
+    /// change of the budget reaches the uplinks that live through it.
+    Budget(&'static ByteBudget),
+}
+
+impl PartSource {
+    fn get(&self) -> usize {
+        match self {
+            #[cfg(test)]
+            Self::Fixed(part) => *part,
+            Self::Budget(budget) => uplink_part(budget.capacity()),
+        }
+    }
 }
 
 /// A pipe that holds at most `capacity` bytes; a write past that waits for a
@@ -82,11 +104,18 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
     new_pipe(capacity, None)
 }
 
-/// A pipe that holds at most `bound` bytes, or its share of `part` while
-/// other uplinks write: `min(bound, max(MIN_UPLINK_SHARE, part / uploading))`,
-/// judged at each write. An uplink counts as uploading from a write until
-/// the end of the next activity period after it, so a quiet one stops
-/// counting against the others.
+/// A pipe that holds at most `bound` bytes, or its share of the process
+/// budget's [`uplink_part`] while other uplinks write:
+/// `min(bound, max(MIN_UPLINK_SHARE, part / uploading))`, judged at each
+/// write.
+///
+/// An uplink counts as uploading only through a write that takes its pipe
+/// past [`MIN_UPLINK_SHARE`], that is, while its writer outpaces its POSTs;
+/// it keeps counting until the end of the next activity period after such a
+/// write, so a quiet one stops counting against the others. A write that
+/// leaves the pipe at or under the minimum is accepted without marking and
+/// without reading the count (its cap is at least the minimum anyway), so
+/// the small requests of interactive uplinks never shrink anyone's share.
 ///
 /// A share that falls below what the pipe holds revokes nothing: the writer
 /// waits for the next take, as it does when the pipe is full, and a take
@@ -95,15 +124,18 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
 /// every uplink has counted; an uplink that filled its pipe before others
 /// began to upload holds up to its bound until its next take. Each pipe may
 /// also hold the spare room of one chunk. No uplink waits on another.
-pub(super) fn shared_packet_pipe(
-    bound: usize,
-    part: usize,
-) -> (PacketPipeWriter, PacketPipeReader) {
-    new_pipe(bound, Some(Share::new(&PACKET_UPLINKS, part)))
+pub(super) fn shared_packet_pipe(bound: usize) -> (PacketPipeWriter, PacketPipeReader) {
+    new_pipe(
+        bound,
+        Some(Share::new(
+            &PACKET_UPLINKS,
+            PartSource::Budget(ByteBudget::process()),
+        )),
+    )
 }
 
 impl Share {
-    fn new(activity: &'static TransferActivity, part: usize) -> Self {
+    fn new(activity: &'static TransferActivity, part: PartSource) -> Self {
         Self {
             activity,
             period: AtomicU64::new(0),
@@ -183,16 +215,18 @@ impl State {
         accepted
     }
 
-    /// How many more bytes a write may add at `now`, counting the uplink as
-    /// uploading.
-    fn room(&self, now: Instant) -> usize {
+    /// How many more bytes a write of `len` bytes may add at `now`. A write
+    /// that takes the pipe past [`MIN_UPLINK_SHARE`] counts the uplink as
+    /// uploading; a smaller one does not.
+    fn room(&self, len: usize, now: Instant) -> usize {
         let cap = match &self.share {
-            None => self.capacity,
-            Some(share) => uplink_share(
+            Some(share) if self.buffered.saturating_add(len) > MIN_UPLINK_SHARE => uplink_share(
                 self.capacity,
-                share.part,
+                share.part.get(),
                 share.activity.mark(&share.period, now),
             ),
+            Some(_) => self.capacity.min(MIN_UPLINK_SHARE),
+            None => self.capacity,
         };
         cap.saturating_sub(self.buffered)
     }
@@ -247,7 +281,7 @@ impl PacketPipeWriter {
             if input.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let room = state.room(now);
+            let room = state.room(input.len(), now);
             if room == 0 {
                 State::register(&mut state.write_waker, cx.waker());
                 return Poll::Pending;
@@ -501,6 +535,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
     use std::time::Duration;
+
+    use ghostlane_runtime::memory_budget::ByteBudgetSettings;
 
     use tokio::io::AsyncWriteExt;
 
@@ -878,7 +914,7 @@ mod tests {
         bound: usize,
         part: usize,
     ) -> (PacketPipeWriter, PacketPipeReader) {
-        new_pipe(bound, Some(Share::new(activity, part)))
+        new_pipe(bound, Some(Share::new(activity, PartSource::Fixed(part))))
     }
 
     /// Makes `count` other uplinks count as uploading at `now`.
@@ -973,7 +1009,8 @@ mod tests {
             .collect();
         // Every uplink counts once before the measure begins.
         for (writer, reader) in &mut pipes {
-            assert_eq!(write_now(writer, b"x", now), Poll::Ready(1));
+            let past_the_minimum = vec![0_u8; MIN_UPLINK_SHARE + 1];
+            assert!(write_now(writer, &past_the_minimum, now).is_ready());
             reader.take_payload().await.unwrap();
         }
         let input = vec![9_u8; CHUNK_BYTES * 3];
@@ -1003,12 +1040,69 @@ mod tests {
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
         others_upload(activity, 19, at(0));
-        assert_eq!(write_now(&writer, b"a", at(10)), Poll::Ready(1));
-        assert_eq!(buffered(&writer), 1);
-        // The others still count for the period after their last bytes.
         let input = vec![0_u8; 200_000];
-        assert_eq!(write_now(&writer, &input, at(1_100)), Poll::Ready(74_999));
+        assert_eq!(write_now(&writer, &input, at(10)), Poll::Ready(75_000));
+        // The others still count for the period after their last bytes.
+        assert_eq!(write_now(&writer, &input, at(1_100)), Poll::Pending);
         // Two periods on, only this uplink counts: it has its whole bound.
         assert_eq!(write_now(&writer, &input, at(2_500)), Poll::Ready(200_000));
+    }
+
+    #[test]
+    fn small_writes_never_count_an_uplink_and_never_shrink_a_bulk_uplinks_share() {
+        let activity = uplinks();
+        let now = Instant::now();
+        let small: Vec<_> = (0..50)
+            .map(|_| pipe_on(activity, BOUND, CONSTRAINED_PART))
+            .collect();
+        for (writer, _) in &small {
+            assert_eq!(write_now(writer, &[1_u8; 10_000], now), Poll::Ready(10_000));
+            assert_eq!(write_now(writer, &[1_u8; 10_000], now), Poll::Ready(10_000));
+        }
+        let (bulk, _reader) = pipe_on(activity, BOUND, CONSTRAINED_PART);
+        let input = vec![5_u8; BOUND + 1];
+        assert_eq!(write_now(&bulk, &input, now), Poll::Ready(BOUND));
+    }
+
+    #[test]
+    fn a_write_that_stays_under_the_minimum_does_not_mark_the_uplink() {
+        let activity = uplinks();
+        let now = Instant::now();
+        let (writer, _reader) = pipe_on(activity, BOUND, CONSTRAINED_PART);
+        assert_eq!(
+            write_now(&writer, &[1_u8; 40_000], now),
+            Poll::Ready(40_000)
+        );
+        assert_eq!(activity.mark(&AtomicU64::new(0), now), 1);
+        // A write that takes the pipe past the minimum marks it.
+        assert_eq!(
+            write_now(&writer, &[1_u8; 30_000], now),
+            Poll::Ready(30_000)
+        );
+        assert_eq!(activity.mark(&AtomicU64::new(0), now), 3);
+    }
+
+    #[test]
+    fn a_pipe_follows_a_change_of_the_budget_it_was_made_under() {
+        let budget: &'static ByteBudget =
+            Box::leak(Box::new(ByteBudget::with_settings(ByteBudgetSettings {
+                capacity: 3_000_000,
+                floor: 4_096,
+            })));
+        let activity = uplinks();
+        let (writer, _reader) = new_pipe(
+            BOUND,
+            Some(Share::new(activity, PartSource::Budget(budget))),
+        );
+        let now = Instant::now();
+        others_upload(activity, 19, now);
+        let input = vec![2_u8; 400_000];
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(75_000));
+        budget.set(Some(ByteBudgetSettings {
+            capacity: 6_000_000,
+            floor: 4_096,
+        }));
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(75_000));
+        assert_eq!(write_now(&writer, &input, now), Poll::Pending);
     }
 }
