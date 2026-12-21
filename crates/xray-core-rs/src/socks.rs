@@ -2878,6 +2878,36 @@ mod tests {
         }
     }
 
+    /// A flow whose first bytes begin no protocol the sniffer names goes on
+    /// at once: more bytes could not name it.
+    #[tokio::test(start_paused = true)]
+    async fn first_bytes_that_begin_no_protocol_are_not_waited_on() {
+        use tokio::io::AsyncWriteExt;
+
+        let first_bytes = b"\x00\x00\x00\x08\x04\xd2\x16\x2f";
+        let target = Target::new(
+            TargetAddr::Ip("192.0.2.1".parse().unwrap()),
+            5432,
+            Network::Tcp,
+        );
+        let (mut client, mut inbound) = tokio::io::duplex(64);
+        client.write_all(first_bytes).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (payload, sniffed) = super::read_tcp_sniff_payload(
+            &mut inbound,
+            &http_sniffing_config(true),
+            &target,
+            false,
+        )
+        .await;
+
+        assert_eq!(&payload[..], first_bytes);
+        assert_eq!(sniffed, crate::sniffing::TcpSniffed::default());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        drop(client);
+    }
+
     fn http_sniffing_config(route_only: bool) -> InboundSniffingConfig {
         InboundSniffingConfig {
             enabled: true,
