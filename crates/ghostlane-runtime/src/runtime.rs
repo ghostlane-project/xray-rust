@@ -1,7 +1,12 @@
 //! The process's one Tokio runtime.
 //!
 //! It is built on first use from the [`Profile`] in force: [`configure`]
-//! sets one before that, otherwise [`Profile::for_target`] applies. It is
+//! sets one before that, otherwise [`Profile::for_target`] applies. That
+//! follows the target, unless the environment variable
+//! `GHOSTLANE_RUNTIME_PROFILE` (`phone` or `host`, see
+//! [`crate::profile_env`]) asks for a shape: it lets a measurement or a
+//! diagnosis on a laptop or a Linux host run the phone's runtime shape and
+//! memory class, and a small Linux host may use it as well. It is
 //! never dropped: the cores' handles come and go (an app starts and stops a
 //! tunnel many times), the runtime stays, so a stop leaves no thread of its
 //! own behind and a start pays for none. What a stop must leave behind is no
@@ -13,6 +18,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Runtime};
+
+use crate::profile_env::Requested;
 
 /// A worker's stack (plan §3.4: futures live on the heap, so 512 KiB is
 /// enough; checked on the device from M9).
@@ -79,13 +86,22 @@ impl Profile {
         }
     }
 
-    /// [`Profile::phone`] on iOS, [`Profile::host`] elsewhere.
+    /// [`Profile::phone`] on iOS, [`Profile::host`] elsewhere, unless
+    /// `GHOSTLANE_RUNTIME_PROFILE` (see [`crate::profile_env`]) names one.
     #[must_use]
     pub fn for_target() -> Self {
-        if cfg!(target_os = "ios") {
-            Self::phone()
-        } else {
-            Self::host()
+        Self::chosen(crate::profile_env::requested(), cfg!(target_os = "ios"))
+    }
+
+    /// The profile for `requested` (the variable's request), else the
+    /// target's own: the phone's when `ios`.
+    #[must_use]
+    fn chosen(requested: Option<Requested>, ios: bool) -> Self {
+        match requested {
+            Some(Requested::Phone) => Self::phone(),
+            Some(Requested::Host) => Self::host(),
+            None if ios => Self::phone(),
+            None => Self::host(),
         }
     }
 }
@@ -226,6 +242,28 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "a timer awaited from outside the runtime fires"
         );
+    }
+
+    #[test]
+    fn the_variable_picks_the_profile_and_the_target_decides_without_it() {
+        assert_eq!(
+            Profile::chosen(Some(Requested::Phone), false),
+            Profile::phone()
+        );
+        assert_eq!(
+            Profile::chosen(Some(Requested::Phone), true),
+            Profile::phone()
+        );
+        assert_eq!(
+            Profile::chosen(Some(Requested::Host), true),
+            Profile::host()
+        );
+        assert_eq!(
+            Profile::chosen(Some(Requested::Host), false),
+            Profile::host()
+        );
+        assert_eq!(Profile::chosen(None, true), Profile::phone());
+        assert_eq!(Profile::chosen(None, false), Profile::host());
     }
 
     #[test]
