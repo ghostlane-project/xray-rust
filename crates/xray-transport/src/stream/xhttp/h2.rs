@@ -653,11 +653,13 @@ pub struct H2Upload {
 
 impl H2Upload {
     /// Sends `body` and ends the request with it. Each DATA frame is as large
-    /// as h2 grants, at most [`MAX_UPLOAD_DATA_BYTES`] and never past the end
-    /// of the body's current chunk, and is taken with [`Buf::copy_to_bytes`]:
-    /// a `Bytes` body is shared, never copied, and a packet-up payload shares
-    /// its chunks, so no frame of it is copied. Capacity is reserved only up
-    /// to the chunk's end, so a grant is always used in full.
+    /// as h2 grants, at most [`MAX_UPLOAD_DATA_BYTES`], and is taken with
+    /// [`Buf::copy_to_bytes`]: a `Bytes` body is shared, never copied. A
+    /// packet-up payload's chunks are that size, so a full frame cut at a
+    /// chunk's start is the chunk itself, shared; a frame that crosses a
+    /// chunk's end (after a grant that ended inside a chunk) is copied once
+    /// into a block of its own length, at most 16 KiB, until the payload's
+    /// end.
     pub(crate) async fn send_owned<B: Buf>(&mut self, mut body: B) -> Result<(), H2Error> {
         while body.has_remaining() {
             poll_fn(|cx| {
@@ -675,15 +677,9 @@ impl H2Upload {
                     }
                 }
 
-                // Asks for no more than the current chunk holds, so a grant is
-                // used whole and none is left assigned for h2 not to announce.
-                let wanted = body
-                    .remaining()
-                    .min(MAX_UPLOAD_DATA_BYTES)
-                    .min(body.chunk().len());
+                let wanted = body.remaining().min(MAX_UPLOAD_DATA_BYTES);
                 state.stream.reserve_capacity(wanted);
-                let polled = ready!(state.stream.poll_capacity(cx));
-                let granted = match polled {
+                let granted = match ready!(state.stream.poll_capacity(cx)) {
                     Some(Ok(granted)) => granted.min(wanted),
                     Some(Err(source)) => {
                         state.stream.reserve_capacity(0);
@@ -1363,6 +1359,17 @@ mod tests {
             expected.len()
         );
         assert!(frames.iter().all(|frame| frame.0 <= CHUNK_BYTES));
+        // The connection window left by the ballast, 65 535 - 3 * 20 000 =
+        // 5 535 bytes, is the smallest grant the main stream meets, so frames
+        // average well over 4 KiB: at most `total / 4096` of them, 182 here.
+        // A frame cut at every chunk's end also leaves tails of a few hundred
+        // bytes and made 988.
+        assert!(
+            frames.len() <= expected.len().div_ceil(4096),
+            "{} DATA frames for {} bytes",
+            frames.len(),
+            expected.len()
+        );
         let (last, rest) = frames.split_last().unwrap();
         assert!(last.1, "the last frame did not end the stream");
         assert!(

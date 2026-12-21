@@ -617,8 +617,7 @@ mod tests {
     }
 
     /// The DATA frames `H2Upload::send_owned` cuts from `payload`: each as
-    /// large as the next grant allows, at most 16 KiB and never past the end
-    /// of the current chunk.
+    /// large as the next grant allows, at most 16 KiB.
     fn frames(payload: &mut impl Buf, grants: &[usize]) -> Vec<Bytes> {
         let mut frames = Vec::new();
         for grant in grants.iter().cycle() {
@@ -626,8 +625,7 @@ mod tests {
                 break;
             }
             let wanted = payload.remaining().min(CHUNK_BYTES);
-            let take = wanted.min(*grant).min(payload.chunk().len());
-            frames.push(payload.copy_to_bytes(take));
+            frames.push(payload.copy_to_bytes(wanted.min(*grant)));
         }
         frames
     }
@@ -641,7 +639,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frames_cut_from_large_writes_are_shares_of_the_chunks() {
+    async fn a_frame_inside_a_chunk_shares_it_and_one_across_chunks_is_a_copy() {
         let writes = [64, 1_000, 128 * 1024, 7, 16 * 1024, 20_000, 1, 8 * 1024];
         let grants = [16 * 1024, 4_096, 16 * 1024, 1, 16 * 1024, 9_000];
         let (mut writer, mut reader) = packet_pipe(1 << 20);
@@ -652,13 +650,31 @@ mod tests {
             input.extend_from_slice(&bytes);
         }
         let ranges = chunk_ranges(&writer);
+        let ends: Vec<usize> = ranges
+            .iter()
+            .scan(0, |end, range| {
+                *end += range.len();
+                Some(*end)
+            })
+            .collect();
         let mut payload = reader.take_payload().await.unwrap();
         let frames = frames(&mut payload, &grants);
-        assert!(frames.iter().all(|frame| frame.len() <= CHUNK_BYTES));
-        assert!(
-            frames.iter().all(|frame| inside_a_chunk(frame, &ranges)),
-            "a frame was copied"
-        );
+        let mut start = 0;
+        let mut copies = 0;
+        for frame in &frames {
+            assert!(frame.len() <= CHUNK_BYTES);
+            let end = start + frame.len();
+            let crosses = ends
+                .iter()
+                .any(|&boundary| start < boundary && boundary < end);
+            if crosses {
+                copies += 1;
+            } else {
+                assert!(inside_a_chunk(frame, &ranges), "a frame was copied");
+            }
+            start = end;
+        }
+        assert!(copies > 0, "the grants never crossed a chunk");
         assert!(
             frames.concat() == input,
             "the frames lost or reordered bytes"
@@ -682,25 +698,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_frame_after_a_short_grant_ends_at_the_chunks_end() {
+    async fn a_frame_after_a_short_grant_crosses_the_chunks_end_as_a_copy() {
         let (mut writer, mut reader) = packet_pipe(1 << 20);
-        writer.write_all(&vec![5; 3 * CHUNK_BYTES]).await.unwrap();
+        let input: Vec<u8> = (0..3 * CHUNK_BYTES)
+            .map(|index| (index % 253) as u8)
+            .collect();
+        writer.write_all(&input).await.unwrap();
+        let ranges = chunk_ranges(&writer);
         let mut payload = reader.take_payload().await.unwrap();
         let frames = frames(&mut payload, &[4_096, CHUNK_BYTES]);
-        let lens: Vec<usize> = frames.iter().map(Bytes::len).collect();
-        // A grant of 4 KiB, then the rest of its chunk, not a full frame
-        // across the boundary; each chunk is cut the same way.
-        assert_eq!(
-            lens,
-            [
-                4_096,
-                CHUNK_BYTES - 4_096,
-                4_096,
-                CHUNK_BYTES - 4_096,
-                4_096,
-                CHUNK_BYTES - 4_096
-            ]
-        );
+        assert_eq!(frames[0].len(), 4_096);
+        assert!(inside_a_chunk(&frames[0], &ranges[..1]));
+        // The next frame is full size, ends inside the next chunk, and is a
+        // copy of exactly its bytes: it lies in neither chunk it spans.
+        assert_eq!(frames[1].len(), CHUNK_BYTES);
+        assert!(frames[1][..] == input[4_096..4_096 + CHUNK_BYTES]);
+        assert!(!inside_a_chunk(&frames[1], &ranges[..2]));
+        assert!(frames.concat() == input);
     }
 
     #[tokio::test]
