@@ -90,10 +90,25 @@ jobs:
     # The static Linux engine counts its heap over mimalloc (ghostlane-runtime's
     # `mimalloc` feature, on for 64-bit Linux musl targets). Nothing else
     # builds for a musl target on a pull request, so this builds the engine
-    # without its rooms for x86_64 and runs the allocator's tests over it.
+    # without its rooms and runs the allocator's tests over it, once for each
+    # of the two targets the feature is on for, each on a runner of its own
+    # architecture.
     if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: engine-musl-allocator
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - name: engine-musl-allocator-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,7 +116,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.96.0 --profile minimal --target x86_64-unknown-linux-musl
+        run: rustup toolchain install 1.96.0 --profile minimal --target "$TARGET"
 
       - name: Select pinned Rust toolchain
         run: rustup default 1.96.0
@@ -110,20 +125,18 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends musl-tools
+          # cc-rs reads the C compiler for a target from CC_<target with underscores>.
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
 
       - name: Allocator tests over mimalloc
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
         run: >
           cargo test --locked -p ghostlane-runtime --features mimalloc
-          --target x86_64-unknown-linux-musl alloc
+          --target "$TARGET" alloc
 
-      - name: Build the engine for x86_64 musl
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
+      - name: Build the engine for the musl target
         run: >
           cargo build --locked --release -p ghostlane-engine --no-default-features
-          --target x86_64-unknown-linux-musl
+          --target "$TARGET"
 
       - name: The idle engine commits its memory on demand
         # mimalloc commits the 1 GiB arena it reserves at start unless its
@@ -133,7 +146,7 @@ jobs:
         # environment, is printed only, to show the check sees the difference
         # on this runner.
         run: |
-          engine=target/x86_64-unknown-linux-musl/release/ghostlane-engine
+          engine="target/$TARGET/release/ghostlane-engine"
           bash scripts/ghostlane/idle-engine-check.sh "$engine" enforce
           bash scripts/ghostlane/idle-engine-check.sh "$engine" record MIMALLOC_ARENA_EAGER_COMMIT=2
 
