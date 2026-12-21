@@ -125,6 +125,18 @@ jobs:
           cargo build --locked --release -p ghostlane-engine --no-default-features
           --target x86_64-unknown-linux-musl
 
+      - name: The idle engine commits its memory on demand
+        # mimalloc commits the 1 GiB arena it reserves at start unless its
+        # `arena_eager_commit` default is 0 (ghostlane-runtime's alloc.rs), and
+        # the kernel backs it with 2 MiB pages: about 10 MiB at idle. The
+        # first start is checked; the second, with the old setting in the
+        # environment, is printed only, to show the check sees the difference
+        # on this runner.
+        run: |
+          engine=target/x86_64-unknown-linux-musl/release/ghostlane-engine
+          bash scripts/ghostlane/idle-engine-check.sh "$engine" enforce
+          bash scripts/ghostlane/idle-engine-check.sh "$engine" record MIMALLOC_ARENA_EAGER_COMMIT=2
+
   no-jitter-entropy:
     # AWS-LC's CPU jitter entropy collector runs once per process inside the
     # first TLS handshake and costs about 20 ms of CPU. `.cargo/config.toml`
@@ -155,15 +167,3 @@ jobs:
           found="$(nm "$archive" 2>/dev/null | grep -c 'jent_' || true)"
           echo "$archive: $found jent_ symbols"
           test "$found" -eq 0
-
-      - name: The idle engine commits its memory on demand
-        # mimalloc commits the 1 GiB arena it reserves at start unless its
-        # `arena_eager_commit` default is 0 (ghostlane-runtime's alloc.rs), and
-        # the kernel backs it with 2 MiB pages: about 10 MiB at idle. The
-        # first start is checked; the second, with the old setting in the
-        # environment, is printed only, to show the check sees the difference
-        # on this runner.
-        run: |
-          engine=target/x86_64-unknown-linux-musl/release/ghostlane-engine
-          bash scripts/ghostlane/idle-engine-check.sh "$engine" enforce
-          bash scripts/ghostlane/idle-engine-check.sh "$engine" record MIMALLOC_ARENA_EAGER_COMMIT=2
