@@ -486,9 +486,19 @@ impl<'p> RelayBuffer<'p> {
     /// told by the next read; the error itself is dropped. A caller that
     /// does not take it gets it from the next read.
     pub(crate) fn take_ended(&mut self) -> Option<ReadEnd> {
+        match self.take_end()? {
+            Ok(()) => Some(ReadEnd::Closed),
+            Err(_) => Some(ReadEnd::Failed),
+        }
+    }
+
+    /// [`Self::take_ended`] with the error itself: `Ok(())` for an end,
+    /// `Err` for a failure, for a caller that stops using the buffer while
+    /// its reader goes on and must not lose what the reader already said.
+    pub(crate) fn take_end(&mut self) -> Option<io::Result<()>> {
         match self.ended.take()? {
-            Ended::Eof => Some(ReadEnd::Closed),
-            Ended::Failed(_) => Some(ReadEnd::Failed),
+            Ended::Eof => Some(Ok(())),
+            Ended::Failed(error) => Some(Err(error)),
         }
     }
 
@@ -903,6 +913,20 @@ mod tests {
         // Taken, it is not told again: the next read asks the reader.
         let mut reader = Scripted::ready([Step::Bytes(3)]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(3));
+    }
+
+    #[test]
+    fn the_end_after_bytes_can_be_taken_with_its_error() {
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let mut reader =
+            Scripted::ready([Step::Bytes(KIB), Step::Fail(io::ErrorKind::ConnectionReset)]);
+        assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
+        let error = buffer.take_end().expect("an end was kept").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(buffer.take_end().is_none());
+        let mut reader = Scripted::ready([Step::Bytes(KIB), Step::End]);
+        assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
+        assert!(matches!(buffer.take_end(), Some(Ok(()))));
     }
 
     #[test]
