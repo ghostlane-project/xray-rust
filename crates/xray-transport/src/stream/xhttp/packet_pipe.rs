@@ -40,6 +40,7 @@ use tokio::io::AsyncWrite;
 use ghostlane_runtime::memory_budget::ByteBudget;
 
 use super::h3::TransferActivity;
+use crate::{memory_class, MemoryClass};
 
 /// The size of every chunk, and of the largest DATA frame an upload sends
 /// (`h2::MAX_UPLOAD_DATA_BYTES` is this constant). A write that is no multiple
@@ -54,6 +55,21 @@ pub(super) const MIN_UPLINK_SHARE: usize = 64 * 1024;
 /// budget `B`, so the pipes and the POSTs being sent stay near `B` together.
 pub(super) fn uplink_part(budget_capacity: usize) -> usize {
     budget_capacity / 2
+}
+
+/// The part the uplinks share under `class`, or `None` where each pipe keeps
+/// its bound.
+///
+/// The share is for the constrained class, where the process's memory has a
+/// hard limit and an uplink's two POSTs of bytes are a large part of it. On
+/// the standard class a pipe holds its bound whatever the others do: half
+/// that class's budget is less than eight full pipes, and a share there took
+/// upload speed from parallel uploads for memory nothing was short of.
+pub(super) fn class_part(class: MemoryClass, budget_capacity: usize) -> Option<usize> {
+    match class {
+        MemoryClass::Constrained => Some(uplink_part(budget_capacity)),
+        MemoryClass::Standard => None,
+    }
 }
 
 /// How many bytes one uplink's pipe holds while `uploading` uplinks carry
@@ -79,20 +95,26 @@ struct Share {
 
 /// Where a write reads the bytes the uplinks share.
 enum PartSource {
-    /// A part that never changes.
+    /// A part that never changes; `None` is a pipe that keeps its bound.
     #[cfg(test)]
-    Fixed(usize),
-    /// Half this budget's capacity, read at each write that needs it, so a
-    /// change of the budget reaches the uplinks that live through it.
+    Fixed(Option<usize>),
+    /// Half this budget's capacity, whatever the process's memory class.
+    #[cfg(test)]
     Budget(&'static ByteBudget),
+    /// The process's memory class and budget, read at each write that needs
+    /// them, so a change of either reaches the uplinks that live through it.
+    Process,
 }
 
 impl PartSource {
-    fn get(&self) -> usize {
+    /// The part, or `None` when the pipe keeps its bound.
+    fn get(&self) -> Option<usize> {
         match self {
             #[cfg(test)]
             Self::Fixed(part) => *part,
-            Self::Budget(budget) => uplink_part(budget.capacity()),
+            #[cfg(test)]
+            Self::Budget(budget) => Some(uplink_part(budget.capacity())),
+            Self::Process => class_part(memory_class(), ByteBudget::process().capacity()),
         }
     }
 }
@@ -104,10 +126,11 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
     new_pipe(capacity, None)
 }
 
-/// A pipe that holds at most `bound` bytes, or its share of the process
-/// budget's [`uplink_part`] while other uplinks write:
+/// A pipe that holds at most `bound` bytes, or, on the constrained memory
+/// class (see [`class_part`]), its share of the process budget's
+/// [`uplink_part`] while other uplinks write:
 /// `min(bound, max(MIN_UPLINK_SHARE, part / uploading))`, judged at each
-/// write.
+/// write. On the standard class it holds its bound.
 ///
 /// An uplink counts as uploading only through a write that takes its pipe
 /// past [`MIN_UPLINK_SHARE`], that is, while its writer outpaces its POSTs;
@@ -127,10 +150,7 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
 pub(super) fn shared_packet_pipe(bound: usize) -> (PacketPipeWriter, PacketPipeReader) {
     new_pipe(
         bound,
-        Some(Share::new(
-            &PACKET_UPLINKS,
-            PartSource::Budget(ByteBudget::process()),
-        )),
+        Some(Share::new(&PACKET_UPLINKS, PartSource::Process)),
     )
 }
 
@@ -220,11 +240,14 @@ impl State {
     /// uploading; a smaller one does not.
     fn room(&self, len: usize, now: Instant) -> usize {
         let cap = match &self.share {
-            Some(share) if self.buffered.saturating_add(len) > MIN_UPLINK_SHARE => uplink_share(
-                self.capacity,
-                share.part.get(),
-                share.activity.mark(&share.period, now),
-            ),
+            Some(share) if self.buffered.saturating_add(len) > MIN_UPLINK_SHARE => {
+                match share.part.get() {
+                    Some(part) => {
+                        uplink_share(self.capacity, part, share.activity.mark(&share.period, now))
+                    }
+                    None => self.capacity,
+                }
+            }
             Some(_) => self.capacity.min(MIN_UPLINK_SHARE),
             None => self.capacity,
         };
@@ -914,7 +937,10 @@ mod tests {
         bound: usize,
         part: usize,
     ) -> (PacketPipeWriter, PacketPipeReader) {
-        new_pipe(bound, Some(Share::new(activity, PartSource::Fixed(part))))
+        new_pipe(
+            bound,
+            Some(Share::new(activity, PartSource::Fixed(Some(part)))),
+        )
     }
 
     /// Makes `count` other uplinks count as uploading at `now`.
@@ -955,6 +981,31 @@ mod tests {
         assert_eq!(uplink_share(30_000, CONSTRAINED_PART, 100), 30_000);
         assert_eq!(uplink_part(3_000_000), CONSTRAINED_PART);
         assert_eq!(uplink_part(15_000_000), STANDARD_PART);
+    }
+
+    #[test]
+    fn only_the_constrained_class_shares() {
+        assert_eq!(
+            class_part(MemoryClass::Constrained, 3_000_000),
+            Some(CONSTRAINED_PART)
+        );
+        assert_eq!(class_part(MemoryClass::Standard, 15_000_000), None);
+        assert_eq!(class_part(MemoryClass::Standard, 3_000_000), None);
+    }
+
+    /// A pipe whose source gives no part: what the standard class makes.
+    #[test]
+    fn a_pipe_with_no_part_keeps_its_bound_and_counts_nobody() {
+        let activity = uplinks();
+        let (writer, _reader) =
+            new_pipe(BOUND, Some(Share::new(activity, PartSource::Fixed(None))));
+        let now = Instant::now();
+        others_upload(activity, 50, now);
+        let input = vec![3_u8; BOUND + 10_000];
+        assert_eq!(write_now(&writer, &input, now), Poll::Ready(BOUND));
+        assert_eq!(buffered(&writer), BOUND);
+        // It did not count itself among the uploading uplinks.
+        assert_eq!(activity.mark(&AtomicU64::new(0), now), 51);
     }
 
     #[test]
