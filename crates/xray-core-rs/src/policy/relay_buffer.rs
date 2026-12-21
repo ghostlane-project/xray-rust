@@ -15,7 +15,10 @@
 //! grew. A read never waits for more: what is ready is returned at once. An
 //! end or an error that follows bytes is kept and returned by the next read,
 //! after those bytes have been written, so no byte is lost and no error is
-//! dropped. The buffer and its budget are those the first read planned;
+//! dropped. Once a reader has given its end or an error, the buffer never
+//! polls it again: that holds for the end it keeps after bytes, and a caller
+//! that wants the end together with the bytes takes it with
+//! [`RelayBuffer::take_ended`]. The buffer and its budget are those the first read planned;
 //! filling more of it takes nothing more.
 //!
 //! The size of a read starts small and doubles each time a read fills it,
@@ -301,6 +304,14 @@ enum Ended {
     Failed(io::Error),
 }
 
+/// How a stream ended after the bytes of a read, as [`RelayBuffer::take_ended`]
+/// tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadEnd {
+    Closed,
+    Failed,
+}
+
 pub(crate) struct RelayBuffer<'p> {
     pool: &'static Pool,
     permits: BudgetPermits<'p>,
@@ -467,6 +478,17 @@ impl<'p> RelayBuffer<'p> {
         } else if len > 0 && len <= size / 2 {
             let floor = self.cap.min(super::INITIAL_COPY_BUFFER_SIZE);
             self.limit = class_len(class_of(len)).clamp(floor, self.cap);
+        }
+    }
+
+    /// The end or error the stream gave right after the last read's bytes,
+    /// if it did, for a caller that handles it with them. Taken, it is not
+    /// told by the next read; the error itself is dropped. A caller that
+    /// does not take it gets it from the next read.
+    pub(crate) fn take_ended(&mut self) -> Option<ReadEnd> {
+        match self.ended.take()? {
+            Ended::Eof => Some(ReadEnd::Closed),
+            Ended::Failed(_) => Some(ReadEnd::Failed),
         }
     }
 
@@ -849,6 +871,38 @@ mod tests {
             assert_eq!(read(&mut quiet, &mut reader), Some(KIB));
             assert_eq!(quiet.limit, SMALL);
         }
+    }
+
+    #[test]
+    fn a_reader_is_never_polled_after_its_end_or_its_error() {
+        for step in [Step::End, Step::Fail(io::ErrorKind::ConnectionReset)] {
+            let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+            let mut reader = Scripted::ready([Step::Bytes(KIB), step]);
+            assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
+            assert_eq!(reader.polls, 2);
+            buffer.written(KIB);
+            buffer.flushed();
+            // Told by this read and by no other poll of the reader.
+            let _ = poll(&mut buffer, &mut reader);
+            assert_eq!(reader.polls, 2);
+        }
+    }
+
+    #[test]
+    fn the_end_after_bytes_can_be_taken_with_them() {
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let mut reader = Scripted::ready([Step::Bytes(KIB), Step::End]);
+        assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
+        assert_eq!(buffer.take_ended(), Some(ReadEnd::Closed));
+        assert_eq!(buffer.take_ended(), None);
+        let mut reader = Scripted::ready([Step::Bytes(KIB), Step::Fail(io::ErrorKind::BrokenPipe)]);
+        assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
+        assert_eq!(buffer.take_ended(), Some(ReadEnd::Failed));
+        assert_eq!(reader.polls, 2);
+        buffer.written(KIB);
+        // Taken, it is not told again: the next read asks the reader.
+        let mut reader = Scripted::ready([Step::Bytes(3)]);
+        assert_eq!(read_held(&mut buffer, &mut reader), Some(3));
     }
 
     #[test]
