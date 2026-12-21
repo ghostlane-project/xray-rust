@@ -93,6 +93,14 @@ pub const MAX_FLOW_FLOOR: usize = 64 * 1024;
 /// with a TLS writer's unflushed threshold each (4 × (32 + 64) KiB).
 pub const RELAY_RESERVE_DIVISOR: usize = 8;
 
+/// What stream windows may promise their peers beyond the opening windows,
+/// all streams together, in budgets ([`WindowLoan`]): two. On a phone that is
+/// 6 MB: one download at Go's 4 MiB window from a 512 KiB opening one, and
+/// most of a second. Were every such stream to stop reading at once, its
+/// peer could still fill what it was promised, so this and the opening
+/// windows bound what stalled readers hold.
+pub const WINDOW_LOANS_PER_BUDGET: usize = 2;
+
 /// `rate × RTT` in bytes: what a path of `rate_bits_per_second` and
 /// `rtt_millis` holds in flight.
 pub const fn bandwidth_delay_product(rate_bits_per_second: u64, rtt_millis: u64) -> usize {
@@ -140,6 +148,9 @@ pub struct ByteBudgetUsage {
     pub peak: usize,
     /// Bytes the receive gates hold, part of `in_use`.
     pub window_bytes: usize,
+    /// Bytes lent to stream windows beyond their opening size, not part of
+    /// `in_use`: a promise to the peer, and memory only once a reader stops.
+    pub window_loans: usize,
 }
 
 static PROCESS: ByteBudget = ByteBudget::new();
@@ -182,6 +193,8 @@ pub struct ByteBudget {
     queue: Mutex<VecDeque<Arc<Waiter>>>,
     /// Bytes the receive gates hold, part of `in_use`.
     window_bytes: AtomicUsize,
+    /// Bytes lent to stream windows ([`WindowLoan`]).
+    window_loans: AtomicUsize,
     /// The gates listed in `withheld`; read before the lock is taken.
     withholding: AtomicUsize,
     /// Receive gates holding back credit their readers took, for the
@@ -212,6 +225,7 @@ impl ByteBudget {
             waiting: AtomicUsize::new(0),
             queue: Mutex::new(VecDeque::new()),
             window_bytes: AtomicUsize::new(0),
+            window_loans: AtomicUsize::new(0),
             withholding: AtomicUsize::new(0),
             withheld: Mutex::new(Withheld {
                 gates: Vec::new(),
@@ -287,6 +301,7 @@ impl ByteBudget {
             in_use: self.in_use(),
             peak: self.peak.load(Ordering::SeqCst),
             window_bytes: self.window_bytes.load(Ordering::SeqCst),
+            window_loans: self.window_loans.load(Ordering::SeqCst),
         }
     }
 
@@ -364,6 +379,12 @@ impl ByteBudget {
     pub fn window_cap(&self) -> usize {
         let capacity = self.capacity();
         capacity - capacity / RELAY_RESERVE_DIVISOR
+    }
+
+    /// What may be lent to stream windows together
+    /// ([`WINDOW_LOANS_PER_BUDGET`]).
+    pub fn window_loan_cap(&self) -> usize {
+        self.capacity().saturating_mul(WINDOW_LOANS_PER_BUDGET)
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, VecDeque<Arc<Waiter>>> {
@@ -872,6 +893,64 @@ impl Drop for ReceiveGate<'_> {
     }
 }
 
+/// What one stream's window promises its peer beyond the window it opened
+/// with, out of what the budget lends to all of them
+/// ([`ByteBudget::window_loan_cap`]). It comes back when dropped.
+#[derive(Debug)]
+pub struct WindowLoan<'b> {
+    budget: &'b ByteBudget,
+    bytes: usize,
+}
+
+impl<'b> WindowLoan<'b> {
+    pub fn new(budget: &'b ByteBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Takes up to `want` bytes more, as far as the budget still lends;
+    /// returns how many.
+    pub fn borrow(&mut self, want: usize) -> usize {
+        let cap = self.budget.window_loan_cap();
+        let loans = &self.budget.window_loans;
+        let mut lent = loans.load(Ordering::SeqCst);
+        loop {
+            let taken = want.min(cap.saturating_sub(lent));
+            if taken == 0 {
+                return 0;
+            }
+            match loans.compare_exchange_weak(
+                lent,
+                lent + taken,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.bytes += taken;
+                    return taken;
+                }
+                Err(current) => lent = current,
+            }
+        }
+    }
+
+    /// Gives back `bytes` of the loan, at most all of it.
+    pub fn repay(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        self.budget.window_loans.fetch_sub(bytes, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WindowLoan<'_> {
+    fn drop(&mut self) {
+        self.repay(self.bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::task::Wake;
@@ -1110,6 +1189,26 @@ mod tests {
         assert_eq!(gate.grant(0), 24 * KIB);
         assert_eq!(gate.held(), 0);
         assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn window_loans_are_shared_capped_and_given_back() {
+        let budget = budget(100 * KIB, 4 * KIB);
+        assert_eq!(budget.window_loan_cap(), 200 * KIB);
+        let mut first = WindowLoan::new(&budget);
+        let mut second = WindowLoan::new(&budget);
+        assert_eq!(first.borrow(150 * KIB), 150 * KIB);
+        assert_eq!(second.borrow(150 * KIB), 50 * KIB, "only what is left");
+        assert_eq!(second.borrow(KIB), 0);
+        assert_eq!(budget.usage().window_loans, 200 * KIB);
+        assert_eq!(budget.in_use(), 0, "a promise holds no bytes of B");
+        first.repay(30 * KIB);
+        assert_eq!(first.bytes(), 120 * KIB);
+        assert_eq!(second.borrow(KIB), KIB);
+        first.repay(usize::MAX);
+        assert_eq!(first.bytes(), 0, "never more than was lent");
+        drop(second);
+        assert_eq!(budget.usage().window_loans, 0);
     }
 
     #[test]

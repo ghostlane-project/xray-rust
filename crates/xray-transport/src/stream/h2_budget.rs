@@ -34,19 +34,116 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use h2::FlowControl;
 
-use crate::memory_budget::{ByteBudget, ReceiveGate, WithheldCredit};
+use tokio::time::{Duration, Instant};
+
+use crate::memory_budget::{ByteBudget, ReceiveGate, WindowLoan, WithheldCredit};
+use crate::stream::h2_bdp::BdpSampler;
+
+/// A stream that read less than a quarter of its window in this long does not
+/// need the part it borrowed.
+const SLOW_EPOCH: Duration = Duration::from_secs(1);
 
 /// Settles `gate` against what the stream holds now and hands back the
-/// credit it grants; returns how much that was.
-fn hand_back(gate: &mut ReceiveGate<'_>, flow: &mut FlowControl) -> Result<usize, h2::Error> {
+/// credit it grants, less what a slow reader's window gives up; returns how
+/// much the gate granted.
+fn hand_back(
+    gate: &mut ReceiveGate<'_>,
+    flow: &mut FlowControl,
+    growth: Option<&mut WindowGrowth>,
+) -> Result<usize, h2::Error> {
     // h2 counts as used what was received and not released: the queue, and
     // what readers took and the gate still owes.
     let queued = flow.used_capacity().saturating_sub(gate.owed());
     let granted = gate.grant(queued);
-    if granted > 0 {
-        flow.release_capacity(granted)?;
+    let given_up = growth.map_or(0, |growth| growth.give_up(granted));
+    if given_up > 0 {
+        flow.release_and_shrink(given_up)?;
+    }
+    if granted > given_up {
+        flow.release_capacity(granted - given_up)?;
     }
     Ok(granted)
+}
+
+/// The windows of one connection's streams on a host that opens them small:
+/// each grows from `opening` to at most `max` for a reader that keeps up.
+#[derive(Clone, Debug)]
+pub(crate) struct AdaptiveWindow {
+    pub(crate) opening: u32,
+    pub(crate) max: u32,
+    /// Counts what readers take, and knows the connection's round trip.
+    pub(crate) sampler: Arc<BdpSampler>,
+}
+
+/// One stream's window beyond its opening size.
+///
+/// The rule is quic-go's (`maybeAdjustWindowSize`,
+/// `internal/flowcontrol/base_flow_controller.go`): a reader that took more
+/// than half the window faster than a quarter of the window per round trip is
+/// held back by it, and the window doubles. What it grows by is borrowed from
+/// what the budget lends to all streams, so however many streams grew before
+/// their readers stopped, what their peers may still send is bounded; a
+/// stream nobody reads never grows. A reader that has slowed down gives the
+/// loan back out of the credit its reads free: credit a peer was given
+/// cannot be taken away.
+struct WindowGrowth {
+    window: AdaptiveWindow,
+    loan: WindowLoan<'static>,
+    /// When the bytes in `read` began to be counted.
+    epoch: Instant,
+    read: usize,
+    giving_up: bool,
+}
+
+impl WindowGrowth {
+    fn new(budget: &'static ByteBudget, window: AdaptiveWindow) -> Self {
+        Self {
+            window,
+            loan: WindowLoan::new(budget),
+            epoch: Instant::now(),
+            read: 0,
+            giving_up: false,
+        }
+    }
+
+    /// Counts `consumed` bytes a reader took by `now` and returns how much
+    /// larger the window should be.
+    fn due(&mut self, consumed: usize, now: Instant) -> usize {
+        self.read = self.read.saturating_add(consumed);
+        let window = self.window.opening as usize + self.loan.bytes();
+        let elapsed = now.saturating_duration_since(self.epoch);
+        let mut due = 0;
+        if self.read > window / 2 {
+            let windows_read = self.read as f64 / window as f64;
+            let held_back = self
+                .window
+                .sampler
+                .rtt()
+                .is_some_and(|rtt| elapsed.as_secs_f64() < 4.0 * windows_read * rtt.as_secs_f64());
+            if held_back {
+                self.giving_up = false;
+                due = window.min((self.window.max as usize).saturating_sub(window));
+            }
+        } else if elapsed < SLOW_EPOCH {
+            return 0;
+        } else if self.read < window / 4 {
+            self.giving_up = true;
+        }
+        self.epoch = now;
+        self.read = 0;
+        due
+    }
+
+    /// How much of `granted` a slow reader's window gives up, which is given
+    /// back to the budget.
+    fn give_up(&mut self, granted: usize) -> usize {
+        if !self.giving_up {
+            return 0;
+        }
+        let bytes = granted.min(self.loan.bytes());
+        self.loan.repay(bytes);
+        bytes
+    }
 }
 
 /// One stream's receive gate and its flow control, shared by the stream's
@@ -65,6 +162,8 @@ struct GateState {
     gate: ReceiveGate<'static>,
     /// The stream's flow control, until the gate is closed.
     flow: Option<FlowControl>,
+    /// How its window grows, on a host that opens it small.
+    growth: Option<WindowGrowth>,
     /// In its budget's list of gates that hold credit back.
     listed: bool,
 }
@@ -73,10 +172,20 @@ impl SharedGate {
     /// A gate on `budget`, for a stream whose flow control is `flow`, or
     /// given later ([`Self::open`]).
     pub(crate) fn new(budget: &'static ByteBudget, flow: Option<FlowControl>) -> Arc<Self> {
+        Self::adaptive(budget, flow, None)
+    }
+
+    /// [`Self::new`], for a stream whose window grows as `window` says.
+    pub(crate) fn adaptive(
+        budget: &'static ByteBudget,
+        flow: Option<FlowControl>,
+        window: Option<AdaptiveWindow>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(GateState {
                 gate: ReceiveGate::new(budget),
                 flow,
+                growth: window.map(|window| WindowGrowth::new(budget, window)),
                 listed: false,
             }),
         })
@@ -96,12 +205,30 @@ impl SharedGate {
     /// was. Lists the gate with its budget if it holds credit back.
     pub(crate) fn hand_back(self: &Arc<Self>, consumed: usize) -> Result<usize, h2::Error> {
         let mut state = self.lock();
-        let GateState { gate, flow, listed } = &mut *state;
+        let GateState {
+            gate,
+            flow,
+            growth,
+            listed,
+        } = &mut *state;
         gate.consumed(consumed);
         let Some(flow) = flow.as_mut() else {
             return Ok(0);
         };
-        let granted = hand_back(gate, flow)?;
+        let due = match growth {
+            Some(growth) if consumed > 0 => growth.due(consumed, Instant::now()),
+            _ => 0,
+        };
+        let granted = hand_back(gate, flow, growth.as_mut())?;
+        // A stream whose credit the budget holds back is not short of window.
+        if due > 0 && gate.owed() == 0 {
+            if let Some(growth) = growth {
+                let by = growth.loan.borrow(due);
+                if by > 0 {
+                    flow.extend_window(by)?;
+                }
+            }
+        }
         let list = gate.owed() > 0 && !*listed;
         *listed |= list;
         let budget = gate.budget();
@@ -119,7 +246,9 @@ impl SharedGate {
     /// flow control is let go.
     pub(crate) fn close(&self) {
         let mut state = self.lock();
-        let GateState { gate, flow, .. } = &mut *state;
+        let GateState {
+            gate, flow, growth, ..
+        } = &mut *state;
         let owed = gate.owed();
         if let Some(flow) = flow.as_mut().filter(|_| owed > 0) {
             // h2 still counts the owed bytes as received and not released,
@@ -130,16 +259,20 @@ impl SharedGate {
         }
         gate.close();
         *flow = None;
+        // The stream is over: its peer has no window left to fill.
+        *growth = None;
     }
 }
 
 impl WithheldCredit for SharedGate {
     fn settle(&self) {
         let mut state = self.lock();
-        let GateState { gate, flow, .. } = &mut *state;
+        let GateState {
+            gate, flow, growth, ..
+        } = &mut *state;
         if let Some(flow) = flow.as_mut() {
             // An error is the stream's: its reader meets it at its next read.
-            let _ = hand_back(gate, flow);
+            let _ = hand_back(gate, flow, growth.as_mut());
         }
     }
 
@@ -160,6 +293,10 @@ impl fmt::Debug for SharedGate {
             .debug_struct("SharedGate")
             .field("held", &state.gate.held())
             .field("owed", &state.gate.owed())
+            .field(
+                "lent",
+                &state.growth.as_ref().map(|growth| growth.loan.bytes()),
+            )
             .field("open", &state.flow.is_some())
             .field("listed", &state.listed)
             .finish()
@@ -237,14 +374,14 @@ mod tests {
             let chunk = chunk.unwrap();
             read += chunk.len();
             gate.consumed(chunk.len());
-            let granted = hand_back(&mut gate, body.flow_control()).unwrap();
+            let granted = hand_back(&mut gate, body.flow_control(), None).unwrap();
             assert_eq!(granted, chunk.len(), "the read's credit went back");
             assert_eq!(gate.owed(), 0);
             most_held = most_held.max(gate.held());
         }
         assert_eq!(read, 2 * 1024 * 1024, "through a 256 KiB window");
         assert!(most_held > 0, "the queue never passed the floor");
-        hand_back(&mut gate, body.flow_control()).unwrap();
+        hand_back(&mut gate, body.flow_control(), None).unwrap();
         assert_eq!(gate.owed(), 0);
         assert_eq!(
             budget.in_use(),
@@ -276,7 +413,7 @@ mod tests {
             read += chunk.len();
             gate.consumed(chunk.len());
             let queued = body.flow_control().used_capacity() - gate.owed();
-            let granted = hand_back(&mut gate, body.flow_control()).unwrap();
+            let granted = hand_back(&mut gate, body.flow_control(), None).unwrap();
             if queued > FLOOR {
                 assert_eq!(granted, 0, "{queued} B queued, beyond the floor");
                 held_back += 1;

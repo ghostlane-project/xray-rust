@@ -9,7 +9,7 @@
 
 use ghostlane_atomic64::AtomicU64;
 use std::collections::VecDeque;
-use std::future::{poll_fn, Future};
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -28,7 +28,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
-use crate::stream::h2_budget::SharedGate;
+use crate::stream::h2_budget::{AdaptiveWindow, SharedGate};
 use crate::{BoxedTransportStream, MemoryClass};
 
 use super::config::{
@@ -60,10 +60,11 @@ const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
 const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
 
-/// The stream window a constrained host opens with: a quarter of Go's, so
-/// that eight stalled downloads pin 8 MiB rather than 32. A reader that keeps
-/// up grows it back to [`STREAM_WINDOW_SIZE`] within two round trips.
-const CONSTRAINED_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+/// The stream window a constrained host opens with: an eighth of Go's, so
+/// that twenty stalled downloads pin 10 MiB. A reader that keeps up grows its
+/// own stream's to [`STREAM_WINDOW_SIZE`] within four round trips, as far as
+/// the byte budget lends (`crate::stream::h2_budget`).
+const CONSTRAINED_STREAM_WINDOW_SIZE: u32 = 512 * 1024;
 
 /// Go's client never pings to grow a window, and a CDN sees every PING, so
 /// sampling also stops once three samples in a row leave the window alone.
@@ -75,7 +76,8 @@ pub enum H2ReceiveWindow {
     /// Fixed credit per stream: Go's 4 MiB, or the configured value. `update`
     /// is the read credit a stream gathers before it goes back to the peer.
     Fixed { window: u32, update: u32 },
-    /// Opens at `initial` and grows for a reader that keeps up, up to `max`.
+    /// Opens at `initial`; a stream whose reader keeps up grows its own, up to
+    /// `max`.
     Adaptive { initial: u32, max: u32 },
 }
 
@@ -105,7 +107,7 @@ impl H2ReceiveWindow {
     }
 
     /// The window of a connection no XHTTP config shapes, opened as XHTTP
-    /// opens one without a configured window: Go's 4 MiB, or a quarter of it
+    /// opens one without a configured window: Go's 4 MiB, or an eighth of it
     /// growing back to 4 MiB on a constrained host.
     pub(crate) fn for_host(class: MemoryClass) -> Self {
         match class {
@@ -210,8 +212,8 @@ impl H2Error {
 pub struct H2Client {
     send_request: SendRequest<Bytes>,
     driver: Arc<H2ConnectionDriver>,
-    /// Where responses count the DATA they read, for an adaptive window.
-    bdp: Option<Arc<BdpSampler>>,
+    /// How the responses' windows grow, where they open small.
+    adaptive: Option<AdaptiveWindow>,
     /// The budget the responses' queues are held within.
     byte_budget: &'static ByteBudget,
 }
@@ -333,7 +335,7 @@ impl H2Client {
                 shared,
                 response_is_bodyless,
                 cancel_on_drop: true,
-                bdp: self.bdp.clone(),
+                adaptive: self.adaptive.clone(),
                 byte_budget: self.byte_budget,
             },
         ))
@@ -372,8 +374,8 @@ pub async fn connect_h2_with_receive_window(
 }
 
 /// Opens H2 with `window` and optional keepalive; connection credit stays
-/// 16 MiB. An adaptive window grows as grpc-go's BDP estimator grows one
-/// (see `crate::stream::h2_bdp`).
+/// 16 MiB. An adaptive window grows stream by stream (see
+/// `crate::stream::h2_budget`).
 pub async fn connect_h2_with_window(
     mut io: BoxedTransportStream,
     read_idle: Option<Duration>,
@@ -425,7 +427,14 @@ pub async fn connect_h2_with_window(
             idle_limit: Some(BDP_IDLE_SAMPLES),
         }),
     };
-    let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
+    let adaptive = match (window, &bdp) {
+        (H2ReceiveWindow::Adaptive { initial, max }, Some(bdp)) => Some(AdaptiveWindow {
+            opening: initial,
+            max,
+            sampler: Arc::clone(&bdp.sampler),
+        }),
+        _ => None,
+    };
 
     let driver = Arc::new(H2ConnectionDriver {
         task: tokio::spawn(drive_connection(connection, keepalive, bdp)),
@@ -433,29 +442,16 @@ pub async fn connect_h2_with_window(
     Ok(H2Client {
         send_request,
         driver,
-        bdp: sampler,
+        adaptive,
         byte_budget: ByteBudget::process(),
     })
 }
 
 async fn drive_connection(
-    mut connection: client::Connection<WatchedIo, Bytes>,
+    connection: client::Connection<WatchedIo, Bytes>,
     keepalive: Option<H2Keepalive>,
     bdp: Option<BdpPings>,
 ) -> Result<(), h2::Error> {
-    let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
-    let connection = poll_fn(move |cx| {
-        if let Some(sampler) = &sampler {
-            if let Some(window) = sampler.take_window(cx.waker()) {
-                // h2 refuses a SETTINGS while our previous one is
-                // unacknowledged. Reading its ACK polls this again.
-                if connection.set_initial_window_size(window).is_err() {
-                    sampler.defer_window(window);
-                }
-            }
-        }
-        Pin::new(&mut connection).poll(cx)
-    });
     let keepalive = async move {
         match keepalive {
             Some(keepalive) => keepalive.run().await,
@@ -877,7 +873,7 @@ pub struct H2PendingResponse {
     shared: Arc<SharedSend>,
     response_is_bodyless: bool,
     cancel_on_drop: bool,
-    bdp: Option<Arc<BdpSampler>>,
+    adaptive: Option<AdaptiveWindow>,
     byte_budget: &'static ByteBudget,
 }
 
@@ -926,7 +922,7 @@ impl H2PendingResponse {
             parts.headers,
             Some(recv),
             self.shared.clone(),
-            self.bdp.take(),
+            self.adaptive.take(),
             self.byte_budget,
         ))
     }
@@ -1049,7 +1045,7 @@ impl H2ResponseBody {
         headers: HeaderMap,
         recv: Option<RecvStream>,
         shared: Arc<SharedSend>,
-        bdp: Option<Arc<BdpSampler>>,
+        adaptive: Option<AdaptiveWindow>,
         byte_budget: &'static ByteBudget,
     ) -> Self {
         let Some(mut recv) = recv else {
@@ -1062,7 +1058,7 @@ impl H2ResponseBody {
                 eof: true,
                 failure: None,
                 shared,
-                bdp,
+                bdp: None,
                 window: SharedGate::new(byte_budget, None),
             };
         };
@@ -1078,8 +1074,10 @@ impl H2ResponseBody {
             eof: false,
             failure: None,
             shared,
-            bdp,
-            window: SharedGate::new(byte_budget, Some(flow)),
+            bdp: adaptive
+                .as_ref()
+                .map(|adaptive| Arc::clone(&adaptive.sampler)),
+            window: SharedGate::adaptive(byte_budget, Some(flow), adaptive),
         }
     }
 
@@ -1258,7 +1256,7 @@ mod tests {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Constrained),
             H2ReceiveWindow::Adaptive {
-                initial: 1 << 20,
+                initial: 512 << 10,
                 max: 4 << 20
             }
         );

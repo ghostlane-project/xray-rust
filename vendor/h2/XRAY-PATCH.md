@@ -20,12 +20,29 @@ at a time: 1.4 MB of a 4 MiB window. At an added 113 ms the sender then runs
 short of credit while each update crosses the link, and XHTTP H2 downloads
 measured 28% slower than Go's client (`docs/issue28-client-comparison.md`).
 
-The XHTTP H2 client sets a sixteenth of its opening stream window, at least
-4 KiB: an update for every read cost a fast download 16% of its throughput.
+The XHTTP H2 client sets Go's 4 KiB on a desktop, and a sixteenth of its
+opening stream window, at least 4 KiB, on a memory-constrained host.
 Connection-level updates, the server, and every caller that leaves the option
 unset keep upstream behavior. Unit tests in
 `proto/streams/flow_control.rs` cover the threshold, the doubling rule and the
 unchanged default.
+
+## One stream's receive window
+
+Upstream sizes every stream's receive window alike: the only way to grow one
+after the handshake is `set_initial_window_size`, a SETTINGS that grows all of
+them, stalled streams and later ones included. Two methods of `FlowControl`
+change the window of its own stream:
+
+- `extend_window(size)` lets the peer send `size` bytes more on the stream,
+  with nothing released: the next WINDOW_UPDATE carries them.
+- `release_and_shrink(size)` returns `size` read bytes to the connection's
+  window and not to the stream's, which is that much smaller afterwards. No
+  frame takes back credit a peer already has.
+
+The XHTTP H2 client uses both on a memory-constrained host. Callers that use
+neither keep upstream behavior. A unit test in `proto/streams/recv.rs` covers
+the accounting of both windows.
 
 ## Waiting for the server's SETTINGS
 
