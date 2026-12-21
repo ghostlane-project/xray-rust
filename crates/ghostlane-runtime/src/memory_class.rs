@@ -25,7 +25,8 @@ const CONSTRAINED: u8 = 2;
 static CLASS: AtomicU8 = AtomicU8::new(TARGET_DEFAULT);
 
 /// Sets the class for connections opened from now on; `None` restores the
-/// target's default. Open connections keep the class they started with.
+/// default: what `GHOSTLANE_RUNTIME_PROFILE` asks for, else the target's own.
+/// Open connections keep the class they started with.
 pub fn set_memory_class(class: Option<MemoryClass>) {
     let value = match class {
         None => TARGET_DEFAULT,
