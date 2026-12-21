@@ -218,7 +218,7 @@ async fn a_tunnel_is_a_connect_stream_opened_with_gos_settings() {
     timeout(DEADLINE, async {
         set_memory_class(Some(MemoryClass::Standard));
         let (client, server) = pair(None, vec![Answer::Echo]).await;
-        // A constrained host opens at a quarter of Go's window, as XHTTP does.
+        // A constrained host opens at an eighth of Go's window, as XHTTP does.
         set_memory_class(Some(MemoryClass::Constrained));
         let (constrained, constrained_server) = pair(None, vec![Answer::Echo]).await;
         set_memory_class(None);
@@ -227,7 +227,7 @@ async fn a_tunnel_is_a_connect_stream_opened_with_gos_settings() {
         let (settings, _) = opening_frames(&constrained_server.log.lock().unwrap());
         assert_eq!(
             settings,
-            [(0x2, 0), (0x4, 1 << 20), (0x5, 1 << 20), (0x6, 10 << 20)]
+            [(0x2, 0), (0x4, 512 << 10), (0x5, 1 << 20), (0x6, 10 << 20)]
         );
         let mut tunnel = client
             .open(

@@ -519,7 +519,11 @@ async fn download_over_a_long_link(window: H2ReceiveWindow) -> Duration {
 /// more round trips, 280 ms; growing to 4 MiB brings that under five.
 #[tokio::test(start_paused = true)]
 async fn an_adaptive_window_grows_for_a_reader_that_keeps_up() {
-    let fixed = download_over_a_long_link(H2ReceiveWindow::fixed(1024 * 1024, MemoryClass::Constrained)).await;
+    let fixed = download_over_a_long_link(H2ReceiveWindow::fixed(
+        1024 * 1024,
+        MemoryClass::Constrained,
+    ))
+    .await;
     let adaptive = download_over_a_long_link(ADAPTIVE).await;
 
     assert!(

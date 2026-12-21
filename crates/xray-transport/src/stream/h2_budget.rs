@@ -115,11 +115,10 @@ impl WindowGrowth {
         let mut due = 0;
         if self.read > window / 2 {
             let windows_read = self.read as f64 / window as f64;
-            let held_back = self
-                .window
-                .sampler
-                .rtt()
-                .is_some_and(|rtt| elapsed.as_secs_f64() < 4.0 * windows_read * rtt.as_secs_f64());
+            let held_back =
+                self.window.sampler.rtt().is_some_and(|rtt| {
+                    elapsed.as_secs_f64() < 4.0 * windows_read * rtt.as_secs_f64()
+                });
             if held_back {
                 self.giving_up = false;
                 due = window.min((self.window.max as usize).saturating_sub(window));
