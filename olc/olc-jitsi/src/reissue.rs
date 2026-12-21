@@ -175,6 +175,37 @@ mod tests {
         session.close().await;
     }
 
+    /// A wait on a connection the session took down itself must not ask for
+    /// a rejoin. Aborting the wait does not stop a poll already running on
+    /// another thread, which sees the connection close and used to ask for a
+    /// second set of credentials for the one full reconnect. Here the wait is
+    /// not aborted at all, the worst case of that race.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_on_a_connection_the_session_took_down_asks_for_no_rejoin() {
+        let f = fake(Opts::default()).await;
+        let issuer = Issuer::new();
+        let (session, _r) = connect(&f, Some(issuer.refresh()), quick_times()).await;
+        let sh = session.sh_for_test().clone();
+        let conn = session.live_conn_for_test().expect("a live connection");
+        let epoch = session.retired_for_test();
+        let stray = tokio::spawn(crate::session::wait_for_offer(
+            sh.clone(),
+            conn,
+            Vec::new(),
+            epoch,
+        ));
+        crate::session::teardown(&sh).await;
+        tokio::time::timeout(Duration::from_secs(5), stray)
+            .await
+            .expect("the wait ends with its connection")
+            .unwrap();
+        // The request, had there been one, is served at once: the supervisor
+        // issues before its join. Give it far longer than it needs.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(issuer.calls(), 0, "a closed connection asked for a rejoin");
+        session.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rejoin_follows_a_new_conference_id() {
         let f = fake(Opts::default()).await;

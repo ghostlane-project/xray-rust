@@ -1,2 +1,11 @@
 [build]
 rustflags = ["-Dwarnings"]
+
+[env]
+# AWS-LC seeds from the operating system's generator at start and does not run
+# its own CPU jitter entropy collector, which costs about 20 ms of CPU once per
+# process, inside the first TLS handshake. A build script reads this from the
+# environment cargo gives it, so every build made from a checkout of this
+# repository gets it, whichever app script starts cargo. The workflow
+# `ghostlane-guards.yml` fails when the library still holds the collector.
+AWS_LC_SYS_NO_JITTER_ENTROPY = { value = "1", force = true }

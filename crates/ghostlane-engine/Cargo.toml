@@ -36,6 +36,12 @@ olc-rtc = { path = "../../olc/olc-rtc", optional = true }
 # (escape_linux.rs, escape_macos.rs).
 libc.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The static Linux engine counts its heap over mimalloc: musl's malloc maps
+# fresh pages for each TLS record a write seals and unmaps them when the write
+# is done. Phones' library, macOS, Windows and glibc keep the system allocator.
+ghostlane-runtime = { path = "../ghostlane-runtime", features = ["mimalloc"] }
+
 [features]
 default = ["rooms"]
 # The room half of a session and the room one-shots. Off, no olc crate is

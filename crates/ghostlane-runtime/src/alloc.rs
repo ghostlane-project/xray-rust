@@ -3,6 +3,12 @@
 //! `design.md` D11 keeps the system allocator as it is (on iOS, xzone
 //! malloc); this only wraps it with relaxed atomics so the cores can report
 //! their heap (`memory_stats`) and the memory tests can hold a ceiling.
+//! The one exception is the static Linux engine (64-bit musl targets, with the
+//! `mimalloc` feature): there the counted allocator sits over mimalloc. The
+//! target's own malloc maps a new group of pages for the records one write
+//! seals and unmaps it when they are freed, so every large write costs page
+//! faults, zeroing and a TLB flush. mimalloc keeps and reuses those pages and
+//! returns idle ones to the kernel on its own schedule.
 //! `ghostlane-core` installs it:
 //!
 //! ```ignore
@@ -11,10 +17,43 @@
 //! ```
 
 use ghostlane_atomic64::AtomicU64;
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The counting allocator over [`System`].
+/// What [`CountingAlloc`] counts over: mimalloc on the static Linux engine.
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+type Under = mimalloc::MiMalloc;
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const UNDER: Under = mimalloc::MiMalloc;
+
+/// What [`CountingAlloc`] counts over: the system allocator everywhere else.
+#[cfg(not(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+type Under = std::alloc::System;
+#[cfg(not(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+const UNDER: Under = std::alloc::System;
+
+/// The counting allocator over the system allocator, or over mimalloc on the
+/// static Linux engine.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CountingAlloc;
 
@@ -31,12 +70,12 @@ fn shrank(by: usize) {
     LIVE.fetch_sub(by, Ordering::Relaxed);
 }
 
-// SAFETY: every call goes to `System` with the caller's arguments; the
+// SAFETY: every call goes to the allocator underneath with the caller's arguments; the
 // counters never touch the memory.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { UNDER.alloc(layout) };
         if !p.is_null() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             grew(layout.size());
@@ -46,7 +85,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { UNDER.alloc_zeroed(layout) };
         if !p.is_null() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             grew(layout.size());
@@ -56,13 +95,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { UNDER.dealloc(ptr, layout) };
         shrank(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { UNDER.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             if new_size >= layout.size() {
                 grew(new_size - layout.size());
@@ -71,6 +110,66 @@ unsafe impl GlobalAlloc for CountingAlloc {
             }
         }
         p
+    }
+}
+
+/// mimalloc commits the whole arena it reserves at start (its default for
+/// `arena_eager_commit` is 2, "on systems that overcommit"): a 1 GiB mapping
+/// that the kernel backs with 2 MiB pages as the first allocations touch it,
+/// so the engine holds about 10 MiB at idle. With 0 the arena is committed
+/// slice by slice as it is used.
+///
+/// The default is set, not the option: the environment variable
+/// `MIMALLOC_ARENA_EAGER_COMMIT` still overrides it. mimalloc reads every
+/// option once, in its own process-start constructor (`mi_process_init`,
+/// from `_mi_options_init`), and `mi_option_set_default` is ignored for an
+/// option read by then, so this runs from an `.init_array` entry of priority
+/// 100, which sorts before mimalloc's constructor (101 under clang, the
+/// default priority under gcc). `mi_option_set_default` only stores into the
+/// static option table and allocates nothing, so it is safe before mimalloc
+/// has started.
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod arena_commit {
+    use std::os::raw::{c_int, c_long};
+
+    extern "C" {
+        // include/mimalloc.h:507 of libmimalloc-sys 0.1.49 (mimalloc 3.3.2).
+        fn mi_option_set_default(option: c_int, value: c_long);
+        #[cfg(test)]
+        fn mi_option_get(option: c_int) -> c_long;
+    }
+
+    /// `mi_option_arena_eager_commit` in the header's `mi_option_e`
+    /// (include/mimalloc.h:444): the fifth entry after show_errors, show_stats, verbose and
+    /// deprecated_eager_commit. The crate's own binding has no constant for
+    /// it, and its other constants use the numbering of mimalloc 2.
+    const ARENA_EAGER_COMMIT: c_int = 4;
+
+    extern "C" fn commit_on_demand() {
+        // SAFETY: a store into mimalloc's static option table, which needs no
+        // initialisation and allocates nothing.
+        unsafe { mi_option_set_default(ARENA_EAGER_COMMIT, 0) };
+    }
+
+    #[used]
+    #[link_section = ".init_array.00100"]
+    static INIT: extern "C" fn() = commit_on_demand;
+
+    #[cfg(test)]
+    #[test]
+    fn the_arena_is_committed_on_demand_unless_the_environment_says_otherwise() {
+        // SAFETY: reads one option.
+        let value = unsafe { mi_option_get(ARENA_EAGER_COMMIT) };
+        let from_environment = std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_some();
+        assert!(
+            from_environment || value == 0,
+            "arena_eager_commit is {value}"
+        );
     }
 }
 

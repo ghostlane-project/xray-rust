@@ -506,11 +506,35 @@ fn is_same_file(_file: &File, path: &Path) -> bool {
     path.is_file()
 }
 
-fn writer_loop(receiver: Receiver<LogRecord>, mut sink: impl LogSink) {
+fn writer_loop(receiver: Receiver<LogRecord>, sink: impl LogSink) {
+    run_writer(receiver, sink, LOG_FLUSH_INTERVAL, || {});
+}
+
+/// `on_wake` runs each time the thread returns from a wait, with a line or
+/// without. It exists so a test can count the passes of an idle logger.
+///
+/// With nothing unflushed the thread blocks in `recv` with no timeout: there
+/// is no deadline to keep, and a timed wait would wake a phone ten times a
+/// second for as long as the tunnel is up. The timed wait is used only while
+/// written lines wait for their flush.
+fn run_writer(
+    receiver: Receiver<LogRecord>,
+    mut sink: impl LogSink,
+    flush_interval: Duration,
+    mut on_wake: impl FnMut(),
+) {
     let mut pending_since_flush = 0usize;
 
     loop {
-        match receiver.recv_timeout(LOG_FLUSH_INTERVAL) {
+        let received = if pending_since_flush == 0 {
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(flush_interval)
+        };
+        on_wake();
+        match received {
             Ok(record) => {
                 sink.write(record);
                 pending_since_flush += 1;
@@ -783,6 +807,82 @@ mod tests {
         monotonic_millis, LogThrottle, RuntimeLogConfig, RuntimeLogKind, RuntimeLogger,
         RuntimeLoggerInner,
     };
+
+    #[derive(Default)]
+    struct CountingSink {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl super::LogSink for CountingSink {
+        fn write(&mut self, _record: super::LogRecord) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn flush(&mut self) {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn record() -> super::LogRecord {
+        super::LogRecord {
+            kind: RuntimeLogKind::Info,
+            message: "line".to_owned(),
+        }
+    }
+
+    #[test]
+    fn idle_writer_does_not_wake_and_still_flushes_and_ends() {
+        use std::sync::atomic::AtomicUsize;
+        let sink = CountingSink::default();
+        let (writes, flushes) = (sink.writes.clone(), sink.flushes.clone());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let counted = wakes.clone();
+        let interval = Duration::from_millis(100);
+        let worker = std::thread::spawn(move || {
+            super::run_writer(receiver, sink, interval, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "an idle writer woke");
+
+        sender.send(record()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while flushes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            1,
+            "line not flushed in time"
+        );
+
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(
+            wakes.load(Ordering::SeqCst) <= 2,
+            "writer kept waking after the flush"
+        );
+
+        drop(sender);
+        worker.join().expect("writer ends once the logger is gone");
+    }
+
+    #[test]
+    fn disconnect_with_unflushed_line_flushes_and_ends() {
+        let sink = CountingSink::default();
+        let flushes = sink.flushes.clone();
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let worker = std::thread::spawn(move || {
+            super::run_writer(receiver, sink, Duration::from_secs(60), || {});
+        });
+        sender.send(record()).unwrap();
+        drop(sender);
+        worker.join().unwrap();
+        assert_eq!(flushes.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn log_throttle_reports_first_event_immediately() {

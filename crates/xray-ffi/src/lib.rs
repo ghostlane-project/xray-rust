@@ -4572,10 +4572,11 @@ fn runtime_plan_for(
             keep_alive: Some(ghostlane_runtime::runtime::PHONE_KEEP_ALIVE),
         }
     } else {
-        // Every other platform keeps what it had: a phone-sized core count,
-        // clamped, and tokio's blocking pool.
+        // Every other platform keeps what it had: the usable core count,
+        // clamped (one worker for a process allowed one CPU), and tokio's
+        // blocking pool.
         RuntimePlan {
-            workers: count(workers_override).unwrap_or_else(|| available.clamp(2, 6)),
+            workers: count(workers_override).unwrap_or_else(|| available.clamp(1, 6)),
             max_blocking: count(blocking_override),
             keep_alive: None,
         }
@@ -4807,7 +4808,7 @@ mod tests {
 
     #[test]
     fn runtime_plan_off_ios_keeps_the_parallelism_bounds_and_tokios_blocking_pool() {
-        for (available, workers) in [(1, 2), (2, 2), (3, 3), (4, 4), (6, 6), (8, 6)] {
+        for (available, workers) in [(1, 1), (2, 2), (3, 3), (4, 4), (6, 6), (8, 6)] {
             let plan = runtime_plan_for(false, available, None, None);
             assert_eq!(plan.workers, workers, "{available} cores");
             assert_eq!(plan.max_blocking, None);

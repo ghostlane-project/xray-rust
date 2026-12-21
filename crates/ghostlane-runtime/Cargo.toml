@@ -11,3 +11,14 @@ description = "The one Tokio runtime and the counting allocator that the cores i
 [dependencies]
 ghostlane-atomic64.workspace = true
 tokio.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The allocator under `CountingAlloc` on the static Linux engine (see
+# `alloc.rs`). Pinned exactly, default features off: no `override`, no `secure`.
+mimalloc = { version = "=0.1.52", default-features = false, optional = true }
+
+[features]
+# `CountingAlloc` counts over mimalloc instead of the target's own malloc. It
+# takes effect on 64-bit Linux musl targets only; elsewhere the feature is
+# accepted and the system allocator stays.
+mimalloc = ["dep:mimalloc"]

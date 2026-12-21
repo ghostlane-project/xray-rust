@@ -57,14 +57,23 @@ impl Profile {
         }
     }
 
-    /// Elsewhere: xray-ffi's own worker count (`runtime_worker_threads`, the
-    /// cores the machine has, 2 to 6), four blocking threads, Tokio's
+    /// Elsewhere: xray-ffi's own worker count (`runtime_plan_for`, the
+    /// cores the process may use, 1 to 6), four blocking threads, Tokio's
     /// keep-alive.
     #[must_use]
     pub fn host() -> Self {
         let available = std::thread::available_parallelism().map_or(2, usize::from);
+        Self::host_for(available)
+    }
+
+    /// [`Profile::host`] for a process that may use `available` CPUs. A
+    /// process allowed one CPU (a one-CPU machine, a container limit, a CPU
+    /// affinity) gets one worker: a second would only take tasks from the
+    /// first on the same CPU, at the price of a context switch each time.
+    #[must_use]
+    fn host_for(available: usize) -> Self {
         Self {
-            workers: available.clamp(2, 6),
+            workers: available.clamp(1, 6),
             keep_alive: HOST_KEEP_ALIVE,
             ..Self::phone()
         }
@@ -217,6 +226,19 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "a timer awaited from outside the runtime fires"
         );
+    }
+
+    #[test]
+    fn a_host_gets_one_worker_per_usable_cpu_from_one_to_six() {
+        for (available, workers) in [(1, 1), (2, 2), (3, 3), (4, 4), (6, 6), (8, 6), (64, 6)] {
+            assert_eq!(
+                Profile::host_for(available).workers,
+                workers,
+                "{available} cpus"
+            );
+        }
+        assert_eq!(Profile::host_for(1).keep_alive, HOST_KEEP_ALIVE);
+        assert_eq!(Profile::host_for(1).max_blocking, MAX_BLOCKING);
     }
 
     /// xray-ffi's own plan idles a blocking thread 2 s on iOS, not Tokio's
