@@ -134,8 +134,10 @@ const GO_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
 /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
 const GO_MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
 
-/// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
-const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+/// Bounds the copy made by one [`AsyncWrite::poll_write`] call, and a DATA
+/// frame of a packet-up upload. It is the packet pipe's chunk, so a full frame
+/// is exactly one full chunk.
+const MAX_UPLOAD_DATA_BYTES: usize = super::packet_pipe::CHUNK_BYTES;
 
 /// x/net/http2's default `Transport.PingTimeout`.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -651,10 +653,11 @@ pub struct H2Upload {
 
 impl H2Upload {
     /// Sends `body` and ends the request with it. Each DATA frame is as large
-    /// as h2 grants, at most [`MAX_UPLOAD_DATA_BYTES`], and is taken with
-    /// [`Buf::copy_to_bytes`]: a `Bytes` body is shared, never copied, and a
-    /// packet-up payload shares its chunks and copies only a frame that
-    /// crosses a chunk's end.
+    /// as h2 grants, at most [`MAX_UPLOAD_DATA_BYTES`] and never past the end
+    /// of the body's current chunk, and is taken with [`Buf::copy_to_bytes`]:
+    /// a `Bytes` body is shared, never copied, and a packet-up payload shares
+    /// its chunks, so no frame of it is copied. A grant not used in full stays
+    /// assigned to the stream and is read from `capacity()` in the next round.
     pub(crate) async fn send_owned<B: Buf>(&mut self, mut body: B) -> Result<(), H2Error> {
         while body.has_remaining() {
             poll_fn(|cx| {
@@ -674,7 +677,15 @@ impl H2Upload {
 
                 let wanted = body.remaining().min(MAX_UPLOAD_DATA_BYTES);
                 state.stream.reserve_capacity(wanted);
-                let granted = match ready!(state.stream.poll_capacity(cx)) {
+                // Capacity left from a round that used less than it was
+                // granted is already assigned; h2 announces only an increase.
+                let held = state.stream.capacity();
+                let polled = if held > 0 {
+                    Some(Ok(held))
+                } else {
+                    ready!(state.stream.poll_capacity(cx))
+                };
+                let granted = match polled {
                     Some(Ok(granted)) => granted.min(wanted),
                     Some(Err(source)) => {
                         state.stream.reserve_capacity(0);
@@ -697,7 +708,8 @@ impl H2Upload {
                     return Poll::Ready(Err(H2Error::ZeroCapacityGrant));
                 }
 
-                let chunk = body.copy_to_bytes(granted);
+                // A frame ends at the chunk's end at the latest.
+                let chunk = body.copy_to_bytes(granted.min(body.chunk().len()));
                 let end_of_stream = !body.has_remaining();
                 if let Err(source) = state.stream.send_data(chunk, end_of_stream) {
                     state.stream.reserve_capacity(0);

@@ -7,9 +7,13 @@
 //! flow there holds memory for the bytes waiting to be sent and nothing more.
 //!
 //! This pipe keeps the same bound, `scMaxEachPostBytes`, and the same POSTs: a
-//! reader takes everything waiting, which is at most one POST. Its memory is
-//! the bytes waiting plus at most one partly filled 8 KiB chunk, and a take
-//! hands those bytes over and leaves the pipe holding nothing. tokio's duplex,
+//! reader takes everything waiting, which is at most one POST. Its bytes lie
+//! in chunks of one size, [`CHUNK_BYTES`] (16 KiB), whatever the size of the
+//! writes: a write fills the last chunk's spare room and the rest goes into
+//! new chunks of that size. The unit is the HTTP/2 upload's DATA frame bound,
+//! so a full frame is exactly one full chunk. Its memory is the bytes waiting
+//! plus at most one partly filled chunk, and a take hands those bytes over and
+//! leaves the pipe holding nothing. tokio's duplex,
 //! which this replaces, kept its buffer at its high-water mark (up to the
 //! bound) for the flow's lifetime, and the worker read it into a scratch
 //! buffer of the bound that every flow held, idle or not.
@@ -31,8 +35,10 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Buf, Bytes};
 use tokio::io::AsyncWrite;
 
-/// Go's `buf.Size`: the unit small writes are gathered in.
-const CHUNK_BYTES: usize = 8 * 1024;
+/// The size of every chunk, and of the largest DATA frame an upload sends
+/// (`h2::MAX_UPLOAD_DATA_BYTES` is this constant). A write that is no multiple
+/// of it leaves one partly filled chunk, the last.
+pub(super) const CHUNK_BYTES: usize = 16 * 1024;
 
 /// A pipe that holds at most `capacity` bytes; a write past that waits for a
 /// take.
@@ -68,7 +74,8 @@ impl Shared {
 }
 
 struct State {
-    /// Every chunk but the last is full; only the last may have room.
+    /// Each chunk has the capacity [`CHUNK_BYTES`]. Every chunk but the last
+    /// is full; only the last may have room.
     chunks: VecDeque<Vec<u8>>,
     buffered: usize,
     capacity: usize,
@@ -79,10 +86,11 @@ struct State {
 }
 
 impl State {
-    /// Copies as much of `input` as the pipe has room for. Small writes fill
-    /// the last chunk's spare room; what does not fit gets one new chunk,
-    /// sized to it but at least [`CHUNK_BYTES`], and never more than the pipe
-    /// can still hold, so the chunks together never exceed `capacity`.
+    /// Copies as much of `input` as the pipe has room for. Writes fill the
+    /// last chunk's spare room; what does not fit goes into new chunks of
+    /// [`CHUNK_BYTES`] each, whatever the write's size. The bytes buffered
+    /// never exceed `capacity`; the room allocated may exceed them by less
+    /// than one chunk, the spare room of the last.
     fn push(&mut self, input: &[u8]) -> usize {
         let accepted = input.len().min(self.capacity - self.buffered);
         let mut rest = &input[..accepted];
@@ -91,11 +99,12 @@ impl State {
             last.extend_from_slice(&rest[..fill]);
             rest = &rest[fill..];
         }
-        if !rest.is_empty() {
-            let room = self.capacity - self.buffered - (accepted - rest.len());
-            let mut chunk = Vec::with_capacity(rest.len().max(CHUNK_BYTES).min(room));
-            chunk.extend_from_slice(rest);
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(rest.len().min(CHUNK_BYTES));
+            let mut chunk = Vec::with_capacity(CHUNK_BYTES);
+            chunk.extend_from_slice(part);
             self.chunks.push_back(chunk);
+            rest = after;
         }
         self.buffered += accepted;
         accepted
@@ -241,8 +250,8 @@ impl Drop for PacketPipeReader {
 ///
 /// As a [`Buf`], [`Buf::copy_to_bytes`] hands out the next bytes as a share
 /// of their chunk when they lie in one, and copies exactly them when they
-/// span two or more, so an upload cuts its DATA frames where it always did
-/// and copies only the frames that cross a chunk's end. A chunk is freed
+/// span two or more. An upload that takes no more than [`Buf::chunk`] at a
+/// time never crosses a chunk's end, so it copies nothing. A chunk is freed
 /// once every byte of it is handed out and the shares of it are dropped.
 #[derive(Default)]
 pub(super) struct PacketPayload {
@@ -273,13 +282,12 @@ impl PacketPayload {
         payload
     }
 
-    /// Moves the next chunk into `front` once `front` is used up. Only the
-    /// last chunk can have spare room; it is trimmed as a lone chunk always
-    /// was, so a share of it does not keep the room alive.
+    /// Moves the next chunk into `front` once `front` is used up. The last
+    /// chunk can have spare room; it is kept as it is, with no reallocation,
+    /// and is at most one chunk's room.
     fn load_front(&mut self) {
         if self.front.is_empty() {
-            if let Some(mut chunk) = self.chunks.pop_front() {
-                chunk.shrink_to_fit();
+            if let Some(chunk) = self.chunks.pop_front() {
                 self.front = Bytes::from(chunk);
             }
         }
@@ -449,23 +457,55 @@ mod tests {
         assert_eq!(writer.retained_bytes(), 0);
     }
 
-    #[tokio::test]
-    async fn a_large_write_moves_as_one_chunk_without_a_copy() {
-        let (mut writer, mut reader) = packet_pipe(POST);
-        let input = vec![0x5a; POST];
-        let written = writer.write(&input).await.unwrap();
-        assert_eq!(written, POST);
-        let retained = writer.retained_bytes();
-        assert!(
-            (POST..=POST + 4 * mem::size_of::<Vec<u8>>()).contains(&retained),
-            "one {POST}-byte write holds {retained} bytes"
-        );
-        let written_at = writer.shared.lock().chunks[0].as_ptr();
+    /// The capacity of each chunk the pipe holds.
+    fn chunk_capacities(writer: &PacketPipeWriter) -> Vec<usize> {
+        writer
+            .shared
+            .lock()
+            .chunks
+            .iter()
+            .map(Vec::capacity)
+            .collect()
+    }
 
-        let payload = reader.take().await.unwrap();
-        assert_eq!(payload.len(), POST);
-        assert_eq!(payload.capacity(), POST);
-        assert_eq!(payload.as_ptr(), written_at);
+    /// The address range of each chunk the pipe holds.
+    fn chunk_ranges(writer: &PacketPipeWriter) -> Vec<std::ops::Range<usize>> {
+        let state = writer.shared.lock();
+        state
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let start = chunk.as_ptr() as usize;
+                start..start + chunk.len()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_large_write_goes_into_chunks_of_one_size_in_order() {
+        for len in [128 * 1024, 100_000, CHUNK_BYTES, CHUNK_BYTES + 1, 1] {
+            let (mut writer, mut reader) = packet_pipe(1 << 20);
+            let input: Vec<u8> = (0..len).map(|index| (index * 31 % 251) as u8).collect();
+            assert_eq!(writer.write(&input).await.unwrap(), len);
+            let capacities = chunk_capacities(&writer);
+            assert_eq!(capacities.len(), len.div_ceil(CHUNK_BYTES), "{len} bytes");
+            assert!(
+                capacities.iter().all(|&capacity| capacity == CHUNK_BYTES),
+                "{len} bytes made chunks of {capacities:?}"
+            );
+            assert!(reader.take().await.unwrap() == input, "{len} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn small_writes_gather_in_the_last_chunks_room() {
+        let (mut writer, _reader) = packet_pipe(POST);
+        for _ in 0..40 {
+            writer.write_all(&[7; 1_000]).await.unwrap();
+        }
+        assert_eq!(chunk_capacities(&writer), [CHUNK_BYTES; 3]);
+        writer.write_all(&[7; 100]).await.unwrap();
+        assert_eq!(chunk_capacities(&writer).len(), 3);
     }
 
     #[tokio::test]
@@ -473,7 +513,8 @@ mod tests {
         let (mut writer, mut reader) = packet_pipe(POST);
         let input = vec![0x11; POST + 10];
         assert_eq!(writer.write(&input).await.unwrap(), POST);
-        assert!(writer.retained_bytes() <= POST + 4 * mem::size_of::<Vec<u8>>());
+        // The room allocated exceeds the bytes by less than one chunk.
+        assert!(writer.retained_bytes() < POST + CHUNK_BYTES + 32 * mem::size_of::<Vec<u8>>());
 
         let (wakes, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
@@ -488,6 +529,45 @@ mod tests {
             Poll::Ready(Ok(10))
         ));
         assert_eq!(reader.take().await.unwrap(), [0x11; 10]);
+    }
+
+    #[tokio::test]
+    async fn the_bound_is_exact_for_any_capacity() {
+        for capacity in [
+            1,
+            100,
+            CHUNK_BYTES - 1,
+            CHUNK_BYTES,
+            CHUNK_BYTES + 1,
+            2 * CHUNK_BYTES,
+            50_001,
+        ] {
+            let (mut writer, mut reader) = packet_pipe(capacity);
+            let input = vec![0x33; capacity + 10];
+            assert_eq!(writer.write(&input).await.unwrap(), capacity);
+            assert_eq!(writer.shared.lock().buffered, capacity);
+            assert_eq!(
+                chunk_capacities(&writer).len(),
+                capacity.div_ceil(CHUNK_BYTES)
+            );
+            let (_wakes, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut writer)
+                .poll_write(&mut cx, &input)
+                .is_pending());
+            assert_eq!(reader.take().await.unwrap().len(), capacity);
+        }
+        // Small writes stop at the bound too.
+        let (mut writer, _reader) = packet_pipe(CHUNK_BYTES + 5);
+        let mut accepted = 0;
+        for _ in 0..40 {
+            let (_wakes, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            if let Poll::Ready(Ok(count)) = Pin::new(&mut writer).poll_write(&mut cx, &[1; 1_000]) {
+                accepted += count;
+            }
+        }
+        assert_eq!(accepted, CHUNK_BYTES + 5);
     }
 
     #[tokio::test]
@@ -536,71 +616,90 @@ mod tests {
         ));
     }
 
-    /// The DATA frames the HTTP/2 upload cuts from `payload`: each as large
-    /// as the next grant allows, at most 16 KiB (`h2::MAX_UPLOAD_DATA_BYTES`).
+    /// The DATA frames `H2Upload::send_owned` cuts from `payload`: each as
+    /// large as the next grant allows, at most 16 KiB and never past the end
+    /// of the current chunk.
     fn frames(payload: &mut impl Buf, grants: &[usize]) -> Vec<Bytes> {
         let mut frames = Vec::new();
         for grant in grants.iter().cycle() {
             if !payload.has_remaining() {
                 break;
             }
-            let wanted = payload.remaining().min(16 * 1024);
-            frames.push(payload.copy_to_bytes(wanted.min(*grant)));
+            let wanted = payload.remaining().min(CHUNK_BYTES);
+            let take = wanted.min(*grant).min(payload.chunk().len());
+            frames.push(payload.copy_to_bytes(take));
         }
         frames
     }
 
+    /// Whether `frame` lies inside one of the chunks at `ranges`.
+    fn inside_a_chunk(frame: &Bytes, ranges: &[std::ops::Range<usize>]) -> bool {
+        let start = frame.as_ptr() as usize;
+        ranges
+            .iter()
+            .any(|range| range.start <= start && start + frame.len() <= range.end)
+    }
+
     #[tokio::test]
-    async fn frames_are_cut_where_the_joined_payload_cut_them() {
-        let writes = [64, 1_000, 32 * 1024, 7, 16 * 1024, 20_000, 1, 8 * 1024];
+    async fn frames_cut_from_large_writes_are_shares_of_the_chunks() {
+        let writes = [64, 1_000, 128 * 1024, 7, 16 * 1024, 20_000, 1, 8 * 1024];
         let grants = [16 * 1024, 4_096, 16 * 1024, 1, 16 * 1024, 9_000];
-        let (mut writer, mut reader) = packet_pipe(POST);
+        let (mut writer, mut reader) = packet_pipe(1 << 20);
         let mut input = Vec::new();
         for (index, len) in writes.into_iter().enumerate() {
             let bytes: Vec<u8> = (0..len).map(|byte| (byte * 7 + index) as u8).collect();
             writer.write_all(&bytes).await.unwrap();
             input.extend_from_slice(&bytes);
         }
+        let ranges = chunk_ranges(&writer);
         let mut payload = reader.take_payload().await.unwrap();
-        assert_eq!(payload.remaining(), input.len());
-
-        let mut joined = Bytes::from(input);
-        assert_eq!(frames(&mut payload, &grants), frames(&mut joined, &grants));
+        let frames = frames(&mut payload, &grants);
+        assert!(frames.iter().all(|frame| frame.len() <= CHUNK_BYTES));
+        assert!(
+            frames.iter().all(|frame| inside_a_chunk(frame, &ranges)),
+            "a frame was copied"
+        );
+        assert!(
+            frames.concat() == input,
+            "the frames lost or reordered bytes"
+        );
         assert!(!payload.has_remaining());
         assert!(payload.chunks.is_empty() && payload.front.is_empty());
     }
 
     #[tokio::test]
-    async fn a_frame_inside_a_chunk_shares_it_and_one_across_chunks_is_a_copy() {
-        let (mut writer, mut reader) = packet_pipe(POST);
-        // The header takes an 8 KiB chunk; the large write fills its room
-        // and puts the rest, 51 872 bytes, into one chunk of its own.
-        writer.write_all(&[0x42; 64]).await.unwrap();
-        let large: Vec<u8> = (0..60_000_usize).map(|index| index as u8).collect();
-        writer.write_all(&large).await.unwrap();
-        let (first, second) = {
-            let state = writer.shared.lock();
-            assert_eq!(state.chunks.len(), 2);
-            (state.chunks[0].as_ptr(), state.chunks[1].as_ptr())
-        };
-
+    async fn a_full_frame_is_one_full_chunk_without_a_copy() {
+        let (mut writer, mut reader) = packet_pipe(1 << 20);
+        writer.write_all(&vec![9; 128 * 1024]).await.unwrap();
+        let ranges = chunk_ranges(&writer);
         let mut payload = reader.take_payload().await.unwrap();
-        let frames = frames(&mut payload, &[16 * 1024]);
-        let lens: Vec<usize> = frames.iter().map(Bytes::len).collect();
-        assert_eq!(lens, [16_384, 16_384, 16_384, 10_912]);
-        // The first frame spans both chunks: a copy of its own.
-        assert_ne!(frames[0].as_ptr(), first);
-        assert_ne!(frames[0].as_ptr(), second);
-        // The rest lie inside the second chunk: shares of it, not copies.
-        for (index, frame) in frames.iter().enumerate().skip(1) {
-            let offset = 16_384 * index - CHUNK_BYTES;
-            assert_eq!(frame.as_ptr(), second.wrapping_add(offset), "frame {index}");
+        let frames = frames(&mut payload, &[CHUNK_BYTES]);
+        assert_eq!(frames.len(), 8);
+        for (frame, range) in frames.iter().zip(&ranges) {
+            assert_eq!(frame.len(), CHUNK_BYTES);
+            assert_eq!(frame.as_ptr() as usize, range.start);
         }
-        let mut expected = vec![0x42; 64];
-        expected.extend_from_slice(&large);
-        assert!(
-            frames.concat() == expected,
-            "the frames lost or reordered bytes"
+    }
+
+    #[tokio::test]
+    async fn a_frame_after_a_short_grant_ends_at_the_chunks_end() {
+        let (mut writer, mut reader) = packet_pipe(1 << 20);
+        writer.write_all(&vec![5; 3 * CHUNK_BYTES]).await.unwrap();
+        let mut payload = reader.take_payload().await.unwrap();
+        let frames = frames(&mut payload, &[4_096, CHUNK_BYTES]);
+        let lens: Vec<usize> = frames.iter().map(Bytes::len).collect();
+        // A grant of 4 KiB, then the rest of its chunk, not a full frame
+        // across the boundary; each chunk is cut the same way.
+        assert_eq!(
+            lens,
+            [
+                4_096,
+                CHUNK_BYTES - 4_096,
+                4_096,
+                CHUNK_BYTES - 4_096,
+                4_096,
+                CHUNK_BYTES - 4_096
+            ]
         );
     }
 
