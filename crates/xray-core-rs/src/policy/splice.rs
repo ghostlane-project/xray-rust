@@ -243,7 +243,23 @@ async fn copy_download(
     let buffer_cap = buffer_size.clamp(MIN_COPY_BUFFER_SIZE, MAX_COPY_BUFFER_SIZE);
     let mut buffer = RelayBuffer::new(buffer_cap, &PROCESS_POOL, ByteBudget::process());
     loop {
-        match outbound.source() {
+        let source = outbound.source();
+        if !matches!(source, Source::Undecided) {
+            // One read gathers more than one piece, so the stream can settle
+            // on its socket or on decoding in the middle of it, and meet its
+            // end or an error in the same read. The buffer kept that for the
+            // next read, which will not come: tell it here, and never use
+            // the reader again.
+            match buffer.take_end() {
+                Some(Ok(())) => {
+                    inbound.shutdown().await?;
+                    return Ok(delivered.total);
+                }
+                Some(Err(error)) => return Err(error),
+                None => {}
+            }
+        }
+        match source {
             Source::Socket => break,
             Source::Decoded => {
                 drop(buffer);
@@ -261,7 +277,9 @@ async fn copy_download(
         buffer.flushed();
         delivered.add(len);
     }
-    // The socket takes over: what the process lent goes back to it.
+    // The socket takes over: what the process lent goes back to it. The
+    // buffer holds no end by now (it was taken above), so the copying below
+    // may use the reader again if the kernel refuses to splice.
     drop(buffer);
 
     // No pipe to be had: copy.
@@ -714,11 +732,14 @@ mod tests {
             expected.len() as u64
         );
         // Vision read 8 KiB at most past the response header: the block and
-        // the raw bytes behind it. Those were copied, everything else spliced.
+        // the raw bytes behind it. Those were copied, and so was the rest of
+        // the read that was taking them out when they ran out (a read takes
+        // what the stream has ready, up to its size, here 8 KiB). Everything
+        // else was spliced.
         assert!(block_end < 8 * 1024);
         let copied_first = expected.len() as u64 - spliced();
         assert!(
-            (701..=8 * 1024).contains(&copied_first),
+            (701..=16 * 1024).contains(&copied_first),
             "{copied_first} bytes were copied"
         );
     }
@@ -796,5 +817,176 @@ mod tests {
             .await
             .expect("idle relay must end");
         assert_eq!(ended.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Where a scripted stream's reads come from, as `raw_read` tells it.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Undecided,
+        Socket,
+        Decoded,
+    }
+
+    enum Piece {
+        /// Bytes, and the mode the stream is in from this read on.
+        Bytes(Vec<u8>, Option<Mode>),
+        End,
+        Fail(io::ErrorKind),
+    }
+
+    /// A stream whose reads are all ready at once and that fails the test
+    /// if it is read after it gave its end or an error.
+    struct Scripted {
+        pieces: std::collections::VecDeque<Piece>,
+        mode: Mode,
+        ended: bool,
+        socket: TcpStream,
+    }
+
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert!(!self.ended, "read after the end or an error");
+            match self.pieces.pop_front().expect("the script ran out") {
+                Piece::Bytes(bytes, mode) => {
+                    assert!(bytes.len() <= buf.remaining(), "a piece fits one read");
+                    buf.put_slice(&bytes);
+                    if let Some(mode) = mode {
+                        self.mode = mode;
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Piece::End => {
+                    self.ended = true;
+                    Poll::Ready(Ok(()))
+                }
+                Piece::Fail(kind) => {
+                    self.ended = true;
+                    Poll::Ready(Err(kind.into()))
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl xray_transport::TransportStream for Scripted {
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            AsyncRead::poll_read(self, cx, output)
+        }
+
+        fn raw_read(&mut self) -> RawRead<'_> {
+            match self.mode {
+                Mode::Undecided => RawRead::NotYet,
+                Mode::Socket => RawRead::Socket(&self.socket),
+                Mode::Decoded => RawRead::Never,
+            }
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(input.len()))
+        }
+    }
+
+    /// `copy_download` over a scripted stream, whose first read settles its
+    /// mode, takes the bytes and then meets `last` in the same read.
+    async fn download_that_settles_then_ends(
+        mode: Mode,
+        last: Piece,
+    ) -> (io::Result<u64>, Vec<u8>, Vec<u8>) {
+        let (bridge, peer) = tcp_pair().await;
+        // The socket under the stream has nothing more and is closed.
+        drop(peer);
+        let (mut client, mut inbound) = tcp_pair().await;
+        let block = pattern(100);
+        let raw = pattern(300);
+        let mut stream: BoxedTransportStream = Box::new(Scripted {
+            pieces: [
+                Piece::Bytes(block.clone(), Some(mode)),
+                Piece::Bytes(raw.clone(), None),
+                last,
+            ]
+            .into(),
+            mode: Mode::Undecided,
+            ended: false,
+            socket: bridge,
+        });
+        let outbound = SharedStream(Mutex::new(&mut stream));
+        let result = {
+            let (_read, mut write) = inbound.split();
+            let counter = AtomicU64::default();
+            let (activity, _quiet) = mpsc::channel(1);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                copy_download(&outbound, &mut write, activity, 128 * 1024, &counter),
+            )
+            .await
+            .expect("the download ends")
+        };
+        drop(inbound);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        (result, received, [block, raw].concat())
+    }
+
+    #[tokio::test]
+    async fn an_error_kept_by_the_read_that_settled_on_the_socket_is_returned() {
+        let (result, received, sent) = download_that_settles_then_ends(
+            Mode::Socket,
+            Piece::Fail(io::ErrorKind::ConnectionReset),
+        )
+        .await;
+        assert!(received == sent, "the bytes before the error are delivered");
+        assert_eq!(
+            result.expect_err("the error is not a clean end").kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn an_end_kept_by_the_read_that_settled_on_decoding_closes_without_a_read() {
+        let (result, received, sent) =
+            download_that_settles_then_ends(Mode::Decoded, Piece::End).await;
+        assert!(received == sent);
+        assert_eq!(result.unwrap(), sent.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn an_error_kept_by_the_read_that_settled_on_decoding_is_returned() {
+        let (result, received, sent) = download_that_settles_then_ends(
+            Mode::Decoded,
+            Piece::Fail(io::ErrorKind::ConnectionReset),
+        )
+        .await;
+        assert!(received == sent);
+        assert_eq!(
+            result.expect_err("the error is returned").kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 }
