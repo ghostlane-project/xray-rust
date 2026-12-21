@@ -12,6 +12,7 @@
 //! (plan D5): the keepalive source's `mslabel` and `label`, the track ids Go
 //! gives it, the audio line's direction, and the candidates.
 
+use ghostlane_atomic64::AtomicU64;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -312,6 +313,12 @@ pub(crate) struct Sh {
     live: Mutex<Live>,
     closed: watch::Sender<bool>,
     closing: AtomicBool,
+    /// How many connections the session has taken down itself
+    /// ([`teardown`]). A task that waited on a connection and finds it closed
+    /// asks for a rejoin only when this has not moved since it started: its
+    /// own session closed that connection, and aborting the task does not
+    /// stop a poll that is already running on another thread.
+    retired: AtomicU64,
     /// Set first thing in `close`, for what waits on a rejoin's steps.
     closing_tx: watch::Sender<bool>,
     reconnecting: Arc<AtomicBool>,
@@ -448,6 +455,7 @@ impl Session {
             }),
             closed,
             closing: AtomicBool::new(false),
+            retired: AtomicU64::new(0),
             closing_tx,
             reconnecting,
             reconnector,
@@ -465,7 +473,12 @@ impl Session {
         let (conn, ice) = install_conn(&sh, joined)
             .await
             .map_err(|_| JoinError(STOPPED.into()))?;
-        let wait = tokio::spawn(wait_for_offer(sh.clone(), conn, ice));
+        let wait = tokio::spawn(wait_for_offer(
+            sh.clone(),
+            conn,
+            ice,
+            sh.retired.load(Ordering::Acquire),
+        ));
         let watch = tokio::spawn(watch_reconnects(sh.clone()));
         // A client (one that takes only the confirmed peer's frames) looks
         // for its server in the room; a server has no single peer to watch.
@@ -481,6 +494,18 @@ impl Session {
             live.fixed_tasks.extend(presence);
         }
         Ok(Self { sh })
+    }
+
+    /// The connection the session holds now.
+    #[cfg(test)]
+    pub(crate) fn live_conn_for_test(&self) -> Option<Conn> {
+        lock(&self.sh.live).conn.clone()
+    }
+
+    /// How many connections the session took down so far.
+    #[cfg(test)]
+    pub(crate) fn retired_for_test(&self) -> u64 {
+        self.sh.retired.load(Ordering::Acquire)
     }
 
     /// The shared state, for the tests that drive a rejoin themselves.
@@ -710,9 +735,10 @@ pub enum RejoinError {
 
 /// What a rejoin tears down before it joins again: the peer connection, the
 /// connection and what runs for them.
-async fn teardown(sh: &Arc<Sh>) {
+pub(crate) async fn teardown(sh: &Arc<Sh>) {
     let (conn, peer, tasks) = {
         let mut live = lock(&sh.live);
+        sh.retired.fetch_add(1, Ordering::AcqRel);
         let mut tasks = std::mem::take(&mut live.peer_tasks);
         tasks.append(&mut live.conn_tasks);
         (live.conn.take(), live.peer.take(), tasks)
@@ -849,7 +875,12 @@ pub(crate) async fn full_reconnect(sh: &Arc<Sh>) -> Result<(), RejoinError> {
         }
         Ok(Err(_)) => {
             // Parked: the offer, when it comes, is set up in the background.
-            let t = tokio::spawn(wait_for_offer(sh.clone(), conn, ice));
+            let t = tokio::spawn(wait_for_offer(
+                sh.clone(),
+                conn,
+                ice,
+                sh.retired.load(Ordering::Acquire),
+            ));
             lock(&sh.live).conn_tasks.push(t);
             Err(RejoinError::NoPeer)
         }
@@ -983,14 +1014,23 @@ fn presence_every() -> Duration {
 }
 
 /// `waitForJingle`, then `completeJingleSetup`.
-async fn wait_for_offer(sh: Arc<Sh>, conn: Conn, ice: Vec<crate::ice::IceServer>) {
+pub(crate) async fn wait_for_offer(
+    sh: Arc<Sh>,
+    conn: Conn,
+    ice: Vec<crate::ice::IceServer>,
+    retired_at_start: u64,
+) {
+    // The session takes its own connection down before it joins again. A
+    // wait that fails on that closed connection is not a lost room, and a
+    // rejoin for it would ask for fresh credentials a second time.
+    let retired = || sh.retired.load(Ordering::Acquire) != retired_at_start;
     let mut closed = sh.closed.subscribe();
     let parsed = tokio::select! {
         () = wait_closed(&mut closed) => return,
         p = conn.wait_session_initiate(Duration::from_secs(365 * 24 * 3600)) => match p {
             Ok(p) => p,
             Err(e) => {
-                if !sh.closing.load(Ordering::Acquire) {
+                if !sh.closing.load(Ordering::Acquire) && !retired() {
                     olc_net::info!(
                         "jitsi: wait jingle failed: {}",
                         sh.withhold().text(&e.to_string())
@@ -1006,7 +1046,7 @@ async fn wait_for_offer(sh: Arc<Sh>, conn: Conn, ice: Vec<crate::ice::IceServer>
         // (the close itself closes what the session already holds).
         Err(_) => end_peer(&sh),
         Ok(Err(e)) => {
-            if !sh.closing.load(Ordering::Acquire) {
+            if !sh.closing.load(Ordering::Acquire) && !retired() {
                 olc_net::info!("jitsi: jingle setup failed: {}", sh.withhold().text(&e));
                 sh.bridge.ask_reconnect("jingle setup failed");
             }
