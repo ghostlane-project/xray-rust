@@ -133,6 +133,10 @@ pub(crate) fn should_sniff_udp(
                 .any(|override_kind| matches!(override_kind, SniffingDestination::Quic)))
 }
 
+/// How long an inbound waits for a TCP flow's first bytes before it goes on
+/// without a name: the deadline of Xray-core's dispatcher.
+pub(crate) const TCP_SNIFF_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// What sniffing a TCP flow's first bytes found once it is over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TcpSniffed {
