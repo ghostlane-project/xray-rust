@@ -208,22 +208,34 @@ mod tests {
     #[global_allocator]
     static ALLOC: CountingAlloc = CountingAlloc;
 
+    /// The counters are the process's, and the other tests of this binary
+    /// allocate and free while this one runs (one of them moves 8 MiB at a
+    /// time). The block is 64 MiB and every bound leaves half of it for what
+    /// they move between two readings.
     #[test]
     fn live_bytes_follow_allocations_and_the_peak_holds_the_most() {
+        const BLOCK: usize = 64 << 20;
         let before = heap().expect("installed here");
         reset_peak();
-        let block = vec![1u8; 1 << 20];
+        let block = vec![1u8; BLOCK];
         let during = heap().unwrap();
         assert!(
-            during.live >= before.live + (1 << 20),
+            during.live >= before.live + BLOCK / 2,
             "{before:?} {during:?}"
         );
         assert!(during.allocs > before.allocs);
         drop(block);
         let after = heap().unwrap();
-        assert!(after.live < during.live, "{during:?} {after:?}");
-        assert!(after.peak >= during.live, "{after:?}");
+        assert!(
+            after.live + BLOCK / 2 <= during.live,
+            "{during:?} {after:?}"
+        );
+        assert!(after.peak + BLOCK / 2 >= during.live, "{after:?}");
         reset_peak();
-        assert!(heap().unwrap().peak < during.live);
+        let reset = heap().unwrap();
+        assert!(
+            reset.peak + BLOCK / 2 <= during.live,
+            "{during:?} {reset:?}"
+        );
     }
 }
