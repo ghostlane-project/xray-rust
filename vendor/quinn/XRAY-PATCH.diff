@@ -65,7 +65,7 @@
      inner: proto::Endpoint,
      recv_state: RecvState,
      driver: Option<Waker>,
-@@ -497,13 +507,27 @@
+@@ -497,26 +507,46 @@
      fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
          let get_time = || self.runtime.now();
          self.recv_state.recv_limiter.start_cycle(get_time);
@@ -86,7 +86,7 @@
 -                self.prev_socket = None;
 +            match self
 +                .recv_state
-+                .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now)
++                .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime)
 +            {
 +                // The work limiter may end the poll with datagrams left in the
 +                // old socket and no waker registered on it: come back for
@@ -99,8 +99,9 @@
              }
          };
          let poll_res =
-@@ -511,12 +535,18 @@
-                 .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+             self.recv_state
+-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
++                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
          self.recv_state.recv_limiter.finish_cycle(get_time);
          let poll_res = poll_res?;
 -        if poll_res.received_connection_packet {
@@ -179,8 +180,11 @@
              recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
          }
      }
-@@ -778,20 +819,20 @@
-         now: Instant,
+@@ -775,24 +816,28 @@
+         endpoint: &mut proto::Endpoint,
+         socket: &dyn AsyncUdpSocket,
+         runtime: &dyn Runtime,
+-        now: Instant,
      ) -> Result<PollProgress, io::Error> {
          let mut received_connection_packet = false;
 +        let batch = self.recv_batch;
@@ -204,8 +208,14 @@
 -            match socket.poll_recv(cx, &mut iovs, &mut metas) {
 +            match socket.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
                  Poll::Ready(Ok(msgs)) => {
++                    // Dated now, after the read: this loop goes on reading
++                    // for a while, and a time taken before it would date a
++                    // datagram that arrives meanwhile before its arrival,
++                    // and before the packet it acknowledges was sent.
++                    let now = runtime.now();
                      self.recv_limiter.record_work(msgs);
                      for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
+                         let mut data: BytesMut = buf[0..meta.len].into();
 --- a/src/runtime.rs
 +++ b/src/runtime.rs
 @@ -79,6 +79,16 @@

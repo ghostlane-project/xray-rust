@@ -130,6 +130,131 @@ mod tests {
         .expect("the endpoint driver polls its socket")
     }
 
+    /// Takes `read_takes` to hand over each batch it has, as a read does
+    /// that the endpoint is still inside when the datagrams arrive.
+    #[derive(Debug)]
+    struct SlowRead {
+        inner: Arc<dyn AsyncUdpSocket>,
+        read_takes: Duration,
+    }
+
+    impl AsyncUdpSocket for SlowRead {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            self.inner.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+            self.inner.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let read = std::task::ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            std::thread::sleep(self.read_takes);
+            Poll::Ready(Ok(read))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.local_addr()
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            self.inner.max_transmit_segments()
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            self.inner.max_receive_segments()
+        }
+
+        fn may_fragment(&self) -> bool {
+            self.inner.may_fragment()
+        }
+    }
+
+    /// A server and the client's settings for it, on a certificate of their own.
+    fn loopback_configs(server_name: &str) -> (quinn::ServerConfig, quinn::ClientConfig) {
+        use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![server_name.to_owned()]).unwrap();
+        let certificate = cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (
+            quinn::ServerConfig::with_crypto(Arc::new(
+                QuicServerConfig::try_from(server_tls).unwrap(),
+            )),
+            quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap())),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_datagram_is_dated_when_its_read_returns() {
+        // Every read on the client takes this long, so nothing it receives
+        // can answer a packet younger than this. A round trip measured
+        // shorter dated a datagram before the read that returned it.
+        let read_takes = Duration::from_millis(50);
+        let (server_config, client_config) = loopback_configs("quic.test");
+        let server =
+            quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let server_address = server.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            connection.closed().await;
+        });
+
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let socket = quinn::Runtime::wrap_udp_socket(
+            &*runtime,
+            std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap(),
+        )
+        .unwrap();
+        let mut client = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Arc::new(SlowRead {
+                inner: socket,
+                read_takes,
+            }),
+            runtime,
+        )
+        .unwrap();
+        client.set_default_client_config(client_config);
+        let connection = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.connect(server_address, "quic.test").unwrap(),
+        )
+        .await
+        .expect("the handshake completes")
+        .unwrap();
+
+        assert!(
+            connection.rtt() >= read_takes,
+            "the round trip is {:?} and a read alone takes {read_takes:?}",
+            connection.rtt()
+        );
+        connection.close(0u32.into(), b"");
+        serving.abort();
+    }
+
     #[tokio::test]
     async fn a_capped_endpoint_offers_only_its_batch_of_gro_slots() {
         let slot = 1_472 * 64;

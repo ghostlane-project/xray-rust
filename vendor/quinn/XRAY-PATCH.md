@@ -35,4 +35,14 @@ upstream dropped those with the socket, and read what had arrived earlier
 only at the next packet on the new socket. QUIC sends a DATAGRAM frame once,
 so a tunnel over datagrams lost its packets of that moment.
 
+The endpoint dates a received batch when its read returns, where upstream
+dated every batch of one driver poll with a time taken before the first read.
+That loop reads for up to its work limit, and a datagram that arrives during
+it was dated before its arrival: an acknowledgement of a packet the
+connection had sent meanwhile gave a round trip near zero. On a path of tens
+of microseconds, such as loopback or one site, that became the minimum round
+trip, and a congestion controller that sizes its window from it held the
+window at a few datagrams until its next probe of the round trip.
+`poll_socket` no longer takes the time as an argument.
+
 All other source is unchanged. Apply XRAY-PATCH.diff with zero fuzz.

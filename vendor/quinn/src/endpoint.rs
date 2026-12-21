@@ -518,7 +518,7 @@ impl State {
         if let Some(socket) = &self.prev_socket {
             match self
                 .recv_state
-                .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now)
+                .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime)
             {
                 // The work limiter may end the poll with datagrams left in the
                 // old socket and no waker registered on it: come back for
@@ -532,7 +532,7 @@ impl State {
         };
         let poll_res =
             self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
         if poll_res.received_connection_packet
@@ -816,7 +816,6 @@ impl RecvState {
         endpoint: &mut proto::Endpoint,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
-        now: Instant,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let batch = self.recv_batch;
@@ -834,6 +833,11 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
                 Poll::Ready(Ok(msgs)) => {
+                    // Dated now, after the read: this loop goes on reading
+                    // for a while, and a time taken before it would date a
+                    // datagram that arrives meanwhile before its arrival,
+                    // and before the packet it acknowledges was sent.
+                    let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data: BytesMut = buf[0..meta.len].into();
