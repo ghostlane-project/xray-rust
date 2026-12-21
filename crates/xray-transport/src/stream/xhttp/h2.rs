@@ -134,8 +134,10 @@ const GO_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
 /// `SETTINGS_MAX_HEADER_LIST_SIZE`.
 const GO_MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
 
-/// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
-const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+/// Bounds the copy made by one [`AsyncWrite::poll_write`] call, and a DATA
+/// frame of a packet-up upload. It is the packet pipe's chunk, so a full frame
+/// is exactly one full chunk.
+const MAX_UPLOAD_DATA_BYTES: usize = super::packet_pipe::CHUNK_BYTES;
 
 /// x/net/http2's default `Transport.PingTimeout`.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -652,9 +654,12 @@ pub struct H2Upload {
 impl H2Upload {
     /// Sends `body` and ends the request with it. Each DATA frame is as large
     /// as h2 grants, at most [`MAX_UPLOAD_DATA_BYTES`], and is taken with
-    /// [`Buf::copy_to_bytes`]: a `Bytes` body is shared, never copied, and a
-    /// packet-up payload shares its chunks and copies only a frame that
-    /// crosses a chunk's end.
+    /// [`Buf::copy_to_bytes`]: a `Bytes` body is shared, never copied. A
+    /// packet-up payload's chunks are that size, so a full frame cut at a
+    /// chunk's start is the chunk itself, shared; a frame that crosses a
+    /// chunk's end (after a grant that ended inside a chunk) is copied once
+    /// into a block of its own length, at most 16 KiB, until the payload's
+    /// end.
     pub(crate) async fn send_owned<B: Buf>(&mut self, mut body: B) -> Result<(), H2Error> {
         while body.has_remaining() {
             poll_fn(|cx| {
@@ -1243,5 +1248,135 @@ mod tests {
                 H2ReceiveWindow::Fixed(8 << 20)
             );
         }
+    }
+
+    /// The upload loop against a real HTTP/2 peer whose windows run out: the
+    /// stream window (20 000 bytes, no multiple of a chunk) so grants end
+    /// inside chunks, and, for a while, the connection window too.
+    #[tokio::test]
+    async fn a_packet_payload_is_sent_whole_through_exhausted_windows() {
+        use crate::stream::xhttp::packet_pipe::{packet_pipe, CHUNK_BYTES};
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{sleep, timeout};
+
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let frames = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = {
+            let (frames, received) = (Arc::clone(&frames), Arc::clone(&received));
+            tokio::spawn(async move {
+                let mut connection = h2::server::Builder::new()
+                    .initial_window_size(20_000)
+                    .handshake::<_, Bytes>(server_io)
+                    .await
+                    .unwrap();
+                let mut done_tx = Some(done_tx);
+                while let Some(accepted) = connection.accept().await {
+                    let (request, mut respond) = accepted.unwrap();
+                    let (frames, received) = (Arc::clone(&frames), Arc::clone(&received));
+                    let main = request.uri().path() == "/main";
+                    let done_tx = if main { done_tx.take() } else { None };
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        if !main {
+                            // Holds its 20 000 bytes of the connection window.
+                            while let Some(data) = body.data().await {
+                                data.unwrap();
+                            }
+                            sleep(Duration::from_millis(400)).await;
+                            return;
+                        }
+                        while let Some(data) = body.data().await {
+                            let data = data.unwrap();
+                            let end = body.is_end_stream();
+                            frames.lock().unwrap().push((data.len(), end));
+                            received.lock().unwrap().extend_from_slice(&data);
+                            sleep(Duration::from_millis(3)).await;
+                            body.flow_control().release_capacity(data.len()).unwrap();
+                        }
+                        let _ = respond.send_response(
+                            http::Response::builder().status(200).body(()).unwrap(),
+                            true,
+                        );
+                        if let Some(done) = done_tx {
+                            let _ = done.send(());
+                        }
+                    });
+                }
+            })
+        };
+
+        let client = connect_h2(Box::new(client_io)).await.unwrap();
+        let request = |path: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://example.test{path}"))
+                .body(())
+                .unwrap()
+        };
+        // Three streams that the peer does not release take 60 000 of the
+        // connection's 65 535 bytes for 400 ms.
+        let mut ballast = Vec::new();
+        for _ in 0..3 {
+            let (mut upload, response) = client.start_streaming(request("/ballast")).await.unwrap();
+            upload
+                .send_owned(Bytes::from(vec![0; 20_000]))
+                .await
+                .unwrap();
+            ballast.push((upload, response));
+        }
+
+        let (mut writer, mut reader) = packet_pipe(2 << 20);
+        let mut expected = Vec::new();
+        for (index, len) in [128 * 1024, 100_000, 5_000, 128 * 1024, 77_777, 300_000]
+            .into_iter()
+            .enumerate()
+        {
+            let bytes: Vec<u8> = (0..len).map(|byte| (byte * 13 + index * 5) as u8).collect();
+            writer.write_all(&bytes).await.unwrap();
+            expected.extend_from_slice(&bytes);
+        }
+        let payload = reader.take_payload().await.unwrap();
+
+        let (mut upload, _response) = client.start_streaming(request("/main")).await.unwrap();
+        timeout(Duration::from_secs(10), upload.send_owned(payload))
+            .await
+            .expect("the upload stalled")
+            .unwrap();
+        timeout(Duration::from_secs(10), done_rx)
+            .await
+            .expect("the peer did not see the end of the body")
+            .unwrap();
+
+        let frames = frames.lock().unwrap();
+        assert!(
+            *received.lock().unwrap() == expected,
+            "bytes lost or reordered"
+        );
+        assert_eq!(
+            frames.iter().map(|frame| frame.0).sum::<usize>(),
+            expected.len()
+        );
+        assert!(frames.iter().all(|frame| frame.0 <= CHUNK_BYTES));
+        // The connection window left by the ballast, 65 535 - 3 * 20 000 =
+        // 5 535 bytes, is the smallest grant the main stream meets, so frames
+        // average well over 4 KiB: at most `total / 4096` of them, 182 here.
+        // A frame cut at every chunk's end also leaves tails of a few hundred
+        // bytes and made 988.
+        assert!(
+            frames.len() <= expected.len().div_ceil(4096),
+            "{} DATA frames for {} bytes",
+            frames.len(),
+            expected.len()
+        );
+        let (last, rest) = frames.split_last().unwrap();
+        assert!(last.1, "the last frame did not end the stream");
+        assert!(
+            rest.iter().any(|frame| frame.0 < CHUNK_BYTES),
+            "no frame was cut short by a grant: {frames:?}"
+        );
+        drop(ballast);
+        server.abort();
     }
 }
