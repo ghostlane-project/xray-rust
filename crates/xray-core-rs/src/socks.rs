@@ -66,7 +66,6 @@ const SOCKS_UDP_BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKS_VLESS_UDP_FLUSH_BATCH: usize = 16;
 const SOCKS_VLESS_UDP_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
 const SOCKS_TCP_SNIFF_BUFFER_SIZE: usize = 8 * 1024;
-const SOCKS_TCP_SNIFF_TIMEOUT: Duration = Duration::from_millis(250);
 /// Free room a `FWD_UDP` association keeps in its read buffer: a frame of a
 /// datagram that fits a 1,500-byte path, with its header. A larger frame
 /// reserves the rest of itself once its header is in.
@@ -1093,7 +1092,7 @@ pub(crate) async fn read_tcp_sniff_payload<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let deadline = tokio::time::Instant::now() + SOCKS_TCP_SNIFF_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + crate::sniffing::TCP_SNIFF_WAIT;
     let mut buffer = Vec::with_capacity(SOCKS_TCP_SNIFF_BUFFER_SIZE);
 
     while buffer.len() < SOCKS_TCP_SNIFF_BUFFER_SIZE {
@@ -2876,6 +2875,61 @@ mod tests {
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// A flow whose first bytes begin no protocol the sniffer names goes on
+    /// at once: more bytes could not name it.
+    #[tokio::test(start_paused = true)]
+    async fn first_bytes_that_begin_no_protocol_are_not_waited_on() {
+        use tokio::io::AsyncWriteExt;
+
+        let first_bytes = b"\x00\x00\x00\x08\x04\xd2\x16\x2f";
+        let target = Target::new(
+            TargetAddr::Ip("192.0.2.1".parse().unwrap()),
+            5432,
+            Network::Tcp,
+        );
+        let (mut client, mut inbound) = tokio::io::duplex(64);
+        client.write_all(first_bytes).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (payload, sniffed) = super::read_tcp_sniff_payload(
+            &mut inbound,
+            &http_sniffing_config(true),
+            &target,
+            false,
+        )
+        .await;
+
+        assert_eq!(&payload[..], first_bytes);
+        assert_eq!(sniffed, crate::sniffing::TcpSniffed::default());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        drop(client);
+    }
+
+    /// A flow that says nothing first goes on after Xray-core's own wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_flow_is_waited_on_as_long_as_xray_core_waits() {
+        let target = Target::new(
+            TargetAddr::Ip("192.0.2.1".parse().unwrap()),
+            25,
+            Network::Tcp,
+        );
+        let (client, mut inbound) = tokio::io::duplex(64);
+
+        let started = tokio::time::Instant::now();
+        let (payload, sniffed) = super::read_tcp_sniff_payload(
+            &mut inbound,
+            &http_sniffing_config(true),
+            &target,
+            false,
+        )
+        .await;
+
+        assert!(payload.is_empty());
+        assert_eq!(sniffed, crate::sniffing::TcpSniffed::default());
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(200));
+        drop(client);
     }
 
     fn http_sniffing_config(route_only: bool) -> InboundSniffingConfig {

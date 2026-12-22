@@ -77,7 +77,6 @@ const TCP_BUFFER_SIZE: usize = 32 * 1024;
 /// IPv4 and TCP headers without options: the largest MSS a link MTU admits.
 const TCP_IPV4_HEADERS_LEN: usize = 40;
 const TUN_TCP_SNIFF_BUFFER_SIZE: usize = 8 * 1024;
-const TUN_TCP_SNIFF_TIMEOUT: Duration = Duration::from_millis(250);
 const STACK_EVENT_CHANNEL_DEPTH: usize = 64;
 const TCP_BRIDGE_CHANNEL_DEPTH: usize = 256;
 const MOBILE_TCP_BRIDGE_CHANNEL_DEPTH: usize = 128;
@@ -3274,7 +3273,7 @@ async fn read_tun_tcp_sniff_payload(
 ) -> Option<(VecDeque<StackToRemoteData>, crate::sniffing::TcpSniffed)> {
     let mut initial_upload = VecDeque::new();
     let mut sniff_buffer = BytesMut::with_capacity(TUN_TCP_SNIFF_BUFFER_SIZE);
-    let timeout = sleep(TUN_TCP_SNIFF_TIMEOUT);
+    let timeout = sleep(crate::sniffing::TCP_SNIFF_WAIT);
     tokio::pin!(timeout);
 
     loop {

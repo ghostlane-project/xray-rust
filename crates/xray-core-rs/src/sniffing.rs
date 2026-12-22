@@ -133,6 +133,10 @@ pub(crate) fn should_sniff_udp(
                 .any(|override_kind| matches!(override_kind, SniffingDestination::Quic)))
 }
 
+/// How long an inbound waits for a TCP flow's first bytes before it goes on
+/// without a name: the deadline of Xray-core's dispatcher.
+pub(crate) const TCP_SNIFF_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// What sniffing a TCP flow's first bytes found once it is over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TcpSniffed {
@@ -165,8 +169,12 @@ impl TcpSniff {
 
 /// Sniffs a TCP flow's first bytes with Xray-core's TCP sniffers, in their
 /// order: HTTP, TLS, BitTorrent. As there, the flow is unknown once every
-/// sniffer has ruled it out. `complete` says no more bytes will come, so an
-/// HTTP request whose headers were cut short is still read.
+/// sniffer has ruled it out. A sniffer rules a flow out as soon as its bytes
+/// stop reading as that protocol's opening, where Xray-core first waits for a
+/// length (3 to 7 bytes, 5 and 20): what it names is the same, and a flow
+/// that opens with a few bytes of something else is not held for the wait.
+/// `complete` says no more bytes will come, so an HTTP request whose headers
+/// were cut short is still read.
 /// `record_attributes` keeps what the HTTP sniffer records for `attrs`.
 pub(crate) fn sniff_tcp_initial_payload(
     config: &InboundSniffingConfig,
@@ -202,7 +210,7 @@ pub(crate) fn sniff_tcp_initial_payload(
                 });
             }
         }
-        None => undecided = true,
+        None => undecided |= begins_an_http_method(payload),
         Some(false) => {}
     }
     match tls_record(payload) {
@@ -221,8 +229,8 @@ pub(crate) fn sniff_tcp_initial_payload(
         TlsRecord::Partial => undecided = true,
         TlsRecord::NotTls => {}
     }
-    if payload.len() < 20 {
-        undecided = true;
+    if payload.len() < BITTORRENT_HANDSHAKE.len() {
+        undecided |= BITTORRENT_HANDSHAKE.starts_with(payload);
     } else if is_bittorrent_handshake(payload) {
         return TcpSniff::Done(TcpSniffed {
             sniffed: Some(Sniffed {
@@ -258,11 +266,15 @@ enum TlsRecord {
 }
 
 fn tls_record(payload: &[u8]) -> TlsRecord {
+    // Decided on the bytes that are there: a header cut short is still a
+    // record's only while it reads as one.
+    if payload.first().is_some_and(|kind| *kind != 0x16)
+        || payload.get(1).is_some_and(|major| *major != 3)
+    {
+        return TlsRecord::NotTls;
+    }
     if payload.len() < 5 {
         return TlsRecord::Partial;
-    }
-    if payload[0] != 0x16 || payload[1] != 3 {
-        return TlsRecord::NotTls;
     }
     let length = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
     if payload.len() < 5 + length {
@@ -272,19 +284,16 @@ fn tls_record(payload: &[u8]) -> TlsRecord {
     }
 }
 
+/// The methods Xray-core's HTTP sniffer reads, in its order.
+const HTTP_METHODS: [&[u8]; 7] = [
+    b"get", b"post", b"head", b"put", b"delete", b"options", b"connect",
+];
+
 /// Xray-core's `beginWithHTTPMethod`: one of seven methods,
 /// case-insensitively. `None` is a payload too short to tell, decided at the
 /// first method longer than it, as there.
 fn begins_with_http_method(payload: &[u8]) -> Option<bool> {
-    for method in [
-        &b"get"[..],
-        b"post",
-        b"head",
-        b"put",
-        b"delete",
-        b"options",
-        b"connect",
-    ] {
+    for method in HTTP_METHODS {
         if payload.len() >= method.len() && payload[..method.len()].eq_ignore_ascii_case(method) {
             return Some(true);
         }
@@ -295,9 +304,19 @@ fn begins_with_http_method(payload: &[u8]) -> Option<bool> {
     Some(false)
 }
 
+/// Whether more bytes could make `payload` open with one of the methods
+/// `begins_with_http_method` reads: it is the start of one, and shorter.
+fn begins_an_http_method(payload: &[u8]) -> bool {
+    HTTP_METHODS.iter().any(|method| {
+        payload.len() < method.len() && method[..payload.len()].eq_ignore_ascii_case(payload)
+    })
+}
+
 /// The BitTorrent peer handshake's opening: a length of 19 and its name.
+const BITTORRENT_HANDSHAKE: &[u8; 20] = b"\x13BitTorrent protocol";
+
 fn is_bittorrent_handshake(payload: &[u8]) -> bool {
-    payload.len() >= 20 && payload[0] == 19 && &payload[1..20] == b"BitTorrent protocol"
+    payload.starts_with(BITTORRENT_HANDSHAKE)
 }
 
 /// Xray-core's `SniffUTP`: a uTP version 1 `ST_SYN` packet with no time
@@ -1411,10 +1430,50 @@ mod tests {
             sniff_tcp_initial_payload(&tls_only, &original_ip_target(), ssh, false, false),
             TcpSniff::Done(TcpSniffed::default())
         );
+        // Nor can it once the bytes so far begin none of them.
         assert_eq!(
             sniff_tcp_initial_payload(&tls_only, &original_ip_target(), b"SSH-2.0", false, false),
-            TcpSniff::NeedMore
+            TcpSniff::Done(TcpSniffed::default())
         );
+    }
+
+    #[test]
+    fn first_bytes_that_begin_no_protocol_are_decided_at_once() {
+        let config = sniffing_config(true);
+        let target = original_ip_target();
+        // None of these can grow into an HTTP method, a TLS record or a
+        // BitTorrent handshake, whatever arrives after them.
+        for payload in [
+            &b"SSH-2.0"[..],
+            b"D 2147483648\n",
+            b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
+            b"*1\r\n$4\r\nPING\r\n",
+            b"\x00",
+            b"\x16\x02",
+            b"\x13Bittorrent",
+        ] {
+            assert_eq!(
+                sniff_tcp_initial_payload(&config, &target, payload, false, false),
+                TcpSniff::Done(TcpSniffed::default()),
+                "{payload:?}"
+            );
+        }
+        // Each of these is how one of them begins.
+        for payload in [
+            &b""[..],
+            b"GE",
+            b"conn",
+            b"\x16",
+            b"\x16\x03\x01\x02",
+            b"\x13",
+            b"\x13BitTorrent proto",
+        ] {
+            assert_eq!(
+                sniff_tcp_initial_payload(&config, &target, payload, false, false),
+                TcpSniff::NeedMore,
+                "{payload:?}"
+            );
+        }
     }
 
     #[test]
