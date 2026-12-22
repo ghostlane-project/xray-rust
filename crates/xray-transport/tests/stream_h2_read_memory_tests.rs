@@ -273,7 +273,7 @@ async fn retained_after_download(frame: usize) -> (isize, String) {
     let client = connect_h2_with_window(
         Box::new(client_io),
         None,
-        H2ReceiveWindow::Fixed(DOWNLOAD_LEN as u32),
+        H2ReceiveWindow::fixed(DOWNLOAD_LEN as u32, xray_transport::MemoryClass::Standard),
     )
     .await
     .unwrap();

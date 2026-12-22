@@ -3497,7 +3497,10 @@ mod xmux_reservation_tests {
         };
         let manager = XmuxManager::new(
             policy,
-            H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+            H2ReceiveWindow::fixed(
+                super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW,
+                crate::MemoryClass::Standard,
+            ),
             MAX_H1_IDLE_UPLOAD_STREAMS,
             rng,
             Arc::new(Instant::now),

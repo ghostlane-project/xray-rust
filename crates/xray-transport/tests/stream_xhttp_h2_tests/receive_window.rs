@@ -118,10 +118,11 @@ async fn response_pair(
     (pending.open().await.unwrap(), send)
 }
 
-/// Credit for a sixteenth of the window goes back while the window is still
-/// open, not only after a third of it has been read.
+/// On a desktop 4 KiB read returns its credit while the window is still open,
+/// as x/net/http2's `inflowMinRefresh` does, not only after a sixteenth of it
+/// has been read.
 #[tokio::test(start_paused = true)]
-async fn a_sixteenth_of_the_window_read_returns_its_credit_while_the_window_is_open() {
+async fn four_kibibytes_read_return_their_credit_while_the_window_is_open() {
     let (client, mut server) = pair().await;
     let client = client.with_byte_budget(budget_of(MemoryClass::Standard));
     let (mut body, mut send) = response_pair(&client, &mut server).await;
@@ -129,7 +130,7 @@ async fn a_sixteenth_of_the_window_read_returns_its_credit_while_the_window_is_o
         .await
         .unwrap();
 
-    let mut bytes = vec![0; STREAM_WINDOW / 16];
+    let mut bytes = vec![0; 4 * 1024];
     body.read_exact(&mut bytes).await.unwrap();
 
     timeout(
@@ -137,14 +138,14 @@ async fn a_sixteenth_of_the_window_read_returns_its_credit_while_the_window_is_o
         send_bytes(&mut send, STREAM_WINDOW * 3 / 4 + bytes.len()),
     )
     .await
-    .expect("reading a sixteenth of the window returns its credit");
+    .expect("reading 4 KiB returns its credit");
     assert_blocked(&mut send).await;
     drop(body);
     server.close().await;
 }
 
 /// A smaller read keeps its credit while the sender has window left, so a
-/// fast reader does not send a WINDOW_UPDATE for every read.
+/// reader of small pieces does not send a WINDOW_UPDATE for each.
 #[tokio::test(start_paused = true)]
 async fn a_smaller_read_keeps_its_credit_while_the_window_is_open() {
     let (client, mut server) = pair().await;
@@ -154,12 +155,41 @@ async fn a_smaller_read_keeps_its_credit_while_the_window_is_open() {
         .await
         .unwrap();
 
-    let mut bytes = vec![0; STREAM_WINDOW / 32];
+    let mut bytes = vec![0; 4 * 1024 - 1];
     body.read_exact(&mut bytes).await.unwrap();
 
     timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW * 3 / 4))
         .await
         .unwrap();
+    assert_blocked(&mut send).await;
+    drop(body);
+    server.close().await;
+}
+
+/// A phone's window returns its credit a sixteenth of the opening window at a
+/// time: a read of half that keeps its credit, and the whole of it goes back.
+#[tokio::test(start_paused = true)]
+async fn a_phones_window_returns_its_credit_in_sixteenths() {
+    const WINDOW: usize = 1024 * 1024;
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let budget = budget_of(MemoryClass::Constrained);
+    let (client, mut server) = pair_over(client_io, server_io, ADAPTIVE, budget).await;
+    let (mut body, mut send) = response_pair(&client, &mut server).await;
+    timeout(DEADLINE, send_bytes(&mut send, WINDOW / 4))
+        .await
+        .unwrap();
+
+    let mut bytes = vec![0; WINDOW / 32];
+    body.read_exact(&mut bytes).await.unwrap();
+    timeout(DEADLINE, send_bytes(&mut send, WINDOW * 3 / 4))
+        .await
+        .unwrap();
+    assert_blocked(&mut send).await;
+
+    body.read_exact(&mut bytes).await.unwrap();
+    timeout(DEADLINE, send_bytes(&mut send, WINDOW / 16))
+        .await
+        .expect("reading a sixteenth of the window returns its credit");
     assert_blocked(&mut send).await;
     drop(body);
     server.close().await;
@@ -489,7 +519,11 @@ async fn download_over_a_long_link(window: H2ReceiveWindow) -> Duration {
 /// more round trips, 280 ms; growing to 4 MiB brings that under five.
 #[tokio::test(start_paused = true)]
 async fn an_adaptive_window_grows_for_a_reader_that_keeps_up() {
-    let fixed = download_over_a_long_link(H2ReceiveWindow::Fixed(1024 * 1024)).await;
+    let fixed = download_over_a_long_link(H2ReceiveWindow::fixed(
+        1024 * 1024,
+        MemoryClass::Constrained,
+    ))
+    .await;
     let adaptive = download_over_a_long_link(ADAPTIVE).await;
 
     assert!(
@@ -500,6 +534,142 @@ async fn an_adaptive_window_grows_for_a_reader_that_keeps_up() {
         adaptive < Duration::from_millis(200),
         "adaptive took {adaptive:?}"
     );
+}
+
+/// Only the stream whose reader keeps up gets a larger window. A response
+/// nobody reads stays at the opening one while a download beside it grows
+/// its own, and so does a response opened after that: twenty stalled
+/// downloads on a phone held up to 4 MiB each, and 65 MiB between them.
+#[tokio::test(start_paused = true)]
+async fn a_growing_download_leaves_a_stalled_ones_window_alone() {
+    const MIB: usize = 1024 * 1024;
+    let (client_io, server_io) = delayed_link(Duration::from_millis(20));
+    let budget = budget_of(MemoryClass::Constrained);
+    let (client, mut server) = pair_over(client_io, server_io, ADAPTIVE, budget).await;
+    let (stalled, mut send_stalled) = response_pair(&client, &mut server).await;
+    timeout(DEADLINE, send_bytes(&mut send_stalled, MIB))
+        .await
+        .unwrap();
+
+    let (mut body, mut send) = response_pair(&client, &mut server).await;
+    let sender = tokio::spawn(async move {
+        send_bytes(&mut send, 16 * MIB).await;
+        send
+    });
+    let mut bytes = vec![0; 16 * MIB];
+    let started = Instant::now();
+    timeout(DEADLINE, body.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    // At the opening 1 MiB it takes sixteen round trips, 640 ms.
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "the download beside it did not grow: {elapsed:?}"
+    );
+
+    // Long enough for every credit frame to have crossed the link.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_blocked(&mut send_stalled).await;
+    let (later, mut send_later) = response_pair(&client, &mut server).await;
+    timeout(DEADLINE, send_bytes(&mut send_later, MIB))
+        .await
+        .unwrap();
+    assert_blocked(&mut send_later).await;
+    drop((stalled, later, body));
+    drop(sender.await.unwrap());
+    server.close().await;
+}
+
+/// However many downloads grew their windows before their readers stopped,
+/// their peers can fill no more than the opening windows and what the budget
+/// lends between them; and a stream that ends gives its part back.
+#[tokio::test(start_paused = true)]
+async fn downloads_that_grew_and_stopped_hold_no_more_than_the_budget_lends() {
+    const MIB: usize = 1024 * 1024;
+    const STREAMS: usize = 3;
+    let budget = budget_of(MemoryClass::Constrained);
+    let (client_io, server_io) = delayed_link(Duration::from_millis(20));
+    let (client, mut server) = pair_over(client_io, server_io, ADAPTIVE, budget).await;
+    let mut open = Vec::new();
+    for _ in 0..STREAMS {
+        let (mut body, mut send) = response_pair(&client, &mut server).await;
+        let mut bytes = vec![0; 16 * MIB];
+        let ((), read) = timeout(DEADLINE, async {
+            tokio::join!(
+                send_bytes(&mut send, bytes.len()),
+                body.read_exact(&mut bytes)
+            )
+        })
+        .await
+        .unwrap();
+        read.unwrap();
+        open.push((body, send));
+    }
+    let lent = budget.usage().window_loans;
+    assert_eq!(lent, budget.window_loan_cap(), "three would take 9 MiB");
+
+    // Nobody reads any more: each peer sends all it may.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut filled = 0;
+    for (_, send) in &mut open {
+        while timeout(Duration::from_millis(25), send_bytes(send, 16 * 1024))
+            .await
+            .is_ok()
+        {
+            filled += 16 * 1024;
+        }
+    }
+    assert!(
+        filled <= STREAMS * MIB + lent,
+        "{filled} bytes queued on {STREAMS} opening windows and {lent} lent"
+    );
+    drop(open);
+    assert_eq!(budget.usage().window_loans, 0);
+    server.close().await;
+}
+
+/// A download that slowed to a trickle gives its larger window back as its
+/// reader takes bytes, so the next download can grow; and one that speeds up
+/// again gets it back.
+#[tokio::test(start_paused = true)]
+async fn a_download_that_slows_down_gives_its_larger_window_back() {
+    const MIB: usize = 1024 * 1024;
+    let budget = budget_of(MemoryClass::Constrained);
+    let (client_io, server_io) = delayed_link(Duration::from_millis(20));
+    let (client, mut server) = pair_over(client_io, server_io, ADAPTIVE, budget).await;
+    let (mut body, mut send) = response_pair(&client, &mut server).await;
+    let mut bytes = vec![0; 16 * MIB];
+    let ((), read) = tokio::join!(
+        send_bytes(&mut send, bytes.len()),
+        body.read_exact(&mut bytes)
+    );
+    read.unwrap();
+    let grown = budget.usage().window_loans;
+    assert_eq!(grown, 3 * MIB, "4 MiB from an opening 1 MiB");
+
+    // 64 KiB a second for a minute: 3.75 MiB, more than it borrowed.
+    let mut piece = vec![0; 64 * 1024];
+    for _ in 0..60 {
+        send_bytes(&mut send, piece.len()).await;
+        body.read_exact(&mut piece).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(budget.usage().window_loans, 0, "it still holds the loan");
+    timeout(DEADLINE, send_bytes(&mut send, MIB)).await.unwrap();
+    assert_blocked(&mut send).await;
+
+    let mut rest = vec![0; MIB];
+    body.read_exact(&mut rest).await.unwrap();
+    let ((), read) = tokio::join!(
+        send_bytes(&mut send, bytes.len()),
+        body.read_exact(&mut bytes)
+    );
+    read.unwrap();
+    assert_eq!(budget.usage().window_loans, grown);
+    drop((body, send));
+    server.close().await;
 }
 
 /// Under a spent budget a reader's credit waits for its queue: a reader that

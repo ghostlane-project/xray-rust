@@ -1608,6 +1608,30 @@ impl OpaqueStreamRef {
             .release_capacity(capacity, &mut stream, &mut me.actions.task)
     }
 
+    /// xray-rust: see `FlowControl::extend_window`.
+    pub(crate) fn extend_window(&mut self, by: WindowSize) -> Result<(), UserError> {
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.key);
+
+        me.actions
+            .recv
+            .extend_window(by, &mut stream, &mut me.actions.task)
+    }
+
+    /// xray-rust: see `FlowControl::release_and_shrink`.
+    pub(crate) fn release_and_shrink(&mut self, by: WindowSize) -> Result<(), UserError> {
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.key);
+
+        me.actions
+            .recv
+            .release_and_shrink(by, &mut stream, &mut me.actions.task)
+    }
+
     /// Clear the receive queue and set the status to no longer receive data frames.
     pub(crate) fn clear_recv_buffer(&mut self) {
         let mut me = self.inner.lock().unwrap();

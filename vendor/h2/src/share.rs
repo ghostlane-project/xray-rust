@@ -537,6 +537,35 @@ impl FlowControl {
             .release_capacity(sz as proto::WindowSize)
             .map_err(Into::into)
     }
+
+    /// xray-rust: lets the peer send `sz` bytes more on this stream than its
+    /// window allows, whatever has been read: the stream's window is `sz`
+    /// larger from now on. The connection's window is not touched, nor is
+    /// any other stream's.
+    ///
+    /// # Errors
+    ///
+    /// The window would pass 2^31 - 1 bytes.
+    pub fn extend_window(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .extend_window(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
+
+    /// xray-rust: as [`Self::release_capacity`], but the stream's own window
+    /// does not get the bytes back: it is `sz` smaller from now on. The
+    /// connection's window is whole again, as after any release.
+    pub fn release_and_shrink(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .release_and_shrink(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
 }
 
 // ===== impl PingPong =====

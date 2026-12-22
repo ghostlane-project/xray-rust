@@ -21,11 +21,13 @@
 //! gRPC counts DATA as it arrives, where grpc-go does — see [`DataArrivals`]
 //! for the server policy that depends on it.
 //!
-//! XHTTP uses the same estimator on a [`MemoryClass::Constrained`] host, where
-//! it opens with a smaller window than Go's 4 MiB and grows to it only for a
-//! reader that keeps up (see `super::xhttp::h2`). That is why XHTTP counts what
-//! its reader takes instead; Go's HTTP/2 server, unlike grpc-go's, has no ping
-//! policy to trip.
+//! XHTTP runs the same pings on a [`MemoryClass::Constrained`] host for their
+//! round trip alone. There it opens with a smaller window than Go's 4 MiB,
+//! and each stream grows its own for a reader that keeps up
+//! (`super::h2_budget::WindowGrowth`): a SETTINGS would raise the stalled
+//! streams' windows too, and theirs is the memory a phone cannot spare. XHTTP
+//! counts what its reader takes; Go's HTTP/2 server, unlike grpc-go's, has no
+//! ping policy to trip.
 //!
 //! Nothing is sent before data arrives, so an opening burst is unchanged.
 //! Two differences from grpc-go remain:
@@ -153,6 +155,8 @@ pub(crate) struct BdpSampler {
     data: Notify,
     /// A grown window the driver has not applied yet, or zero.
     pending_window: AtomicU32,
+    /// The shortest round trip a sample's PING took, in microseconds, or zero.
+    rtt_micros: AtomicU32,
     driver: AtomicWaker,
 }
 
@@ -206,6 +210,23 @@ impl BdpSampler {
 
     fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed)
+    }
+
+    /// The shortest round trip seen so far, once one PING was answered.
+    pub(crate) fn rtt(&self) -> Option<Duration> {
+        match self.rtt_micros.load(Ordering::Relaxed) {
+            0 => None,
+            micros => Some(Duration::from_micros(u64::from(micros))),
+        }
+    }
+
+    /// Only the ping loop writes it, so a load and a store are enough.
+    fn record_rtt(&self, rtt: Duration) {
+        let micros = u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX).max(1);
+        let shortest = self.rtt_micros.load(Ordering::Relaxed);
+        if shortest == 0 || micros < shortest {
+            self.rtt_micros.store(micros, Ordering::Relaxed);
+        }
     }
 }
 
@@ -308,7 +329,9 @@ impl BdpPings {
             if !acknowledged {
                 break;
             }
-            match self.estimator.calculate(bytes, sent.elapsed()) {
+            let rtt = sent.elapsed();
+            self.sampler.record_rtt(rtt);
+            match self.estimator.calculate(bytes, rtt) {
                 Some(window) => {
                     unchanged = 0;
                     self.sampler.offer_window(window);

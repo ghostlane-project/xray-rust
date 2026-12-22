@@ -489,6 +489,51 @@ impl Recv {
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
+        self.queue_window_update(stream, task);
+
+        Ok(())
+    }
+
+    /// xray-rust: grows one stream's window by `by`, with no byte released.
+    pub fn extend_window(
+        &mut self,
+        by: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) -> Result<(), UserError> {
+        // The window the peer may ever see: what it has, what is on its way
+        // to it, and what it sent and nobody released.
+        let window = isize::from(stream.recv_flow.available()) as i64
+            + i64::from(stream.in_flight_recv_data);
+        if window + i64::from(by) > i64::from(MAX_WINDOW_SIZE) {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+        stream
+            .recv_flow
+            .assign_capacity(by)
+            .map_err(|_| UserError::ReleaseCapacityTooBig)?;
+        self.queue_window_update(stream, task);
+        Ok(())
+    }
+
+    /// xray-rust: releases `by` bytes to the connection and not to the
+    /// stream, whose window is that much smaller afterwards.
+    pub fn release_and_shrink(
+        &mut self,
+        by: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) -> Result<(), UserError> {
+        if by > stream.in_flight_recv_data {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+        self.release_connection_capacity(by, task);
+        stream.in_flight_recv_data -= by;
+        Ok(())
+    }
+
+    /// Queues the stream for a WINDOW_UPDATE if one is due.
+    fn queue_window_update(&mut self, stream: &mut store::Ptr, task: &mut Option<Waker>) {
         if stream
             .recv_flow
             .unclaimed_capacity_at(self.stream_window_update_threshold)
@@ -501,8 +546,6 @@ impl Recv {
                 task.wake();
             }
         }
-
-        Ok(())
     }
 
     /// Release any unclaimed capacity for a closed stream.
@@ -1282,6 +1325,66 @@ impl Recv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// xray-rust: one stream's window grows without a byte released, and gives
+    /// up released bytes the connection still gets back.
+    #[test]
+    fn one_streams_window_grows_and_shrinks_beside_the_connections() {
+        let config = config();
+        let mut recv = Recv::new(peer::Dyn::Client, &config);
+        let mut store = Store::new();
+        let mut stream = store.insert(
+            StreamId::from(1),
+            Stream::new(StreamId::from(1), 0, DEFAULT_INITIAL_WINDOW_SIZE),
+        );
+        stream.in_flight_recv_data = 1000;
+        recv.in_flight_data = 1000;
+        let window = isize::from(stream.recv_flow.available());
+        let connection = isize::from(recv.flow.available());
+
+        recv.extend_window(70_000, &mut stream, &mut None).unwrap();
+        assert_eq!(
+            isize::from(stream.recv_flow.available()),
+            window + 70_000
+        );
+        assert_eq!(isize::from(recv.flow.available()), connection);
+        assert!(stream.is_pending_window_update);
+
+        recv.release_and_shrink(400, &mut stream, &mut None)
+            .unwrap();
+        assert_eq!(
+            isize::from(stream.recv_flow.available()),
+            window + 70_000
+        );
+        assert_eq!(isize::from(recv.flow.available()), connection + 400);
+        assert_eq!(stream.in_flight_recv_data, 600);
+        assert_eq!(recv.in_flight_data, 600);
+
+        assert!(recv
+            .release_and_shrink(601, &mut stream, &mut None)
+            .is_err());
+        assert!(recv
+            .extend_window(MAX_WINDOW_SIZE, &mut stream, &mut None)
+            .is_err());
+    }
+
+    fn config() -> Config {
+        Config {
+            initial_max_send_streams: 0,
+            local_max_buffer_size: 0,
+            local_next_stream_id: 2.into(),
+            local_push_enabled: false,
+            extended_connect_protocol_enabled: false,
+            local_reset_duration: Duration::ZERO,
+            local_reset_max: 0,
+            remote_reset_max: 0,
+            remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            remote_max_initiated: None,
+            local_max_error_reset_streams: None,
+            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            local_stream_window_update_threshold: None,
+        }
+    }
 
     #[test]
     fn clear_recv_buffer_caps_capacity_before_overflow() {
