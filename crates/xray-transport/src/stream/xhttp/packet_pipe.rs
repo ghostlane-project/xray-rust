@@ -29,12 +29,12 @@ use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 use bytes::{Buf, Bytes};
+use ghostlane_atomic64::AtomicU64;
 use tokio::io::AsyncWrite;
 
 use ghostlane_runtime::memory_budget::ByteBudget;
