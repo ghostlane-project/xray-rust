@@ -53,6 +53,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # The router engine is built only at a release (mipsel, no 64-bit
+      # atomics); this reads the source in a second, on every pull request.
+      - name: 64-bit atomics only from ghostlane-atomic64
+        run: |
+          python3 scripts/ghostlane/check-atomic64.py --selftest
+          python3 scripts/ghostlane/check-atomic64.py .
+
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
 
