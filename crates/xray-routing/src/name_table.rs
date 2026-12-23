@@ -41,7 +41,7 @@ pub(crate) struct NameTable {
     /// Where in `text` the name of the same slot begins.
     places: Box<[u32]>,
     len: usize,
-    hasher: RandomState,
+    key: HashKey,
 }
 
 impl NameTableBuilder {
@@ -67,12 +67,12 @@ impl NameTableBuilder {
         let slots = count + count / 3 + 1;
         let mut tags = vec![EMPTY; slots].into_boxed_slice();
         let mut places = vec![0_u32; slots].into_boxed_slice();
-        let hasher = RandomState::new();
+        let key = HashKey::random();
         let (mut read, mut write, mut len) = (0, 0, 0);
         while read < text.len() {
             let (start, end) = name_at(&text, read);
             let next = end;
-            let (mut slot, tag) = place_of(&hasher, &text[start..end], slots);
+            let (mut slot, tag) = place_of(key, &text[start..end], slots);
             let known = loop {
                 if tags[slot] == EMPTY {
                     break false;
@@ -100,7 +100,7 @@ impl NameTableBuilder {
             tags,
             places,
             len,
-            hasher,
+            key,
         })
     }
 }
@@ -119,7 +119,7 @@ impl NameTable {
             return false;
         }
         let slots = self.tags.len();
-        let (mut slot, tag) = place_of(&self.hasher, name.as_bytes(), slots);
+        let (mut slot, tag) = place_of(self.key, name.as_bytes(), slots);
         while self.tags[slot] != EMPTY {
             if self.tags[slot] == tag {
                 let (from, to) = name_at(&self.text, self.places[slot] as usize);
@@ -197,9 +197,71 @@ fn name_at(text: &[u8], at: usize) -> (usize, usize) {
     }
 }
 
+/// What a table's hash is keyed with: numbers of its own that nobody is told,
+/// so that no list can be written whose names all fall on one slot.
+#[derive(Clone, Copy, Default)]
+struct HashKey {
+    first: u64,
+    second: u64,
+}
+
+impl HashKey {
+    fn random() -> Self {
+        let source = RandomState::new();
+        Self {
+            first: source.hash_one(0_u8),
+            second: source.hash_one(1_u8),
+        }
+    }
+
+    /// Sixteen bytes a step through one widening multiplication, as wyhash and
+    /// foldhash do. Every rule of a config looks a name and each of its parents
+    /// up, so the hash is most of what a lookup costs.
+    fn hash(self, name: &[u8]) -> u64 {
+        let mut state = self.first ^ name.len() as u64;
+        let mut rest = name;
+        while rest.len() > 16 {
+            state = fold(word(rest) ^ state, word(&rest[8..]) ^ self.second);
+            rest = &rest[16..];
+        }
+        // The last bytes from both ends, overlapping where there are fewer than two whole words.
+        let (low, high) = match rest.len() {
+            0 => (0, 0),
+            length @ 1..=3 => (
+                u64::from(rest[0]) | u64::from(rest[length / 2]) << 8,
+                u64::from(rest[length - 1]),
+            ),
+            length @ 4..=7 => (half_word(rest), half_word(&rest[length - 4..])),
+            length => (word(rest), word(&rest[length - 8..])),
+        };
+        fold(fold(low ^ state, high ^ self.second), SPREAD)
+    }
+}
+
+/// An odd number with its bits spread evenly: the golden ratio's fraction.
+const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Both halves of the product, each bit of which many bits of both numbers decide.
+fn fold(left: u64, right: u64) -> u64 {
+    let product = u128::from(left) * u128::from(right);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(word)
+}
+
+fn half_word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[..4]);
+    u64::from(u32::from_le_bytes(word))
+}
+
 /// The first slot to look in and the tag to look for.
-fn place_of(hasher: &RandomState, name: &[u8], slots: usize) -> (usize, u8) {
-    let hash = hasher.hash_one(name);
+fn place_of(key: HashKey, name: &[u8], slots: usize) -> (usize, u8) {
+    let hash = key.hash(name);
     // The high half scaled to the table, so its size need be no power of two.
     let slot = ((u128::from(hash) * slots as u128) >> 64) as usize;
     (slot, (hash as u8) | 0x80)
@@ -264,6 +326,42 @@ mod tests {
             assert!(set.contains(name), "{name}");
         }
         assert_eq!(set, table(&["c.test", "a.test", "b.test"]));
+    }
+
+    /// Names that differ in one byte, at any place and of any length, spread as
+    /// evenly as chance would have them: a hash that left bytes out or a tag
+    /// that said nothing would show here.
+    #[test]
+    fn close_names_spread_over_the_table() {
+        let key = HashKey::random();
+        let slots = 4_096;
+        let mut hits = vec![0_u32; slots];
+        let mut tags = [0_u32; 256];
+        let mut total = 0;
+        for length in 1..=40 {
+            for at in 0..length {
+                for byte in b'a'..=b'z' {
+                    let mut name = vec![b'-'; length];
+                    name[at] = byte;
+                    let (slot, tag) = place_of(key, &name, slots);
+                    hits[slot] += 1;
+                    tags[usize::from(tag)] += 1;
+                    total += 1;
+                }
+            }
+        }
+        let mean = f64::from(total) / slots as f64;
+        let spread = hits
+            .iter()
+            .map(|&count| (f64::from(count) - mean).powi(2) / mean)
+            .sum::<f64>()
+            / slots as f64;
+        // One is chance itself; with 4,096 slots its own scatter is about 0.02.
+        assert!((0.8..1.2).contains(&spread), "slots: {spread}");
+        let used = tags.iter().filter(|&&count| count > 0).count();
+        let most = tags.iter().max().unwrap();
+        assert_eq!(used, 128);
+        assert!(*most < 2 * total / 128, "tags: {most} of {total}");
     }
 
     #[test]
