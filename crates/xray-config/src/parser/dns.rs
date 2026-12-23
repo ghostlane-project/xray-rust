@@ -975,7 +975,15 @@ impl Parser<'_> {
         path: &str,
         max_matchers: usize,
     ) -> Option<Vec<DomainMatcher>> {
-        self.domain_rule(value, path, max_matchers, PlainDomain::Full)
+        let mut matchers = Vec::new();
+        self.domain_rule(
+            value,
+            path,
+            max_matchers,
+            PlainDomain::Full,
+            &mut |matcher| matchers.push(matcher),
+        )?;
+        Some(matchers)
     }
 
     pub(super) fn parse_dns_host_target(

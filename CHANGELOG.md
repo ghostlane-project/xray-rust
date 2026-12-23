@@ -10,6 +10,14 @@ long-term supported release series.
 
 ## Unreleased
 
+- A geosite list takes about a third of the memory it did. The names of a rule
+  lie one after another in one buffer behind a table of five bytes a slot,
+  where each used to be an allocation of its own in a hash set, and a list is
+  read from the file record by record instead of being decoded whole first.
+  A phone's packet tunnel has 50 MB for everything, and a country's list has
+  70,000 to 220,000 names.
+- A geosite entry may hold 400,000 names (200,000 before), and a configuration
+  500,000 domain matchers (250,000) and 1,250,000 matchers in all (1,000,000).
 - A Hysteria 2 outbound opens up to 1024 TCP streams and 128 UDP sessions on
   its connection, not 64 and 32. Every TCP connection behind a tunnel is one
   stream, and the one past the limit was refused at once, so on a phone whose

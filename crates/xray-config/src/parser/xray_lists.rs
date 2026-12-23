@@ -3,7 +3,7 @@
 //! `NetworkList`, `PortList` and the domain rules `geodata.ParseDomainRule`
 //! reads.
 
-use super::{insert_domain_matchers, normalize_u16_ranges, Parser, U16SelectorKind};
+use super::{normalize_u16_ranges, Parser, U16SelectorKind};
 use crate::{DomainMatcherSet, DomainNameMode, Network, RoutingPortRange};
 use serde_json::Value;
 use xray_routing::{DomainMatcher, RegexMatcher};
@@ -201,20 +201,22 @@ impl Parser<'_> {
     /// A domain rule as Xray-core's `geodata.ParseDomainRule` reads it:
     /// `geosite:` and the `ext:` spellings name geodata, whose selection may
     /// hold no domain; the custom prefixes take any value, even an empty one;
-    /// anything else, even text with a colon, is `plain`.
+    /// anything else, even text with a colon, is `plain`. Gives `insert` the
+    /// matchers one at a time and returns how many there were.
     pub(super) fn domain_rule(
         &mut self,
         value: &str,
         path: &str,
         max_matchers: usize,
         plain: PlainDomain,
-    ) -> Option<Vec<DomainMatcher>> {
+        insert: &mut dyn FnMut(DomainMatcher),
+    ) -> Option<usize> {
         if let Some(spec) = value.strip_prefix("geosite:") {
-            return self.parse_geosite_matchers("geosite.dat", spec, path, max_matchers);
+            return self.parse_geosite_matchers("geosite.dat", spec, path, max_matchers, insert);
         }
         for prefix in ["ext:", "ext-domain:", "ext-site:"] {
             if let Some(spec) = value.strip_prefix(prefix) {
-                return self.parse_external_geosite_matchers(spec, path, max_matchers);
+                return self.parse_external_geosite_matchers(spec, path, max_matchers, insert);
             }
         }
         let matcher = if let Some(pattern) = value.strip_prefix("regexp:") {
@@ -237,7 +239,8 @@ impl Parser<'_> {
                 PlainDomain::Full => DomainMatcher::Full(value.to_owned()),
             }
         };
-        Some(vec![matcher])
+        insert(matcher);
+        Some(1)
     }
 
     /// A `StringList` of domain rules as `geodata.ParseDomainRules` reads
@@ -263,13 +266,17 @@ impl Parser<'_> {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;
             }
-            let parsed =
-                self.domain_rule(entry.text, &entry.path, remaining, PlainDomain::Substring)?;
-            if !self.matcher_budget.consume_domain_matchers(parsed.len()) {
+            let parsed = self.domain_rule(
+                entry.text,
+                &entry.path,
+                remaining,
+                PlainDomain::Substring,
+                &mut |matcher| matchers.insert(&matcher, mode),
+            )?;
+            if !self.matcher_budget.consume_domain_matchers(parsed) {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;
             }
-            insert_domain_matchers(&mut matchers, &parsed, mode);
         }
         Some(Some(self.build_domain_matcher_set(matchers, path)?))
     }

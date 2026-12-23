@@ -18,7 +18,7 @@ const MAX_GEODATA_ENTRY_SIZE: usize = 32 * 1024 * 1024;
 const MAX_GEODATA_INDEX_ENTRIES: usize = 65_536;
 const MAX_GEODATA_INDEX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GEODATA_CODE_SIZE: usize = 256;
-const MAX_GEODATA_DOMAINS: usize = 200_000;
+const MAX_GEODATA_DOMAINS: usize = 400_000;
 const MAX_GEODATA_DOMAIN_ATTRIBUTES: usize = 400_000;
 const MAX_GEODATA_DOMAIN_VALUE_SIZE: usize = 4 * 1024;
 const MAX_GEODATA_ATTRIBUTE_SIZE: usize = 1024;
@@ -30,6 +30,7 @@ pub(crate) struct GeodataLoader {
     search_dirs: Vec<PathBuf>,
     files: HashMap<String, IndexedGeodataFile>,
     sites: HashMap<GeodataCacheKey, Arc<GeoSite>>,
+    site_bodies: HashMap<GeodataCacheKey, Arc<SiteBody>>,
     ips: HashMap<GeodataCacheKey, Arc<GeoIp>>,
     site_selections: HashMap<GeositeSelectionKey, Arc<[usize]>>,
     #[cfg(test)]
@@ -54,6 +55,7 @@ impl GeodataLoader {
             search_dirs,
             files: HashMap::new(),
             sites: HashMap::new(),
+            site_bodies: HashMap::new(),
             ips: HashMap::new(),
             site_selections: HashMap::new(),
             #[cfg(test)]
@@ -67,25 +69,53 @@ impl GeodataLoader {
         }
     }
 
+    /// Gives `insert` the domain rules of `file_name:code` that carry every
+    /// one of `attrs`, one at a time, and returns how many there were.
+    ///
+    /// A whole code is read record by record from the file's own bytes, never
+    /// decoded into a list: a list of 200,000 names would take several times
+    /// the memory of the matcher made of it, in a tunnel that has 50 MB.
     pub(crate) fn load_site_matchers(
         &mut self,
         file_name: &str,
         code: &str,
         attrs: &[String],
         max_matchers: usize,
-    ) -> Result<Vec<DomainMatcher>, GeodataError> {
+        insert: &mut dyn FnMut(DomainMatcher),
+    ) -> Result<usize, GeodataError> {
         let code = normalize_code(code);
-        let site = self.load_site(file_name, &code)?;
         if attrs.is_empty() {
-            self.ensure_domain_matcher_budget(file_name, &code, site.domain.len(), max_matchers)?;
-            let mut matchers = Vec::with_capacity(site.domain.len());
-            for domain in &site.domain {
-                matchers.push(domain_to_matcher(domain, file_name, &code)?);
+            let body = self.load_site_body(file_name, &code)?;
+            self.ensure_domain_matcher_budget(file_name, &code, body.domains, max_matchers)?;
+            let mut refused = None;
+            let walked = visit_length_delimited_fields(&body.bytes, |field, record| {
+                if field != 2 {
+                    return Ok(());
+                }
+                let matcher = GeoDomain::decode(record)
+                    .map_err(|source| GeodataError::Decode {
+                        path: body.path.clone(),
+                        source,
+                    })
+                    .and_then(|domain| domain_to_matcher(domain, file_name, &code));
+                match matcher {
+                    Ok(matcher) => insert(matcher),
+                    Err(error) => {
+                        refused = Some(error);
+                        return Err(String::new());
+                    }
+                }
                 self.record_domain_matcher_build();
+                Ok(())
+            });
+            if let Some(error) = refused {
+                return Err(error);
             }
-            return Ok(matchers);
+            walked.map_err(|message| invalid_geodata_file(&body.path, message))?;
+            return Ok(body.domains);
         }
 
+        let site = self.load_site(file_name, &code)?;
         let selection_key = GeositeSelectionKey::new(file_name, &code, attrs);
         let selected = match self.site_selections.get(&selection_key) {
             Some(selected) => Arc::clone(selected),
@@ -116,13 +146,52 @@ impl GeodataLoader {
         };
         self.ensure_domain_matcher_budget(file_name, &code, selected.len(), max_matchers)?;
 
-        let mut matchers = Vec::with_capacity(selected.len());
         for &index in selected.iter() {
-            matchers.push(domain_to_matcher(&site.domain[index], file_name, &code)?);
+            insert(domain_to_matcher(
+                site.domain[index].clone(),
+                file_name,
+                &code,
+            )?);
             self.record_domain_matcher_build();
         }
 
-        Ok(matchers)
+        Ok(selected.len())
+    }
+
+    /// The validated bytes of a site entry. Kept while the configuration is
+    /// read: a second rule that names the code reads them again.
+    fn load_site_body(
+        &mut self,
+        file_name: &str,
+        code: &str,
+    ) -> Result<Arc<SiteBody>, GeodataError> {
+        let key = GeodataCacheKey::new(file_name, code);
+        if let Some(body) = self.site_bodies.get(&key) {
+            return Ok(Arc::clone(body));
+        }
+        let (bytes, path) = self.read_validated_entry(file_name, code, validate_geo_site_body)?;
+        let mut domains = 0;
+        let mut code_matches = false;
+        visit_length_delimited_fields(&bytes, |field, value| {
+            match field {
+                // The last one counts, as in a decoded message.
+                1 => code_matches = value == code.as_bytes(),
+                2 => domains += 1,
+                _ => {}
+            }
+            Ok(())
+        })
+        .map_err(|message| invalid_geodata_file(&path, message))?;
+        if !code_matches {
+            return Err(code_mismatch(path));
+        }
+        let body = Arc::new(SiteBody {
+            path,
+            bytes,
+            domains,
+        });
+        self.site_bodies.insert(key, Arc::clone(&body));
+        Ok(body)
     }
 
     fn ensure_domain_matcher_budget(
@@ -291,6 +360,23 @@ impl GeodataLoader {
     where
         M: Message + Default,
     {
+        let (body, path) = self.read_validated_entry(file_name, code, validate_body)?;
+        let decoded = M::decode(body.as_slice()).map_err(|source| GeodataError::Decode {
+            path: path.clone(),
+            source,
+        })?;
+        if decoded_code(&decoded) != code {
+            return Err(code_mismatch(path));
+        }
+        Ok(decoded)
+    }
+
+    fn read_validated_entry(
+        &mut self,
+        file_name: &str,
+        code: &str,
+        validate_body: fn(&[u8]) -> Result<(), String>,
+    ) -> Result<(Vec<u8>, PathBuf), GeodataError> {
         let indexed = self.indexed_file(file_name)?;
         let path = indexed.path.clone();
         let body = indexed
@@ -303,18 +389,7 @@ impl GeodataLoader {
             path: path.clone(),
             message,
         })?;
-
-        let decoded = M::decode(body.as_slice()).map_err(|source| GeodataError::Decode {
-            path: path.clone(),
-            source,
-        })?;
-        if decoded_code(&decoded) != code {
-            return Err(GeodataError::InvalidFile {
-                path,
-                message: "decoded geodata code does not match its index entry".to_owned(),
-            });
-        }
-        Ok(decoded)
+        Ok((body, path))
     }
 
     fn open_file(&self, file_name: &str) -> Result<(File, PathBuf), GeodataError> {
@@ -852,6 +927,22 @@ fn invalid_geodata_file(path: &Path, message: impl Into<String>) -> GeodataError
     }
 }
 
+fn code_mismatch(path: PathBuf) -> GeodataError {
+    GeodataError::InvalidFile {
+        path,
+        message: "decoded geodata code does not match its index entry".to_owned(),
+    }
+}
+
+/// A site entry as the file holds it, checked by [`validate_geo_site_body`].
+#[derive(Debug)]
+struct SiteBody {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    /// How many domain records `bytes` has.
+    domains: usize,
+}
+
 #[cfg(test)]
 fn find_entry_body(file: File, path: &Path, code: &str) -> Result<Option<Vec<u8>>, GeodataError> {
     IndexedGeodataFile::new(file, path.to_path_buf())?.read_entry(code)
@@ -1051,7 +1142,7 @@ fn domain_matches_attrs(domain: &GeoDomain, attrs: &[String]) -> bool {
 }
 
 fn domain_to_matcher(
-    domain: &GeoDomain,
+    domain: GeoDomain,
     file_name: &str,
     code: &str,
 ) -> Result<DomainMatcher, GeodataError> {
@@ -1072,16 +1163,16 @@ fn domain_to_matcher(
     })?;
 
     match domain_type {
-        GeoDomainType::Substr => Ok(DomainMatcher::Keyword(domain.value.clone())),
-        GeoDomainType::Regex => RegexMatcher::new(domain.value.clone())
+        GeoDomainType::Substr => Ok(DomainMatcher::Keyword(domain.value)),
+        GeoDomainType::Regex => RegexMatcher::new(domain.value)
             .map(DomainMatcher::Regex)
             .map_err(|source| GeodataError::InvalidDomainMatcher {
                 file_name: file_name.to_owned(),
                 code: code.to_owned(),
                 source: source.into(),
             }),
-        GeoDomainType::Domain => Ok(DomainMatcher::Suffix(domain.value.clone())),
-        GeoDomainType::Full => Ok(DomainMatcher::Full(domain.value.clone())),
+        GeoDomainType::Domain => Ok(DomainMatcher::Suffix(domain.value)),
+        GeoDomainType::Full => Ok(DomainMatcher::Full(domain.value)),
     }
 }
 
@@ -1189,6 +1280,7 @@ mod tests {
         MAX_GEODATA_DOMAINS, MAX_GEODATA_ENTRY_SIZE, MAX_GEODATA_FILE_SIZE,
         MAX_GEODATA_INDEX_ENTRIES,
     };
+    use crate::DomainMatcher;
 
     struct CountingReader {
         inner: Cursor<Vec<u8>>,
@@ -1494,28 +1586,39 @@ mod tests {
 
     #[test]
     fn cached_geosite_over_budget_is_rejected_before_rebuilding_matchers() {
-        let key = GeodataCacheKey::new("geosite.dat", "TEST");
-        let cached = Arc::new(GeoSite {
-            code: "TEST".to_owned(),
-            domain: (0..3)
-                .map(|index| GeoDomain {
-                    r#type: 2,
-                    value: format!("{index}.example"),
-                    attribute: Vec::new(),
-                })
-                .collect(),
-        });
-        let mut loader = GeodataLoader::from_dirs(Vec::new());
-        loader.sites.insert(key, cached);
+        let dir = unique_temp_dir("cached-geosite-budget");
+        write_entry_file(&dir.join("geosite.dat"), &[site_of_three().encode_to_vec()]);
+        let mut loader = GeodataLoader::from_dirs(vec![dir.clone()]);
 
-        let first = loader
-            .load_site_matchers("geosite.dat", "TEST", &[], 3)
+        let mut first = Vec::new();
+        let count = loader
+            .load_site_matchers("geosite.dat", "TEST", &[], 3, &mut |matcher| {
+                first.push(matcher);
+            })
+            .unwrap();
+        // The second reference reads what the first one kept, not the file.
+        fs::remove_dir_all(&dir).unwrap();
+        loader.files.clear();
+        let again = loader
+            .load_site_matchers("geosite.dat", "TEST", &[], 3, &mut |_| {})
             .unwrap();
         let error = loader
-            .load_site_matchers("geosite.dat", "TEST", &[], 2)
+            .load_site_matchers("geosite.dat", "TEST", &[], 2, &mut |_| {
+                panic!("a matcher was made past the budget")
+            })
             .unwrap_err();
 
-        assert_eq!(first.len(), 3);
+        assert_eq!((count, again), (3, 3));
+        assert_eq!(
+            first,
+            (0..3)
+                .map(|index| DomainMatcher::Suffix(format!("{index}.example")))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            loader.sites.is_empty(),
+            "a whole code must not be decoded into a list"
+        );
         assert!(matches!(
             error,
             GeodataError::DomainMatcherBudgetExceeded {
@@ -1525,9 +1628,39 @@ mod tests {
             }
         ));
         assert_eq!(
-            loader.domain_matcher_builds, 3,
+            loader.domain_matcher_builds, 6,
             "the rejected cached reference must not clone or compile any matcher"
         );
+    }
+
+    #[test]
+    fn a_site_record_that_does_not_decode_is_refused() {
+        let dir = unique_temp_dir("geosite-bad-record");
+        // A second record whose value is not UTF-8.
+        let mut body = site_of_three().encode_to_vec();
+        body.extend_from_slice(&[0x12, 0x03, 0x12, 0x01, 0xff]);
+        write_entry_file(&dir.join("geosite.dat"), &[body]);
+        let mut loader = GeodataLoader::from_dirs(vec![dir.clone()]);
+
+        let error = loader
+            .load_site_matchers("geosite.dat", "TEST", &[], 10, &mut |_| {})
+            .unwrap_err();
+
+        assert!(matches!(error, GeodataError::Decode { .. }), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn site_of_three() -> GeoSite {
+        GeoSite {
+            code: "TEST".to_owned(),
+            domain: (0..3)
+                .map(|index| GeoDomain {
+                    r#type: 2,
+                    value: format!("{index}.example"),
+                    attribute: Vec::new(),
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -1549,14 +1682,13 @@ mod tests {
         loader.sites.insert(key, cached);
         let attrs = vec!["ads".to_owned()];
 
-        loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 3)
-            .unwrap();
-        loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 3)
-            .unwrap();
+        for _ in 0..2 {
+            loader
+                .load_site_matchers("geosite.dat", "TEST", &attrs, 3, &mut |_| {})
+                .unwrap();
+        }
         let error = loader
-            .load_site_matchers("geosite.dat", "TEST", &attrs, 2)
+            .load_site_matchers("geosite.dat", "TEST", &attrs, 2, &mut |_| {})
             .unwrap_err();
 
         assert!(matches!(

@@ -14747,7 +14747,7 @@ mod tests {
         assert!(last.ip_matchers.is_none());
         assert!(last.matches_domain(Some(ROUTE_PROBE_DOMAIN)));
         assert!(!last.matches_domain(Some("sub.route-probe.invalid")));
-        assert!(route_probe_config(1 << 15, 2, 1, 8).is_err());
+        assert!(route_probe_config(1 << 16, 2, 1, 8).is_err());
 
         let router = OutboundRouter::new(Arc::new(config));
         let target = route_probe_target(true);

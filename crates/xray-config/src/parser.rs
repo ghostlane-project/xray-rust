@@ -71,9 +71,9 @@ const MAX_OBSERVATORY_PROBE_INTERVAL: std::time::Duration =
 const MAX_DNS_OUTBOUND_RULES: usize = 4_096;
 const MAX_DNS_QTYPE_SELECTORS: usize = 65_536;
 const MAX_ROUTING_PORT_SELECTORS: usize = 65_536;
-pub const MAX_CONFIG_DOMAIN_MATCHERS: usize = 250_000;
+pub const MAX_CONFIG_DOMAIN_MATCHERS: usize = 500_000;
 const MAX_CONFIG_IP_MATCHERS: usize = 750_000;
-const MAX_CONFIG_MATCHERS: usize = 1_000_000;
+const MAX_CONFIG_MATCHERS: usize = 1_250_000;
 const MAX_CONFIG_GEODATA_ATTR_FILTERS: usize = 32;
 const MAX_CONFIG_GEODATA_ATTRIBUTE_SIZE: usize = 256;
 const MAX_DNS_SERVERS: usize = 8;
@@ -151,16 +151,6 @@ fn parse_xray_duration(raw: &str) -> Option<std::time::Duration> {
     }
 
     std::time::Duration::try_from_secs_f64(total_seconds).ok()
-}
-
-fn insert_domain_matchers(
-    builder: &mut DomainMatcherSetBuilder,
-    matchers: &[DomainMatcher],
-    mode: DomainNameMode,
-) {
-    for matcher in matchers {
-        builder.insert(matcher, mode);
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1702,27 +1692,29 @@ impl Parser<'_> {
         spec: &str,
         path: &str,
         max_matchers: usize,
-    ) -> Option<Vec<DomainMatcher>> {
+        insert: &mut dyn FnMut(DomainMatcher),
+    ) -> Option<usize> {
         let (file_name, code_spec) = self.parse_external_geodata_ref(spec, path)?;
-        self.parse_geosite_matchers(file_name, code_spec, path, max_matchers)
+        self.parse_geosite_matchers(file_name, code_spec, path, max_matchers, insert)
     }
 
-    /// The domains a geosite code selects. As in Xray-core, a code whose
-    /// attributes select no domain is allowed, and the rule it makes matches
-    /// no domain.
+    /// Gives `insert` the domains a geosite code selects and returns their
+    /// number. As in Xray-core, a code whose attributes select no domain is
+    /// allowed, and the rule it makes matches no domain.
     fn parse_geosite_matchers(
         &mut self,
         file_name: &str,
         code_spec: &str,
         path: &str,
         max_matchers: usize,
-    ) -> Option<Vec<DomainMatcher>> {
+        insert: &mut dyn FnMut(DomainMatcher),
+    ) -> Option<usize> {
         let (code, attrs) = self.parse_geosite_code_and_attrs(code_spec, path)?;
         match self
             .geodata_loader
-            .load_site_matchers(file_name, code, &attrs, max_matchers)
+            .load_site_matchers(file_name, code, &attrs, max_matchers, insert)
         {
-            Ok(matchers) => Some(matchers),
+            Ok(count) => Some(count),
             Err(error) => {
                 self.error(path, error.to_string());
                 None
@@ -2943,11 +2935,11 @@ mod tests {
         let mut ip_budget = MatcherBudget::new(DEFAULT_MATCHER_BUDGET_LIMITS);
         let mut combined_budget = MatcherBudget::new(DEFAULT_MATCHER_BUDGET_LIMITS);
 
-        assert!(domain_budget.consume_domain_matchers(250_000));
+        assert!(domain_budget.consume_domain_matchers(500_000));
         assert!(!domain_budget.consume_domain_matchers(1));
         assert!(ip_budget.consume_ip_matchers(750_000));
         assert!(!ip_budget.consume_ip_matchers(1));
-        assert!(combined_budget.consume_domain_matchers(250_000));
+        assert!(combined_budget.consume_domain_matchers(500_000));
         assert!(combined_budget.consume_ip_matchers(750_000));
         assert_eq!(combined_budget.remaining_total_matchers(), 0);
         assert!(!combined_budget.consume_domain_matchers(1));

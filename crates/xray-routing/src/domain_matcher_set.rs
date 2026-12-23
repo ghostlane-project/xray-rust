@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -7,6 +6,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, StartKind};
 use regex::Regex;
 use thiserror::Error;
 
+use crate::name_table::{NameTable, NameTableBuilder, NameTableTooLarge};
 use crate::{DomainMatcher, DomainNameMode};
 
 /// Small routing rules are more common than geosite-sized matcher sets. A
@@ -32,8 +32,8 @@ pub struct DomainMatcherSet {
 
 struct DomainMatcherSetInner {
     linear: Option<Box<[DomainMatcher]>>,
-    full: HashSet<Box<str>>,
-    suffix: HashSet<Box<str>>,
+    full: NameTable,
+    suffix: NameTable,
     keywords: Vec<Box<str>>,
     keyword_automaton: Option<AhoCorasick>,
     regex: Vec<Regex>,
@@ -92,8 +92,8 @@ impl DomainMatcherSetInner {
         if let Some(matchers) = &self.linear {
             return matchers.iter().map(matcher_pattern_bytes).sum();
         }
-        self.full.iter().map(|name| name.len()).sum::<usize>()
-            + self.suffix.iter().map(|name| name.len()).sum::<usize>()
+        self.full.name_bytes()
+            + self.suffix.name_bytes()
             + self
                 .keywords
                 .iter()
@@ -203,13 +203,15 @@ impl Eq for DomainMatcherSet {}
 pub enum DomainMatcherSetError {
     #[error("keyword matchers exceed the automaton limits: {0}")]
     Keyword(#[from] aho_corasick::BuildError),
+    #[error(transparent)]
+    Names(#[from] NameTableTooLarge),
 }
 
 #[derive(Debug)]
 pub struct DomainMatcherSetBuilder {
     linear: Option<Vec<DomainMatcher>>,
-    full: HashSet<Box<str>>,
-    suffix: HashSet<Box<str>>,
+    full: NameTableBuilder,
+    suffix: NameTableBuilder,
     keywords: Vec<Box<str>>,
     regex: Vec<Regex>,
     matcher_count: usize,
@@ -219,8 +221,8 @@ impl Default for DomainMatcherSetBuilder {
     fn default() -> Self {
         Self {
             linear: Some(Vec::new()),
-            full: HashSet::new(),
-            suffix: HashSet::new(),
+            full: NameTableBuilder::default(),
+            suffix: NameTableBuilder::default(),
             keywords: Vec::new(),
             regex: Vec::new(),
             matcher_count: 0,
@@ -244,12 +246,8 @@ impl DomainMatcherSetBuilder {
         }
         match matcher {
             DomainMatcher::Keyword(keyword) => self.keywords.push(lowercase_boxed(keyword)),
-            DomainMatcher::Full(domain) => {
-                self.full.insert(lowercase_boxed(mode.pattern(domain)));
-            }
-            DomainMatcher::Suffix(suffix) => {
-                self.suffix.insert(lowercase_boxed(mode.pattern(suffix)));
-            }
+            DomainMatcher::Full(domain) => self.full.push(mode.pattern(domain)),
+            DomainMatcher::Suffix(suffix) => self.suffix.push(mode.pattern(suffix)),
             DomainMatcher::Regex(matcher) => self.regex.push(matcher.regex().clone()),
         }
         self.matcher_count += 1;
@@ -268,8 +266,8 @@ impl DomainMatcherSetBuilder {
             if let Some(linear) = self.linear {
                 (
                     Some(linear.into_boxed_slice()),
-                    HashSet::new(),
-                    HashSet::new(),
+                    NameTable::default(),
+                    NameTable::default(),
                     Vec::new(),
                     None,
                     Vec::new(),
@@ -287,8 +285,8 @@ impl DomainMatcherSetBuilder {
                 };
                 (
                     None,
-                    self.full,
-                    self.suffix,
+                    self.full.build()?,
+                    self.suffix.build()?,
                     self.keywords,
                     keyword_automaton,
                     self.regex,
@@ -386,19 +384,6 @@ mod tests {
             DomainNameMode::Routing,
         )
         .unwrap()
-    }
-
-    fn table_bytes(set: &HashSet<Box<str>>) -> usize {
-        let buckets = if set.capacity() == 0 {
-            0
-        } else {
-            (set.capacity() * 8).div_ceil(7).next_power_of_two()
-        };
-        buckets * (size_of::<Box<str>>() + 1)
-    }
-
-    fn heap_bytes(set: &HashSet<Box<str>>) -> usize {
-        set.iter().map(|name| name.len()).sum()
     }
 
     #[test]
@@ -623,8 +608,8 @@ mod tests {
         assert_eq!(set.matcher_count(), 122_200);
         let inner = set.inner.as_deref().unwrap();
 
-        let name_table_bytes = table_bytes(&inner.full) + table_bytes(&inner.suffix);
-        let name_heap_bytes = heap_bytes(&inner.full) + heap_bytes(&inner.suffix);
+        let name_bytes = inner.full.name_bytes() + inner.suffix.name_bytes();
+        let name_table_bytes = inner.full.memory_bytes() + inner.suffix.memory_bytes();
         let keyword_list_bytes = inner.keywords.capacity() * size_of::<Box<str>>()
             + inner
                 .keywords
@@ -641,11 +626,10 @@ mod tests {
             .map(|regex| regex.as_str().len())
             .sum::<usize>();
         eprintln!(
-            "names: tables {name_table_bytes} B + heap {name_heap_bytes} B; keywords: list {keyword_list_bytes} B + automaton {automaton_bytes} B; regex patterns {regex_pattern_bytes} B"
+            "names: {name_table_bytes} B for {name_bytes} B of text; keywords: list {keyword_list_bytes} B + automaton {automaton_bytes} B; regex patterns {regex_pattern_bytes} B"
         );
 
-        let flat_vec_name_bytes = 120_000 * 32 + name_heap_bytes;
-        assert!(name_table_bytes + name_heap_bytes <= flat_vec_name_bytes);
+        assert!(name_table_bytes <= name_bytes + 120_000 * 8);
         assert!(automaton_bytes <= 1024 * 1024);
 
         assert!(set.matches("www.site-77777.geosite-suffix.example"));
