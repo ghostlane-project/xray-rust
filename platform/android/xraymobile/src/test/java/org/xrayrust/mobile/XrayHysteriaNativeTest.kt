@@ -67,9 +67,9 @@ class XrayHysteriaNativeTest {
 
     @Test
     fun limitsRejectInvalidValues() {
-        assertEquals(64, XrayHysteriaStreamLimits().maxTcpStreams)
-        assertEquals(32, XrayHysteriaStreamLimits().maxUdpSessions)
-        for ((tcp, udp) in listOf(0 to 32, 257 to 32, 64 to 0, 64 to 129, -1 to 32)) {
+        assertEquals(1024, XrayHysteriaStreamLimits().maxTcpStreams)
+        assertEquals(128, XrayHysteriaStreamLimits().maxUdpSessions)
+        for ((tcp, udp) in listOf(0 to 32, 1025 to 32, 64 to 0, 64 to 129, -1 to 32)) {
             assertThrows(IllegalArgumentException::class.java) { XrayHysteriaStreamLimits(tcp, udp) }
         }
     }

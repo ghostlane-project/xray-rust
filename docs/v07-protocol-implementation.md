@@ -169,10 +169,10 @@ not implemented. Defaults use fixed 2 MiB stream/3 MiB connection windows and a
 transport-parameter or congestion-algorithm parity. Endpoint bootstrap DNS and
 automatic reconnection are provided by the third increment below.
 
-Default budgets per connection: 64 TCP streams, 32 UDP sessions, sixteen queued
+Default budgets per connection: 1024 TCP streams, 128 UDP sessions, sixteen queued
 packets per UDP session, a shared 1 MiB queued-payload budget, at most one 65,535-byte
 partial reassembly per session, five-second fragment expiry, and 256 KiB each for
-QUIC receive/send datagrams. Config validation caps these respectively at 256,
+QUIC receive/send datagrams. Config validation caps these respectively at 1024,
 128, 16, 4 MiB, 65,535 bytes and 30 seconds. Reassembly metadata and temporary
 completed payload allocations are additional bounded storage; these are logical
 buffer budgets, not a measured process-memory limit. Excess incoming UDP is

@@ -58,7 +58,13 @@ impl Drop for Mock {
 impl Mock {
     fn start(mode: Mode) -> (Self, TlsConnector) {
         let identity = support::identity();
-        let endpoint = quinn::Endpoint::server(identity.server, support::localhost()).unwrap();
+        let mut server = identity.server;
+        // The streams a stock Hysteria server takes at once
+        // (`MaxIncomingStreams`); quinn's own default is 100.
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(1024u32.into());
+        server.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::server(server, support::localhost()).unwrap();
         let accepting = endpoint.clone();
         let (tx, accepted) = mpsc::channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -379,6 +385,32 @@ async fn tcp_response_deadline_resets_stream_and_releases_slot() {
     client.close();
 }
 
+/// Behind a phone's tunnel every TCP connection of every app is one stream
+/// of the outbound's one QUIC connection. A speed test opened next to the
+/// connections the apps already hold must not be refused.
+#[tokio::test]
+async fn a_new_flow_opens_beside_a_phones_worth_of_idle_ones() {
+    let (server, tls) = Mock::start(Mode::Echo);
+    let client = HysteriaClient::connect(server.config_on(MemoryClass::Constrained), &tls)
+        .await
+        .unwrap();
+    let mut idle = Vec::new();
+    for held in 0..300 {
+        match client.open_tcp(&target()).await {
+            Ok(stream) => idle.push(stream),
+            Err(error) => panic!("flow {} refused: {error:?}", held + 1),
+        }
+    }
+    let mut stream = client.open_tcp(&target()).await.unwrap();
+    stream.write_all(b"one more").await.unwrap();
+    let mut answer = [0; 8];
+    timeout(DEADLINE, stream.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer, b"one more");
+}
+
 #[tokio::test]
 async fn tcp_response_preserves_prefetched_application_bytes() {
     let (server, tls) = Mock::start(Mode::Prefetch);
@@ -428,7 +460,7 @@ async fn a_constrained_host_holds_less_unread_and_still_moves_more_than_its_wind
             held_config.limits.max_tcp_streams,
             held_config.limits.max_udp_sessions,
         ),
-        (MIB as u64, 3 * MIB as u64, 4 * MIB as u64, 64, 32),
+        (MIB as u64, 3 * MIB as u64, 4 * MIB as u64, 1024, 128),
         "the stream limits are the same on every host"
     );
 

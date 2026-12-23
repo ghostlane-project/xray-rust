@@ -2400,7 +2400,7 @@ unsafe fn xray_core_set_tun_collect_tcp_timings_inner(
 }
 
 /// Sets per-outbound Hysteria concurrency before config load (ABI 1.10).
-/// TCP must be 1..=256 and UDP 1..=128. Defaults remain 64/32. Rejection
+/// TCP must be 1..=1024 and UDP 1..=128, which are also the defaults. Rejection
 /// preserves previous settings; no sockets or sessions are created here.
 ///
 /// # Safety
@@ -2427,7 +2427,7 @@ pub unsafe extern "C" fn xray_core_set_hysteria_stream_limits(
                         set_error(
                             error,
                             XrayStatus::InvalidArgument,
-                            "Hysteria limits require TCP 1..256 and UDP 1..128",
+                            "Hysteria limits require TCP 1..1024 and UDP 1..128",
                         );
                         return XrayStatus::InvalidArgument;
                     }
@@ -4651,11 +4651,11 @@ mod tests {
             assert!(!handle.is_null());
             assert_eq!(
                 (*handle).tun_runtime_options.hysteria_stream_limits,
-                xray_core_rs::HysteriaStreamLimits::new(64, 32).unwrap()
+                xray_core_rs::HysteriaStreamLimits::new(1024, 128).unwrap()
             );
             assert_eq!(set(handle, 256, 128, &mut error), XrayStatus::Ok);
             let selected = (*handle).tun_runtime_options.hysteria_stream_limits;
-            for (tcp, udp) in [(0, 32), (257, 32), (64, 0), (64, 129), (u32::MAX, 32)] {
+            for (tcp, udp) in [(0, 32), (1025, 32), (64, 0), (64, 129), (u32::MAX, 32)] {
                 assert_eq!(
                     set(handle, tcp, udp, &mut error),
                     XrayStatus::InvalidArgument

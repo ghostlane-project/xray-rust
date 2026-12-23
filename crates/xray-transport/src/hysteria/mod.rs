@@ -8,7 +8,10 @@ mod tcp;
 mod udp;
 
 pub use carrier::{HeaderCustomCarrier, HysteriaCarrierConfig, SalamanderCarrier, SudokuCarrier};
-pub use client::{HysteriaClient, HysteriaConfig, HysteriaError, HysteriaLimits, HysteriaWindows};
+pub use client::{
+    HysteriaClient, HysteriaConfig, HysteriaError, HysteriaLimits, HysteriaWindows,
+    HYSTERIA_MAX_TCP_STREAMS, HYSTERIA_MAX_UDP_SESSIONS,
+};
 pub use gecko::GeckoPacketSize;
 pub use tcp::HysteriaTcpStream;
 pub use udp::{HysteriaDatagram, HysteriaUdpSession};
