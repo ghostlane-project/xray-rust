@@ -1,4 +1,7 @@
 [advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "the AVX-512 backend is compiled by a nightly toolchain only; see .cargo/audit.toml" },
+]
 yanked = "deny"
 unmaintained = "workspace"
 maximum-db-staleness = "P14D"
