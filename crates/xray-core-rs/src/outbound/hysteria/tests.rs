@@ -472,7 +472,7 @@ fn the_outbound_takes_its_windows_from_the_hosts_class() {
         );
         assert_eq!(
             (limits.max_tcp_streams, limits.max_udp_sessions),
-            (64, 32),
+            (1024, 128),
             "{class:?}"
         );
     }
@@ -584,7 +584,7 @@ async fn hysteria_stream_budgets_reject_overflow_and_release_slots_without_recon
             RoutingNetwork::Tcp,
         );
         for limits in [
-            crate::HysteriaStreamLimits::default(),
+            crate::HysteriaStreamLimits::new(64, 32).unwrap(),
             crate::HysteriaStreamLimits::new(80, 48).unwrap(),
         ] {
             let outbound = HysteriaOutbound::with_stream_limits(&config, limits).unwrap();

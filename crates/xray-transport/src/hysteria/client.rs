@@ -95,9 +95,22 @@ impl HysteriaWindows {
     }
 }
 
+/// The most TCP streams one connection opens at once, and the default: what a
+/// stock server takes (`MaxIncomingStreams` of Xray-core and of Hysteria).
+/// Behind a tunnel every TCP connection of every app is one of them, and the
+/// one past the limit is refused, so a lower number breaks apps while the
+/// connection is well. What busy streams hold is bounded by the windows, not
+/// by their number.
+pub const HYSTERIA_MAX_TCP_STREAMS: usize = 1024;
+/// The most UDP sessions of one connection, and the default. Each may hold one
+/// partial datagram, which this number bounds.
+pub const HYSTERIA_MAX_UDP_SESSIONS: usize = 128;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HysteriaLimits {
+    /// 1 to [`HYSTERIA_MAX_TCP_STREAMS`], which is the default.
     pub max_tcp_streams: usize,
+    /// 1 to [`HYSTERIA_MAX_UDP_SESSIONS`], which is the default.
     pub max_udp_sessions: usize,
     pub udp_queue_packets: usize,
     pub udp_queue_bytes: usize,
@@ -113,8 +126,8 @@ pub struct HysteriaLimits {
 impl Default for HysteriaLimits {
     fn default() -> Self {
         Self {
-            max_tcp_streams: 64,
-            max_udp_sessions: 32,
+            max_tcp_streams: HYSTERIA_MAX_TCP_STREAMS,
+            max_udp_sessions: HYSTERIA_MAX_UDP_SESSIONS,
             // Absorb short QUIC receive bursts while a ready relay is scheduled.
             // Payload storage remains capped by the shared byte budget below.
             udp_queue_packets: 16,
@@ -129,8 +142,8 @@ impl Default for HysteriaLimits {
 
 impl HysteriaLimits {
     fn validate(&self) -> Result<(), HysteriaError> {
-        if !(1..=256).contains(&self.max_tcp_streams)
-            || !(1..=128).contains(&self.max_udp_sessions)
+        if !(1..=HYSTERIA_MAX_TCP_STREAMS).contains(&self.max_tcp_streams)
+            || !(1..=HYSTERIA_MAX_UDP_SESSIONS).contains(&self.max_udp_sessions)
             || !(1..=16).contains(&self.udp_queue_packets)
             || !(1..=4 * 1024 * 1024).contains(&self.udp_queue_bytes)
             || !(1..=65535).contains(&self.udp_payload_bytes)
@@ -778,8 +791,8 @@ mod tests {
             (MIB, 3 * MIB, 4 * MIB)
         );
 
-        // The default limits are a standard host's, and 64 TCP streams and
-        // 32 UDP sessions on every host.
+        // The default limits are a standard host's, and 1024 TCP streams and
+        // 128 UDP sessions on every host.
         let limits = HysteriaLimits::default();
         assert_eq!(
             (
@@ -787,7 +800,7 @@ mod tests {
                 limits.max_udp_sessions,
                 limits.max_send_window
             ),
-            (64, 32, standard.max_send)
+            (1024, 128, standard.max_send)
         );
         for max_send_window in [standard.max_send, constrained.max_send] {
             let limits = HysteriaLimits {

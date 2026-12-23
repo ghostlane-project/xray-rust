@@ -136,8 +136,9 @@ impl TunMtu {
     }
 }
 
-/// Bounded concurrent streams per Hysteria connection. Existing defaults are
-/// retained; increasing the limits admits more flows, not larger per-flow queues.
+/// Bounded concurrent streams per Hysteria connection: 1024 TCP streams, what a
+/// stock server takes, and 128 UDP sessions unless a host lowers them. More
+/// flows are admitted, not larger per-flow queues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HysteriaStreamLimits {
     max_tcp_streams: u32,
@@ -147,15 +148,20 @@ pub struct HysteriaStreamLimits {
 impl Default for HysteriaStreamLimits {
     fn default() -> Self {
         Self {
-            max_tcp_streams: 64,
-            max_udp_sessions: 32,
+            max_tcp_streams: Self::MAX_TCP_STREAMS,
+            max_udp_sessions: Self::MAX_UDP_SESSIONS,
         }
     }
 }
 
 impl HysteriaStreamLimits {
+    pub const MAX_TCP_STREAMS: u32 = xray_transport::hysteria::HYSTERIA_MAX_TCP_STREAMS as u32;
+    pub const MAX_UDP_SESSIONS: u32 = xray_transport::hysteria::HYSTERIA_MAX_UDP_SESSIONS as u32;
+
     pub fn new(max_tcp_streams: u32, max_udp_sessions: u32) -> Result<Self, CoreError> {
-        if !(1..=256).contains(&max_tcp_streams) || !(1..=128).contains(&max_udp_sessions) {
+        if !(1..=Self::MAX_TCP_STREAMS).contains(&max_tcp_streams)
+            || !(1..=Self::MAX_UDP_SESSIONS).contains(&max_udp_sessions)
+        {
             return Err(xray_transport::hysteria::HysteriaError::Configuration.into());
         }
         Ok(Self {

@@ -164,8 +164,9 @@ by runtime profile, and MASQUE and XDRIVE storages over HTTP/2.
 
 ABI 1.10 adds `xray_core_set_hysteria_stream_limits(handle, tcp, udp, error)`
 and capability bit 23, `HYSTERIA_STREAM_LIMITS`. Call before config load;
-accepted ranges are TCP 1..256 and UDP 1..128. Defaults stay 64/32 for every
-runtime profile. Invalid values leave the previous policy intact. A loaded
+accepted ranges are TCP 1..1024 and UDP 1..128, and the highest values are the
+defaults on every runtime profile: 1024 is what a stock Hysteria server takes
+at once. Invalid values leave the previous policy intact. A loaded
 handle rejects changes, including after stop; create a new core to change them.
 
 These are per-outbound concurrent-flow limits shared by SOCKS, HTTP, TUN, DNS

@@ -10,6 +10,13 @@ long-term supported release series.
 
 ## Unreleased
 
+- A Hysteria 2 outbound opens up to 1024 TCP streams and 128 UDP sessions on
+  its connection, not 64 and 32. Every TCP connection behind a tunnel is one
+  stream, and the one past the limit was refused at once, so on a phone whose
+  apps already held some sixty connections a speed test or a page with many
+  hosts failed while the tunnel was well. 1024 is what a stock server takes.
+  `xray_core_set_hysteria_stream_limits` and the Swift and Kotlin wrappers
+  accept 1..1024 and 1..128, and an unset value means the highest.
 - The vendored quinn-proto moves from 0.11.16 to 0.11.19 and quinn from
   0.11.9 to 0.11.12, keeping the local patches (taken from the upstream
   0.10.1 rebase; `vendor/quinn-proto/XRAY-PATCH.md` has the details). The
@@ -101,7 +108,7 @@ long-term supported release series.
   Without `disableChromeParrot`, ChromeParrot runs Chrome's 6 MiB and 15 MiB
   on every host. quinn keeps these windows fixed where quic-go grows them, so
   they are also the most a connection holds unread; sing-box's Hysteria2
-  client pins 8 MiB and 20 MiB. Stream limits stay 64/32 on every host, and
+  client pins 8 MiB and 20 MiB. Stream limits are the same on every host, and
   standard hosts are unchanged. See
   [Hysteria windows on a constrained host](docs/config-compatibility.md#hysteria-windows-on-a-constrained-host).
 - `chrome`, `hellochrome_auto` and an empty `fingerprint` are Chrome 156 as
