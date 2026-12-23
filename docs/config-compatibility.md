@@ -4779,8 +4779,11 @@ File names must be relative and cannot escape a configured search directory.
 Parsing enforces file, entry, matcher, rule, attribute, domain, and CIDR budgets
 to bound untrusted input.
 
-A selected GeoIP entry may contain up to 500,000 CIDRs. The entry is checked
-before protobuf decoding. Every expansion is charged against the shared
+A selected geosite entry may contain up to 400,000 domains, and a selected
+GeoIP entry up to 500,000 CIDRs. The entry is checked before protobuf decoding.
+A geosite entry named without attributes is read record by record into the
+rule's matcher and never decoded as a whole; `full:` and `domain:` names are
+kept at their own length plus about eight bytes each. Every expansion is charged against the shared
 per-configuration IP and total matcher budgets, including repeated references
 to a cached category in different rules or DNS selectors.
 
@@ -4798,7 +4801,7 @@ display them. The C ABI exposes warnings through
 `xray_core_config_warnings`, and the checked-in Swift/Kotlin adapters surface
 them through their platform logging paths.
 
-Current aggregate limits include 4,096 routing rules, 250,000 domain matchers,
-750,000 IP matchers, and 1,000,000 matchers total per config. These limits are
+Current aggregate limits include 4,096 routing rules, 500,000 domain matchers,
+750,000 IP matchers, and 1,250,000 matchers total per config. These limits are
 implementation safeguards and may change across major ABI or documented
 configuration revisions.
