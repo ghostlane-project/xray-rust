@@ -122,7 +122,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
         },
     ];
     rows.push(Row {
-        layer: "ICE over TCP connections (MTS Link's default; none over UDP)",
+        layer: "ICE over TCP connections (MTS Link's default and Bitrix24's; none over UDP)",
         cap: olc_rtc::icetcp::MAX_HELD + olc_rtc::media::SEND_BACKLOG_MAX,
         // One connection, its socket taking what it is given.
         burst: olc_rtc::icetcp::READ_BUF,
@@ -138,6 +138,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     rows.extend(dion_rows());
     rows.extend(jitsi_rows());
     rows.extend(ktalk_rows());
+    rows.extend(bitrix24_rows());
     #[cfg(feature = "boring")]
     rows.extend(turns_rows());
     rows
@@ -262,6 +263,64 @@ fn ktalk_rows() -> [Row; 3] {
             formula: "twice KTALK_CREDENTIALS: host (253), token (512), the conference id \
                       (at most BODY_LIMIT) and the signalling URL (at most 1.8 KiB), the join's \
                       copy and the refresh's while both exist; zeroed on drop",
+        },
+    ]
+}
+
+/// Bitrix24's rows: what its guest and its session hold beyond each peer
+/// connection's own and the data half ([`olc_bitrix24`]). Nothing is kept per
+/// packet.
+fn bitrix24_rows() -> [Row; 5] {
+    use olc_bitrix24::auth::{COOKIE_LIMIT, FIELD_LIMIT, JAR_COOKIES, PAGE_LIMIT, PAGE_RAW_LIMIT};
+    use olc_bitrix24::{
+        CAPPED_NAME_LEN, KNOWN_ADDRS, KNOWN_HOSTS, KNOWN_NAME_LEN, MAX_CANDIDATE_LEN,
+        MAX_QUEUED_CANDIDATES, PEERS_KEPT, PUB_SCTP_BUFFERED, SUB_SCTP_BUFFERED,
+    };
+    [
+        Row {
+            layer: "Bitrix24 guest answer (one call at a time, only while a join runs)",
+            cap: PAGE_RAW_LIMIT + PAGE_LIMIT,
+            // The conference page: 95 127 bytes with gzip and 326 450
+            // decoded, held together.
+            burst: 512 << 10,
+            formula: "olc_bitrix24's PAGE_RAW_LIMIT (the page as it comes, 1 MiB) + PAGE_LIMIT \
+                      (the same page decoded, 2 MiB); measured 95 127 bytes with gzip and \
+                      326 450 decoded. Every other answer is at most BODY_LIMIT (1 MiB): the \
+                      calls run one after another, each answer dropped once read; a longer \
+                      answer fails the call",
+        },
+        Row {
+            layer: "Bitrix24 jar, page fields and roster",
+            cap: JAR_COOKIES * COOKIE_LIMIT
+                + 4 * FIELD_LIMIT
+                + PEERS_KEPT * 2 * CAPPED_NAME_LEN
+                + KNOWN_HOSTS * (KNOWN_NAME_LEN + (KNOWN_ADDRS + 1) * 17),
+            burst: 16 << 10,
+            formula: "JAR_COOKIES * COOKIE_LIMIT (an issue's jar) + 4 * FIELD_LIMIT (the page's \
+                      fields, kept between joins with the hash) + PEERS_KEPT sids and \
+                      identities of CAPPED_NAME_LEN bytes each (a call's roster) + KNOWN_HOSTS \
+                      names with KNOWN_ADDRS + 1 addresses (what dials have learnt)",
+        },
+        Row {
+            layer: "Bitrix24 SCTP send buffers",
+            cap: PUB_SCTP_BUFFERED + SUB_SCTP_BUFFERED,
+            burst: PUB_SCTP_BUFFERED / 2,
+            formula: "PUB_SCTP_BUFFERED (the publisher's, 1 MiB and a message) + \
+                      SUB_SCTP_BUFFERED (the subscriber's, 128 KiB), as SaluteJazz's",
+        },
+        Row {
+            layer: "Bitrix24 signalling message",
+            cap: 8 << 20,
+            burst: 32 << 10,
+            formula: "the WebSocket's read limit (8 MiB), the buffer grown to what a message \
+                      needs; a join's answer is a few KiB",
+        },
+        Row {
+            layer: "Bitrix24 queued candidates",
+            cap: MAX_QUEUED_CANDIDATES * MAX_CANDIDATE_LEN,
+            burst: 8 * 128,
+            formula: "MAX_QUEUED_CANDIDATES (64) x MAX_CANDIDATE_LEN (1 KiB), held for a \
+                      description that has not come",
         },
     ]
 }
@@ -783,6 +842,35 @@ mod tests {
             olc_jitsi::frame::SEQ_MAX_BODY,
             olc_jitsi::frame::MAX_MESSAGE - olc_jitsi::frame::SEQ_HEADER
         );
+    }
+
+    /// Bitrix24's rows are the crates' constants, each burst under its cap.
+    #[test]
+    fn bitrix24_rows_fit_the_budget() {
+        let rows = budget();
+        let bitrix: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("Bitrix24"))
+            .collect();
+        assert_eq!(bitrix.len(), 5);
+        let row = |name: &str| *bitrix.iter().find(|r| r.layer.contains(name)).unwrap();
+        assert_eq!(
+            row("answer").cap,
+            olc_bitrix24::auth::PAGE_RAW_LIMIT + olc_bitrix24::auth::PAGE_LIMIT
+        );
+        assert_eq!(
+            row("SCTP send buffers").cap,
+            olc_bitrix24::PUB_SCTP_BUFFERED + olc_bitrix24::SUB_SCTP_BUFFERED
+        );
+        assert_eq!(row("signalling message").cap, 8 << 20);
+        assert_eq!(
+            row("queued candidates").cap,
+            olc_bitrix24::MAX_QUEUED_CANDIDATES * olc_bitrix24::MAX_CANDIDATE_LEN
+        );
+        for r in &bitrix {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
     }
 
     /// DION's rows are the crate's constants, and each burst is under its cap.

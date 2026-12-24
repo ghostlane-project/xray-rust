@@ -56,6 +56,8 @@ use turn_client_proto::types::{AddressFamily, TransportType, TurnCredentials};
 use turn_client_proto::udp::TurnClientUdp;
 use zeroize::Zeroizing;
 
+use crate::peer::{Shown, HIDDEN};
+
 /// How a client reaches a TURN server: the URL's `transport` (RFC 7065).
 /// The relayed address is UDP either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +188,9 @@ fn split_host_port(s: &str, secure: bool) -> Option<(&str, u16)> {
 /// A [`TurnServer`] whose host resolved.
 #[derive(Clone)]
 pub(crate) struct Resolved {
+    /// The peer hides addresses ([`crate::peer::Peer::hide_addresses`]):
+    /// no line names the server or what it gave.
+    pub(crate) hide: bool,
     /// The URL's host as written: a TLS server's name (or address literal),
     /// which its certificate is checked for ([`sni_name`]).
     pub(crate) host: String,
@@ -202,13 +207,23 @@ pub(crate) struct Resolved {
 /// resolver ([`olc_net::resolver`]), keeping one address of `family`'s
 /// kind each (IPv4 for an IPv4 socket); a host that does not resolve is
 /// left out, as pion gathers nothing from it.
+#[cfg(test)]
 pub(crate) async fn resolve(servers: &[TurnServer], v4: bool) -> Vec<Resolved> {
+    resolve_with(servers, v4, false).await
+}
+
+/// [`resolve`] for a peer that hides addresses when `hide` is set.
+pub(crate) async fn resolve_with(servers: &[TurnServer], v4: bool, hide: bool) -> Vec<Resolved> {
     let mut out = Vec::new();
     for s in servers.iter().take(MAX_ALLOCATIONS) {
         let ips = match olc_net::resolver::lookup(&s.host).await {
             Ok(ips) => ips,
             Err(e) => {
-                olc_net::debug!("webrtc: TURN host {}: {e}", s.host);
+                if hide {
+                    olc_net::debug!("webrtc: TURN host {HIDDEN}: {}", e.kind());
+                } else {
+                    olc_net::debug!("webrtc: TURN host {}: {e}", s.host);
+                }
                 continue;
             }
         };
@@ -223,6 +238,7 @@ pub(crate) async fn resolve(servers: &[TurnServer], v4: bool) -> Vec<Resolved> {
             continue;
         }
         out.push(Resolved {
+            hide,
             host: s.host.clone(),
             addr,
             transport: s.transport,
@@ -374,6 +390,8 @@ pub(crate) struct Relays {
 struct Relay {
     client: TurnClient,
     server: SocketAddr,
+    /// [`Resolved::hide`].
+    hide: bool,
     /// How what the client sends reaches the server.
     path: Path,
     /// How the allocation reaches its server (the relayed candidate's rank).
@@ -487,7 +505,7 @@ impl Relay {
             .any(|w| w == RFC8489_COOKIE);
         olc_net::debug!(
             "webrtc: TURN server {} challenge, RFC 8489 nonce cookie: {}",
-            self.server,
+            Shown(self.hide, self.server),
             if cookie { "yes" } else { "no" }
         );
     }
@@ -537,7 +555,7 @@ impl Relays {
                                 inbound.clone(),
                             ));
                         } else {
-                            tokio::spawn(stream(slot, s.addr, rx, inbound.clone()));
+                            tokio::spawn(stream(slot, s.addr, s.hide, rx, inbound.clone()));
                         }
                         (
                             TurnClient::Tcp(TurnClientTcp::allocate(local, s.addr, cfg)),
@@ -546,6 +564,7 @@ impl Relays {
                     }
                 };
                 Relay {
+                    hide: s.hide,
                     client,
                     server: s.addr,
                     path,
@@ -648,6 +667,7 @@ impl Relays {
             } else {
                 "TCP"
             };
+            let from = Shown(r.hide, from);
             olc_net::debug!("webrtc: TURN server {from} over {how}: the connection ended");
             let _ = r.client.recv(arrived, at);
             r.done = true;
@@ -799,14 +819,18 @@ impl Relays {
             while let Some(e) = r.client.poll_event() {
                 match e {
                     TurnEvent::AllocationCreated(TransportType::Udp, relayed) => {
-                        olc_net::debug!("webrtc: {name} TURN allocation {relayed} on {}", r.server);
+                        olc_net::debug!(
+                            "webrtc: {name} TURN allocation {} on {}",
+                            Shown(r.hide, relayed),
+                            Shown(r.hide, r.server)
+                        );
                         r.relayed = Some(relayed);
                         events.push(RelayEvent::Allocated(relayed, r.via));
                     }
                     TurnEvent::AllocationCreateFailed(family) => {
                         olc_net::debug!(
                             "webrtc: {name} TURN allocation ({family}) on {} failed",
-                            r.server
+                            Shown(r.hide, r.server)
                         );
                         if r.relayed.is_none() {
                             r.done = true;
@@ -853,9 +877,11 @@ impl Relays {
 pub(crate) async fn stream(
     slot: usize,
     server: SocketAddr,
+    hide: bool,
     mut out: mpsc::Receiver<Vec<u8>>,
     inbound: mpsc::Sender<StreamChunk>,
 ) {
+    let said = Shown(hide, server);
     let ended = || StreamChunk {
         slot,
         data: Vec::new(),
@@ -863,7 +889,8 @@ pub(crate) async fn stream(
     let tcp = match olc_net::net::dial_tcp_with(server, Some(STREAM_SNDBUF)).await {
         Ok(tcp) => tcp,
         Err(e) => {
-            olc_net::debug!("webrtc: TURN server {server} over TCP: {e}");
+            let e = crate::peer::dial_cause(hide, &e);
+            olc_net::debug!("webrtc: TURN server {said} over TCP: {e}");
             let _ = inbound.send(ended()).await;
             return;
         }
@@ -893,12 +920,12 @@ pub(crate) async fn stream(
             match tokio::time::timeout(STREAM_WRITE_STALL, wr.write_all(&b)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    olc_net::debug!("webrtc: TURN server {server} over TCP: write: {e}");
+                    olc_net::debug!("webrtc: TURN server {said} over TCP: write: {e}");
                     let _ = inbound.try_send(ended());
                     return;
                 }
                 Err(_) => {
-                    olc_net::debug!("webrtc: TURN server {server} over TCP: write stalled");
+                    olc_net::debug!("webrtc: TURN server {said} over TCP: write stalled");
                     let _ = inbound.try_send(ended());
                     return;
                 }
@@ -1251,6 +1278,7 @@ mod tests {
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let local = sock.local_addr().unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: String::new(),
                 addr: server.local_addr().unwrap(),
                 transport: TurnTransport::Udp,
@@ -1353,6 +1381,7 @@ mod tests {
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let local = sock.local_addr().unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: String::new(),
                 addr: server.local_addr().unwrap(),
                 transport: TurnTransport::Udp,
@@ -1489,6 +1518,7 @@ mod tests {
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let local = sock.local_addr().unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: String::new(),
                 addr: server,
                 transport: TurnTransport::Tcp,
@@ -1555,6 +1585,7 @@ mod tests {
             let server = listener.local_addr().unwrap();
             let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: "turn.olc.test".into(),
                 addr: server,
                 transport: TurnTransport::Tls,

@@ -1092,6 +1092,7 @@ mod tests {
             let server = listener.local_addr().unwrap();
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: HOST.into(),
                 addr: server,
                 transport: TurnTransport::Tls,
@@ -1521,7 +1522,7 @@ mod tests {
                 if plain {
                     let (otx, orx) = mpsc::channel(STREAM_QUEUE);
                     let (itx, irx) = mpsc::channel(STREAM_INBOUND);
-                    let task = tokio::spawn(crate::turn::stream(slot, addr, orx, itx));
+                    let task = tokio::spawn(crate::turn::stream(slot, addr, false, orx, itx));
                     Relay {
                         out: Some(otx),
                         chunks: irx,

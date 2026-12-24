@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 ghostlane-atomic64.workspace = true
+olc-lkdata = { path = "../olc-lkdata" }
 olc-net = { path = "../olc-net" }
 olc-relaywin = { path = "../olc-relaywin" }
 olc-rtc = { path = "../olc-rtc" }

@@ -148,7 +148,7 @@ pub fn install(fingerprint: &str) -> io::Result<()> {
                     .connect_stream_with_alpn(Box::new(tcp), &cfg)
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                crate::debug!("{}", alpn_line(&host, offer, picked.as_deref()));
+                crate::stream::log_tls_picked(offer, picked.as_deref());
                 Ok(Dialed {
                     stream: Box::new(stream) as BoxStream,
                     h2: offer == Offer::Fetch && picked.as_deref() == Some(b"h2".as_slice()),
@@ -157,19 +157,6 @@ pub fn install(fingerprint: &str) -> io::Result<()> {
         },
     )));
     Ok(())
-}
-
-/// The debug line a dial writes: the protocol the server picked of the
-/// ones offered.
-fn alpn_line(host: &str, offer: Offer, picked: Option<&[u8]>) -> String {
-    let offered = alpn(offer).join(",");
-    match picked {
-        Some(p) => format!(
-            "tls: {host}: ALPN {} picked of {offered}",
-            String::from_utf8_lossy(p)
-        ),
-        None => format!("tls: {host}: no ALPN picked of {offered}"),
-    }
 }
 
 /// The profile's normalized name, as the connector takes it; `unsafe` (no
@@ -190,20 +177,12 @@ fn xray_utls_name(fingerprint: &str) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    /// The debug line names what the dial offers.
     #[test]
-    fn a_dial_says_the_protocol_the_server_picked() {
-        assert_eq!(
-            alpn_line("bk.example", Offer::Fetch, Some(b"h2")),
-            "tls: bk.example: ALPN h2 picked of h2,http/1.1"
-        );
-        assert_eq!(
-            alpn_line("ws.example", Offer::WebSocket, Some(b"http/1.1")),
-            "tls: ws.example: ALPN http/1.1 picked of http/1.1"
-        );
-        assert_eq!(
-            alpn_line("x.example", Offer::Fetch, None),
-            "tls: x.example: no ALPN picked of h2,http/1.1"
-        );
+    fn the_line_names_what_is_offered() {
+        for offer in [Offer::Fetch, Offer::WebSocket] {
+            assert_eq!(alpn(offer).join(","), crate::stream::offered(offer));
+        }
     }
 
     /// The body of a ClientHello record's extension `kind`.

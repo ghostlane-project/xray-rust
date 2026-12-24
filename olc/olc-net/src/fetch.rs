@@ -18,10 +18,14 @@
 //! that sends far more than the call accepts; a SaluteJazz preconnect reply
 //! is a few hundred bytes.
 
+use std::pin::Pin;
+use std::sync::{Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 use crate::http::{self, HttpError, HttpRequest, HttpResponse};
 use crate::stream::{self, Dialed, Offer, Target};
@@ -97,6 +101,64 @@ where
         }
     };
     bounded(req.timeout, call).await
+}
+
+/// [`on`] that keeps in `heard` when the connection last gave a byte: what
+/// [`crate::retry::fetch_route`] bounds a silence by. The bytes counted are
+/// the connection's own, HTTP/2's settings and frames with them.
+pub(crate) async fn on_heard(
+    dialed: Dialed,
+    req: &HttpRequest<'_>,
+    heard: &Mutex<Instant>,
+) -> Result<HttpResponse, HttpError> {
+    let mut s = Marking {
+        inner: dialed.stream,
+        heard,
+    };
+    if dialed.h2 {
+        request_h2(s, req).await
+    } else {
+        http::request(&mut s, req).await
+    }
+}
+
+/// A stream that notes in `heard` the time of each read that gave bytes.
+struct Marking<'a, S> {
+    inner: S,
+    heard: &'a Mutex<Instant>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Marking<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let out = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        }
+        out
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Marking<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 pub(crate) async fn bounded<F>(limit: Duration, call: F) -> Result<HttpResponse, HttpError>
@@ -175,7 +237,7 @@ async fn exchange(
             .map(|(_, v)| v.trim())
     };
     if let Some(enc) = find("content-encoding") {
-        if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+        if !http::coding_allowed(enc, req.headers) {
             return Err(HttpError::Unsupported(format!("content-encoding {enc}")));
         }
     }
@@ -212,7 +274,7 @@ fn h2_error(e: h2::Error) -> HttpError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 

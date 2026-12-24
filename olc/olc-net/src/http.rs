@@ -292,16 +292,33 @@ async fn read_chunked<S: AsyncRead + Unpin>(
     }
 }
 
+/// Whether a reply in the content coding `enc` is taken: none, `identity`, or
+/// one the request's own `Accept-Encoding` named, whose body is then handed
+/// back as it came for the caller to decode.
+pub(crate) fn coding_allowed(enc: &str, asked: &[(&str, &str)]) -> bool {
+    enc.is_empty()
+        || enc.eq_ignore_ascii_case("identity")
+        || asked
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+            .flat_map(|(_, value)| value.split(','))
+            .any(|token| {
+                let token = token.split(';').next().unwrap_or("").trim();
+                token.eq_ignore_ascii_case(enc)
+            })
+}
+
 async fn read_response<S: AsyncRead + Unpin>(
     stream: &mut S,
     method: &str,
     max_body: usize,
+    asked: &[(&str, &str)],
 ) -> Result<HttpResponse, HttpError> {
     let mut src = Src::new(stream);
     let (status, headers) = read_head(&mut src).await?;
     if let Some(enc) = find(&headers, "content-encoding") {
         let enc = enc.trim();
-        if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+        if !coding_allowed(enc, asked) {
             return Err(HttpError::Unsupported(format!("content-encoding {enc}")));
         }
     }
@@ -361,7 +378,7 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     let work = async {
         stream.write_all(&bytes).await?;
         stream.flush().await?;
-        read_response(stream, req.method, req.max_body).await
+        read_response(stream, req.method, req.max_body, req.headers).await
     };
     match tokio::time::timeout(req.timeout, work).await {
         Ok(r) => r,
@@ -511,6 +528,26 @@ mod tests {
             // Exactly at the cap is accepted.
             let (res, _) = call(req(5), GET_LEN, b"HTTP/1.1 200 OK\r\n\r\nhello").await;
             assert_eq!(res.unwrap().body, b"hello");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_coding_the_request_asked_for_comes_back_as_it_came() {
+        within(async {
+            let mut r = req(100);
+            let asked: &[(&str, &str)] = &[("Accept-Encoding", "br;q=0, gzip")];
+            r.headers = asked;
+            let len = GET_LEN + "Accept-Encoding: br;q=0, gzip\r\n".len();
+            let (res, _) = call(
+                r,
+                len,
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nContent-Length: 3\r\n\r\nraw",
+            )
+            .await;
+            assert_eq!(res.unwrap().body, b"raw");
+            assert!(!coding_allowed("zstd", asked));
+            assert!(!coding_allowed("gzip", &[]));
         })
         .await;
     }

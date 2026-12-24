@@ -2157,12 +2157,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-bitrix24"
+version = "0.10.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "hmac 0.13.0",
+ "olc-interop",
+ "olc-lkdata",
+ "olc-net",
+ "olc-rtc",
+ "olc-wire",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "olc-client"
 version = "0.10.0"
 dependencies = [
  "ghostlane-atomic64",
  "ghostlane-runtime",
  "libc",
+ "olc-bitrix24",
  "olc-dion",
  "olc-jitsi",
  "olc-ktalk",
@@ -2276,6 +2301,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "olc-lkdata"
+version = "0.10.0"
+dependencies = [
+ "ghostlane-atomic64",
+ "olc-net",
+ "olc-relaywin",
+ "olc-rtc",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2395,6 +2432,7 @@ name = "olc-salutejazz"
 version = "0.10.0"
 dependencies = [
  "ghostlane-atomic64",
+ "olc-lkdata",
  "olc-net",
  "olc-relaywin",
  "olc-rtc",

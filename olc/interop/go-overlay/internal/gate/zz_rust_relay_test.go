@@ -47,6 +47,9 @@ import (
 // step's scenario list.
 const scenarioS8R = "S8R"
 
+// relayClientLog is the relay client's scrubbed log in its cell's directory.
+const relayClientLog = "relay-client.log"
+
 // relayBinEnv names the shim over the engine built with ice-test-relay.
 const relayBinEnv = "OLCRTC_GATE_RUST_RELAY_BIN"
 

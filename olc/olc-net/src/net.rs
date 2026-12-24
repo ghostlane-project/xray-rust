@@ -15,7 +15,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
@@ -163,14 +163,175 @@ pub async fn dial_tcp_host_with(
     host_port: &str,
     send_buffer: Option<u32>,
 ) -> io::Result<TcpStream> {
+    dial_tcp_route(host_port, send_buffer, &Route::default()).await
+}
+
+/// The most hosts [`Known`] keeps.
+pub const KNOWN_HOSTS: usize = 8;
+/// The most stalled addresses it keeps for one host.
+pub const KNOWN_ADDRS: usize = 32;
+/// The longest `host:port` it keeps.
+pub const KNOWN_NAME_LEN: usize = 261;
+
+/// What dials of a few hosts have learnt of their addresses: the one that
+/// last delivered, dialled first, and the stalled ones, dialled last. At most
+/// [`KNOWN_HOSTS`] hosts, the oldest going first, of one delivering and
+/// [`KNOWN_ADDRS`] stalled addresses each. A host is forgotten when nothing
+/// of it answers; everything is, by [`Known::clear`], when the knowledge may
+/// be another network's.
+#[derive(Default)]
+pub struct Known {
+    hosts: Mutex<Vec<Host>>,
+    /// Addresses a caller has for a host, in place of a lookup.
+    fixed: Mutex<Vec<(String, Vec<IpAddr>)>>,
+}
+
+struct Host {
+    name: String,
+    good: Option<IpAddr>,
+    stalled: Vec<IpAddr>,
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Known {
+    fn with(&self, name: &str, f: impl FnOnce(&mut Host)) {
+        if name.len() > KNOWN_NAME_LEN {
+            return;
+        }
+        let mut hosts = held(&self.hosts);
+        let at = hosts
+            .iter()
+            .position(|h| h.name == name)
+            .unwrap_or_else(|| {
+                if hosts.len() >= KNOWN_HOSTS {
+                    hosts.remove(0);
+                }
+                hosts.push(Host {
+                    name: name.to_owned(),
+                    good: None,
+                    stalled: Vec::new(),
+                });
+                hosts.len() - 1
+            });
+        f(&mut hosts[at]);
+    }
+
+    /// `ip` delivered what was asked of `name` (`host:port`).
+    pub fn good(&self, name: &str, ip: IpAddr) {
+        self.with(name, |h| {
+            h.stalled.retain(|a| *a != ip);
+            h.good = Some(ip);
+        });
+    }
+
+    /// A reply or a handshake stalled at `ip`.
+    pub fn stalled(&self, name: &str, ip: IpAddr) {
+        self.with(name, |h| {
+            if h.good == Some(ip) {
+                h.good = None;
+            }
+            h.stalled.retain(|a| *a != ip);
+            if h.stalled.len() >= KNOWN_ADDRS {
+                h.stalled.remove(0);
+            }
+            h.stalled.push(ip);
+        });
+    }
+
+    /// Drops what is held of `name`.
+    pub fn forget(&self, name: &str) {
+        held(&self.hosts).retain(|h| h.name != name);
+    }
+
+    /// Drops what is held of every host.
+    pub fn clear(&self) {
+        held(&self.hosts).clear();
+    }
+
+    /// Whether nothing is held of any host.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        held(&self.hosts).is_empty()
+    }
+
+    /// Gives `name` these addresses, in this order, in place of a lookup.
+    pub fn fix(&self, name: &str, addrs: &[IpAddr]) {
+        held(&self.fixed).push((name.to_owned(), addrs.to_vec()));
+    }
+
+    fn fixed(&self, name: &str) -> Option<Vec<IpAddr>> {
+        held(&self.fixed)
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.clone())
+    }
+
+    /// Puts `addrs` of `name` in the order they are dialled: the one that
+    /// delivered, those nothing is known of in the order given, the stalled
+    /// ones, the longest ago first.
+    pub fn order(&self, name: &str, addrs: &mut [IpAddr]) {
+        let hosts = held(&self.hosts);
+        let Some(h) = hosts.iter().find(|h| h.name == name) else {
+            return;
+        };
+        addrs.sort_by_key(|ip| {
+            if h.good == Some(*ip) {
+                return 0;
+            }
+            h.stalled.iter().position(|s| s == ip).map_or(1, |i| i + 2)
+        });
+    }
+}
+
+/// What a dial is told beside its host. The default knows nothing and bounds
+/// no handshake: it dials as [`dial_tcp_host`] does.
+#[derive(Clone, Copy, Default)]
+pub struct Route<'a> {
+    /// The host's addresses as earlier dials found them.
+    pub known: Option<&'a Known>,
+    /// Told the address before each connect.
+    pub dialling: Option<&'a Mutex<Option<IpAddr>>>,
+    /// The bound of the TLS handshake ([`crate::stream::dial_route`]).
+    pub handshake: Option<Duration>,
+    /// The longest a request's connection may give no byte, before the answer
+    /// or in the middle of it ([`crate::retry::fetch_route`]): a request that
+    /// runs it out is written again, to the next address. Only for a request
+    /// that is harmless when the server has it twice.
+    pub answer: Option<Duration>,
+}
+
+/// [`dial_tcp_host_with`] along `route`.
+///
+/// # Errors
+/// As [`dial_tcp_host`].
+pub async fn dial_tcp_route(
+    host_port: &str,
+    send_buffer: Option<u32>,
+    route: &Route<'_>,
+) -> io::Result<TcpStream> {
     let (host, port) = split_host_port(host_port)?;
-    let addrs = crate::resolver::lookup(host).await?;
+    let mut addrs = match route.known.and_then(|k| k.fixed(host_port)) {
+        Some(addrs) => addrs,
+        None => crate::resolver::lookup(host).await?,
+    };
+    if let Some(known) = route.known {
+        known.order(host_port, &mut addrs);
+    }
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
     for ip in addrs {
+        if let Some(dialling) = route.dialling {
+            *dialling.lock().unwrap_or_else(PoisonError::into_inner) = Some(ip);
+        }
         match dial_tcp_with(SocketAddr::new(ip, port), send_buffer).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
+    }
+    if let Some(known) = route.known {
+        known.forget(host_port);
     }
     Err(last)
 }
@@ -235,6 +396,35 @@ pub fn split_host_port(s: &str) -> io::Result<(&str, u16)> {
 
 #[cfg(test)]
 mod tests {
+    /// The one that delivered goes first, the stalled last; hosts and
+    /// addresses are bounded.
+    #[test]
+    fn what_is_known_of_a_host_orders_its_addresses() {
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let known = Known::default();
+        known.stalled("a:1", ip(1));
+        known.stalled("a:1", ip(2));
+        known.good("a:1", ip(4));
+        let mut addrs = [ip(1), ip(2), ip(3), ip(4)];
+        known.order("a:1", &mut addrs);
+        assert_eq!(addrs, [ip(4), ip(3), ip(1), ip(2)]);
+        known.stalled("a:1", ip(4));
+        known.order("a:1", &mut addrs);
+        assert_eq!(addrs, [ip(3), ip(1), ip(2), ip(4)]);
+        for n in 0..100 {
+            known.stalled("a:1", ip(n));
+        }
+        assert_eq!(held(&known.hosts)[0].stalled.len(), KNOWN_ADDRS);
+        for n in 0..20 {
+            known.good(&format!("h{n}:1"), ip(1));
+        }
+        assert_eq!(held(&known.hosts).len(), KNOWN_HOSTS);
+        known.forget("h19:1");
+        assert_eq!(held(&known.hosts).len(), KNOWN_HOSTS - 1);
+        known.clear();
+        assert!(known.is_empty());
+    }
+
     use std::sync::Mutex;
 
     use super::*;
@@ -251,15 +441,17 @@ mod tests {
 
     #[test]
     fn a_protector_is_handed_the_sockets_raw_handle() {
-        let seen = Arc::new(Mutex::new(None));
+        // The protector is the process's: other tests' dials pass through it
+        // while it is installed, so every handle is kept.
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         set_protector(Some(Arc::new(move |handle| {
-            *record.lock().unwrap() = Some(handle);
+            record.lock().unwrap().push(handle);
             true
         })));
         let socket = tcp_socket("127.0.0.1:9".parse().unwrap(), None).unwrap();
         set_protector(None);
-        assert_eq!(*seen.lock().unwrap(), Some(test_handle(&socket)));
+        assert!(seen.lock().unwrap().contains(&test_handle(&socket)));
     }
 
     #[test]

@@ -8,9 +8,10 @@
 #![warn(missing_docs)]
 
 pub mod auth;
-pub mod lk;
 pub mod relaywin;
 pub mod session;
 pub mod wire;
 
+/// The LiveKit DataPackets, in the crate Bitrix24 shares (`olc-lkdata`).
+pub use olc_lkdata::lk;
 pub use session::{Config, Error, Link, Refresh, RefreshFuture};

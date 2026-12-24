@@ -1,0 +1,19 @@
+[package]
+name = "olc-lkdata"
+description = "The data half of an olcRTC engine on a LiveKit-shaped room, shared by the SaluteJazz and Bitrix24 carriers, ported from the Go engine's internal/engine/lkdata: the DataPackets, the two lanes, the roster, the peer binding and the relay window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ghostlane-atomic64.workspace = true
+olc-net = { path = "../olc-net" }
+olc-relaywin = { path = "../olc-relaywin" }
+olc-rtc = { path = "../olc-rtc" }
+tokio.workspace = true
+tokio-util = { version = "0.7.19", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

@@ -21,19 +21,23 @@
 //! Beyond each peer's own ([`olc_rtc::peer`]): the publisher's SCTP send
 //! buffer [`PUB_SCTP_BUFFERED`], the WebSocket's message buffer
 //! ([`WS_READ_LIMIT`] at most, grown as messages need), the candidates
-//! queued before a remote description ([`MAX_PENDING_ICE`] per peer), the
-//! roster's departed set ([`LEFT_KEPT`]) and the relay window's per-peer
-//! state ([`crate::relaywin`]).
+//! queued before a remote description ([`MAX_PENDING_ICE`] per peer), and the
+//! data half's per-attempt state ([`olc_lkdata`]): the roster's departed set
+//! ([`LEFT_KEPT`]) and the relay window's per-peer state
+//! ([`crate::relaywin`]). The lanes, the roster, the peer binding and the
+//! window's wire are [`olc_lkdata`]'s.
 
-use ghostlane_atomic64::{AtomicI64, AtomicU64};
-use std::collections::{HashMap, VecDeque};
+use ghostlane_atomic64::AtomicI64;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use olc_lkdata::{Lanes, Participant, Plane};
 
 use olc_net::link::{DataSink, DatagramSink, LinkEvent};
 use olc_net::stream::BoxStream;
@@ -41,22 +45,21 @@ use olc_net::ws;
 use olc_rtc::pcstate::PcWatcher;
 use olc_rtc::peer::{Peer, PeerConfig, PeerEvent};
 use olc_rtc::str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-use olc_rtc::str0m::channel::{ChannelConfig, ChannelId, Reliability};
+use olc_rtc::str0m::channel::{ChannelConfig, Reliability};
 use olc_rtc::str0m::Candidate;
 use olc_rtc::{CryptoProvider, DtlsVersion};
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::Credentials;
-use crate::lk;
-use crate::relaywin::{Timing, Windows};
 use crate::wire::{self, event, method, TARGET_PUBLISHER, TARGET_SUBSCRIBER};
 
-/// `labelReliable`.
-pub const LABEL_RELIABLE: &str = "_reliable";
-/// `labelLossy`.
-pub const LABEL_LOSSY: &str = "_lossy";
+pub use olc_lkdata::{
+    relay_timing, DATAGRAM_SLACK, HIGH_WATER, LABEL_LOSSY, LABEL_RELIABLE, LEFT_KEPT, PEER_POLL,
+    PUB_SCTP_BUFFERED, RELAY_DEAD_AFTER, RELAY_HORIZON, RELAY_MARK_EVERY, RELAY_PROBE_AFTER,
+    RELAY_RETRY, RELAY_WINDOW, SUB_SCTP_BUFFERED,
+};
 
 /// `webOrigin`.
 pub const WEB_ORIGIN: &str = "https://salutejazz.ru";
@@ -90,100 +93,16 @@ pub const RECONNECT_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub const RECONNECT_STEP: Duration = Duration::from_secs(2);
 /// `reconnectBackoffMax`.
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
-/// `peerPollInterval`.
-pub const PEER_POLL: Duration = Duration::from_millis(50);
 /// How long an ICE path may stay disconnected before the peer connection
 /// counts as failed, the state change that makes the engine reconnect
 /// (`onPeerConnectionState`): the peer-state watcher's, shared by every
 /// carrier.
 pub use olc_rtc::pcstate::ICE_FAILED_AFTER;
 
-/// `bufferHighWaterMark`: what a publisher lane may hold unacknowledged
-/// before a reliable send waits and a lossy one is dropped, 512 KiB.
-pub const HIGH_WATER: usize = 512 * 1024;
-/// The publisher's SCTP send buffer, both lanes together (str0m counts one
-/// budget for all channels): each lane at [`HIGH_WATER`] plus one message
-/// over it (a record of at most 12 KiB with its DataPacket, under 16 KiB),
-/// so a send the high-water check let through always fits.
-pub const PUB_SCTP_BUFFERED: usize = 2 * (HIGH_WATER + (16 << 10));
-/// The subscriber's: it sends nothing but SCTP's own control, so str0m's
-/// default (128 KiB, allocated only as used).
-pub const SUB_SCTP_BUFFERED: usize = 128 << 10;
-/// `datagramSlack`: how far over its relay window a destination may be
-/// before datagrams to it are dropped.
-pub const DATAGRAM_SLACK: u64 = 64 << 10;
-/// `lossyDropLogEvery`.
-const LOSSY_DROP_LOG_EVERY: u64 = 100;
 /// Candidates kept per peer connection before its remote description: an
 /// SFU trickles one per address family and transport (LiveKit: a handful);
 /// beyond this they are dropped (Go keeps every one).
 pub const MAX_PENDING_ICE: usize = 32;
-/// Departed identities remembered per generation (Go keeps every one): a
-/// room's churn in one generation's life; the oldest goes first.
-pub const LEFT_KEPT: usize = 256;
-/// `windowMarksKept`.
-const WINDOW_MARKS_KEPT: usize = 64;
-/// `windowReportEvery`.
-const WINDOW_REPORT_EVERY: Duration = Duration::from_secs(5);
-
-/// The relay window's frame (`windowFrame`): version, kind, counter, the
-/// window the sender runs: `[1][kind][u64 BE][u32 BE]`, 14 bytes.
-const WINDOW_VERSION: u8 = 1;
-const WINDOW_MARK: u8 = 1;
-const WINDOW_ECHO: u8 = 2;
-const WINDOW_FRAME_LEN: usize = 1 + 1 + 8 + 4;
-/// `relayWindow`, the window this side announces: 192 KiB.
-pub const RELAY_WINDOW: u64 = 192 << 10;
-/// `relayMarkEvery`.
-pub const RELAY_MARK_EVERY: u64 = RELAY_WINDOW / 8;
-/// `relayHorizon`.
-pub const RELAY_HORIZON: Duration = Duration::from_secs(3);
-/// `relayProbeAfter`.
-pub const RELAY_PROBE_AFTER: Duration = Duration::from_secs(1);
-/// `relayRetry`.
-pub const RELAY_RETRY: Duration = Duration::from_millis(250);
-/// `relayDeadAfter`.
-pub const RELAY_DEAD_AFTER: Duration = Duration::from_secs(120);
-
-/// `defaultRelayTiming`.
-#[must_use]
-pub fn relay_timing() -> Timing {
-    Timing {
-        window: RELAY_WINDOW,
-        mark_every: RELAY_MARK_EVERY,
-        probe_after: RELAY_PROBE_AFTER,
-        dead_after: RELAY_DEAD_AFTER,
-        retry: RELAY_RETRY,
-        horizon: RELAY_HORIZON,
-        min_window: crate::relaywin::DEFAULT_MIN_WINDOW,
-    }
-}
-
-fn window_frame(kind: u8, counter: u64) -> [u8; WINDOW_FRAME_LEN] {
-    let mut f = [0u8; WINDOW_FRAME_LEN];
-    f[0] = WINDOW_VERSION;
-    f[1] = kind;
-    f[2..10].copy_from_slice(&counter.to_be_bytes());
-    f[10..].copy_from_slice(
-        &u32::try_from(RELAY_WINDOW)
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    f
-}
-
-fn parse_window_frame(f: &[u8]) -> Option<(u8, u64)> {
-    if f.len() != WINDOW_FRAME_LEN
-        || f[0] != WINDOW_VERSION
-        || !matches!(f[1], WINDOW_MARK | WINDOW_ECHO)
-    {
-        return None;
-    }
-    let mut c = [0u8; 8];
-    c.copy_from_slice(&f[2..10]);
-    Some((f[1], u64::from_be_bytes(c)))
-}
-
 /// The engine's errors, with Go's words.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -239,6 +158,20 @@ pub enum Error {
     /// Anything else, worded.
     #[error("{0}")]
     Other(String),
+}
+
+/// The data half's refusals in this engine's words.
+fn lanes_error(e: olc_lkdata::Error) -> Error {
+    match e {
+        olc_lkdata::Error::Closed => Error::SessionClosed,
+        olc_lkdata::Error::NoChannel => Error::NoDataChannel,
+        olc_lkdata::Error::Ended => Error::DestinationEnded,
+        olc_lkdata::Error::EmptyPeerId => Error::InvalidPeerId,
+        olc_lkdata::Error::WaitTimeout => {
+            Error::Other("salutejazz wait for peer: context deadline exceeded".into())
+        }
+        olc_lkdata::Error::Send(e) => Error::Other(format!("salutejazz data channel send: {e}")),
+    }
 }
 
 impl From<Error> for io::Error {
@@ -331,86 +264,32 @@ struct Shared {
     host_ip: IpAddr,
     crypto: Arc<CryptoProvider>,
     events: mpsc::Sender<LinkEvent>,
-    data: RwLock<Option<Arc<dyn DataSink>>>,
-    datagram: RwLock<Option<DatagramSink>>,
     cur: Mutex<Option<Arc<Gen>>>,
-    /// `s.server`: the identity confirmed last, across generations.
-    server: Mutex<String>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     terminated: AtomicBool,
     ended: AtomicBool,
     reconnecting: AtomicBool,
     requests: mpsc::Sender<()>,
     stop: CancellationToken,
-    /// A generation's lanes opened or went (for [`Link::wait_ready`]).
-    lanes: Notify,
-}
-
-#[derive(Default)]
-struct Roster {
-    peers: HashMap<String, String>,
-    left: VecDeque<String>,
-}
-
-impl Roster {
-    fn has_left(&self, id: &str) -> bool {
-        self.left.iter().any(|l| l == id)
-    }
-
-    fn depart(&mut self, id: &str) {
-        self.peers.remove(id);
-        if !self.has_left(id) {
-            if self.left.len() >= LEFT_KEPT {
-                self.left.pop_front();
-            }
-            self.left.push_back(id.to_owned());
-        }
-    }
-}
-
-struct Publisher {
-    peer: Peer,
-    rel: ChannelId,
-    lossy: ChannelId,
-}
-
-struct RelayPeer {
-    ordinal: u32,
-    speaks: bool,
-    marks: VecDeque<(u64, Instant)>,
-    rtt: Duration,
-    since: Option<Instant>,
-    echoed: u64,
-    delivered: u64,
+    /// The data half; its `moved` says a generation's lanes opened or went
+    /// (for [`Link::wait_ready`]).
+    lanes: Lanes,
 }
 
 struct Gen {
+    /// The plane's own signal: the generation and its data half end as one.
     done: CancellationToken,
+    plane: Arc<Plane>,
     ws: Mutex<Option<ws::Writer<BoxStream>>>,
     group: Mutex<String>,
     join_req: Mutex<String>,
-    identity: Mutex<String>,
     sub: Mutex<Option<Peer>>,
-    publ: Mutex<Option<Publisher>>,
     pending_pub: Mutex<Option<SdpPendingOffer>>,
     answer: Mutex<Option<oneshot::Sender<String>>>,
-    rel_open: AtomicBool,
-    lossy_open: AtomicBool,
-    sub_ready: Notify,
-    sub_open: AtomicBool,
-    pub_ready: Notify,
     ice: Mutex<HashMap<&'static str, Vec<Candidate>>>,
     ice_servers: Mutex<Vec<wire::IceServer>>,
-    roster: Mutex<Roster>,
-    /// Whether [`Gen::roster`] holds another participant
-    /// ([`Gen::wait_peer_settled`]).
-    present: watch::Sender<bool>,
-    confirmed: Mutex<String>,
-    win: Mutex<Windows>,
-    relay_peers: Mutex<(u32, HashMap<String, RelayPeer>)>,
     pongs: Mutex<HashMap<i64, oneshot::Sender<()>>>,
     rtt: AtomicI64,
-    lossy_drops: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -418,32 +297,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Gen {
-    fn new() -> Gen {
+    fn new(plane: Plane) -> Gen {
         Gen {
-            done: CancellationToken::new(),
+            done: plane.done().clone(),
+            plane: Arc::new(plane),
             ws: Mutex::new(None),
             group: Mutex::default(),
             join_req: Mutex::default(),
-            identity: Mutex::default(),
             sub: Mutex::new(None),
-            publ: Mutex::new(None),
             pending_pub: Mutex::new(None),
             answer: Mutex::new(None),
-            rel_open: AtomicBool::new(false),
-            lossy_open: AtomicBool::new(false),
-            sub_ready: Notify::new(),
-            sub_open: AtomicBool::new(false),
-            pub_ready: Notify::new(),
             ice: Mutex::default(),
             ice_servers: Mutex::default(),
-            roster: Mutex::default(),
-            present: watch::channel(false).0,
-            confirmed: Mutex::default(),
-            win: Mutex::new(Windows::new(relay_timing())),
-            relay_peers: Mutex::new((0, HashMap::new())),
             pongs: Mutex::default(),
             rtt: AtomicI64::new(0),
-            lossy_drops: AtomicU64::new(0),
         }
     }
 
@@ -451,236 +318,17 @@ impl Gen {
         self.done.is_cancelled()
     }
 
-    fn local_identity(&self) -> String {
-        lock(&self.identity).clone()
-    }
-
-    fn in_room(&self, id: &str) -> bool {
-        lock(&self.roster).peers.contains_key(id)
-    }
-
-    fn has_left(&self, id: &str) -> bool {
-        lock(&self.roster).has_left(id)
-    }
-
-    fn has_remote(&self) -> bool {
-        !lock(&self.roster).peers.is_empty()
-    }
-
-    fn note_peer(&self, id: &str) {
-        if id.is_empty() || *lock(&self.identity) == id {
-            return;
-        }
-        let mut r = lock(&self.roster);
-        if !r.peers.contains_key(id) && !r.has_left(id) {
-            r.peers.insert(id.to_owned(), String::new());
-            drop(r);
-            self.roster_moved(true, false);
-        }
-    }
-
-    /// `participant-left`: `id` is gone from the room.
-    fn depart(&self, id: &str) {
-        let empty = {
-            let mut r = lock(&self.roster);
-            r.depart(id);
-            r.peers.is_empty()
-        };
-        self.roster_moved(false, empty);
-    }
-
-    /// The roster changed: whether it holds anybody now.
-    fn roster_moved(&self, arrived: bool, empty: bool) {
-        if empty {
-            self.present.send_replace(false);
-        } else if arrived {
-            self.present.send_replace(true);
-        }
-    }
-
-    /// This generation's data path: the publisher's reliable lane (the hello
-    /// goes out on it) and the subscriber's (the answer comes in on it).
-    fn data_path_up(&self) -> bool {
-        self.rel_open.load(Ordering::Acquire) && self.sub_open.load(Ordering::Acquire)
-    }
-
-    /// Waits until another participant is in this generation's roster and
-    /// its data path is up, with no fixed delay; on for as long as either is
-    /// missing. The caller bounds it.
-    async fn wait_peer_settled(&self) {
-        let mut rx = self.present.subscribe();
-        loop {
-            let publisher = self.pub_ready.notified();
-            let subscriber = self.sub_ready.notified();
-            tokio::pin!(publisher, subscriber);
-            publisher.as_mut().enable();
-            subscriber.as_mut().enable();
-            if *rx.borrow_and_update() && self.data_path_up() {
-                return;
-            }
-            tokio::select! {
-                r = rx.changed() => if r.is_err() { return },
-                () = publisher => {}
-                () = subscriber => {}
-            }
-        }
-    }
-
     fn apply_participants(&self, list: &[wire::Participant]) {
-        let local = self.local_identity();
-        let mut gone = Vec::new();
-        let mut arrived = false;
-        let empty = {
-            let mut r = lock(&self.roster);
-            for p in list {
-                if p.identity.is_empty() || p.identity == local {
-                    continue;
-                }
-                if p.state == "DISCONNECTED" {
-                    r.depart(&p.identity);
-                    gone.push(p.identity.clone());
-                    continue;
-                }
-                if r.has_left(&p.identity) {
-                    continue;
-                }
-                arrived |= r.peers.insert(p.identity.clone(), p.sid.clone()).is_none();
-            }
-            r.peers.is_empty()
-        };
-        self.roster_moved(arrived, empty);
-        for id in gone {
-            self.forget_relay_peer(&id);
-        }
+        self.plane
+            .apply_participants(list.iter().map(|p| Participant {
+                sid: &p.sid,
+                identity: &p.identity,
+                state: &p.state,
+            }));
     }
 
-    fn forget_relay_peer(&self, id: &str) {
-        lock(&self.win).reset(id);
-        lock(&self.relay_peers).1.remove(id);
-    }
-
-    /// `roomDest`.
-    fn room_dest(&self, dest: Vec<String>) -> Vec<String> {
-        if !dest.is_empty() {
-            return dest;
-        }
-        let bound = lock(&self.confirmed).clone();
-        if bound.is_empty() || !self.in_room(&bound) {
-            return Vec::new();
-        }
-        vec![bound]
-    }
-
-    /// `windowKey`.
-    fn window_key(&self, dest: &[String]) -> String {
-        match dest {
-            [one] if !self.has_left(one) => one.clone(),
-            _ => String::new(),
-        }
-    }
-
-    fn relay_peer<'a>(
-        state: &'a mut (u32, HashMap<String, RelayPeer>),
-        id: &str,
-    ) -> &'a mut RelayPeer {
-        let (seq, peers) = state;
-        peers.entry(id.to_owned()).or_insert_with(|| {
-            *seq += 1;
-            RelayPeer {
-                ordinal: *seq,
-                speaks: false,
-                marks: VecDeque::new(),
-                rtt: Duration::ZERO,
-                since: None,
-                echoed: 0,
-                delivered: 0,
-            }
-        })
-    }
-
-    /// `noteSpeaker`.
-    fn note_speaker(&self, id: &str) -> bool {
-        let mut st = lock(&self.relay_peers);
-        let p = Self::relay_peer(&mut st, id);
-        if p.speaks {
-            return false;
-        }
-        p.speaks = true;
-        olc_net::debug!("salutejazz: peer {} speaks the relay window", p.ordinal);
-        true
-    }
-
-    /// `marks`.
-    fn marks(&self, key: &str) -> bool {
-        if *lock(&self.confirmed) == key {
-            return true;
-        }
-        lock(&self.relay_peers).1.get(key).is_some_and(|p| p.speaks)
-    }
-
-    /// `noteMark`.
-    fn note_mark(&self, key: &str, counter: u64, now: Instant) {
-        let mut st = lock(&self.relay_peers);
-        let p = Self::relay_peer(&mut st, key);
-        if p.marks.len() >= WINDOW_MARKS_KEPT {
-            p.marks.pop_front();
-        }
-        p.marks.push_back((counter, now));
-    }
-
-    /// `noteEcho`.
-    fn note_echo(&self, key: &str, counter: u64, turned_on: bool, now: Instant) {
-        let size = lock(&self.win).size(key);
-        let mut st = lock(&self.relay_peers);
-        let p = Self::relay_peer(&mut st, key);
-        if turned_on {
-            olc_net::debug!(
-                "salutejazz: peer {} echoes marks - relay window on",
-                p.ordinal
-            );
-        }
-        while let Some(&(c, at)) = p.marks.front() {
-            if c > counter {
-                break;
-            }
-            if c == counter {
-                p.rtt = now.saturating_duration_since(at);
-            }
-            p.marks.pop_front();
-        }
-        let Some(since) = p.since else {
-            p.since = Some(now);
-            p.echoed = counter;
-            return;
-        };
-        p.delivered = p.delivered.wrapping_add(counter.wrapping_sub(p.echoed));
-        p.echoed = counter;
-        let elapsed = now.saturating_duration_since(since);
-        if elapsed >= WINDOW_REPORT_EVERY {
-            #[allow(clippy::cast_precision_loss)]
-            let rate = p.delivered as f64 / elapsed.as_secs_f64() / 1000.0;
-            olc_net::debug!(
-                "salutejazz: relay window to peer {}: {rate:.1} kB/s delivered, echo rtt {}ms, window {} KiB",
-                p.ordinal,
-                p.rtt.as_millis(),
-                size >> 10
-            );
-            p.since = Some(now);
-            p.delivered = 0;
-        }
-    }
-
-    fn drop_lossy(&self) {
-        let n = self.lossy_drops.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % LOSSY_DROP_LOG_EVERY == 1 {
-            olc_net::debug!("salutejazz: the lossy lane or a relay window is over its budget, {n} datagrams dropped");
-        }
-    }
-
-    fn publisher(&self) -> Option<(Peer, ChannelId, ChannelId)> {
-        lock(&self.publ)
-            .as_ref()
-            .map(|p| (p.peer.clone(), p.rel, p.lossy))
+    fn publisher(&self) -> Option<Peer> {
+        self.plane.publisher().map(|p| p.0)
     }
 }
 
@@ -702,6 +350,13 @@ impl Shared {
         events: mpsc::Sender<LinkEvent>,
     ) -> (Arc<Shared>, mpsc::Receiver<()>) {
         let (req_tx, req_rx) = mpsc::channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = CancellationToken::new();
+        let lanes = Lanes::new(
+            olc_lkdata::Config::new("salutejazz"),
+            closed.clone(),
+            stop.clone(),
+        );
         let sh = Arc::new(Shared {
             creds: Mutex::new(Creds {
                 url: cfg.url.clone(),
@@ -712,17 +367,14 @@ impl Shared {
             host_ip,
             crypto: olc_rtc::crypto(),
             events,
-            data: RwLock::new(None),
-            datagram: RwLock::new(None),
             cur: Mutex::new(None),
-            server: Mutex::default(),
-            closed: AtomicBool::new(false),
+            closed,
             terminated: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
             requests: req_tx,
-            stop: CancellationToken::new(),
-            lanes: Notify::new(),
+            stop,
+            lanes,
         });
         (sh, req_rx)
     }
@@ -762,25 +414,20 @@ impl Link {
 
     /// Where reliable messages go (`OnData`).
     pub fn set_data(&self, sink: Option<Arc<dyn DataSink>>) {
-        *self.sh.data.write().unwrap_or_else(PoisonError::into_inner) = sink;
+        self.sh.lanes.set_data(sink);
     }
 
     /// Where datagrams go (`OnDatagram`).
     pub fn set_datagram(&self, sink: Option<DatagramSink>) {
-        *self
-            .sh
-            .datagram
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = sink;
+        self.sh.lanes.set_datagram(sink);
     }
 
     /// This side's identity in the room (`LocalPeerID`).
     #[must_use]
     pub fn local_peer_id(&self) -> String {
         self.sh
-            .current()
-            .map(|g| g.local_identity())
-            .unwrap_or_default()
+            .lanes
+            .local_peer_id(self.sh.current_plane().as_deref())
     }
 
     /// Waits until the first hello can reach somebody (olc-client's
@@ -794,68 +441,30 @@ impl Link {
     /// seen, and the server sends nothing before a hello, so there is no
     /// signal for the far end's data path.
     pub async fn wait_peer_settled(&self) {
-        loop {
-            let moved = self.sh.lanes.notified();
-            tokio::pin!(moved);
-            moved.as_mut().enable();
-            match self.sh.current() {
-                Some(g) if !g.is_done() => tokio::select! {
-                    () = g.wait_peer_settled() => return,
-                    () = g.done.cancelled() => {}
-                    () = self.sh.stop.cancelled() => return,
-                },
-                _ => tokio::select! {
-                    () = moved => {}
-                    () = self.sh.stop.cancelled() => return,
-                },
-            }
-        }
+        self.sh
+            .lanes
+            .wait_peer_settled(|| self.sh.current_plane())
+            .await;
     }
 
     /// `PeerSeen`: the confirmed server is in the room.
     #[must_use]
     pub fn peer_seen(&self) -> bool {
-        let server = lock(&self.sh.server).clone();
-        match self.sh.current() {
-            Some(g) if !server.is_empty() && !g.is_done() => g.in_room(&server),
-            _ => false,
-        }
+        self.sh.lanes.peer_seen(self.sh.current_plane().as_deref())
     }
 
     /// `CanSend`: the reliable lane is open and under its high water.
     #[must_use]
     pub fn can_send(&self) -> bool {
-        !self.sh.closed.load(Ordering::Acquire) && self.sh.lane_ready(true)
+        self.sh.lanes.can_send(self.sh.current_plane().as_deref())
     }
 
     /// Waits up to `timeout` for [`Link::can_send`].
     pub async fn wait_ready(&self, timeout: Duration) -> bool {
-        let until = tokio::time::Instant::now() + timeout;
-        loop {
-            let lanes = self.sh.lanes.notified();
-            if self.can_send() {
-                return true;
-            }
-            if self.sh.closed.load(Ordering::Acquire) {
-                return false;
-            }
-            let pubr = self
-                .sh
-                .current()
-                .filter(|g| !g.is_done())
-                .and_then(|g| g.publisher());
-            tokio::select! {
-                () = lanes => {}
-                () = async {
-                    match pubr {
-                        Some((peer, rel, _)) => { let _ = peer.wait_buffered(rel, HIGH_WATER).await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {}
-                () = tokio::time::sleep_until(until) => return self.can_send(),
-                () = self.sh.stop.cancelled() => return false,
-            }
-        }
+        self.sh
+            .lanes
+            .wait_ready(|| self.sh.current_plane(), timeout)
+            .await
     }
 
     /// `Send`: one message on the reliable lane to the confirmed server.
@@ -864,7 +473,7 @@ impl Link {
     /// No open lane, a closed session, the destination gone while held.
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
         self.sh
-            .publish(data, None, Vec::new(), true)
+            .publish(data, None, true)
             .await
             .map_err(io::Error::from)
     }
@@ -876,7 +485,7 @@ impl Link {
     /// No open lane, a closed session.
     pub async fn send_datagram(&self, data: &[u8]) -> io::Result<()> {
         self.sh
-            .publish(data, Some(lk::DATAGRAM_TOPIC), Vec::new(), false)
+            .publish(data, Some(olc_lkdata::lk::DATAGRAM_TOPIC), false)
             .await
             .map_err(io::Error::from)
     }
@@ -887,31 +496,15 @@ impl Link {
     /// # Errors
     /// An empty id or a closed session.
     pub async fn confirm_peer(&self, peer_id: &str) -> Result<(), Error> {
-        if peer_id.is_empty() {
-            return Err(Error::InvalidPeerId);
-        }
-        let gen = self
-            .sh
-            .current()
-            .filter(|g| !g.is_done())
-            .ok_or(Error::SessionClosed)?;
-        let old = std::mem::replace(&mut *lock(&gen.confirmed), peer_id.to_owned());
-        if !old.is_empty() && old != peer_id {
-            gen.forget_relay_peer(&old);
-        }
-        peer_id.clone_into(&mut lock(&self.sh.server));
-        send_window_frame(&gen, peer_id, WINDOW_MARK, 0);
-        Ok(())
+        self.sh
+            .lanes
+            .confirm_peer(self.sh.current_plane().as_deref(), peer_id)
+            .map_err(lanes_error)
     }
 
     /// `ResetPeer`.
     pub fn reset_peer(&self) {
-        if let Some(gen) = self.sh.current() {
-            let old = std::mem::take(&mut *lock(&gen.confirmed));
-            if !old.is_empty() {
-                gen.forget_relay_peer(&old);
-            }
-        }
+        self.sh.lanes.reset_peer(self.sh.current_plane().as_deref());
     }
 
     /// `WaitForPeer`: until a peer is confirmed or anyone else is in the
@@ -920,27 +513,13 @@ impl Link {
     /// # Errors
     /// The timeout (`salutejazz wait for peer: ...`) or a closed session.
     pub async fn wait_for_peer(&self, timeout: Duration) -> Result<(), Error> {
-        let until = tokio::time::Instant::now() + timeout;
-        loop {
-            if let Some(g) = self.sh.current() {
-                if !lock(&g.confirmed).is_empty() || g.has_remote() {
-                    return Ok(());
-                }
-            }
-            if self.sh.closed.load(Ordering::Acquire) && self.sh.terminated.load(Ordering::Acquire)
-            {
-                return Err(Error::SessionClosed);
-            }
-            if tokio::time::Instant::now() >= until {
-                return Err(Error::Other(
-                    "salutejazz wait for peer: context deadline exceeded".into(),
-                ));
-            }
-            tokio::select! {
-                () = tokio::time::sleep(PEER_POLL) => {}
-                () = self.sh.stop.cancelled() => return Err(Error::SessionClosed),
-            }
-        }
+        let gone =
+            || self.sh.closed.load(Ordering::Acquire) && self.sh.terminated.load(Ordering::Acquire);
+        self.sh
+            .lanes
+            .wait_for_peer(|| self.sh.current_plane(), gone, timeout)
+            .await
+            .map_err(lanes_error)
     }
 
     /// `Reconnect`: asks the watcher for a fresh generation.
@@ -974,30 +553,29 @@ impl Shared {
         lock(&self.cur).clone()
     }
 
-    fn lane_ready(&self, reliable: bool) -> bool {
-        let Some(gen) = self.current().filter(|g| !g.is_done()) else {
-            return false;
-        };
-        let open = if reliable {
-            &gen.rel_open
-        } else {
-            &gen.lossy_open
-        };
-        if !open.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some((peer, rel, lossy)) = gen.publisher() else {
-            return false;
-        };
-        peer.buffered_amount(if reliable { rel } else { lossy })
-            .is_some_and(|n| n <= HIGH_WATER)
+    fn current_plane(&self) -> Option<Arc<Plane>> {
+        self.current().map(|g| g.plane.clone())
+    }
+
+    /// `publish`, to the room (the confirmed server while it is there).
+    async fn publish(
+        &self,
+        payload: &[u8],
+        topic: Option<&str>,
+        reliable: bool,
+    ) -> Result<(), Error> {
+        let plane = self.current_plane();
+        self.lanes
+            .publish(plane.as_deref(), payload, topic, Vec::new(), reliable)
+            .await
+            .map_err(lanes_error)
     }
 
     fn terminate(&self) -> Option<Arc<Gen>> {
         self.terminated.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);
         self.stop.cancel();
-        self.lanes.notify_waiters();
+        self.lanes.wake();
         lock(&self.cur).take()
     }
 
@@ -1083,7 +661,7 @@ impl Shared {
 
     /// `Connect` for one generation.
     async fn connect_gen(self: &Arc<Self>) -> Result<(), Error> {
-        let gen = Arc::new(Gen::new());
+        let gen = Arc::new(Gen::new(self.lanes.new_plane()));
         {
             if self.terminated.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire) {
                 return Err(Error::SessionClosed);
@@ -1130,12 +708,11 @@ impl Shared {
             self.abandon(&gen).await;
             return Err(e);
         }
-        let ready = gen.pub_ready.notified();
-        let waited = if gen.rel_open.load(Ordering::Acquire) {
+        let waited = if gen.plane.lane_open(true) {
             Ok(())
         } else {
             tokio::select! {
-                () = ready => Ok(()),
+                () = gen.plane.publisher_ready() => Ok(()),
                 () = gen.done.cancelled() => Err(Error::SessionClosed),
                 () = tokio::time::sleep(JOIN_TIMEOUT) => Err(Error::JoinTimeout),
                 () = self.stop.cancelled() => Err(Error::SessionClosed),
@@ -1160,140 +737,6 @@ impl Shared {
         }
     }
 
-    /// `publish`.
-    async fn publish(
-        &self,
-        payload: &[u8],
-        topic: Option<&str>,
-        dest: Vec<String>,
-        reliable: bool,
-    ) -> Result<(), Error> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::SessionClosed);
-        }
-        let gen = self
-            .current()
-            .filter(|g| !g.is_done())
-            .ok_or(Error::NoDataChannel)?;
-        let open = if reliable {
-            &gen.rel_open
-        } else {
-            &gen.lossy_open
-        };
-        let (peer, rel, lossy) = gen.publisher().ok_or(Error::NoDataChannel)?;
-        if !open.load(Ordering::Acquire) {
-            return Err(Error::NoDataChannel);
-        }
-        let chan = if reliable { rel } else { lossy };
-        let dest = gen.room_dest(dest);
-        let key = gen.window_key(&dest);
-        if reliable {
-            let epoch = if key.is_empty() {
-                0
-            } else {
-                lock(&gen.win).epoch(&key)
-            };
-            // awaitSendWindow
-            loop {
-                match peer.buffered_amount(chan) {
-                    Some(n) if n <= HIGH_WATER => break,
-                    Some(_) => {}
-                    None => return Err(Error::NoDataChannel),
-                }
-                tokio::select! {
-                    r = peer.wait_buffered(chan, HIGH_WATER) => if r.is_err() { return Err(Error::SessionClosed) },
-                    () = gen.done.cancelled() => return Err(Error::SessionClosed),
-                    () = self.stop.cancelled() => return Err(Error::SessionClosed),
-                }
-            }
-            self.await_relay_window(&gen, &key, epoch).await?;
-        } else {
-            let over = peer.buffered_amount(chan).is_none_or(|n| n > HIGH_WATER)
-                || (!key.is_empty() && lock(&gen.win).over(&key, DATAGRAM_SLACK, Instant::now()));
-            if over {
-                gen.drop_lossy();
-                return Ok(());
-            }
-        }
-        let frame = lk::encode(payload, topic, &dest, reliable);
-        loop {
-            match peer.write(chan, true, &frame) {
-                Ok(true) => break,
-                Ok(false) if !reliable => {
-                    gen.drop_lossy();
-                    return Ok(());
-                }
-                Ok(false) => tokio::select! {
-                    () = peer.progressed() => {}
-                    () = gen.done.cancelled() => return Err(Error::SessionClosed),
-                },
-                Err(e) => return Err(Error::Other(format!("salutejazz data channel send: {e}"))),
-            }
-        }
-        if !key.is_empty() {
-            let (due, counter) = lock(&gen.win).sent(&key, frame.len(), Instant::now());
-            if due {
-                mark_relay(&gen, &key, counter);
-            }
-        }
-        Ok(())
-    }
-
-    /// `awaitRelayWindow`.
-    async fn await_relay_window(&self, gen: &Gen, key: &str, epoch: u64) -> Result<(), Error> {
-        if key.is_empty() {
-            return Ok(());
-        }
-        loop {
-            if gen.is_done() || self.closed.load(Ordering::Acquire) {
-                return Err(Error::SessionClosed);
-            }
-            if gen.has_left(key) {
-                return Err(self.closed_or(gen, Error::DestinationEnded));
-            }
-            let (wake, answer) = {
-                let mut win = lock(&gen.win);
-                let wake = win.wake(key);
-                if win.epoch(key) != epoch {
-                    drop(win);
-                    return Err(self.closed_or(gen, Error::DestinationEnded));
-                }
-                (wake, win.room(key, Instant::now()))
-            };
-            if let Some(g) = answer.let_go {
-                olc_net::info!(
-                    "relaywin: no echo for {}s with {} bytes in flight - window off",
-                    g.held.as_secs_f64().round(),
-                    g.in_flight
-                );
-            }
-            if answer.probe {
-                mark_relay(gen, key, answer.counter);
-            }
-            if answer.ok {
-                return if gen.is_done() || self.closed.load(Ordering::Acquire) {
-                    Err(Error::SessionClosed)
-                } else {
-                    Ok(())
-                };
-            }
-            tokio::select! {
-                () = wake.closed() => {}
-                () = tokio::time::sleep(RELAY_RETRY) => {}
-                () = gen.done.cancelled() => {}
-                () = self.stop.cancelled() => {}
-            }
-        }
-    }
-
-    fn closed_or(&self, gen: &Gen, e: Error) -> Error {
-        if gen.is_done() || self.closed.load(Ordering::Acquire) {
-            Error::SessionClosed
-        } else {
-            e
-        }
-    }
-
     /// A peer connection's settings, with the generation's ICE servers
     /// (`rtc:config`) as pion is handed them: their TURN URLs over UDP and
     /// TCP (`turns:` waits for libwebrtc's TLS hello, M8).
@@ -1313,34 +756,6 @@ impl Shared {
             // The Go engine's SaluteJazz sets no network types: UDP.
             ice_mode: olc_rtc::peer::IceMode::Udp,
         }
-    }
-}
-
-/// `markRelay`.
-fn mark_relay(gen: &Gen, key: &str, counter: u64) {
-    if !gen.marks(key) {
-        return;
-    }
-    gen.note_mark(key, counter, Instant::now());
-    send_window_frame(gen, key, WINDOW_MARK, counter);
-}
-
-/// `sendWindowFrame`: on the publisher's reliable lane, best effort.
-fn send_window_frame(gen: &Gen, to: &str, kind: u8, counter: u64) {
-    if !gen.rel_open.load(Ordering::Acquire) {
-        return;
-    }
-    let Some((peer, rel, _)) = gen.publisher() else {
-        return;
-    };
-    let frame = lk::encode(
-        &window_frame(kind, counter),
-        Some(lk::WINDOW_TOPIC),
-        &[to.to_owned()],
-        true,
-    );
-    if !matches!(peer.write(rel, true, &frame), Ok(true)) {
-        olc_net::debug!("salutejazz: a relay window frame did not fit the lane");
     }
 }
 
@@ -1391,15 +806,14 @@ async fn teardown(gen: &Gen) {
     if gen.done.is_cancelled() {
         return;
     }
-    gen.done.cancel();
-    lock(&gen.win).reset_all();
+    gen.plane.end();
     let ws = lock(&gen.ws).take();
     if let Some(ws) = ws {
         let _ = tokio::time::timeout(Duration::from_secs(1), ws.close()).await;
     }
     let sub = lock(&gen.sub).take();
-    let publ = lock(&gen.publ).take();
-    let peers = [sub.as_ref(), publ.as_ref().map(|p| &p.peer)];
+    let publ = gen.plane.take_publisher();
+    let peers = [sub.as_ref(), publ.as_ref()];
     for p in peers.iter().flatten() {
         p.close();
     }
@@ -1410,8 +824,7 @@ async fn teardown(gen: &Gen) {
         }
     })
     .await;
-    gen.rel_open.store(false, Ordering::Release);
-    gen.lossy_open.store(false, Ordering::Release);
+    gen.plane.lanes_down();
 }
 
 /// The reconnect watcher (`Reconnector.Watch`, request mode).
@@ -1443,7 +856,7 @@ async fn watch(sh: Arc<Shared>, mut requests: mpsc::Receiver<()>) {
             if let Some(g) = cur {
                 teardown(&g).await;
             }
-            sh.lanes.notify_waiters();
+            sh.lanes.wake();
             let result = if sh.terminated.load(Ordering::Acquire) {
                 Err(Error::SessionClosed)
             } else {
@@ -1523,9 +936,7 @@ async fn handle_envelope(sh: &Arc<Shared>, gen: &Arc<Gen>, frame: wire::EnvIn) {
         event::JOIN_RESPONSE => match serde_json::from_value::<wire::JoinResponse>(frame.payload) {
             Ok(r) => {
                 if !r.participant.participant_id.is_empty() {
-                    r.participant
-                        .participant_id
-                        .clone_into(&mut lock(&gen.identity));
+                    gen.plane.set_local(&r.participant.participant_id);
                 }
                 if !r.participant_group.group_id.is_empty() {
                     r.participant_group
@@ -1560,11 +971,10 @@ async fn handle_envelope(sh: &Arc<Shared>, gen: &Arc<Gen>, frame: wire::EnvIn) {
                 olc_net::debug!("salutejazz: participant-left named nobody");
                 return;
             }
-            gen.depart(&id);
-            gen.forget_relay_peer(&id);
+            gen.plane.depart(&id);
             olc_net::debug!(
                 "salutejazz: participant-left, {} others still in the room",
-                lock(&gen.roster).peers.len()
+                gen.plane.remote_count()
             );
         }
         event::ERROR => {
@@ -1674,10 +1084,7 @@ fn add_ice(gen: &Gen, target: &str, line: &str) -> Result<(), String> {
         Candidate::from_sdp_string(line).map_err(|e| format!("salutejazz add candidate: {e}"))?;
     let (key, peer) = if target == TARGET_PUBLISHER {
         let answered = lock(&gen.pending_pub).is_none();
-        (
-            TARGET_PUBLISHER,
-            gen.publisher().filter(|_| answered).map(|p| p.0),
-        )
+        (TARGET_PUBLISHER, gen.publisher().filter(|_| answered))
     } else {
         (TARGET_SUBSCRIBER, lock(&gen.sub).clone())
     };
@@ -1797,13 +1204,11 @@ async fn handle_offer(
 
 /// `negotiate`: once the subscriber's `_reliable` is open, the publisher.
 async fn negotiate(sh: Arc<Shared>, gen: Arc<Gen>) {
-    let ready = gen.sub_ready.notified();
-    if !gen.sub_open.load(Ordering::Acquire) {
-        tokio::select! {
-            () = ready => {}
-            () = gen.done.cancelled() => return,
-            () = sh.stop.cancelled() => return,
-        }
+    tokio::select! {
+        biased;
+        () = gen.plane.subscriber_ready() => {}
+        () = gen.done.cancelled() => return,
+        () = sh.stop.cancelled() => return,
     }
     if let Err(e) = start_publisher(&sh, &gen).await {
         if !gen.is_done() {
@@ -1845,11 +1250,7 @@ async fn start_publisher(sh: &Arc<Shared>, gen: &Arc<Gen>) -> Result<(), Error> 
             api.apply().map(|(o, p)| (o, p, rel, lossy))
         })
         .ok_or_else(|| Error::Other("salutejazz create offer: no offer".into()))?;
-    *lock(&gen.publ) = Some(Publisher {
-        peer: peer.clone(),
-        rel,
-        lossy,
-    });
+    gen.plane.set_publisher(peer.clone(), rel, lossy);
     *lock(&gen.pending_pub) = Some(pending);
     tokio::spawn(run_peer(
         sh.clone(),
@@ -1929,24 +1330,13 @@ async fn run_peer(
             }
             PeerEvent::ChannelOpen(_, label) => {
                 olc_net::debug!("salutejazz: channel {label:?} open (publisher={publisher})");
-                match (publisher, label.as_str()) {
-                    (true, LABEL_RELIABLE) => {
-                        gen.rel_open.store(true, Ordering::Release);
-                        gen.pub_ready.notify_waiters();
-                        sh.lanes.notify_waiters();
-                    }
-                    (true, LABEL_LOSSY) => gen.lossy_open.store(true, Ordering::Release),
-                    (false, LABEL_RELIABLE) => {
-                        gen.sub_open.store(true, Ordering::Release);
-                        gen.sub_ready.notify_waiters();
-                    }
-                    (false, LABEL_LOSSY) => {}
-                    _ => olc_net::debug!("salutejazz: unexpected channel {label:?}"),
+                if !sh.lanes.channel_open(&gen.plane, publisher, &label) {
+                    olc_net::debug!("salutejazz: unexpected channel {label:?}");
                 }
             }
             PeerEvent::Data(mut m) => {
                 if !publisher {
-                    handle_data_packet(&sh, &gen, &mut m.data).await;
+                    sh.lanes.handle_packet(&gen.plane, &mut m.data).await;
                 }
             }
             // No media line is sent on here, so the second never comes.
@@ -1969,70 +1359,6 @@ fn failed(sh: &Shared, gen: &Gen, target: &str) {
     if !sh.closed.load(Ordering::Acquire) && current {
         olc_net::info!("salutejazz: {target} peer connection failed");
         sh.queue_reconnect();
-    }
-}
-
-/// `handleDataPacket`.
-async fn handle_data_packet(sh: &Shared, gen: &Gen, frame: &mut [u8]) {
-    if sh.closed.load(Ordering::Acquire) || gen.is_done() {
-        return;
-    }
-    let Some(p) = lk::decode(frame) else {
-        olc_net::debug!("salutejazz: data packet: malformed");
-        return;
-    };
-    if !p.sender.is_empty() && p.sender == gen.local_identity() {
-        return;
-    }
-    if p.by_identity {
-        gen.note_peer(&p.sender);
-    }
-    let payload = &mut frame[p.payload.clone()];
-    match p.topic.as_deref() {
-        Some(lk::WINDOW_TOPIC) => handle_window_frame(gen, &p.sender, p.by_identity, payload),
-        Some(lk::DATAGRAM_TOPIC) => {
-            let sink = sh
-                .datagram
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if let Some(sink) = sink {
-                sink(payload);
-            }
-        }
-        _ => {
-            let sink = sh
-                .data
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if let Some(sink) = sink {
-                sink.push(payload).await;
-            }
-        }
-    }
-}
-
-/// `handleWindowFrame`.
-fn handle_window_frame(gen: &Gen, from: &str, by_identity: bool, payload: &[u8]) {
-    if !by_identity || gen.has_left(from) {
-        return;
-    }
-    let Some((kind, counter)) = parse_window_frame(payload) else {
-        return;
-    };
-    if gen.note_speaker(from) {
-        lock(&gen.win).arm(from);
-    }
-    match kind {
-        WINDOW_MARK => send_window_frame(gen, from, WINDOW_ECHO, counter),
-        _ => {
-            let now = Instant::now();
-            let (moved, turned_on) = lock(&gen.win).apply_echo_at(from, counter, Some(now));
-            if moved {
-                gen.note_echo(from, counter, turned_on, now);
-            }
-        }
     }
 }
 
@@ -2108,75 +1434,6 @@ mod tests {
         assert!(matches!(take_join(max), Err(Error::JoinBudget(m)) if m == max));
         assert!(matches!(take_join(max), Err(Error::JoinBudget(_))));
         take_join(0).unwrap();
-    }
-
-    /// The first hello's wait: until another participant is in the roster
-    /// (the join's `otherParticipants`, `rtc:participants`, a sender seen in
-    /// data) and this generation's data path is up (the publisher's and the
-    /// subscriber's reliable lanes), with no fixed delay; an empty roster
-    /// holds it again.
-    #[tokio::test]
-    async fn the_first_hello_waits_for_a_participant_and_the_data_path() {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let settling = |g: &Arc<Gen>| {
-                let g = g.clone();
-                tokio::spawn(async move { g.wait_peer_settled().await })
-            };
-            let entry = |id: &str, state: &str| wire::Participant {
-                sid: format!("PA_{id}"),
-                identity: id.to_owned(),
-                state: state.to_owned(),
-            };
-            let lanes_up = |g: &Gen, publisher: bool| {
-                if publisher {
-                    g.rel_open.store(true, Ordering::Release);
-                    g.pub_ready.notify_waiters();
-                } else {
-                    g.sub_open.store(true, Ordering::Release);
-                    g.sub_ready.notify_waiters();
-                }
-            };
-            let pause = || tokio::time::sleep(Duration::from_millis(100));
-
-            let g = Arc::new(Gen::new());
-            let wait = settling(&g);
-            pause().await;
-            assert!(!wait.is_finished(), "settled with nobody in the room");
-            g.apply_participants(&[entry("srv", "ACTIVE")]);
-            pause().await;
-            assert!(!wait.is_finished(), "settled before the data path was up");
-            lanes_up(&g, true);
-            pause().await;
-            assert!(!wait.is_finished(), "settled with the subscriber lane down");
-            lanes_up(&g, false);
-            // Up and somebody there: at once, no fixed delay.
-            let up = tokio::time::Instant::now();
-            wait.await.unwrap();
-            assert!(
-                up.elapsed() < Duration::from_millis(50),
-                "{:?}",
-                up.elapsed()
-            );
-
-            // It left (the SFU's roster): nobody again, so the wait goes on.
-            g.apply_participants(&[entry("srv", "DISCONNECTED")]);
-            let wait = settling(&g);
-            pause().await;
-            assert!(!wait.is_finished(), "settled after the room emptied");
-            // A sender seen in data counts as an arrival.
-            g.note_peer("srv2");
-            wait.await.unwrap();
-
-            // `participant-left` empties it as well.
-            g.depart("srv2");
-            let wait = settling(&g);
-            pause().await;
-            assert!(!wait.is_finished(), "settled after participant-left");
-            g.apply_participants(&[entry("srv3", "ACTIVE")]);
-            wait.await.unwrap();
-        })
-        .await
-        .expect("a settle wait did not end");
     }
 
     /// `refreshCredentials`: a rejoin asks for the room's credentials
@@ -2261,7 +1518,7 @@ mod tests {
         let (events, _events_rx) = mpsc::channel(8);
         let (sh, mut requests) =
             Shared::new(cfg, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), events);
-        let gen = Arc::new(Gen::new());
+        let gen = Arc::new(Gen::new(sh.lanes.new_plane()));
         *lock(&sh.cur) = Some(gen.clone());
         let (tx, rx) = mpsc::channel(8);
         let peer = tokio::spawn(run_peer(sh.clone(), gen, rx, true, "ufrag".into()));
@@ -2303,79 +1560,17 @@ mod tests {
         peer.await.unwrap();
     }
 
-    /// One per participant that has spoken in the room; its marks are
-    /// bounded by `WINDOW_MARKS_KEPT`.
-    #[test]
-    fn a_relay_peer_stays_small() {
-        assert!(
-            size_of::<RelayPeer>() <= 96,
-            "RelayPeer is {} bytes",
-            size_of::<RelayPeer>()
-        );
-    }
-
-    #[test]
-    fn the_window_frame_is_gos_fourteen_bytes() {
-        let f = window_frame(WINDOW_MARK, 0x0102_0304_0506_0708);
-        assert_eq!(f, [1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 0, 0]);
-        assert_eq!(
-            parse_window_frame(&f),
-            Some((WINDOW_MARK, 0x0102_0304_0506_0708))
-        );
-        assert_eq!(
-            parse_window_frame(&window_frame(WINDOW_ECHO, 5)),
-            Some((WINDOW_ECHO, 5))
-        );
-        assert_eq!(parse_window_frame(&f[..13]), None);
-        let mut bad = f;
-        bad[1] = 3;
-        assert_eq!(parse_window_frame(&bad), None);
-        bad = f;
-        bad[0] = 2;
-        assert_eq!(parse_window_frame(&bad), None);
-    }
-
     #[test]
     fn the_budget_numbers_hold_their_formulas() {
         assert_eq!(RELAY_MARK_EVERY, 24 << 10);
         assert_eq!(PUB_SCTP_BUFFERED, 1_081_344);
         // One record with its DataPacket fits the per-lane slack.
-        assert!(olc_rtc_record_max() + lk::OVERHEAD <= 16 << 10);
+        assert!(olc_rtc_record_max() + olc_lkdata::lk::OVERHEAD <= 16 << 10);
     }
 
     fn olc_rtc_record_max() -> usize {
         // The datachannel transport's message cap (12 KiB) with its record
         // header and tag: what the client's lane sends at most.
         12 << 10
-    }
-
-    #[test]
-    fn the_roster_forgets_the_oldest_departure_first() {
-        let mut r = Roster::default();
-        for i in 0..=LEFT_KEPT {
-            r.depart(&format!("p{i}"));
-        }
-        assert_eq!(r.left.len(), LEFT_KEPT);
-        assert!(!r.has_left("p0"));
-        assert!(r.has_left(&format!("p{LEFT_KEPT}")));
-    }
-
-    #[test]
-    fn a_send_goes_to_the_confirmed_peer_only_while_it_is_in_the_room() {
-        let g = Gen::new();
-        assert!(g.room_dest(Vec::new()).is_empty());
-        "srv".clone_into(&mut lock(&g.confirmed));
-        assert!(g.room_dest(Vec::new()).is_empty(), "not in the room yet");
-        g.note_peer("srv");
-        assert_eq!(g.room_dest(Vec::new()), vec!["srv".to_owned()]);
-        assert_eq!(g.window_key(&["srv".to_owned()]), "srv");
-        lock(&g.roster).depart("srv");
-        assert!(g.room_dest(Vec::new()).is_empty());
-        assert_eq!(g.window_key(&["srv".to_owned()]), "");
-        g.note_peer("srv");
-        assert!(
-            !g.in_room("srv"),
-            "a departed identity does not come back from a packet"
-        );
     }
 }

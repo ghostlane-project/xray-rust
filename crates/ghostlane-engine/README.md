@@ -60,6 +60,27 @@ write.
 `core` or `room` must be present, and a half that is `null` is absent. A field
 the engine does not know is refused.
 
+## The room half
+
+| Field | Meaning |
+|---|---|
+| `provider` | Required. The carrier: `salutejazz`, `mtslink`, `vkcalls`, `myteam` (also `vkteams`), `dion`, `jitsi`, `ktalk`, `bitrix24`, or `none`. |
+| `transport` | `datachannel` or `vp8channel`; left out, the carrier's own. `mtslink`, `vkcalls`, `myteam` and `dion` run `vp8channel`, the others `datachannel`. |
+| `rooms` | Required. The room, as the carrier's link names it, then any to move to when it fails. |
+| `key` | Required. 64 hex digits (32 bytes), the server's. |
+| `socks` | `port` (0 or left out: a free one), `user`, `password`. |
+| `device_id`, `dns`, `udp`, `direct_rules`, `dtls_profile`, `channel`, `vp8`, `debug` | The client's settings of the same names. |
+
+A `bitrix24` room is `<portal>/<alias>` or the conference's whole link
+(`https://<portal>/video/<alias>`). The engine joins it as a guest: a host
+must hold the call there, and the engine waits a minute for one before it
+gives the join up.
+
+A room, its password, a key and a token appear in no diagnostic and no log
+line. The fields `engine`, `token`, `room_id`, `provider_base`,
+`engine_extra` and `ice_transport_policy` are for the tests' fake carriers
+(`olc/interop`); no app names them.
+
 ## How it stops
 
 `run` ends on SIGTERM or SIGINT (Ctrl+C on Windows), and when its stdin
