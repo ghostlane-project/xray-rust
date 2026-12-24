@@ -1,16 +1,17 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The conference page's load (`page.go`). The page is large (95 KB with
-//! gzip), and some of the portal's addresses send 16 KiB of it and then
+//! The conference page's load (`page.go`). The page is large (326 450 bytes,
+//! 95 127 with gzip, measured on two conferences), and some of the portal's addresses send 16 KiB of it and then
 //! nothing, the same ones every time (measured 12-24): a read that goes quiet
 //! for [`STALL`] is given up and asked again on a new connection, which
 //! reaches another address as the name's answer rotates. Six tries miss once
 //! in about two thousand loads. A slow page that keeps coming is read to its
 //! end.
 //!
-//! Memory: one try at a time; the body as it came and the body decoded, each
-//! at most [`BODY_LIMIT`](crate::auth::BODY_LIMIT).
+//! Memory: one try at a time; the body as it came, at most
+//! [`PAGE_RAW_LIMIT`](crate::auth::PAGE_RAW_LIMIT), and the body decoded, at
+//! most [`PAGE_LIMIT`](crate::auth::PAGE_LIMIT).
 
 use olc_net::net::Route;
 use std::io::{self, Read};
@@ -27,7 +28,7 @@ use olc_net::stream::{Offer, Target};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
-use crate::auth::{BODY_LIMIT, PAGE_RAW_LIMIT};
+use crate::auth::{PAGE_LIMIT, PAGE_RAW_LIMIT};
 
 /// The quiet a page read is given up after (`pageStall`).
 pub(crate) const STALL: Duration = Duration::from_secs(4);
@@ -135,10 +136,10 @@ fn decoded(answer: &mut HttpResponse) -> Result<(), String> {
     }
     let mut out = Vec::new();
     GzDecoder::new(answer.body.as_slice())
-        .take(BODY_LIMIT as u64 + 1)
+        .take(PAGE_LIMIT as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|_| "read answer: invalid gzip".to_owned())?;
-    if out.len() > BODY_LIMIT {
+    if out.len() > PAGE_LIMIT {
         return Err("read answer: response body too large".to_owned());
     }
     answer.body = out;

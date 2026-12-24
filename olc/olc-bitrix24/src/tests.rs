@@ -394,13 +394,13 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// The page is 95 KB decoded: one over 1 MiB decoded, or over 512 KiB as it
-/// comes, is refused.
+/// The page is 95 127 bytes with gzip and 326 450 decoded (two conferences):
+/// one over 2 MiB decoded, or over 1 MiB as it comes, is refused.
 #[tokio::test]
 async fn a_page_over_its_cap_is_refused() {
     let big = [
-        Answer::new(200, gzip(&vec![b' '; (1 << 20) + 1])).header("Content-Encoding", "gzip"),
-        Answer::new(200, vec![b' '; (512 << 10) + 1]),
+        Answer::new(200, gzip(&vec![b' '; (2 << 20) + 1])).header("Content-Encoding", "gzip"),
+        Answer::new(200, vec![b' '; (1 << 20) + 1]),
     ];
     for answer in big {
         let fake = Fake::start().await;
@@ -434,4 +434,42 @@ async fn a_page_with_a_field_over_its_bound_is_not_read() {
     fake.queue(Step::Page, vec![Answer::new(200, long)]);
     let e = bounded(fake.guest("Guest").issue()).await.unwrap_err();
     assert!(e.to_string().contains("page"), "{e}");
+}
+
+/// A page some times the measured size is read: in gzip up to 2 MiB decoded,
+/// uncompressed up to 1 MiB.
+#[tokio::test]
+async fn a_page_under_its_cap_is_read() {
+    let padded = |len: usize| {
+        let mut body = good(Step::Page).body;
+        body.resize(len, b' ');
+        body
+    };
+    let pages = [
+        Answer::new(200, gzip(&padded(3 << 19))).header("Content-Encoding", "gzip"),
+        Answer::new(200, padded(700 << 10)),
+    ];
+    for answer in pages {
+        let fake = Fake::start().await;
+        fake.queue(Step::Page, vec![answer]);
+        check_credentials(&bounded(fake.guest("Guest").issue()).await.unwrap());
+    }
+}
+
+/// A guest hash over a cookie's bound is not kept for the next join.
+#[tokio::test]
+async fn a_guest_hash_over_its_bound_is_skipped() {
+    let fake = Fake::start().await;
+    let long = "f".repeat(4097);
+    let mut answer = good(Step::Register);
+    answer.headers = vec![(
+        "Set-Cookie".to_owned(),
+        format!("BITRIX_CALL_HASH={long}; Path=/"),
+    )];
+    fake.queue(Step::Register, vec![answer]);
+    let guest = fake.guest("Ann");
+    bounded(guest.issue()).await.unwrap();
+    bounded(guest.issue()).await.unwrap();
+    let registers = fake.of(Step::Register);
+    assert!(registers[1].body.contains("&user_hash=&"));
 }

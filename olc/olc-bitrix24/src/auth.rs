@@ -13,9 +13,9 @@
 //! never followed.
 //!
 //! Memory: one request at a time on a connection of its own; an answer is
-//! read up to [`BODY_LIMIT`] (1 MiB; the conference page up to
-//! [`PAGE_RAW_LIMIT`], 512 KiB, as it comes and [`BODY_LIMIT`] decoded) and
-//! dropped once read; an issue's jar holds [`JAR_COOKIES`] cookies of
+//! read up to [`BODY_LIMIT`] (1 MiB; the conference page, 326 450 bytes and
+//! 95 127 with gzip, up to [`PAGE_RAW_LIMIT`], 1 MiB, as it comes and
+//! [`PAGE_LIMIT`], 2 MiB, decoded) and dropped once read; an issue's jar holds [`JAR_COOKIES`] cookies of
 //! [`COOKIE_LIMIT`] bytes; kept are the hash and the page's four fields, of
 //! [`FIELD_LIMIT`] bytes each.
 
@@ -35,14 +35,16 @@ use crate::guest::{self, GuestPage};
 use crate::room::{parse_room, Room};
 use crate::{identity, page, slb, withhold};
 
-/// The most bytes of an answer, the conference page decoded included
-/// (Go's `bodyLimit` is 4 MiB and truncates silently; here an answer past
-/// the limit fails the call, and the limit is a phone extension's: the page
-/// is some 95 KB with gzip).
+/// The most bytes of an answer other than the conference page (Go's
+/// `bodyLimit` is 4 MiB and truncates silently; here an answer past a limit
+/// fails the call, and the limits are a phone extension's).
 pub const BODY_LIMIT: usize = 1 << 20;
-/// The most bytes of the conference page as it comes, before it is decoded;
-/// the two are held together while it is decoded.
-pub const PAGE_RAW_LIMIT: usize = 512 << 10;
+/// The most bytes of the conference page decoded. Measured on two
+/// conferences it is 326 450 bytes, 95 127 with gzip.
+pub const PAGE_LIMIT: usize = 2 << 20;
+/// The most bytes of the conference page as it comes: a portal may send it
+/// uncompressed. It is held with the decoded page while it is decoded.
+pub const PAGE_RAW_LIMIT: usize = 1 << 20;
 /// The most bytes of one of the page's fields, which are kept between joins.
 pub const FIELD_LIMIT: usize = 4096;
 /// The most cookies one issue's jar holds.
@@ -378,7 +380,7 @@ impl Refresh {
     async fn page(&self, f: &mut Flight) -> Result<GuestPage, AuthError> {
         let target = self.portal(STEP_PAGE, &format!("/video/{}", *self.room.alias))?;
         let mut headers = identity::headers(&self.room.origin(), false);
-        // As a browser asks: the page is 95 KB so.
+        // As a browser asks: the page is 95 127 bytes so, 326 450 without.
         headers.push(("Accept-Encoding", "gzip".to_owned()));
         if !f.jar.is_empty() {
             headers.push(("Cookie", cookies::header(&f.jar)));
@@ -485,6 +487,9 @@ impl Refresh {
         f.hide(&token);
         // `keepHash`.
         for pair in cookies::from_set_cookie(&got.headers) {
+            if pair.len() > COOKIE_LIMIT {
+                continue;
+            }
             if let Some((guest::HASH_COOKIE, value)) = pair.split_once('=') {
                 f.hide(value);
                 self.memory().hash = Zeroizing::new(value.to_owned());

@@ -98,8 +98,9 @@ pub struct Config {
     pub on_arrive: Option<KeyFn>,
     /// The relay window's pace.
     pub timing: Timing,
-    /// How many others the roster keeps; a full one takes nobody new and
-    /// keeps who it has. `usize::MAX`, the default, is no cap.
+    /// How many others the roster keeps; a full one takes nobody new from
+    /// the room's lists, and one that speaks takes the place of another
+    /// that is not the confirmed one. `usize::MAX`, the default, is no cap.
     pub peers_kept: usize,
 }
 

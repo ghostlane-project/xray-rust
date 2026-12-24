@@ -55,14 +55,28 @@ struct Roster {
 }
 
 impl Roster {
-    /// Whether `key` may be kept with `value` under a cap of `cap`: one the
-    /// roster has, or one more while there is room. A capped roster takes no
-    /// name over [`CAPPED_NAME_LEN`].
-    fn takes(&self, key: &str, value: &str, cap: usize) -> bool {
-        if cap != usize::MAX && key.len().max(value.len()) > CAPPED_NAME_LEN {
-            return false;
-        }
+    /// Whether a roster capped at `cap` takes these names: a capped one
+    /// takes none over [`CAPPED_NAME_LEN`].
+    fn names_fit(key: &str, value: &str, cap: usize) -> bool {
+        cap == usize::MAX || key.len().max(value.len()) <= CAPPED_NAME_LEN
+    }
+
+    /// Whether `key` may be kept under a cap of `cap`: one the roster has, or
+    /// one more while there is room.
+    fn takes(&self, key: &str, cap: usize) -> bool {
         self.peers.len() < cap || self.peers.contains_key(key)
+    }
+
+    /// In a full roster, takes out one member that is not `confirmed`, to
+    /// make room for one that has spoken. It has not left the room: it is
+    /// taken again when it speaks.
+    fn make_room(&mut self, confirmed: &str, cap: usize) -> Option<String> {
+        if self.peers.len() < cap {
+            return None;
+        }
+        let out = self.peers.keys().find(|k| *k != confirmed)?.clone();
+        self.peers.remove(&out);
+        Some(out)
     }
 
     fn has_left(&self, key: &str) -> bool {
@@ -310,14 +324,18 @@ impl Plane {
 
     /// Records `key` with what the roster keeps under it (`note`): nothing
     /// for a key it has, or one that has left. With `by_sid` an identity
-    /// heard under a new sid departs the old one.
+    /// heard under a new sid departs the old one. This is a member that has
+    /// spoken: a full roster drops another, never the confirmed one, so that
+    /// names listed before the host do not keep it out.
     pub(crate) fn note(&self, key: &str, value: &str) {
         if key.is_empty() || *lock(&self.local) == key {
             return;
         }
-        let old = {
+        let confirmed = self.confirmed();
+        let cap = self.cfg.peers_kept;
+        let (old, dropped) = {
             let mut r = lock(&self.roster);
-            if r.peers.contains_key(key) || r.has_left(key) {
+            if r.peers.contains_key(key) || r.has_left(key) || !Roster::names_fit(key, value, cap) {
                 return;
             }
             let old = if self.cfg.by_sid && !value.is_empty() {
@@ -325,12 +343,16 @@ impl Plane {
             } else {
                 Vec::new()
             };
-            if !r.takes(key, value, self.cfg.peers_kept) {
+            let dropped = r.make_room(&confirmed, cap);
+            if !r.takes(key, cap) {
                 return;
             }
             r.peers.insert(key.to_owned(), value.to_owned());
-            old
+            (old, dropped)
         };
+        if let Some(out) = dropped {
+            self.forget_relay_peer(&out);
+        }
         self.roster_moved(true, false);
         self.after_departure(&old, &old);
         if let Some(f) = &self.cfg.on_arrive {
@@ -364,7 +386,7 @@ impl Plane {
                     gone.push(key.to_owned());
                     continue;
                 }
-                if r.has_left(key) {
+                if r.has_left(key) || !Roster::names_fit(key, value, self.cfg.peers_kept) {
                     continue;
                 }
                 if self.cfg.by_sid {
@@ -372,7 +394,7 @@ impl Plane {
                     gone.extend(old.iter().cloned());
                     departed.extend(old);
                 }
-                if !r.takes(key, value, self.cfg.peers_kept) {
+                if !r.takes(key, self.cfg.peers_kept) {
                     continue;
                 }
                 if r.peers.insert(key.to_owned(), value.to_owned()).is_none() {
@@ -670,8 +692,8 @@ mod tests {
         (Plane::new(cfg), told)
     }
 
-    /// A roster that is full takes nobody new, keeps who it has and has room
-    /// again when one leaves.
+    /// A roster that is full takes nobody new from the room's lists, keeps who
+    /// it has and has room again when one leaves.
     #[test]
     fn a_roster_is_bounded() {
         let mut cfg = Config::new("bitrix24");
@@ -682,7 +704,6 @@ mod tests {
             let (sid, identity) = (format!("PA_{i}"), format!("u{i}"));
             plane.apply_participants(active(&sid, &identity));
         }
-        plane.note("PA_9", "u9");
         assert_eq!(plane.remote_count(), 3);
         assert_eq!(plane.sid_of("u0").as_deref(), Some("PA_0"));
         assert_eq!(plane.sid_of("u4"), None);
@@ -692,6 +713,47 @@ mod tests {
         plane.depart("PA_0");
         plane.note("PA_9", "u9");
         assert_eq!(plane.sid_of("u9").as_deref(), Some("PA_9"));
+    }
+
+    fn full_roster(cap: usize) -> Plane {
+        let mut cfg = Config::new("bitrix24");
+        cfg.by_sid = true;
+        cfg.peers_kept = cap;
+        let plane = Plane::new(cfg);
+        for i in 0..cap {
+            let (sid, identity) = (format!("PA_{i}"), format!("u{i}"));
+            plane.apply_participants(active(&sid, &identity));
+        }
+        plane
+    }
+
+    /// The host is listed after a roster's worth of others: once it speaks it
+    /// is held, and once confirmed nobody who speaks after it takes its place.
+    #[test]
+    fn a_full_roster_never_keeps_the_host_out() {
+        let plane = full_roster(3);
+        plane.apply_participants(active("PA_host", "host"));
+        assert_eq!(plane.sid_of("host"), None);
+        plane.note("PA_host", "host");
+        assert_eq!(plane.sid_of("host").as_deref(), Some("PA_host"));
+        "PA_host".clone_into(&mut lock(&plane.confirmed));
+        for i in 0..20 {
+            plane.note(&format!("PA_x{i}"), &format!("x{i}"));
+            assert_eq!(plane.sid_of("host").as_deref(), Some("PA_host"));
+            assert_eq!(plane.remote_count(), 3);
+        }
+    }
+
+    /// A sid over a capped roster's bound under a held identity leaves the
+    /// held one as it was.
+    #[test]
+    fn a_name_over_its_bound_supersedes_nobody() {
+        let plane = full_roster(3);
+        let long = "s".repeat(CAPPED_NAME_LEN + 1);
+        plane.note(&long, "u1");
+        plane.apply_participants(active(&long, "u1"));
+        assert_eq!(plane.sid_of("u1").as_deref(), Some("PA_1"));
+        assert!(!plane.has_left("PA_1"));
     }
 
     /// One per participant that has spoken in the room; its marks are

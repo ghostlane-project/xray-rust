@@ -271,7 +271,7 @@ fn ktalk_rows() -> [Row; 3] {
 /// connection's own and the data half ([`olc_bitrix24`]). Nothing is kept per
 /// packet.
 fn bitrix24_rows() -> [Row; 5] {
-    use olc_bitrix24::auth::{BODY_LIMIT, COOKIE_LIMIT, FIELD_LIMIT, JAR_COOKIES, PAGE_RAW_LIMIT};
+    use olc_bitrix24::auth::{COOKIE_LIMIT, FIELD_LIMIT, JAR_COOKIES, PAGE_LIMIT, PAGE_RAW_LIMIT};
     use olc_bitrix24::{
         CAPPED_NAME_LEN, MAX_CANDIDATE_LEN, MAX_QUEUED_CANDIDATES, PEERS_KEPT, PUB_SCTP_BUFFERED,
         SUB_SCTP_BUFFERED,
@@ -279,11 +279,13 @@ fn bitrix24_rows() -> [Row; 5] {
     [
         Row {
             layer: "Bitrix24 guest answer (one call at a time, only while a join runs)",
-            cap: PAGE_RAW_LIMIT + BODY_LIMIT,
-            // The conference page is some 95 KB with gzip.
+            cap: PAGE_RAW_LIMIT + PAGE_LIMIT,
+            // The conference page: 95 127 bytes with gzip and 326 450
+            // decoded, held together.
             burst: 512 << 10,
-            formula: "olc_bitrix24's PAGE_RAW_LIMIT (the page as it comes, 512 KiB) + \
-                      BODY_LIMIT (the same page decoded, or any other answer, 1 MiB): the \
+            formula: "olc_bitrix24's PAGE_RAW_LIMIT (the page as it comes, 1 MiB) + PAGE_LIMIT \
+                      (the same page decoded, 2 MiB); measured 95 127 bytes with gzip and \
+                      326 450 decoded. Every other answer is at most BODY_LIMIT (1 MiB): the \
                       calls run one after another, each answer dropped once read; a longer \
                       answer fails the call",
         },
@@ -850,7 +852,7 @@ mod tests {
         let row = |name: &str| *bitrix.iter().find(|r| r.layer.contains(name)).unwrap();
         assert_eq!(
             row("answer").cap,
-            olc_bitrix24::auth::PAGE_RAW_LIMIT + olc_bitrix24::auth::BODY_LIMIT
+            olc_bitrix24::auth::PAGE_RAW_LIMIT + olc_bitrix24::auth::PAGE_LIMIT
         );
         assert_eq!(
             row("SCTP send buffers").cap,

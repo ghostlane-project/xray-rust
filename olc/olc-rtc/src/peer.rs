@@ -2613,7 +2613,6 @@ mod tests {
         }
     }
 
-    /// A passive TCP candidate at `addr`, as an SFU's SDP names one.
     /// A peer that hides addresses says why a dial that timed out failed
     /// without saying where it dialled: the dial's own error names it.
     #[cfg(target_os = "linux")]
@@ -2658,6 +2657,7 @@ mod tests {
         p.close();
     }
 
+    /// A passive TCP candidate at `addr`, as an SFU's SDP names one.
     fn passive_sdp(addr: SocketAddr) -> String {
         format!(
             "v=0\r\na=candidate:1 1 tcp 1671430143 {} {} typ host tcptype passive\r\n",
