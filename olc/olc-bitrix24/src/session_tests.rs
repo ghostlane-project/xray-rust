@@ -691,6 +691,93 @@ async fn a_guest_asks_again_when_somebody_comes() {
     assert_eq!(asked(&mut e), 0, "on a call that has failed");
 }
 
+/// How often the client was told to say hello since the last look.
+fn asks(e: &mut End) -> usize {
+    let mut n = 0;
+    while let Ok(event) = e.events.try_recv() {
+        n += usize::from(event == LinkEvent::Reconnected);
+    }
+    n
+}
+
+/// A guest that has met a host and lost it, `into` after its join: inside the
+/// hello the join started.
+async fn lost_its_host(f: &FakeSfu, into: Duration) -> End {
+    let mut e = clocked(f, &guest(0)).await;
+    f.participant_back(HOST_IDENTITY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let host = name_of(&format!("PA_{HOST_IDENTITY}a"));
+    e.link.confirm_peer(&host).await.unwrap();
+    e.link.reset_peer();
+    assert_eq!(asks(&mut e), 0);
+    e.advance(into);
+    e
+}
+
+/// Thirteen seconds into a hello: three are left of [`HELLO_RUN`].
+const LATE: Duration = Duration::from_secs(13);
+
+/// A host that joins in a hello's last seconds is missed by the hello, its
+/// channel not yet up: it is asked for when the window ends.
+#[tokio::test]
+async fn a_newcomer_late_in_a_hello_is_asked_for_at_the_windows_end() {
+    let f = FakeSfu::start().await;
+    let mut e = lost_its_host(&f, LATE).await;
+    f.participant_back(HOST_IDENTITY);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(asks(&mut e), 0, "while the hello runs");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asks(&mut e), 1, "at the window's end");
+}
+
+#[tokio::test]
+async fn a_confirm_cancels_the_held_ask() {
+    let f = FakeSfu::start().await;
+    let mut e = lost_its_host(&f, LATE).await;
+    f.participant_back(HOST_IDENTITY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let host = name_of(&format!("PA_{HOST_IDENTITY}b"));
+    e.link.confirm_peer(&host).await.unwrap();
+    // Its session lost again before the window ends: that is its client's
+    // to redo.
+    e.link.reset_peer();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(asks(&mut e), 0);
+}
+
+#[tokio::test]
+async fn ten_newcomers_are_one_ask() {
+    let f = FakeSfu::start().await;
+    let mut e = lost_its_host(&f, LATE).await;
+    for n in 1..=10 {
+        f.participant_back(&guest(n));
+    }
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(asks(&mut e), 1);
+}
+
+#[tokio::test]
+async fn a_rejoin_drops_the_held_ask() {
+    let f = FakeSfu::start().await;
+    let mut e = lost_its_host(&f, LATE).await;
+    f.participant_back(HOST_IDENTITY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    e.link.reconnect("asked");
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(asks(&mut e), 1, "the rejoin's own word, and no other");
+}
+
+#[tokio::test]
+async fn a_held_ask_ends_with_the_session() {
+    let f = FakeSfu::start().await;
+    let e = lost_its_host(&f, LATE).await;
+    f.participant_back(HOST_IDENTITY);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(1), e.link.close())
+        .await
+        .expect("close waited out the held ask");
+}
+
 // The ends of a call.
 
 #[tokio::test]

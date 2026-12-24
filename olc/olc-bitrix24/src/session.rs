@@ -85,7 +85,8 @@ const DEFAULT_SILENCE: Duration = Duration::from_secs(30);
 /// How long after a join a newcomer is left to the hello the client still
 /// repeats (`helloRun`). It outlasts one hello
 /// (`olc_wire::handshake::DEFAULT_TIMEOUT`), or a member that comes and goes
-/// would cut every hello short.
+/// would cut every hello short. A newcomer inside it is held over to its end
+/// ([`Shared::on_arrive`]).
 pub const HELLO_RUN: Duration = Duration::from_secs(16);
 /// The server's word that somebody else joined with this end's own
 /// credentials (`reasonReplaced`).
@@ -345,6 +346,9 @@ pub(crate) struct Shared {
     /// When the client was last told to say hello: at a join, or at a
     /// newcomer long after one.
     asked: Mutex<Instant>,
+    /// The one ask held over to the end of [`HELLO_RUN`], while it waits;
+    /// cancelling it is dropping the ask.
+    later: Mutex<Option<CancellationToken>>,
     /// Set once a host has answered a hello of this session.
     met: AtomicBool,
     /// The media site said last.
@@ -707,6 +711,7 @@ impl Link {
             .confirm_peer(self.sh.current_plane().as_deref(), peer_id)
             .map_err(lanes_error)?;
         self.sh.met.store(true, Ordering::Release);
+        self.sh.forget_ask();
         Ok(())
     }
 
@@ -805,6 +810,7 @@ impl Shared {
                 pace: Mutex::default(),
                 replaced: AtomicBool::new(false),
                 asked: Mutex::new(Instant::now()),
+                later: Mutex::default(),
                 met: AtomicBool::new(false),
                 site: Mutex::default(),
                 tasks: Tasks::default(),
@@ -1011,29 +1017,89 @@ impl Shared {
     /// The roster's word of a newcomer. A guest that found no host in the
     /// conference says hello for 15 s; after that its client would next try
     /// in half a minute or more. The newcomer may be the host, so the hello
-    /// starts again now, unless one is still running that reaches the
-    /// newcomer by itself. The first hello of a session is its opener's, who
-    /// restarts nothing under it.
-    fn on_arrive(&self) {
+    /// starts again: at once when the last one has had [`HELLO_RUN`], else
+    /// when it has, for a hello still running is not to be cut. The first
+    /// hello of a session is its opener's, who restarts nothing under it.
+    ///
+    /// Go drops a newcomer inside the window, trusting the hello to reach it.
+    /// A host takes about a second to get its channel up, so one that joins
+    /// in the hello's last seconds is missed by it; this client holds the ask
+    /// over. The window is not cut shorter: the session does not see the
+    /// client's hello end, and only 1 s of it is past the hello's 15 s.
+    fn on_arrive(self: &Arc<Self>) {
         if !self.met.load(Ordering::Acquire) {
             return;
         }
-        let waiting = self
-            .current()
-            .is_some_and(|c| c.healthy() && c.plane.confirmed().is_empty());
-        if !waiting {
+        let Some(call) = self.waiting() else {
             return;
-        }
-        {
+        };
+        let left = {
             let now = self.now();
             let mut asked = lock(&self.asked);
-            if now.saturating_duration_since(*asked) < HELLO_RUN {
-                return;
+            let left = HELLO_RUN.saturating_sub(now.saturating_duration_since(*asked));
+            if left.is_zero() {
+                *asked = now;
             }
-            *asked = now;
+            left
+        };
+        if left.is_zero() {
+            self.ask();
+        } else {
+            self.ask_after(call, left);
         }
+    }
+
+    /// The current call, while it is healthy and no host is confirmed on it.
+    fn waiting(&self) -> Option<Arc<Call>> {
+        self.current()
+            .filter(|c| c.healthy() && c.plane.confirmed().is_empty())
+    }
+
+    /// Tells the client to say hello again.
+    fn ask(&self) {
+        self.forget_ask();
         olc_net::info!("bitrix24: somebody came: asking for the host again");
         let _ = self.events.try_send(LinkEvent::Reconnected);
+    }
+
+    /// Holds one ask for `left`; a second newcomer adds none. It is made if
+    /// `call` is then still the one waiting; a confirm, a new call and the
+    /// session's end drop it.
+    fn ask_after(self: &Arc<Self>, call: Arc<Call>, left: Duration) {
+        let dropped = {
+            let mut later = lock(&self.later);
+            if later.is_some() {
+                return;
+            }
+            let dropped = self.stop.child_token();
+            *later = Some(dropped.clone());
+            dropped
+        };
+        let sh = self.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                () = dropped.cancelled() => return,
+                () = tokio::time::sleep(left) => {}
+            }
+            {
+                let mut later = lock(&sh.later);
+                if dropped.is_cancelled() {
+                    return;
+                }
+                *later = None;
+            }
+            if sh.waiting().is_some_and(|c| Arc::ptr_eq(&c, &call)) {
+                *lock(&sh.asked) = sh.now();
+                sh.ask();
+            }
+        });
+    }
+
+    fn forget_ask(&self) {
+        if let Some(held) = lock(&self.later).take() {
+            held.cancel();
+        }
     }
 
     /// Gets the session into the conference.
@@ -1122,6 +1188,8 @@ impl Shared {
         }
         let now = self.now();
         *lock(&self.asked) = now;
+        // The join's own hello follows: what was held is the old call's.
+        self.forget_ask();
         call.go_live()
     }
 
