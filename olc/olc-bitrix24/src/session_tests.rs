@@ -1087,7 +1087,7 @@ async fn a_silent_media_address_is_left_for_another() {
         .trim_end_matches("/rtc")
         .to_owned();
     let port: u16 = authority.rsplit(':').next().unwrap().parse().unwrap();
-    let silent = testing::front(port, 0).await;
+    let silent = testing::front(port, 0, testing::Mute::Hello).await;
     let provider = Arc::new(Provider::default());
     let cfg = config(issue_of(&provider, &guest(0), "a", &at));
     cfg.known.fix(&authority, &[testing::FRONT, LOOPBACK]);

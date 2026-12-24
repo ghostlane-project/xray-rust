@@ -171,6 +171,7 @@ pub(crate) async fn load(
                 known: Some(known),
                 dialling: Some(&dialling),
                 handshake: None,
+                answer: None,
             };
             if let Some(got) = ask(target, &req, stall, &route).await {
                 let mut got = got?;

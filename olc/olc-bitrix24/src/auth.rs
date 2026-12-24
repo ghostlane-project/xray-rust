@@ -55,6 +55,14 @@ pub const COOKIE_LIMIT: usize = 4096;
 /// The bound of one TLS handshake: a portal address that takes the hello and
 /// says nothing is left for another, before anything of the request has left.
 pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(4);
+/// The bound from a portal call written to the first of its answer: an
+/// address can finish the handshake, take the request and say nothing.
+/// Then the same call goes to the next address. It may reach the server
+/// twice, which is allowed for this carrier's posted calls alone: a second
+/// `register` gives a second guest token and a second `tryJoinCall` or
+/// balancer question a second join token, nobody having joined yet, and Go
+/// sends them again too.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// One call's limit, its dials included (`requestTimeout`).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A guest whose host has not opened the call yet asks again after this
@@ -463,13 +471,13 @@ impl Refresh {
             known: Some(&self.known),
             dialling: Some(&dialling),
             handshake: Some(HANDSHAKE_WAIT),
+            answer: Some(ANSWER_WAIT),
         };
         let got = olc_net::retry::fetch_route(target, &req, &route).await;
         if let Some(ip) = *dialling.lock().unwrap_or_else(PoisonError::into_inner) {
             match &got {
                 Ok(_) => self.known.good(&stream::host_port(target), ip),
-                // The request has left and is not sent again; the next one
-                // goes elsewhere.
+                // The next call goes elsewhere.
                 Err(HttpError::Timeout) => self.known.stalled(&stream::host_port(target), ip),
                 Err(_) => {}
             }

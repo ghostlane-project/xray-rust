@@ -301,11 +301,25 @@ pub(crate) fn engine_vectors(name: &str) -> serde_json::Value {
 pub(crate) const FRONT: std::net::IpAddr =
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3));
 
+/// Where the silent front stops.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Mute {
+    /// It takes the hello and says nothing.
+    Hello,
+    /// It ends the handshake, takes the request and says nothing.
+    Request,
+}
+
 /// An address of a fake's host that forwards its first `forwards`
-/// connections to the fake at `port`, then takes the hello and says nothing
+/// connections to the fake at `port`, then goes silent where `mute` says
 /// (Linux). Gives how many it left unanswered.
 #[cfg(target_os = "linux")]
-pub(crate) async fn front(port: u16, forwards: usize) -> Arc<std::sync::atomic::AtomicUsize> {
+pub(crate) async fn front(
+    port: u16,
+    forwards: usize,
+    mute: Mute,
+) -> Arc<std::sync::atomic::AtomicUsize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let ln = TcpListener::bind((FRONT, port)).await.unwrap();
     let silent = Arc::new(AtomicUsize::new(0));
@@ -327,6 +341,9 @@ pub(crate) async fn front(port: u16, forwards: usize) -> Arc<std::sync::atomic::
                     let _ = tokio::io::copy_bidirectional(&mut s, &mut to).await;
                 });
             } else {
+                if mute == Mute::Request && s.write_all(b"k").await.is_err() {
+                    continue;
+                }
                 count.fetch_add(1, Ordering::AcqRel);
                 held.push(s);
             }

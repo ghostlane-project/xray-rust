@@ -95,6 +95,7 @@ pub(crate) async fn dial(
         known: Some(known),
         dialling: Some(&dialling),
         handshake: Some(HANDSHAKE_WAIT),
+        answer: None,
     };
     let connect = async {
         let stream = stream::dial_route(&target, Offer::WebSocket, &route)

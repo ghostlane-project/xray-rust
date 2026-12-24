@@ -257,7 +257,7 @@ pub(crate) async fn route_dial(
         let this = Route {
             known: Some(known),
             dialling: Some(&dialling),
-            handshake: route.handshake,
+            ..*route
         };
         let stream = tcp(t, &this, retried).await?;
         let at = *dialling.lock().unwrap_or_else(PoisonError::into_inner);

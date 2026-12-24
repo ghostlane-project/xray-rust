@@ -474,18 +474,17 @@ async fn a_guest_hash_over_its_bound_is_skipped() {
     assert!(registers[1].body.contains("&user_hash=&"));
 }
 
-/// An address that takes the hello of register, tryJoinCall or the load
-/// balancer's call and says nothing is left after four seconds: each request
-/// reaches the server once.
+/// Register, tryJoinCall and the load balancer's call, at an address that
+/// goes silent where `mute` says, each succeed by the other address within
+/// `limit`; the fake has each request once.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_silent_address_costs_a_call_four_seconds() {
+async fn a_silent_address_is_left(mute: Mute, limit: Duration) {
     crate::fakesfu::plain_streams();
     // The page comes by the front, so the next calls go there first.
     for forwards in [1, 2, 3] {
         let fake = Fake::start().await;
         let port: u16 = fake.base.rsplit(':').next().unwrap().parse().unwrap();
-        let silent = front(port, forwards).await;
+        let silent = front(port, forwards, mute).await;
         let base = format!("https://127.0.0.1:{port}");
         let guest = fake
             .guest("Guest")
@@ -497,10 +496,40 @@ async fn a_silent_address_costs_a_call_four_seconds() {
         let began = std::time::Instant::now();
         check_credentials(&bounded(guest.issue()).await.unwrap());
         let took = began.elapsed();
-        assert!(took < Duration::from_secs(6), "{forwards}: {took:?}");
+        assert!(took < limit, "{forwards}: {took:?}");
         assert_eq!(silent.load(std::sync::atomic::Ordering::Acquire), 1);
         assert_eq!(fake.counts(), [1, 1, 1, 1], "{forwards}");
     }
+}
+
+/// An address that takes the hello and says nothing is left after four
+/// seconds, nothing of a request sent to it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_handshake_costs_a_call_four_seconds() {
+    a_silent_address_is_left(Mute::Hello, Duration::from_secs(6)).await;
+}
+
+/// An address that takes the request and says nothing is left after five.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_answer_costs_a_call_five_seconds() {
+    a_silent_address_is_left(Mute::Request, Duration::from_secs(7)).await;
+}
+
+/// An answer that has begun is read to its end, however slowly: the request
+/// is not sent again.
+#[tokio::test]
+async fn a_slow_answer_is_not_asked_twice() {
+    let fake = Fake::start().await;
+    let mut slow = good(Step::Register);
+    slow.body.resize(600, b' ');
+    slow.drip = 60;
+    fake.queue(Step::Register, vec![slow]);
+    let began = std::time::Instant::now();
+    check_credentials(&bounded(fake.guest("Guest").issue()).await.unwrap());
+    assert!(began.elapsed() > crate::auth::ANSWER_WAIT);
+    assert_eq!(fake.counts(), [1, 1, 1, 1]);
 }
 
 /// A call that fails leaves nothing learnt of any address.

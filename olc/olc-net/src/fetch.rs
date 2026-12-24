@@ -18,10 +18,13 @@
 //! that sends far more than the call accepts; a SaluteJazz preconnect reply
 //! is a few hundred bytes.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::http::{self, HttpError, HttpRequest, HttpResponse};
 use crate::stream::{self, Dialed, Offer, Target};
@@ -73,6 +76,75 @@ pub async fn request_h2<S>(io: S, req: &HttpRequest<'_>) -> Result<HttpResponse,
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    h2_answering(io, req, &AtomicBool::new(false)).await
+}
+
+/// [`on`], setting `answered` when the answer begins: at HTTP/1.1's first
+/// byte, at HTTP/2's response headers (its server sends frames of its own
+/// before them).
+pub(crate) async fn on_answering(
+    dialed: Dialed,
+    req: &HttpRequest<'_>,
+    answered: &AtomicBool,
+) -> Result<HttpResponse, HttpError> {
+    if dialed.h2 {
+        h2_answering(dialed.stream, req, answered).await
+    } else {
+        let mut s = Marking {
+            inner: dialed.stream,
+            answered,
+        };
+        http::request(&mut s, req).await
+    }
+}
+
+/// A stream that sets `answered` at the first byte read.
+struct Marking<'a, S> {
+    inner: S,
+    answered: &'a AtomicBool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Marking<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let out = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.answered.store(true, Ordering::Release);
+        }
+        out
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Marking<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn h2_answering<S>(
+    io: S,
+    req: &HttpRequest<'_>,
+    answered: &AtomicBool,
+) -> Result<HttpResponse, HttpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let call = async {
         let (send, conn) = h2::client::Builder::new()
             .header_table_size(H2_HEADER_TABLE_SIZE)
@@ -92,7 +164,7 @@ where
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            r = exchange(send, req) => r,
+            r = exchange(send, req, answered) => r,
             () = drive => unreachable!("the drive never ends"),
         }
     };
@@ -129,6 +201,7 @@ fn connection_specific(name: &str) -> bool {
 async fn exchange(
     send: h2::client::SendRequest<Bytes>,
     req: &HttpRequest<'_>,
+    answered: &AtomicBool,
 ) -> Result<HttpResponse, HttpError> {
     let bad = |e: &dyn std::fmt::Display| HttpError::Protocol(format!("request: {e}"));
     let mut b = ::http::Request::builder()
@@ -157,6 +230,7 @@ async fn exchange(
             .map_err(h2_error)?;
     }
     let response = response.await.map_err(h2_error)?;
+    answered.store(true, Ordering::Release);
     let (parts, mut body) = response.into_parts();
     let headers: Vec<(String, String)> = parts
         .headers

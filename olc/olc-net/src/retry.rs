@@ -20,11 +20,13 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::fetch;
 use crate::http::{HttpError, HttpRequest, HttpResponse};
-use crate::net::Route;
+use crate::net::{Known, Route};
 use crate::stream::{self, Dialed, Offer, Target};
 
 /// How many times a dial is made at most (Go's `maxRetries`).
@@ -94,18 +96,57 @@ pub async fn dial_for_route(t: &Target, offer: Offer, route: &Route<'_>) -> io::
     stream::route_dial(t, offer, route, true).await
 }
 
-/// [`fetch`] along `route`. The request is written at most once.
+/// [`fetch`] along `route`, the whole within `req.timeout`. The request is
+/// written once, unless the route bounds the wait for an answer
+/// ([`Route::answer`]): then an address that gives no byte of one in that
+/// time is counted as stalled and the same request goes to the next, up to
+/// [`stream::HANDSHAKES`] times. An answer that has begun is read to its end.
 ///
 /// # Errors
-/// As [`fetch::fetch`].
+/// As [`fetch::fetch`]; `Timeout` also when every address stayed silent.
 pub async fn fetch_route(
     t: &Target,
     req: &HttpRequest<'_>,
     route: &Route<'_>,
 ) -> Result<HttpResponse, HttpError> {
     let call = async {
-        let dialed = dial_for_route(t, Offer::Fetch, route).await?;
-        fetch::on(dialed, req).await
+        let Some(limit) = route.answer else {
+            let dialed = dial_for_route(t, Offer::Fetch, route).await?;
+            return fetch::on(dialed, req).await;
+        };
+        let local = Known::default();
+        let known = route.known.unwrap_or(&local);
+        let name = stream::host_port(t);
+        for _ in 0..stream::HANDSHAKES {
+            let dialling = Mutex::new(None);
+            let this = Route {
+                known: Some(known),
+                dialling: Some(&dialling),
+                ..*route
+            };
+            let dialed = dial_for_route(t, Offer::Fetch, &this).await?;
+            let at = *dialling.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(told) = route.dialling {
+                *told.lock().unwrap_or_else(PoisonError::into_inner) = at;
+            }
+            let answered = AtomicBool::new(false);
+            let exchange = fetch::on_answering(dialed, req, &answered);
+            tokio::pin!(exchange);
+            tokio::select! {
+                biased;
+                got = &mut exchange => return got,
+                () = tokio::time::sleep(limit) => {}
+            }
+            if answered.load(Ordering::Acquire) {
+                return exchange.await;
+            }
+            if let Some(ip) = at {
+                crate::debug!("http: no answer to a request: another address");
+                known.stalled(&name, ip);
+            }
+        }
+        known.forget(&name);
+        Err(HttpError::Timeout)
     };
     fetch::bounded(req.timeout, call).await
 }
@@ -126,6 +167,54 @@ pub async fn fetch(t: &Target, req: &HttpRequest<'_>) -> Result<HttpResponse, Ht
 
 #[cfg(test)]
 mod tests {
+    /// A server that reads what it is sent and never answers; how many
+    /// connections it took.
+    async fn mute() -> (Target, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+        let t = stream::parse_url(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        (t, taken)
+    }
+
+    /// A request is written once, unless the route bounds the wait for its
+    /// answer.
+    #[tokio::test]
+    async fn a_silent_answer_is_asked_again_only_where_the_route_says() {
+        let (t, taken) = mute().await;
+        let req = HttpRequest {
+            method: "POST",
+            host: &t.authority,
+            path: &t.path,
+            headers: &[],
+            body: b"x",
+            max_body: 64,
+            timeout: MS(1000),
+        };
+        for got in [
+            fetch(&t, &req).await,
+            fetch_route(&t, &req, &Route::default()).await,
+        ] {
+            assert!(matches!(got, Err(HttpError::Timeout)));
+        }
+        assert_eq!(taken.load(Ordering::SeqCst), 2);
+        let route = Route {
+            answer: Some(MS(300)),
+            ..Route::default()
+        };
+        let got = fetch_route(&t, &req, &route).await;
+        assert!(matches!(got, Err(HttpError::Timeout)));
+        assert_eq!(taken.load(Ordering::SeqCst), 2 + 4);
+    }
+
     use super::*;
     use crate::testing::bounded;
     use std::io::ErrorKind;

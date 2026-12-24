@@ -296,6 +296,11 @@ pub struct Route<'a> {
     pub dialling: Option<&'a Mutex<Option<IpAddr>>>,
     /// The bound of the TLS handshake ([`crate::stream::dial_route`]).
     pub handshake: Option<Duration>,
+    /// The bound from a request written to the first of its answer
+    /// ([`crate::retry::fetch_route`]): a request that runs it out is written
+    /// again, to the next address. Only for a request that is harmless when
+    /// the server has it twice.
+    pub answer: Option<Duration>,
 }
 
 /// [`dial_tcp_host_with`] along `route`.
