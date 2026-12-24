@@ -8,7 +8,7 @@
 //! 1.5.3 stamps them. Every value is made up.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -149,6 +149,22 @@ struct State {
     ping: Option<(u64, u64)>,
     talks: bool,
     ice: Vec<Value>,
+    tcp: Option<(SocketAddr, TcpNamed)>,
+}
+
+/// Where the media server names its passive TCP candidate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TcpNamed {
+    InSdp,
+    Trickled,
+}
+
+fn tcp_line(at: SocketAddr) -> String {
+    format!(
+        "candidate:2 1 tcp 1671430143 {} {} typ host tcptype passive",
+        at.ip(),
+        at.port()
+    )
 }
 
 pub(crate) struct FakeSfu {
@@ -269,6 +285,11 @@ impl FakeSfu {
 
     pub(crate) fn ice_servers(&self, servers: Vec<Value>) {
         lock(&self.state).ice = servers;
+    }
+
+    /// The next joins name a passive TCP candidate at `at`.
+    pub(crate) fn tcp_candidate(&self, at: SocketAddr, named: TcpNamed) {
+        lock(&self.state).tcp = Some((at, named));
     }
 
     pub(crate) fn replacements(&self, data: &str) -> usize {
@@ -446,7 +467,7 @@ async fn serve(state: Arc<Mutex<State>>, mut socket: TcpStream) {
     for other in &others {
         other.send(&joined_frame(&conn.identity, &conn.sid));
     }
-    offer_subscriber(&conn);
+    offer_subscriber(&state, &conn);
     loop {
         let frame = tokio::select! {
             f = read_frame(&mut reader) => f,
@@ -554,6 +575,10 @@ fn trickle(conn: &Conn, peer: &Peer, target: &str) {
     let Ok(Some(line)) = peer.gather() else {
         return;
     };
+    send_trickle(conn, &line, target);
+}
+
+fn send_trickle(conn: &Conn, line: &str, target: &str) {
     let init = json!({"candidate": line, "sdpMid": "0", "sdpMLineIndex": 0}).to_string();
     let mut body = json!({"candidateInit": init});
     if !target.is_empty() {
@@ -562,7 +587,24 @@ fn trickle(conn: &Conn, peer: &Peer, target: &str) {
     conn.send(&json!({"trickle": body}));
 }
 
-fn offer_subscriber(conn: &Arc<Conn>) {
+/// The description as sent: with the TCP candidate when it is named there.
+/// Its one media section ends the text.
+fn described(state: &Mutex<State>, sdp: String) -> String {
+    match lock(state).tcp {
+        Some((at, TcpNamed::InSdp)) => format!("{sdp}a={}\r\n", tcp_line(at)),
+        _ => sdp,
+    }
+}
+
+/// Trickles the TCP candidate under `target` when it is named that way.
+fn trickle_tcp(state: &Mutex<State>, conn: &Conn, target: &str) {
+    let tcp = lock(state).tcp;
+    if let Some((at, TcpNamed::Trickled)) = tcp {
+        send_trickle(conn, &tcp_line(at), target);
+    }
+}
+
+fn offer_subscriber(state: &Mutex<State>, conn: &Arc<Conn>) {
     let (peer, mut events) = peer("fake-subscriber");
     let channel = |label: &str| ChannelConfig {
         label: label.into(),
@@ -594,8 +636,10 @@ fn offer_subscriber(conn: &Arc<Conn>) {
             }
         }
     });
-    conn.send(&json!({"offer": {"type": "offer", "sdp": offer.to_sdp_string()}}));
+    let sdp = described(state, offer.to_sdp_string());
+    conn.send(&json!({"offer": {"type": "offer", "sdp": sdp}}));
     trickle(conn, &peer, SUBSCRIBER);
+    trickle_tcp(state, conn, SUBSCRIBER);
 }
 
 fn answer_publisher(state: &Arc<Mutex<State>>, conn: &Arc<Conn>, sdp: &str) {
@@ -644,8 +688,10 @@ fn answer_publisher(state: &Arc<Mutex<State>>, conn: &Arc<Conn>, sdp: &str) {
             }
         }
     });
-    conn.send(&json!({"answer": {"type": "answer", "sdp": answer.to_sdp_string()}}));
+    let sdp = described(state, answer.to_sdp_string());
+    conn.send(&json!({"answer": {"type": "answer", "sdp": sdp}}));
     trickle(conn, &peer, "");
+    trickle_tcp(state, conn, "");
 }
 
 fn add(peer: &Peer, line: &str) {

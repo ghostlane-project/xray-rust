@@ -1175,7 +1175,14 @@ impl Shared {
             sctp_max_buffered: buffered,
             turn: turn_servers(servers),
             relay_only: self.relay_only,
-            ice_mode: IceMode::Udp,
+            // A network without UDP reaches the media server over TCP: its
+            // passive candidates are dialled from protected sockets and rank
+            // under the UDP ones. A relay-only peer makes no direct dial.
+            ice_mode: if self.relay_only {
+                IceMode::Udp
+            } else {
+                IceMode::Both
+            },
         })?;
         peer.hide_addresses();
         Ok((peer, events))
@@ -1336,6 +1343,7 @@ impl Shared {
         let answer = peer
             .with_rtc(|rtc| rtc.sdp_api().accept_offer(offer))
             .map_err(|e| call.other("create answer", e))?;
+        peer.remote_described(&sdp);
         neg.subscriber = Some(peer.clone());
         neg.drain(Target::Subscriber);
         call.send(&codec::answer(&answer.to_sdp_string())).await?;
@@ -1355,6 +1363,7 @@ fn on_answer(call: &Call, neg: &mut Negotiation, sdp: &str) -> Result<(), Error>
     };
     peer.with_rtc(|rtc| rtc.sdp_api().accept_answer(pending, answer))
         .map_err(|e| call.other("publisher remote description", e))?;
+    peer.remote_described(sdp);
     neg.drain(Target::Publisher);
     Ok(())
 }

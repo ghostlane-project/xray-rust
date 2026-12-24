@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::{AuthError, Credentials, Refresh};
 use crate::codec::{Frame, Join, Target};
-use crate::fakesfu::{self, FakeSfu, SeenChannel, HOST_IDENTITY};
+use crate::fakesfu::{self, FakeSfu, SeenChannel, TcpNamed, HOST_IDENTITY};
 use crate::pace::SHORT_JOIN;
 use crate::peername::peer_name;
 use crate::session::{self, Negotiation, Rejoins, Shared};
@@ -822,6 +822,25 @@ async fn dropping_the_link_leaves_the_conference() {
     drop(e);
     eventually("the socket's end", || f.live(HOST_IDENTITY).is_none()).await;
     drop(conn);
+}
+
+// A network without UDP reaches the media server over TCP.
+
+/// Both peer connections dial the server's passive TCP candidate, named in
+/// its descriptions or trickled.
+#[tokio::test]
+async fn the_servers_tcp_candidate_is_dialled() {
+    for named in [TcpNamed::InSdp, TcpNamed::Trickled] {
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let f = FakeSfu::start().await;
+        f.tcp_candidate(listener.local_addr().unwrap(), named);
+        let _e = join(&f, HOST_IDENTITY).await;
+        let mut held = Vec::new();
+        while held.len() < 2 {
+            let got = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            held.push(got.unwrap_or_else(|_| panic!("{named:?}: {} dialled", held.len())));
+        }
+    }
 }
 
 // Nothing is named.
