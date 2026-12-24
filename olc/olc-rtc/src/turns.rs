@@ -1522,7 +1522,7 @@ mod tests {
                 if plain {
                     let (otx, orx) = mpsc::channel(STREAM_QUEUE);
                     let (itx, irx) = mpsc::channel(STREAM_INBOUND);
-                    let task = tokio::spawn(crate::turn::stream(slot, addr, orx, itx));
+                    let task = tokio::spawn(crate::turn::stream(slot, addr, false, orx, itx));
                     Relay {
                         out: Some(otx),
                         chunks: irx,
