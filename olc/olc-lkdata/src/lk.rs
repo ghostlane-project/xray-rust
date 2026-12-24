@@ -1,8 +1,9 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The LiveKit messages the SaluteJazz SFU (LiveKit 1.5.3) relays,
-//! hand-encoded (the engine's `dataPacket`, data.go, through protobuf-go).
+//! The LiveKit DataPackets an SFU of LiveKit 1.5.3 relays (SaluteJazz's,
+//! Bitrix24's), hand-encoded (`DataPacket` and `SenderIdentity`,
+//! internal/engine/lkdata/lkdata.go, through protobuf-go).
 //!
 //! livekit_models.proto: `DataPacket { kind = 1; user = 2 (oneof);
 //! participant_identity = 4; destination_identities = 5 }` and
@@ -95,6 +96,11 @@ pub struct UserPacket {
     pub topic: Option<String>,
     /// Where the payload lies in the frame (decrypted there in place).
     pub payload: Range<usize>,
+    /// Where the user packet's sid lies; empty when it has none.
+    pub sid: Range<usize>,
+    /// Where the sender's identity lies: the user packet's, else the outer
+    /// one; empty when there is none.
+    pub identity: Range<usize>,
 }
 
 struct Reader<'a> {
@@ -163,12 +169,12 @@ fn text(frame: &[u8], r: Range<usize>) -> String {
 pub fn decode(frame: &[u8]) -> Option<UserPacket> {
     let mut r = Reader { b: frame, at: 0 };
     let mut user = None;
-    let mut outer = String::new();
+    let mut outer = 0..0;
     while !r.done() {
         let (num, wt, v) = r.field()?;
         match (num, wt) {
             (2, 2) => user = Some(v),
-            (4, 2) => outer = text(frame, v),
+            (4, 2) => outer = v,
             _ => {}
         }
     }
@@ -185,12 +191,21 @@ pub fn decode(frame: &[u8]) -> Option<UserPacket> {
     while !r.done() {
         let (num, wt, v) = r.field()?;
         match (num, wt) {
-            (1, 2) => sid = text(frame, v),
+            (1, 2) => {
+                out.sid = v.clone();
+                sid = text(frame, v);
+            }
             (2, 2) => out.payload = v,
             (4, 2) => out.topic = Some(text(frame, v)),
-            (5, 2) => identity = text(frame, v),
+            (5, 2) => {
+                out.identity = v.clone();
+                identity = text(frame, v);
+            }
             _ => {}
         }
+    }
+    if out.identity.is_empty() {
+        out.identity = outer.clone();
     }
     (out.sender, out.by_identity) = if !identity.is_empty() {
         (identity, true)
@@ -198,7 +213,7 @@ pub fn decode(frame: &[u8]) -> Option<UserPacket> {
         (sid, false)
     } else {
         let by = !outer.is_empty();
-        (outer, by)
+        (text(frame, outer), by)
     };
     Some(out)
 }

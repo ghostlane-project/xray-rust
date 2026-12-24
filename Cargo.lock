@@ -2279,6 +2279,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-lkdata"
+version = "0.10.0"
+dependencies = [
+ "ghostlane-atomic64",
+ "olc-net",
+ "olc-relaywin",
+ "olc-rtc",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "olc-mtslink"
 version = "0.10.0"
 dependencies = [
@@ -2395,6 +2407,7 @@ name = "olc-salutejazz"
 version = "0.10.0"
 dependencies = [
  "ghostlane-atomic64",
+ "olc-lkdata",
  "olc-net",
  "olc-relaywin",
  "olc-rtc",
