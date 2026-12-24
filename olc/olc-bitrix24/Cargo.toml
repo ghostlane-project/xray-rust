@@ -1,6 +1,6 @@
 [package]
 name = "olc-bitrix24"
-description = "The olcRTC Bitrix24 conference carrier's guest, ported from the Go engine (internal/auth/bitrix24): the room link, the conference page, the guest's calls and the load balancer's join"
+description = "The olcRTC Bitrix24 conference carrier's guest, ported from the Go engine (internal/auth/bitrix24, internal/engine/bitrix24): the room link, the conference page, the guest's calls, the load balancer's join and the session over the media server's JSON signalling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,14 +9,26 @@ publish = false
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+hmac.workspace = true
+olc-lkdata = { path = "../olc-lkdata" }
 olc-net = { path = "../olc-net" }
+olc-rtc = { path = "../olc-rtc" }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7.19", default-features = false }
 uuid.workspace = true
 zeroize.workspace = true
 
+[features]
+# olc-rtc's DTLS from BoringSSL, shaped as Chrome's.
+boring = ["olc-rtc/boring"]
+
 [dev-dependencies]
+base64.workspace = true
+olc-wire = { path = "../olc-wire" }
+sha1.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

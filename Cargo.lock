@@ -2160,13 +2160,21 @@ dependencies = [
 name = "olc-bitrix24"
 version = "0.10.0"
 dependencies = [
+ "base64 0.23.1",
  "flate2",
+ "hmac 0.13.0",
+ "olc-lkdata",
  "olc-net",
+ "olc-rtc",
+ "olc-wire",
  "regex",
  "serde",
  "serde_json",
+ "sha1",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "uuid",
  "zeroize",
 ]

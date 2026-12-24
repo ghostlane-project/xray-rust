@@ -329,7 +329,12 @@ impl Refresh {
     async fn enter(&self, f: &mut Flight, run: &mut Run) -> Result<(), AuthError> {
         let kept = self.memory().page.clone();
         if let Some(page) = kept {
-            for field in [&page.conference_id, &page.chat_id, &page.alias, &page.sessid] {
+            for field in [
+                &page.conference_id,
+                &page.chat_id,
+                &page.alias,
+                &page.sessid,
+            ] {
                 f.hide(field);
             }
             run.page = page;
@@ -370,7 +375,12 @@ impl Refresh {
             s => return Err(AuthError::Unreachable(status_cause(STEP_PAGE, s))),
         }
         let mut read = guest::read_guest_page(&got.body);
-        for field in [&read.conference_id, &read.chat_id, &read.alias, &read.sessid] {
+        for field in [
+            &read.conference_id,
+            &read.chat_id,
+            &read.alias,
+            &read.sessid,
+        ] {
             f.hide(field);
         }
         if read.conference_id.is_empty() || read.chat_id.is_empty() || read.sessid.is_empty() {

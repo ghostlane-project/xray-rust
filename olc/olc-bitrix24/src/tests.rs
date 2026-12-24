@@ -377,7 +377,10 @@ async fn no_error_or_debug_text_names_anything() {
     let fake = Fake::start().await;
     let creds = bounded(fake.guest("Guest").issue()).await.unwrap();
     texts.push(format!("{creds:?}"));
-    texts.push(format!("{:?}", crate::guest::read_guest_page(PAGE.as_bytes())));
+    texts.push(format!(
+        "{:?}",
+        crate::guest::read_guest_page(PAGE.as_bytes())
+    ));
     for text in texts {
         for secret in secrets {
             assert!(!text.contains(secret), "{text} holds {secret}");

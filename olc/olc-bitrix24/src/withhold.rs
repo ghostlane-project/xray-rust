@@ -21,20 +21,30 @@ static MASKS: LazyLock<[(Regex, &'static str); 6]> = LazyLock::new(|| {
     let re = |p: &str| Regex::new(p).expect("a literal pattern");
     [
         (re(r#"roomData=[^&\s"'<>]+"#), "roomData=<withheld>"),
-        (re(r#""roomData"\s*:\s*"[^"]*""#), r#""roomData":"<withheld>""#),
+        (
+            re(r#""roomData"\s*:\s*"[^"]*""#),
+            r#""roomData":"<withheld>""#,
+        ),
         (
             re(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
             "<token>",
         ),
         (
-            re(r"(?i)[a-z0-9-]+\.bitrix24\.(com\.br|com\.tr|ru|by|kz|com|de|eu|es|fr|it|pl|uk|in)(?-u:\b)"),
+            re(
+                r"(?i)[a-z0-9-]+\.bitrix24\.(com\.br|com\.tr|ru|by|kz|com|de|eu|es|fr|it|pl|uk|in)(?-u:\b)",
+            ),
             "<portal>",
         ),
         (
-            re(r"(?i)(^|[^.0-9a-f])(?:[0-9a-f]{0,4}:){2,}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{0,4})"),
+            re(
+                r"(?i)(^|[^.0-9a-f])(?:[0-9a-f]{0,4}:){2,}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{0,4})",
+            ),
             "${1}<addr>",
         ),
-        (re(r"(?-u:\b)(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?-u:\b)"), "<addr>"),
+        (
+            re(r"(?-u:\b)(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?-u:\b)"),
+            "<addr>",
+        ),
     ]
 });
 

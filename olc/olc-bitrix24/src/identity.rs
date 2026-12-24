@@ -24,7 +24,10 @@ pub fn headers(origin: &str, form: bool) -> Vec<(&'static str, String)> {
         ("Sec-Fetch-Site", "same-origin".to_owned()),
     ];
     if form {
-        out.push(("Content-Type", "application/x-www-form-urlencoded".to_owned()));
+        out.push((
+            "Content-Type",
+            "application/x-www-form-urlencoded".to_owned(),
+        ));
     }
     out
 }

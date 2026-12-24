@@ -1,0 +1,216 @@
+{
+  "mediaServerUrl": "wss://media.example.test/rtc",
+  "roomData": "cm9vbS1kYXRhLWV4YW1wbGU",
+  "signalUrl": "wss://media.example.test/rtc?auto_subscribe=1&sdk=js&version=1.6.7&protocol=8&roomData=cm9vbS1kYXRhLWV4YW1wbGU&clientVersion=1.0.0&clientPlatform=web",
+  "clientFrames": {
+    "answer": "{\"answer\":{\"type\":\"answer\",\"sdp\":\"v=0\\r\\n\"}}",
+    "offer": "{\"offer\":{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n\"}}",
+    "ping": "{\"pingReq\":{\"timestamp\":1700000000000,\"rtt\":0}}",
+    "trickle": "{\"trickle\":{\"candidateInit\":\"{\\\"candidate\\\":\\\"candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\\\",\\\"sdpMid\\\":\\\"0\\\",\\\"sdpMLineIndex\\\":0,\\\"usernameFragment\\\":null}\",\"target\":\"PUBLISHER\"}}"
+  },
+  "serverFrames": [
+    {
+      "in": "{\"joinResponse\":{\"room\":{}}}",
+      "want": {
+        "kind": "unknown",
+        "key": "joinResponse"
+      }
+    },
+    {
+      "in": "{\"join\":{\"participant\":{\"identity\":\"7700770\",\"sid\":\"PA_7700770\"},\"otherParticipants\":[{\"identity\":\"7700771\",\"sid\":\"PA_7700771\",\"state\":\"ACTIVE\"}],\"iceServers\":[{\"urls\":[\"turn:192.0.2.10:3478?transport=udp\"],\"username\":\"u1\",\"credential\":\"c1\"},{\"urls\":[\"turns:turn.example.test:443?transport=tcp\"],\"username\":\"u1\",\"credential\":\"c1\"}],\"pingInterval\":5,\"pingTimeout\":15}}",
+      "want": {
+        "kind": "join",
+        "join": {
+          "identity": "7700770",
+          "sid": "PA_7700770",
+          "others": [
+            {
+              "sid": "PA_7700771",
+              "identity": "7700771",
+              "state": "ACTIVE"
+            }
+          ],
+          "iceServers": [
+            {
+              "credential": "c1",
+              "credentialType": "password",
+              "urls": [
+                "turn:192.0.2.10:3478?transport=udp"
+              ],
+              "username": "u1"
+            },
+            {
+              "credential": "c1",
+              "credentialType": "password",
+              "urls": [
+                "turns:turn.example.test:443?transport=tcp"
+              ],
+              "username": "u1"
+            }
+          ],
+          "pingInterval": 5000000000,
+          "pingTimeout": 15000000000
+        }
+      }
+    },
+    {
+      "in": "{\"offer\":{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n\"}}",
+      "want": {
+        "kind": "offer",
+        "sdp": {
+          "type": "offer",
+          "sdp": "v=0\r\n"
+        }
+      }
+    },
+    {
+      "in": "{\"answer\":{\"type\":\"answer\",\"sdp\":\"v=0\\r\\n\"}}",
+      "want": {
+        "kind": "answer",
+        "sdp": {
+          "type": "answer",
+          "sdp": "v=0\r\n"
+        }
+      }
+    },
+    {
+      "in": "{\"trickle\":{\"candidateInit\":\"{\\\"candidate\\\":\\\"candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\\\",\\\"sdpMid\\\":\\\"0\\\",\\\"sdpMLineIndex\\\":0}\",\"target\":\"SUBSCRIBER\"}}",
+      "want": {
+        "kind": "trickle",
+        "trickle": {
+          "target": "SUBSCRIBER",
+          "candidate": {
+            "candidate": "candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0,
+            "usernameFragment": null
+          },
+          "final": false
+        }
+      }
+    },
+    {
+      "in": "{\"trickle\":{\"candidateInit\":\"{\\\"candidate\\\":\\\"candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\\\",\\\"sdpMid\\\":\\\"0\\\",\\\"sdpMLineIndex\\\":0}\",\"target\":1}}",
+      "want": {
+        "kind": "trickle",
+        "trickle": {
+          "target": "SUBSCRIBER",
+          "candidate": {
+            "candidate": "candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0,
+            "usernameFragment": null
+          },
+          "final": false
+        }
+      }
+    },
+    {
+      "in": "{\"trickle\":{\"candidateInit\":\"{\\\"candidate\\\":\\\"candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\\\",\\\"sdpMid\\\":\\\"0\\\",\\\"sdpMLineIndex\\\":0}\"}}",
+      "want": {
+        "kind": "trickle",
+        "trickle": {
+          "target": "PUBLISHER",
+          "candidate": {
+            "candidate": "candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0,
+            "usernameFragment": null
+          },
+          "final": false
+        }
+      }
+    },
+    {
+      "in": "{\"trickle\":{\"candidateInit\":\"{\\\"candidate\\\":\\\"candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host\\\",\\\"sdpMid\\\":\\\"0\\\",\\\"sdpMLineIndex\\\":0}\",\"final\":true}}",
+      "want": {
+        "kind": "trickle",
+        "trickle": {
+          "target": "PUBLISHER",
+          "candidate": {
+            "candidate": "candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0,
+            "usernameFragment": null
+          },
+          "final": true
+        }
+      }
+    },
+    {
+      "in": "{\"trickle\":{\"final\":true}}",
+      "want": {
+        "kind": "trickle",
+        "trickle": {
+          "target": "PUBLISHER",
+          "final": true
+        }
+      }
+    },
+    {
+      "in": "{\"participantJoined\":{\"participant\":{\"userId\":\"7700771\",\"sid\":\"PA_7700771\"}}}",
+      "want": {
+        "kind": "update",
+        "participants": [
+          {
+            "sid": "PA_7700771",
+            "identity": "7700771",
+            "state": "ACTIVE"
+          }
+        ]
+      }
+    },
+    {
+      "in": "{\"participantLeft\":{\"userId\":\"7700771\",\"sid\":\"PA_7700771\"}}",
+      "want": {
+        "kind": "update",
+        "participants": [
+          {
+            "sid": "PA_7700771",
+            "identity": "7700771",
+            "state": "DISCONNECTED"
+          }
+        ]
+      }
+    },
+    {
+      "in": "{\"leave\":{\"reason\":\"SIGNALING_SESSION_REPLACED\",\"canReconnect\":false}}",
+      "want": {
+        "kind": "leave",
+        "reason": "SIGNALING_SESSION_REPLACED"
+      }
+    },
+    {
+      "in": "{\"leave\":{\"reason\":\"kicked by Guest\",\"canReconnect\":false}}",
+      "want": {
+        "kind": "leave"
+      }
+    },
+    {
+      "in": "{\"pongResp\":{\"timestamp\":\"1\",\"lastPingTimestamp\":\"1\"}}",
+      "want": {
+        "kind": "pong"
+      }
+    },
+    {
+      "in": "{\"speakersChanged\":{}}",
+      "want": {
+        "kind": "unknown",
+        "key": "speakersChanged"
+      }
+    },
+    {
+      "in": "{\"participantReconnected\":{\"userId\":\"7700770\"}}",
+      "want": {
+        "kind": "unknown",
+        "key": "participantReconnected"
+      }
+    },
+    {
+      "in": "{\"7700770\":{}}",
+      "want": {
+        "kind": "unknown"
+      }
+    }
+  ]
+}

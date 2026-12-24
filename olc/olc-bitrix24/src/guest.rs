@@ -28,8 +28,7 @@ fn pattern(p: &str) -> Bytes {
     Bytes::new(p).expect("a literal pattern")
 }
 
-static CONFERENCE: LazyLock<Bytes> =
-    LazyLock::new(|| pattern(r"(?-u)conferenceId:\s*'([^']+)'"));
+static CONFERENCE: LazyLock<Bytes> = LazyLock::new(|| pattern(r"(?-u)conferenceId:\s*'([^']+)'"));
 static CHAT: LazyLock<Bytes> = LazyLock::new(|| pattern(r"(?-u)chatId:\s*'([^']+)'"));
 static ALIAS: LazyLock<Bytes> = LazyLock::new(|| pattern(r"(?-u)alias:\s*'([^']+)'"));
 static SESSID: LazyLock<Bytes> =

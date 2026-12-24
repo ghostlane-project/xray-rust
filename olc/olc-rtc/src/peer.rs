@@ -244,8 +244,27 @@ impl std::fmt::Debug for Peer {
     }
 }
 
+/// What a log line or a reason says in an address's place on a peer that
+/// hides them ([`Peer::hide_addresses`]).
+pub(crate) const HIDDEN: &str = "<addr>";
+
+/// An address as a line says it: hidden or whole.
+pub(crate) struct Shown<T>(pub(crate) bool, pub(crate) T);
+
+impl<T: std::fmt::Display> std::fmt::Display for Shown<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 {
+            f.write_str(HIDDEN)
+        } else {
+            self.1.fmt(f)
+        }
+    }
+}
+
 struct Shared {
     name: &'static str,
+    /// [`Peer::hide_addresses`].
+    hidden: AtomicBool,
     rtc: Mutex<Rtc>,
     /// Something changed under the lock: the driver polls str0m again.
     kick: Notify,
@@ -365,6 +384,13 @@ pub fn rtc_config(cfg: &PeerConfig, creds: &IceCreds) -> RtcConfig {
         .set_sctp_max_buffered_amount(cfg.sctp_max_buffered)
 }
 
+impl Shared {
+    /// [`Peer::hide_addresses`].
+    fn hides(&self) -> bool {
+        self.hidden.load(Ordering::Acquire)
+    }
+}
+
 impl Peer {
     /// A peer on a fresh protected socket at `cfg.host_ip`, with fresh
     /// Chrome-sized credentials, and its event queue. The driver starts now
@@ -424,6 +450,7 @@ impl Peer {
         let rtc = rtc.build(Instant::now());
         let sh = Arc::new(Shared {
             name: cfg.name,
+            hidden: AtomicBool::new(false),
             rtc: Mutex::new(rtc),
             kick: Notify::new(),
             progressed: Notify::new(),
@@ -516,6 +543,14 @@ impl Peer {
         })
     }
 
+    /// From now on no log line and no [`PeerEvent::Failed`] of this peer
+    /// names an address or a TURN server: a carrier whose log must hold
+    /// none says it before the peer's first candidate. Debug lines of the
+    /// TLS transport of TURN are not covered.
+    pub fn hide_addresses(&self) {
+        self.sh.hidden.store(true, Ordering::Release);
+    }
+
     /// From now on no receive stream sends a NACK: each new SSRC is told so
     /// (`StreamRx::suppress_nack`) at its first packet, before a gap can
     /// arm str0m's NACK timer. str0m otherwise asks for every stream with
@@ -568,7 +603,8 @@ impl Peer {
             let sh = Arc::downgrade(&self.sh);
             let v4 = self.sh.local.is_ipv4();
             tokio::spawn(async move {
-                let resolved = crate::turn::resolve(&turn, v4).await;
+                let hide = sh.upgrade().is_some_and(|sh| sh.hides());
+                let resolved = crate::turn::resolve_with(&turn, v4, hide).await;
                 if let Some(sh) = sh.upgrade() {
                     *lock(&sh.turn_ready) = Some(resolved);
                     sh.kick.notify_one();
@@ -627,8 +663,9 @@ impl Peer {
             }
             if asked.len() >= MAX_DIALS {
                 olc_net::debug!(
-                    "webrtc: {} ice tcp: {addr} not dialled, {MAX_DIALS} dialled already",
-                    self.sh.name
+                    "webrtc: {} ice tcp: {} not dialled, {MAX_DIALS} dialled already",
+                    self.sh.name,
+                    Shown(self.sh.hides(), addr)
                 );
                 return false;
             }
@@ -662,6 +699,7 @@ impl Peer {
                     sh.tcp_dialing.fetch_sub(1, Ordering::AcqRel);
                 }
                 Err(e) => {
+                    let addr = Shown(sh.hides(), addr);
                     olc_net::debug!("webrtc: {name} ice tcp: dial {addr}: {e}");
                     // Out of the count, then the failure: see
                     // `Shared::tcp_dial_failed`.
@@ -967,7 +1005,14 @@ fn note_refused(sh: &Shared, local: SocketAddr, to: SocketAddr, e: &io::Error) {
     }
     *last = Some(now);
     drop(last);
-    olc_net::info!("[ice] INFO: {}", refused_line(local, to, e));
+    if sh.hides() {
+        olc_net::info!(
+            "[ice] INFO: Failed to send packet: write {HIDDEN}->{HIDDEN}: sendto: {}",
+            go_errno_text(e)
+        );
+    } else {
+        olc_net::info!("[ice] INFO: {}", refused_line(local, to, e));
+    }
 }
 
 /// Polls str0m until it asks to be woken: sends what it transmits (from a
@@ -1072,7 +1117,11 @@ fn run_relays(
                     lines.push(c.to_sdp_string());
                 }
             }
-            Err(e) => olc_net::debug!("webrtc: {} relayed candidate {relayed}: {e}", sh.name),
+            Err(e) => olc_net::debug!(
+                "webrtc: {} relayed candidate {}: {e}",
+                sh.name,
+                Shown(sh.hides(), relayed)
+            ),
         }
     }
     wake
@@ -1119,7 +1168,12 @@ fn tcp_joined(sh: &Shared, conns: &mut Conns) {
             }
             continue;
         };
-        olc_net::debug!("webrtc: {} ice tcp: {local} -> {remote} connected", sh.name);
+        let hide = sh.hides();
+        let (local_said, remote) = (Shown(hide, local), Shown(hide, remote));
+        olc_net::debug!(
+            "webrtc: {} ice tcp: {local_said} -> {remote} connected",
+            sh.name
+        );
         if accepted {
             continue;
         }
@@ -1131,10 +1185,10 @@ fn tcp_joined(sh: &Shared, conns: &mut Conns) {
         match made {
             Ok(c) => {
                 if lock(&sh.rtc).add_local_candidate(c).is_none() {
-                    olc_net::debug!("webrtc: {} ice tcp: str0m refused {local}", sh.name);
+                    olc_net::debug!("webrtc: {} ice tcp: str0m refused {local_said}", sh.name);
                 }
             }
-            Err(e) => olc_net::debug!("webrtc: {} ice tcp: candidate {local}: {e}", sh.name),
+            Err(e) => olc_net::debug!("webrtc: {} ice tcp: candidate {local_said}: {e}", sh.name),
         }
     }
 }
@@ -1145,15 +1199,20 @@ fn tcp_joined(sh: &Shared, conns: &mut Conns) {
 fn tcp_lost(sh: &Shared, conns: &mut Conns, heard: &mut bool) -> Option<String> {
     let mut last = None;
     while let Some(lost) = conns.take_lost() {
+        let hide = sh.hides();
         olc_net::debug!(
             "webrtc: {} ice tcp: {} -> {} ended: {}",
             sh.name,
-            lost.local,
-            lost.remote,
+            Shown(hide, lost.local),
+            Shown(hide, lost.remote),
             lost.why
         );
         *heard |= lost.heard;
-        last = Some(format!("ice tcp {}: {}", lost.remote, lost.why));
+        last = Some(format!(
+            "ice tcp {}: {}",
+            Shown(hide, lost.remote),
+            lost.why
+        ));
     }
     last
 }
@@ -1465,7 +1524,11 @@ async fn drive(sh: Arc<Shared>, sock: UdpSocket, tx: mpsc::Sender<PeerEvent>) {
         }
     };
     for relayed in relays.close(&sock, Instant::now()) {
-        olc_net::info!("[ice] WARN: {}", closed_relay_line(relayed));
+        if sh.hides() {
+            olc_net::info!("[ice] WARN: Failed to read from candidate relay {HIDDEN}");
+        } else {
+            olc_net::info!("[ice] WARN: {}", closed_relay_line(relayed));
+        }
     }
     sh.ended.store(true, Ordering::Release);
     sh.progressed.notify_waiters();

@@ -1092,6 +1092,7 @@ mod tests {
             let server = listener.local_addr().unwrap();
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let resolved = [Resolved {
+                hide: false,
                 host: HOST.into(),
                 addr: server,
                 transport: TurnTransport::Tls,
