@@ -318,9 +318,15 @@ impl Refresh {
             let err = match self.attempt(f, &mut run).await {
                 Ok(creds) => return Ok(creds),
                 Err(e @ AuthError::NoHost(_)) => e,
-                Err(_) if run.stale && !renewed => {
+                Err(e) if run.stale && !renewed => {
                     // What was kept may be what was refused: the whole path
-                    // once more.
+                    // once more. Go passes the first failure over without a
+                    // word, and a run that always fails then shows only as a
+                    // slow join.
+                    olc_net::debug!(
+                        "bitrix24: refresh: once more from the page: {}",
+                        e.masked(&f.secrets)
+                    );
                     self.memory().page = None;
                     run = Run::default();
                     renewed = true;

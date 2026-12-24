@@ -224,6 +224,7 @@ async fn a_rejoin_uses_the_page_it_has() {
 /// `TestAStepThatFailsOnAKeptPageReadsThePageAgain`.
 #[tokio::test]
 async fn a_step_that_fails_on_a_kept_page_reads_the_page_again() {
+    let log = crate::session_tests::Capture::start(true);
     let fake = Fake::start().await;
     let guest = fake.guest("Guest");
     bounded(guest.issue()).await.unwrap();
@@ -233,6 +234,22 @@ async fn a_step_that_fails_on_a_kept_page_reads_the_page_again() {
     );
     bounded(guest.issue()).await.unwrap();
     assert_eq!(fake.counts(), [2, 3, 2, 2]);
+    // The failure that was passed over is said once, in the error's own
+    // masked words.
+    let said: Vec<String> = log
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("once more from the page"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("register") && said[0].contains("500"),
+        "{said:?}"
+    );
+    assert!(
+        !said[0].contains("acme") && !said[0].contains("abcd1234"),
+        "{said:?}"
+    );
 
     fake.queue(Step::Register, vec![Answer::new(400, "")]);
     fake.queue(Step::Page, vec![Answer::new(404, "")]);

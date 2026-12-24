@@ -63,7 +63,7 @@ fn creds(identity: &str, tag: &str, url: &str) -> Credentials {
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-struct Capture {
+pub(crate) struct Capture {
     _turn: MutexGuard<'static, ()>,
     lines: Arc<Mutex<Vec<String>>>,
 }
@@ -71,7 +71,7 @@ struct Capture {
 impl Capture {
     /// The lines of this thread: a test on a current-thread runtime runs
     /// every task of its session there.
-    fn start(verbose: bool) -> Self {
+    pub(crate) fn start(verbose: bool) -> Self {
         let turn = lock(&LOG_LOCK);
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
         let (taken, me) = (lines.clone(), std::thread::current().id());
@@ -84,7 +84,7 @@ impl Capture {
         Self { _turn: turn, lines }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         lock(&self.lines).clone()
     }
 
