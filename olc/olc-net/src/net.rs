@@ -15,7 +15,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
@@ -163,10 +163,48 @@ pub async fn dial_tcp_host_with(
     host_port: &str,
     send_buffer: Option<u32>,
 ) -> io::Result<TcpStream> {
+    dial_tcp_route(host_port, send_buffer, &Route::default()).await
+}
+
+/// What a caller that asks one host again knows of its addresses. The
+/// default knows nothing, and dials as [`dial_tcp_host`] does.
+#[derive(Default)]
+pub struct Route<'a> {
+    /// Addresses a reply stalled at: tried after the others, in this order.
+    pub stalled: &'a [IpAddr],
+    /// Told the address before each connect.
+    pub dialling: Option<&'a Mutex<Option<IpAddr>>>,
+    /// The host's addresses when the caller has them; the lookup's otherwise.
+    pub addrs: Option<&'a [IpAddr]>,
+}
+
+/// [`dial_tcp_host_with`] along `route`.
+///
+/// # Errors
+/// As [`dial_tcp_host`].
+pub async fn dial_tcp_route(
+    host_port: &str,
+    send_buffer: Option<u32>,
+    route: &Route<'_>,
+) -> io::Result<TcpStream> {
     let (host, port) = split_host_port(host_port)?;
-    let addrs = crate::resolver::lookup(host).await?;
+    let mut addrs = match route.addrs {
+        Some(addrs) => addrs.to_vec(),
+        None => crate::resolver::lookup(host).await?,
+    };
+    // Stable: the lookup's order holds for the addresses that never stalled.
+    addrs.sort_by_key(|ip| {
+        route
+            .stalled
+            .iter()
+            .position(|s| s == ip)
+            .map_or(0, |i| i + 1)
+    });
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
     for ip in addrs {
+        if let Some(dialling) = route.dialling {
+            *dialling.lock().unwrap_or_else(PoisonError::into_inner) = Some(ip);
+        }
         match dial_tcp_with(SocketAddr::new(ip, port), send_buffer).await {
             Ok(s) => return Ok(s),
             Err(e) => last = e,

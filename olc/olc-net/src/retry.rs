@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use crate::fetch;
 use crate::http::{HttpError, HttpRequest, HttpResponse};
+use crate::net::Route;
 use crate::stream::{self, Dialed, Offer, Target};
 
 /// How many times a dial is made at most (Go's `maxRetries`).
@@ -82,6 +83,15 @@ where
 /// The last dial's, the TLS's, or `Unsupported` for TLS with no connector.
 pub async fn dial_for(t: &Target, offer: Offer) -> io::Result<Dialed> {
     let tcp = dial(|| stream::dial_tcp(t)).await?;
+    stream::secure(tcp, t, offer).await
+}
+
+/// [`dial_for`] along `route` ([`crate::net::Route`]).
+///
+/// # Errors
+/// As [`dial_for`].
+pub async fn dial_for_route(t: &Target, offer: Offer, route: &Route<'_>) -> io::Result<Dialed> {
+    let tcp = dial(|| stream::dial_tcp_route(t, route)).await?;
     stream::secure(tcp, t, offer).await
 }
 

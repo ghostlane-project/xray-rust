@@ -387,3 +387,51 @@ async fn no_error_or_debug_text_names_anything() {
         }
     }
 }
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+/// The page is 95 KB decoded: one over 1 MiB decoded, or over 512 KiB as it
+/// comes, is refused.
+#[tokio::test]
+async fn a_page_over_its_cap_is_refused() {
+    let big = [
+        Answer::new(200, gzip(&vec![b' '; (1 << 20) + 1])).header("Content-Encoding", "gzip"),
+        Answer::new(200, vec![b' '; (512 << 10) + 1]),
+    ];
+    for answer in big {
+        let fake = Fake::start().await;
+        fake.queue(Step::Page, vec![answer]);
+        let e = bounded(fake.guest("Guest").issue()).await.unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+    }
+}
+
+/// A status that is not 200 is read as itself, whatever its body says it is
+/// encoded in.
+#[tokio::test]
+async fn a_404_that_names_gzip_and_has_no_body_is_a_gone_conference() {
+    let fake = Fake::start().await;
+    fake.queue(
+        Step::Page,
+        vec![Answer::new(404, "").header("Content-Encoding", "gzip")],
+    );
+    let e = bounded(fake.guest("Guest").issue()).await.unwrap_err();
+    assert!(matches!(e, AuthError::ConferenceGone(_)), "{e}");
+}
+
+/// A page field is kept between joins: one over 4096 bytes is not taken.
+#[tokio::test]
+async fn a_page_with_a_field_over_its_bound_is_not_read() {
+    let fake = Fake::start().await;
+    let page = good(Step::Page);
+    let long = String::from_utf8(page.body.clone())
+        .unwrap()
+        .replace("abcd1234", &"a".repeat(4097));
+    fake.queue(Step::Page, vec![Answer::new(200, long)]);
+    let e = bounded(fake.guest("Guest").issue()).await.unwrap_err();
+    assert!(e.to_string().contains("page"), "{e}");
+}

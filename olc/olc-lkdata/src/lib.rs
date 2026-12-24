@@ -69,6 +69,8 @@ pub const SUB_SCTP_BUFFERED: usize = 128 << 10;
 /// `DatagramSlack`: how far over its relay window a destination may be
 /// before datagrams to it are dropped.
 pub const DATAGRAM_SLACK: u64 = 64 << 10;
+/// The longest sid or identity a capped roster takes.
+pub const CAPPED_NAME_LEN: usize = 256;
 /// Departed keys remembered per attempt (Go keeps every one): a room's
 /// churn in one attempt's life; the oldest goes first.
 pub const LEFT_KEPT: usize = 256;
@@ -96,6 +98,9 @@ pub struct Config {
     pub on_arrive: Option<KeyFn>,
     /// The relay window's pace.
     pub timing: Timing,
+    /// How many others the roster keeps; a full one takes nobody new and
+    /// keeps who it has. `usize::MAX`, the default, is no cap.
+    pub peers_kept: usize,
 }
 
 impl Config {
@@ -109,6 +114,7 @@ impl Config {
             on_depart: None,
             on_arrive: None,
             timing: relay_timing(),
+            peers_kept: usize::MAX,
         }
     }
 }

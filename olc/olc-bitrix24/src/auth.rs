@@ -13,8 +13,11 @@
 //! never followed.
 //!
 //! Memory: one request at a time on a connection of its own; an answer is
-//! read up to [`BODY_LIMIT`] (4 MiB, the conference page decoded included)
-//! and dropped once read; kept are the hash and the page's four fields.
+//! read up to [`BODY_LIMIT`] (1 MiB; the conference page up to
+//! [`PAGE_RAW_LIMIT`], 512 KiB, as it comes and [`BODY_LIMIT`] decoded) and
+//! dropped once read; an issue's jar holds [`JAR_COOKIES`] cookies of
+//! [`COOKIE_LIMIT`] bytes; kept are the hash and the page's four fields, of
+//! [`FIELD_LIMIT`] bytes each.
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -32,9 +35,20 @@ use crate::guest::{self, GuestPage};
 use crate::room::{parse_room, Room};
 use crate::{identity, page, slb, withhold};
 
-/// The most bytes of an answer read (`bodyLimit`). Go truncates silently at
-/// it; here an answer past it fails the call.
-pub const BODY_LIMIT: usize = 4 << 20;
+/// The most bytes of an answer, the conference page decoded included
+/// (Go's `bodyLimit` is 4 MiB and truncates silently; here an answer past
+/// the limit fails the call, and the limit is a phone extension's: the page
+/// is some 95 KB with gzip).
+pub const BODY_LIMIT: usize = 1 << 20;
+/// The most bytes of the conference page as it comes, before it is decoded;
+/// the two are held together while it is decoded.
+pub const PAGE_RAW_LIMIT: usize = 512 << 10;
+/// The most bytes of one of the page's fields, which are kept between joins.
+pub const FIELD_LIMIT: usize = 4096;
+/// The most cookies one issue's jar holds.
+pub const JAR_COOKIES: usize = 64;
+/// The most bytes of one of them, name and value.
+pub const COOKIE_LIMIT: usize = 4096;
 /// One call's limit, its dials included (`requestTimeout`).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A guest whose host has not opened the call yet asks again after this
@@ -128,6 +142,7 @@ struct Run {
 }
 
 /// One issue: its cookie jar and what its errors must not say (`flight`).
+#[derive(Default)]
 struct Flight {
     jar: Vec<String>,
     secrets: Vec<Zeroizing<String>>,
@@ -142,6 +157,9 @@ impl Flight {
 
     fn remember(&mut self, headers: &[(String, String)]) {
         for pair in cookies::from_set_cookie(headers) {
+            if pair.len() > COOKIE_LIMIT {
+                continue;
+            }
             let name = pair.split('=').next().unwrap_or("").to_owned();
             match self
                 .jar
@@ -149,7 +167,8 @@ impl Flight {
                 .position(|p| p.split('=').next() == Some(name.as_str()))
             {
                 Some(i) => self.jar[i] = pair,
-                None => self.jar.push(pair),
+                None if self.jar.len() < JAR_COOKIES => self.jar.push(pair),
+                None => {}
             }
         }
     }
@@ -383,7 +402,17 @@ impl Refresh {
         ] {
             f.hide(field);
         }
-        if read.conference_id.is_empty() || read.chat_id.is_empty() || read.sessid.is_empty() {
+        let fields = [
+            &read.conference_id,
+            &read.chat_id,
+            &read.alias,
+            &read.sessid,
+        ];
+        if read.conference_id.is_empty()
+            || read.chat_id.is_empty()
+            || read.sessid.is_empty()
+            || fields.iter().any(|f| f.len() > FIELD_LIMIT)
+        {
             return Err(unreachable(STEP_PAGE, BAD_ANSWER));
         }
         if read.alias.is_empty() {
@@ -500,7 +529,7 @@ impl Refresh {
         page: &mut GuestPage,
     ) -> Result<(String, Zeroizing<String>), AuthError> {
         let (mut answer, mut status) = self.ask_call(f, &page.chat_id, &page.sessid).await?;
-        if let Some(renewed) = answer.renewed_csrf() {
+        if let Some(renewed) = answer.renewed_csrf().filter(|c| c.len() <= FIELD_LIMIT) {
             f.hide(&renewed);
             page.sessid = renewed;
             (answer, status) = self.ask_call(f, &page.chat_id, &page.sessid).await?;
@@ -601,4 +630,30 @@ fn decode<T: for<'de> Deserialize<'de>>(step: &str, body: &[u8]) -> Result<T, Au
         };
         unreachable(step, format!("decode: {kind}"))
     })
+}
+
+#[cfg(test)]
+mod jar_tests {
+    use super::*;
+
+    fn set(f: &mut Flight, name: &str, len: usize) {
+        let value = "v".repeat(len);
+        f.remember(&[("Set-Cookie".to_owned(), format!("{name}={value}; Path=/"))]);
+    }
+
+    /// The jar holds at most 64 cookies of at most 4096 bytes; one it holds
+    /// is still replaced when it is full.
+    #[test]
+    fn the_jar_is_bounded() {
+        let mut f = Flight::default();
+        set(&mut f, "big", 4096);
+        assert!(f.jar.is_empty());
+        for i in 0..100 {
+            set(&mut f, &format!("c{i}"), 8);
+        }
+        assert_eq!(f.jar.len(), 64);
+        set(&mut f, "c0", 9);
+        assert_eq!(f.jar[0], format!("c0={}", "v".repeat(9)));
+        assert_eq!(f.jar.len(), 64);
+    }
 }

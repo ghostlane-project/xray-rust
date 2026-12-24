@@ -1017,10 +1017,43 @@ async fn failures() -> Vec<(&'static str, Error)> {
     out
 }
 
+/// A call whose media server names a TCP candidate nothing answers at: both
+/// peer connections dial it and give up.
+#[cfg(target_os = "linux")]
+async fn a_tcp_dial_times_out() {
+    let (listener, _held) = unanswering(LOOPBACK).await;
+    let f = FakeSfu::start().await;
+    f.tcp_candidate(listener.local_addr().unwrap(), TcpNamed::InSdp);
+    let e = join(&f, HOST_IDENTITY).await;
+    tokio::time::sleep(olc_net::net::DIAL_TIMEOUT + Duration::from_secs(1)).await;
+    e.link.close().await;
+}
+
+/// A listener at `ip` whose queue is full, so that a further dial hears
+/// nothing (Linux); with it what fills the queue.
+#[cfg(target_os = "linux")]
+async fn unanswering(ip: IpAddr) -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind((ip, 0).into()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let at = listener.local_addr().unwrap();
+    let mut held = Vec::new();
+    while held.len() < 8 {
+        let dial = tokio::net::TcpStream::connect(at);
+        match tokio::time::timeout(Duration::from_millis(300), dial).await {
+            Ok(Ok(s)) => held.push(s),
+            _ => return (listener, held),
+        }
+    }
+    panic!("the queue did not fill");
+}
+
 #[tokio::test]
 async fn no_log_line_names_the_portal_the_conference_or_a_token() {
     let log = Capture::start(true);
     whole_session().await;
+    #[cfg(target_os = "linux")]
+    a_tcp_dial_times_out().await;
     let mut errors = Vec::new();
     for (name, e) in failures().await {
         olc_net::info!("{name}: {e}");
@@ -1029,6 +1062,11 @@ async fn no_log_line_names_the_portal_the_conference_or_a_token() {
     let lines = log.lines();
     assert!(lines.iter().any(|l| l.contains("bitrix24: ")));
     assert!(lines.iter().any(|l| l.contains("ICE connected over a")));
+    assert!(lines.iter().any(|l| l.contains(" tls: ALPN ")));
+    #[cfg(target_os = "linux")]
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("ice tcp") && l.contains("dial")));
     for line in lines.iter().chain(&errors) {
         for name in NAMED {
             assert!(!line.contains(name), "{name:?} is named in: {line}");

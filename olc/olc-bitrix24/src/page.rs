@@ -12,7 +12,9 @@
 //! Memory: one try at a time; the body as it came and the body decoded, each
 //! at most [`BODY_LIMIT`](crate::auth::BODY_LIMIT).
 
+use olc_net::net::Route;
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -25,7 +27,7 @@ use olc_net::stream::{Offer, Target};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
-use crate::auth::BODY_LIMIT;
+use crate::auth::{BODY_LIMIT, PAGE_RAW_LIMIT};
 
 /// The quiet a page read is given up after (`pageStall`).
 pub(crate) const STALL: Duration = Duration::from_secs(4);
@@ -89,10 +91,11 @@ async fn ask(
     target: &Target,
     req: &HttpRequest<'_>,
     stall: Duration,
+    route: &Route<'_>,
 ) -> Option<Result<HttpResponse, String>> {
     let heard: Heard = Arc::new(Mutex::new(Instant::now()));
     let call = async {
-        let dialed = olc_net::retry::dial_for(target, Offer::Fetch)
+        let dialed = olc_net::retry::dial_for_route(target, Offer::Fetch, route)
             .await
             .map_err(|e| e.to_string())?;
         let mut stream = Kicking {
@@ -149,21 +152,48 @@ pub(crate) async fn load(
     headers: &[(&str, &str)],
     stall: Duration,
 ) -> Result<HttpResponse, String> {
+    load_at(target, headers, stall, None).await
+}
+
+/// [`load`] with the host's addresses given, or looked up.
+async fn load_at(
+    target: &Target,
+    headers: &[(&str, &str)],
+    stall: Duration,
+    addrs: Option<&[IpAddr]>,
+) -> Result<HttpResponse, String> {
     let req = HttpRequest {
         method: "GET",
         host: &target.authority,
         path: &target.path,
         headers,
         body: b"",
-        max_body: BODY_LIMIT,
+        max_body: PAGE_RAW_LIMIT,
         timeout: LIMIT,
     };
     let tries = async {
+        // The addresses that stalled, one a try at most.
+        let mut stalled: Vec<IpAddr> = Vec::new();
         for _ in 0..TRIES {
-            if let Some(got) = ask(target, &req, stall).await {
+            let dialling = Mutex::new(None);
+            let route = Route {
+                stalled: &stalled,
+                dialling: Some(&dialling),
+                addrs,
+            };
+            if let Some(got) = ask(target, &req, stall, &route).await {
                 let mut got = got?;
-                decoded(&mut got)?;
+                // Any other status is read as itself, whatever it says
+                // of its body.
+                if got.status == 200 {
+                    decoded(&mut got)?;
+                }
                 return Ok(got);
+            }
+            let at = *dialling.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(ip) = at {
+                stalled.retain(|a| *a != ip);
+                stalled.push(ip);
             }
         }
         Err("no bytes arrived".to_owned())
@@ -176,6 +206,43 @@ pub(crate) async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(target_os = "linux")]
+    use tokio::net::TcpListener;
+
+    /// Two addresses of one name, the first stalling after the headers: the
+    /// next try begins at the other.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_try_after_a_stall_begins_at_another_address() {
+        async fn answering(listener: TcpListener, whole: bool) {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 1024];
+                    let _ = s.read(&mut head).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+                        .await;
+                    if whole {
+                        let _ = s.write_all(b"ok").await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        }
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = bad.local_addr().unwrap().port();
+        let good = TcpListener::bind(("127.0.0.2", port)).await.unwrap();
+        tokio::spawn(answering(bad, false));
+        tokio::spawn(answering(good, true));
+        let addrs = ["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
+        let target = olc_net::stream::parse_url(&format!("http://portal.test:{port}/x")).unwrap();
+        let got = load_at(&target, &[], Duration::from_millis(300), Some(&addrs))
+            .await
+            .unwrap();
+        assert_eq!(got.body, b"ok");
+    }
 
     #[test]
     fn a_line_the_server_sent_is_not_quoted() {

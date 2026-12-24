@@ -889,6 +889,7 @@ pub(crate) async fn stream(
     let tcp = match olc_net::net::dial_tcp_with(server, Some(STREAM_SNDBUF)).await {
         Ok(tcp) => tcp,
         Err(e) => {
+            let e = crate::peer::dial_cause(hide, &e);
             olc_net::debug!("webrtc: TURN server {said} over TCP: {e}");
             let _ = inbound.send(ended()).await;
             return;

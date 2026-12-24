@@ -61,10 +61,16 @@ pub(crate) fn with_query(base: &str, room_data: &str) -> String {
     )
 }
 
+/// The longest silence taken from a join before the link is held dead.
+pub(crate) const MAX_SILENCE: Duration = Duration::from_secs(4 * 3600);
+
+/// The longest interval between pings taken from a join.
+const MAX_PING_EVERY: Duration = Duration::from_secs(3600);
+
 /// The interval between pings, the join's (seconds) or the default.
 pub(crate) fn ping_every(join_secs: u64) -> Duration {
     if join_secs > 0 {
-        Duration::from_secs(join_secs)
+        Duration::from_secs(join_secs).min(MAX_PING_EVERY)
     } else {
         DEFAULT_PING_EVERY
     }
@@ -184,5 +190,21 @@ mod tests {
             };
             assert_eq!(got, Err(want), "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ping_tests {
+    use super::*;
+
+    /// The join names the interval: a huge one must not overflow the clock.
+    #[test]
+    fn a_huge_ping_interval_is_clamped() {
+        for secs in [u64::MAX, i64::MAX as u64 + 1, 1 << 40] {
+            assert_eq!(ping_every(secs), MAX_PING_EVERY);
+        }
+        assert!(MAX_SILENCE >= MAX_PING_EVERY);
+        assert_eq!(ping_every(10), Duration::from_secs(10));
+        assert_eq!(ping_every(0), DEFAULT_PING_EVERY);
     }
 }

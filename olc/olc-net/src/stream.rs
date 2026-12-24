@@ -9,6 +9,7 @@
 //! without one cannot reach a TLS server at all rather than reach it with a
 //! hello that does not look like a browser's.
 
+use crate::net::Route;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -142,6 +143,34 @@ pub fn parse_url(url: &str) -> io::Result<Target> {
     })
 }
 
+/// The protocols `offer` names, as the line writes them.
+pub(crate) const fn offered(offer: Offer) -> &'static str {
+    match offer {
+        Offer::Fetch => "h2,http/1.1",
+        Offer::WebSocket => "http/1.1",
+    }
+}
+
+/// The debug line a dial writes: the protocol the server picked of the
+/// ones offered, and no host, for every carrier: a host can name the
+/// customer's portal.
+fn alpn_line(offer: Offer, picked: Option<&[u8]>) -> String {
+    let offered = offered(offer);
+    match picked {
+        Some(p) => format!(
+            "tls: ALPN {} picked of {offered}",
+            String::from_utf8_lossy(p)
+        ),
+        None => format!("tls: no ALPN picked of {offered}"),
+    }
+}
+
+/// What a TLS connector says of a handshake that ended: the protocol the
+/// server picked of those offered. In the debug log, which a phone keeps.
+pub fn log_tls_picked(offer: Offer, picked: Option<&[u8]>) {
+    crate::debug!("{}", alpn_line(offer, picked));
+}
+
 /// Dials `t` for a WebSocket: a protected TCP connection, in TLS offering
 /// `http/1.1` alone when the URL asks.
 ///
@@ -165,12 +194,17 @@ pub async fn dial_for(t: &Target, offer: Offer) -> io::Result<Dialed> {
 /// connection to `t`'s host. Nothing of a request has left when it fails,
 /// which is what [`crate::retry`] rests on.
 pub(crate) async fn dial_tcp(t: &Target) -> io::Result<TcpStream> {
+    dial_tcp_route(t, &Route::default()).await
+}
+
+/// [`dial_tcp`] along `route`.
+pub(crate) async fn dial_tcp_route(t: &Target, route: &Route<'_>) -> io::Result<TcpStream> {
     let host_port = if t.host.contains(':') {
         format!("[{}]:{}", t.host, t.port)
     } else {
         format!("{}:{}", t.host, t.port)
     };
-    let tcp = crate::net::dial_tcp_host(&host_port).await?;
+    let tcp = crate::net::dial_tcp_route(&host_port, None, route).await?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
@@ -197,6 +231,27 @@ pub(crate) async fn secure(tcp: TcpStream, t: &Target, offer: Offer) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line of a phone's debug log says which protocol was picked, never
+    /// the host: a carrier's host names the customer's portal.
+    #[test]
+    fn a_dial_says_the_protocol_the_server_picked_and_no_host() {
+        for (offer, picked, line) in [
+            (
+                Offer::Fetch,
+                Some(&b"h2"[..]),
+                "tls: ALPN h2 picked of h2,http/1.1",
+            ),
+            (
+                Offer::WebSocket,
+                Some(&b"http/1.1"[..]),
+                "tls: ALPN http/1.1 picked of http/1.1",
+            ),
+            (Offer::Fetch, None, "tls: no ALPN picked of h2,http/1.1"),
+        ] {
+            assert_eq!(alpn_line(offer, picked), line);
+        }
+    }
 
     #[test]
     fn urls_split_as_the_dial_needs() {

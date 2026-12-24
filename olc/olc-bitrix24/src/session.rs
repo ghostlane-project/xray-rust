@@ -77,6 +77,8 @@ pub const MAX_RECONNECTS: u32 = 10;
 pub const MAX_QUEUED_CANDIDATES: usize = 64;
 /// The longest candidate line queued; a candidate is some 100 bytes.
 pub const MAX_CANDIDATE_LEN: usize = 1024;
+/// How many others a call's roster keeps: a conference holds tens.
+pub const PEERS_KEPT: usize = 512;
 /// `defaultSilence`: a join that names no ping timeout.
 const DEFAULT_SILENCE: Duration = Duration::from_secs(30);
 /// How long after a join a newcomer is left to the hello the client still
@@ -489,6 +491,8 @@ pub(crate) struct Negotiation {
     /// The publisher's offer while it has no answer.
     pending: Option<SdpPendingOffer>,
     subscriber: Option<Peer>,
+    /// The subscriber has answered an offer, so it has a remote description.
+    sub_answered: bool,
     /// Remote candidates that arrived before their description.
     queued: VecDeque<(Target, String)>,
 }
@@ -507,7 +511,8 @@ impl Negotiation {
         match target {
             Target::Publisher if self.pending.is_none() => self.publisher.as_ref(),
             Target::Publisher => None,
-            Target::Subscriber => self.subscriber.as_ref(),
+            Target::Subscriber if self.sub_answered => self.subscriber.as_ref(),
+            Target::Subscriber => None,
         }
     }
 
@@ -758,6 +763,7 @@ impl Shared {
         let sh = Arc::new_cyclic(|me: &Weak<Shared>| {
             let mut data = olc_lkdata::Config::new("bitrix24");
             data.by_sid = true;
+            data.peers_kept = PEERS_KEPT;
             let key = room.clone();
             data.peer_name = Some(Arc::new(move |sid: &str| peer_name(&key, sid)));
             let session = me.clone();
@@ -1255,7 +1261,7 @@ impl Shared {
         ));
         let silence = match join.ping_timeout {
             0 => DEFAULT_SILENCE,
-            secs => Duration::from_secs(secs),
+            secs => Duration::from_secs(secs).min(signal::MAX_SILENCE),
         };
         self.tasks
             .spawn(watch_silence(self.clone(), call.clone(), silence));
@@ -1327,8 +1333,8 @@ impl Shared {
         let sdp = sdp.replace("a=setup:actpass", "a=setup:passive");
         let offer = SdpOffer::from_sdp_string(&sdp)
             .map_err(|e| call.other("subscriber remote description", e))?;
-        let (peer, fresh) = match &neg.subscriber {
-            Some(peer) => (peer.clone(), false),
+        let peer = match &neg.subscriber {
+            Some(peer) => peer.clone(),
             None => {
                 let (peer, events) = self
                     .new_peer(&neg.servers, "subscriber", SUB_SCTP_BUFFERED)
@@ -1348,17 +1354,20 @@ impl Shared {
                     events,
                     Target::Subscriber,
                 ));
-                (peer, true)
+                // Kept at once, so that an offer it refuses does not leave
+                // it for a second one to replace.
+                neg.subscriber = Some(peer.clone());
+                peer
             }
         };
         let answer = peer
             .with_rtc(|rtc| rtc.sdp_api().accept_offer(offer))
             .map_err(|e| call.other("create answer", e))?;
         peer.remote_described(&sdp);
-        neg.subscriber = Some(peer.clone());
+        let first = !std::mem::replace(&mut neg.sub_answered, true);
         neg.drain(Target::Subscriber);
         call.send(&codec::answer(&answer.to_sdp_string())).await?;
-        if fresh {
+        if first {
             send_host_candidate(call, &peer, Target::Subscriber).await?;
         }
         Ok(())
@@ -1528,7 +1537,7 @@ pub(crate) async fn run_peer(
             PeerEvent::LocalCandidate(line) => send_candidate(&call, &line, target).await,
             PeerEvent::ChannelOpen(_, label) => {
                 if !sh.lanes.channel_open(&call.plane, publisher, &label) {
-                    olc_net::debug!("bitrix24: unexpected channel {label:?}");
+                    olc_net::debug!("bitrix24: unexpected channel");
                 } else if publisher {
                     call.mark(if label == LABEL_RELIABLE {
                         HAVE_RELIABLE
@@ -1575,5 +1584,62 @@ fn log_pair(call: &Call, peer: &Peer) {
                 olc_net::info!("bitrix24: ICE connected over a direct pair");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    /// An offer the peer connection refuses, then another: the call holds
+    /// one subscriber, so ending the session ends every task.
+    #[tokio::test]
+    async fn a_refused_offer_leaves_no_peer_connection_nothing_closes() {
+        let (events, _events) = mpsc::channel(16);
+        let creds = Credentials {
+            media_url: Zeroizing::new("wss://127.0.0.1:1/rtc".to_owned()),
+            room_data: Zeroizing::new("cm9vbS1kYXRh".to_owned()),
+            origin: Zeroizing::new("https://acme.bitrix24.ru".to_owned()),
+            room: Zeroizing::new("acme.bitrix24.ru/abcd1234".to_owned()),
+        };
+        let cfg = Config {
+            issue: Arc::new(|| Box::pin(std::future::pending())),
+            host_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            relay_only: false,
+            ws_url: None,
+        };
+        let (sh, _requests) = Shared::new(
+            cfg,
+            &creds.room,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            events,
+        );
+        let call = Arc::new(Call::new(sh.lanes.new_plane(), &creds));
+        assert!(sh.install(&call));
+        let (maker, _events) = sh.new_peer(&[], "maker", 1 << 20).unwrap();
+        let (offer, _pending) = maker
+            .with_rtc(|rtc| {
+                let mut api = rtc.sdp_api();
+                api.add_channel("x".to_owned());
+                api.apply()
+            })
+            .unwrap();
+        // The parser takes it; the peer connection does not.
+        let refused: String = offer
+            .to_sdp_string()
+            .lines()
+            .filter(|l| !l.starts_with("a=fingerprint"))
+            .map(|l| format!("{l}\r\n"))
+            .collect();
+        let mut neg = Negotiation::default();
+        for _ in 0..2 {
+            let e = sh.on_offer(&call, &mut neg, &refused).await.unwrap_err();
+            assert!(e.to_string().starts_with("bitrix24: create answer"), "{e}");
+        }
+        maker.close();
+        sh.terminate();
+        tokio::time::timeout(Duration::from_secs(5), sh.tasks.wait())
+            .await
+            .expect("a peer connection's task never ended");
     }
 }

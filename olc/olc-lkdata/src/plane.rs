@@ -17,7 +17,7 @@ use olc_rtc::str0m::channel::ChannelId;
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Config, LEFT_KEPT};
+use crate::{Config, CAPPED_NAME_LEN, LEFT_KEPT};
 
 /// `StateDisconnected`: what a roster update reports for someone who left.
 pub const STATE_DISCONNECTED: &str = "DISCONNECTED";
@@ -55,6 +55,16 @@ struct Roster {
 }
 
 impl Roster {
+    /// Whether `key` may be kept with `value` under a cap of `cap`: one the
+    /// roster has, or one more while there is room. A capped roster takes no
+    /// name over [`CAPPED_NAME_LEN`].
+    fn takes(&self, key: &str, value: &str, cap: usize) -> bool {
+        if cap != usize::MAX && key.len().max(value.len()) > CAPPED_NAME_LEN {
+            return false;
+        }
+        self.peers.len() < cap || self.peers.contains_key(key)
+    }
+
     fn has_left(&self, key: &str) -> bool {
         self.left.iter().any(|l| l == key)
     }
@@ -315,6 +325,9 @@ impl Plane {
             } else {
                 Vec::new()
             };
+            if !r.takes(key, value, self.cfg.peers_kept) {
+                return;
+            }
             r.peers.insert(key.to_owned(), value.to_owned());
             old
         };
@@ -358,6 +371,9 @@ impl Plane {
                     let old = r.supersede(key, value);
                     gone.extend(old.iter().cloned());
                     departed.extend(old);
+                }
+                if !r.takes(key, value, self.cfg.peers_kept) {
+                    continue;
                 }
                 if r.peers.insert(key.to_owned(), value.to_owned()).is_none() {
                     arrived.push(key.to_owned());
@@ -439,13 +455,31 @@ impl Plane {
         }
     }
 
-    /// The value the roster keeps under `key`: with `by_sid`, the identity a
-    /// packet to it is addressed to.
-    pub(crate) fn with_held<R>(&self, key: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
-        lock(&self.roster).peers.get(key).map(|v| f(v))
+    /// Puts into `key` the identity the roster holds under it, in place;
+    /// whether it holds one. `key`'s own buffer is used.
+    pub(crate) fn readdress(&self, key: &mut String) -> bool {
+        let r = lock(&self.roster);
+        match r.peers.get(key.as_str()) {
+            Some(identity) if !identity.is_empty() => {
+                key.clear();
+                key.push_str(identity);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The sid the roster holds for `identity`, handed to `f`.
+    pub(crate) fn with_sid_of<R>(&self, identity: &str, f: impl FnOnce(&str) -> R) -> Option<R> {
+        lock(&self.roster)
+            .peers
+            .iter()
+            .find(|(_, held)| *held == identity)
+            .map(|(sid, _)| f(sid))
     }
 
     /// The sid the roster holds for `identity`.
+    #[cfg(test)]
     pub(crate) fn sid_of(&self, identity: &str) -> Option<String> {
         lock(&self.roster)
             .peers
@@ -634,6 +668,30 @@ mod tests {
         cfg.on_depart = Some(Arc::new(move |k: &str| lock(&departed).push(k.to_owned())));
         cfg.on_arrive = Some(Arc::new(move |k: &str| lock(&arrived).push(k.to_owned())));
         (Plane::new(cfg), told)
+    }
+
+    /// A roster that is full takes nobody new, keeps who it has and has room
+    /// again when one leaves.
+    #[test]
+    fn a_roster_is_bounded() {
+        let mut cfg = Config::new("bitrix24");
+        cfg.by_sid = true;
+        cfg.peers_kept = 3;
+        let plane = Plane::new(cfg);
+        for i in 0..5 {
+            let (sid, identity) = (format!("PA_{i}"), format!("u{i}"));
+            plane.apply_participants(active(&sid, &identity));
+        }
+        plane.note("PA_9", "u9");
+        assert_eq!(plane.remote_count(), 3);
+        assert_eq!(plane.sid_of("u0").as_deref(), Some("PA_0"));
+        assert_eq!(plane.sid_of("u4"), None);
+        // A new sid under a held identity takes the old one's place.
+        plane.note("PA_2b", "u2");
+        assert_eq!(plane.sid_of("u2").as_deref(), Some("PA_2b"));
+        plane.depart("PA_0");
+        plane.note("PA_9", "u9");
+        assert_eq!(plane.sid_of("u9").as_deref(), Some("PA_9"));
     }
 
     /// One per participant that has spoken in the room; its marks are

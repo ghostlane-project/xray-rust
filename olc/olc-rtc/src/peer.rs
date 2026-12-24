@@ -248,6 +248,16 @@ impl std::fmt::Debug for Peer {
 /// hides them ([`Peer::hide_addresses`]).
 pub(crate) const HIDDEN: &str = "<addr>";
 
+/// Why a dial failed, as a peer says it: a hiding one gives the error's
+/// kind alone, since a timed-out dial's own text names the address.
+pub(crate) fn dial_cause(hide: bool, e: &io::Error) -> String {
+    if hide {
+        e.kind().to_string()
+    } else {
+        e.to_string()
+    }
+}
+
 /// An address as a line says it: hidden or whole.
 pub(crate) struct Shown<T>(pub(crate) bool, pub(crate) T);
 
@@ -700,6 +710,7 @@ impl Peer {
                 }
                 Err(e) => {
                     let addr = Shown(sh.hides(), addr);
+                    let e = dial_cause(sh.hides(), &e);
                     olc_net::debug!("webrtc: {name} ice tcp: dial {addr}: {e}");
                     // Out of the count, then the failure: see
                     // `Shared::tcp_dial_failed`.
@@ -2603,6 +2614,50 @@ mod tests {
     }
 
     /// A passive TCP candidate at `addr`, as an SFU's SDP names one.
+    /// A peer that hides addresses says why a dial that timed out failed
+    /// without saying where it dialled: the dial's own error names it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hiding_peer_names_no_address_when_a_dial_times_out() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Fills the queue: the next dial hears nothing.
+        let mut held = Vec::new();
+        while let Ok(Ok(s)) = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            held.push(s);
+            assert!(held.len() < 8, "the queue did not fill");
+        }
+        let cfg = PeerConfig {
+            ice_mode: IceMode::Tcp,
+            ..config("p", 1 << 20)
+        };
+        let (p, mut events) = Peer::start(&cfg).unwrap();
+        p.hide_addresses();
+        p.remote_described(&passive_sdp(addr));
+        let why = tokio::time::timeout(olc_net::net::DIAL_TIMEOUT * 2, async {
+            loop {
+                match events.recv().await {
+                    Some(PeerEvent::Failed(why)) => break why,
+                    Some(_) => {}
+                    None => panic!("no failure was told"),
+                }
+            }
+        })
+        .await
+        .expect("no failure was told");
+        assert!(!why.contains("127.0.0.1"), "{why}");
+        assert!(!why.contains(&addr.port().to_string()), "{why}");
+        assert!(why.ends_with("dial: timed out"), "{why}");
+        p.close();
+    }
+
     fn passive_sdp(addr: SocketAddr) -> String {
         format!(
             "v=0\r\na=candidate:1 1 tcp 1671430143 {} {} typ host tcptype passive\r\n",

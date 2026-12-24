@@ -270,20 +270,30 @@ fn ktalk_rows() -> [Row; 3] {
 /// Bitrix24's rows: what its guest and its session hold beyond each peer
 /// connection's own and the data half ([`olc_bitrix24`]). Nothing is kept per
 /// packet.
-fn bitrix24_rows() -> [Row; 4] {
-    use olc_bitrix24::auth::BODY_LIMIT;
+fn bitrix24_rows() -> [Row; 5] {
+    use olc_bitrix24::auth::{BODY_LIMIT, COOKIE_LIMIT, FIELD_LIMIT, JAR_COOKIES, PAGE_RAW_LIMIT};
     use olc_bitrix24::{
-        MAX_CANDIDATE_LEN, MAX_QUEUED_CANDIDATES, PUB_SCTP_BUFFERED, SUB_SCTP_BUFFERED,
+        CAPPED_NAME_LEN, MAX_CANDIDATE_LEN, MAX_QUEUED_CANDIDATES, PEERS_KEPT, PUB_SCTP_BUFFERED,
+        SUB_SCTP_BUFFERED,
     };
     [
         Row {
             layer: "Bitrix24 guest answer (one call at a time, only while a join runs)",
-            cap: BODY_LIMIT,
+            cap: PAGE_RAW_LIMIT + BODY_LIMIT,
             // The conference page is some 95 KB with gzip.
             burst: 512 << 10,
-            formula: "olc_bitrix24's BODY_LIMIT (4 MiB, the page decoded included): the calls \
-                      run one after another, each answer dropped once read; a longer answer \
-                      fails the call. Kept between joins: the hash and the page's four fields",
+            formula: "olc_bitrix24's PAGE_RAW_LIMIT (the page as it comes, 512 KiB) + \
+                      BODY_LIMIT (the same page decoded, or any other answer, 1 MiB): the \
+                      calls run one after another, each answer dropped once read; a longer \
+                      answer fails the call",
+        },
+        Row {
+            layer: "Bitrix24 jar, page fields and roster",
+            cap: JAR_COOKIES * COOKIE_LIMIT + 4 * FIELD_LIMIT + PEERS_KEPT * 2 * CAPPED_NAME_LEN,
+            burst: 16 << 10,
+            formula: "JAR_COOKIES * COOKIE_LIMIT (an issue's jar) + 4 * FIELD_LIMIT (the page's \
+                      fields, kept between joins with the hash) + PEERS_KEPT sids and \
+                      identities of CAPPED_NAME_LEN bytes each (a call's roster)",
         },
         Row {
             layer: "Bitrix24 SCTP send buffers",
@@ -836,9 +846,12 @@ mod tests {
             .iter()
             .filter(|r| r.layer.starts_with("Bitrix24"))
             .collect();
-        assert_eq!(bitrix.len(), 4);
+        assert_eq!(bitrix.len(), 5);
         let row = |name: &str| *bitrix.iter().find(|r| r.layer.contains(name)).unwrap();
-        assert_eq!(row("answer").cap, olc_bitrix24::auth::BODY_LIMIT);
+        assert_eq!(
+            row("answer").cap,
+            olc_bitrix24::auth::PAGE_RAW_LIMIT + olc_bitrix24::auth::BODY_LIMIT
+        );
         assert_eq!(
             row("SCTP send buffers").cap,
             olc_bitrix24::PUB_SCTP_BUFFERED + olc_bitrix24::SUB_SCTP_BUFFERED

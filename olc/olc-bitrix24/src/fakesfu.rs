@@ -183,8 +183,10 @@ impl Drop for FakeSfu {
 }
 
 fn plain_streams() {
-    stream::set_tls_connector(Some(Arc::new(|tcp: TcpStream, _, _| {
+    stream::set_tls_connector(Some(Arc::new(|tcp: TcpStream, _, offer| {
         Box::pin(async move {
+            // What the shipped connector says after its handshake.
+            stream::log_tls_picked(offer, Some(b"http/1.1"));
             Ok(Dialed {
                 stream: Box::new(tcp),
                 h2: false,

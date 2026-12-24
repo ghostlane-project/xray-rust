@@ -5,6 +5,7 @@
 //! (internal/engine/lkdata/lanes.go, window.go). An engine holds one
 //! [`Lanes`] and passes its current [`Plane`] to each call.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -129,10 +130,8 @@ impl Lanes {
             return Ok(());
         }
         for key in dest {
-            let identity = plane.with_held(key, str::to_owned);
-            match identity.filter(|i| !i.is_empty()) {
-                Some(identity) => *key = identity,
-                None => return Err(Error::Ended),
+            if !plane.readdress(key) {
+                return Err(Error::Ended);
             }
         }
         Ok(())
@@ -327,17 +326,18 @@ impl Lanes {
             olc_net::debug!("{}: data packet: malformed", self.cfg.prefix);
             return;
         };
+        let mut held = [0; SID_INLINE];
         let (sender, windowed) = if self.cfg.by_sid {
-            let sid = self.sender_sid(plane, frame, &p);
+            let sid = self.sender_sid(plane, frame, &p, &mut held);
             if sid.is_empty() {
                 // Nobody the roster can place.
                 return;
             }
             (sid, true)
         } else {
-            (p.sender, p.by_identity)
+            (Cow::Owned(p.sender), p.by_identity)
         };
-        if !sender.is_empty() && sender == plane.local() {
+        if !sender.is_empty() && *sender == *plane.local() {
             return;
         }
         if !self.cfg.by_sid && windowed {
@@ -371,13 +371,26 @@ impl Lanes {
 
     /// `senderSID`: the sid the packet is stamped with, else the one the
     /// roster holds for its identity, else none; a sid with an identity is
-    /// noted in the roster.
-    fn sender_sid(&self, plane: &Plane, frame: &[u8], p: &lk::UserPacket) -> String {
+    /// noted in the roster. The sid is copied into `held`, out of the frame
+    /// the payload is then borrowed from, so a packet allocates none.
+    fn sender_sid<'b>(
+        &self,
+        plane: &Plane,
+        frame: &[u8],
+        p: &lk::UserPacket,
+        held: &'b mut [u8; SID_INLINE],
+    ) -> Cow<'b, str> {
         let identity = String::from_utf8_lossy(&frame[p.identity.clone()]);
-        let mut sid = String::from_utf8_lossy(&frame[p.sid.clone()]).into_owned();
-        if sid.is_empty() && !identity.is_empty() {
-            sid = plane.sid_of(&identity).unwrap_or_default();
-        }
+        let stamped = &frame[p.sid.clone()];
+        let sid = if !stamped.is_empty() {
+            copied(held, stamped)
+        } else if identity.is_empty() {
+            Cow::Borrowed("")
+        } else {
+            plane
+                .with_sid_of(&identity, move |sid| copied(held, sid.as_bytes()))
+                .unwrap_or_default()
+        };
         if !sid.is_empty() && !identity.is_empty() {
             plane.note(&sid, &identity);
         }
@@ -570,6 +583,21 @@ impl Lanes {
                 plane.forget_relay_peer(&old);
             }
         }
+    }
+}
+
+/// The longest sid copied without an allocation; the server's are some 15
+/// bytes.
+const SID_INLINE: usize = 64;
+
+/// `bytes` as text, held in `held` when they fit.
+fn copied<'b>(held: &'b mut [u8; SID_INLINE], bytes: &[u8]) -> Cow<'b, str> {
+    match held.get_mut(..bytes.len()) {
+        Some(to) => {
+            to.copy_from_slice(bytes);
+            String::from_utf8_lossy(to)
+        }
+        None => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
     }
 }
 

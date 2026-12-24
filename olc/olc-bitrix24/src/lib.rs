@@ -44,7 +44,8 @@ mod vectors;
 pub mod withhold;
 
 pub use auth::{AuthError, Credentials, Refresh};
+pub use olc_lkdata::CAPPED_NAME_LEN;
 pub use session::{
     refresher, Config, Error, Issue, IssueFuture, Link, HELLO_RUN, JOIN_TIMEOUT, MAX_CANDIDATE_LEN,
-    MAX_QUEUED_CANDIDATES, MAX_RECONNECTS, PUB_SCTP_BUFFERED, SUB_SCTP_BUFFERED,
+    MAX_QUEUED_CANDIDATES, MAX_RECONNECTS, PEERS_KEPT, PUB_SCTP_BUFFERED, SUB_SCTP_BUFFERED,
 };
