@@ -25,6 +25,8 @@
 // the Go legs, under the client rust (scripts/gate-rust-live.sh of the app).
 // Kontur Talk (ktalk-live.sh runs it from the build box, the pool of
 // OLCRTC_GATE_KTALK_ROOMS) adds S8R, the relay cell with the Rust client.
+// Bitrix24 (bitrix24-live.sh, the pool of OLCRTC_GATE_BITRIX24_ROOMS and the
+// portal session of OLCRTC_GATE_BITRIX24_SESSION) runs S0-S5, S7, S9 and S10.
 
 package gate
 
@@ -35,7 +37,6 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,15 +71,8 @@ func TestGateRustLive(t *testing.T) {
 	// carrier's own transports, and run as the Go legs do: a server that did
 	// not come up and a client the provider refused are tried once more.
 	provider := *gateProviders
-	switch provider {
-	case providerSaluteJazz:
-		if *gateTransports != transportData {
-			t.Fatalf("the live rust step runs SaluteJazz over datachannel alone: -olcrtc.gate-providers=%s "+
-				"-olcrtc.gate-transports=%s", providerSaluteJazz, transportData)
-		}
-	case "jitsi", "mtslink", "vkcalls", "dion", providerKtalk:
-	default:
-		t.Fatalf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls, dion or ktalk: -olcrtc.gate-providers=%s", provider)
+	if err := liveProvider(provider, *gateTransports); err != nil {
+		t.Fatal(err)
 	}
 	root := moduleRoot(t)
 	local, thresholds, secrets := gateTarget(t, root, "", false)
@@ -88,24 +82,7 @@ func TestGateRustLive(t *testing.T) {
 		target = &onceTarget{Target: local}
 	}
 
-	registryMu.Lock()
-	saved := registry
-	registry = rtcScenarios(saved)
-	if *gateRustLiveScenarios != "" {
-		want := strings.Split(*gateRustLiveScenarios, ",")
-		registry = slices.DeleteFunc(slices.Clone(registry), func(s Scenario) bool { return !slices.Contains(want, s.ID) })
-		// S8R, Kontur Talk's relay cell with the Rust client as its relay
-		// client (zz_rust_relay_test.go), is asked for by name.
-		registry = withRelayCell(registry, want)
-	}
-	registryMu.Unlock()
-	t.Cleanup(func() {
-		registryMu.Lock()
-		registry = saved
-		registryMu.Unlock()
-	})
-
-	var rust Client = rustClient{bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
+	guest := rustClient{bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
 		extra: func(cfg *rustConfig) {
 			cfg.Provider = provider
 			if provider == providerSaluteJazz {
@@ -116,6 +93,28 @@ func TestGateRustLive(t *testing.T) {
 			// and the key from what it keeps.
 			cfg.Debug = true
 		}}
+
+	registryMu.Lock()
+	saved := registry
+	if provider == providerBitrix24 {
+		// S9 and S10 with Rust guests (zz_rust_bitrix24_host_test.go).
+		registry = onlyScenarios(bitrix24RustCells(saved, guest, nil), *gateRustLiveScenarios)
+	} else {
+		registry = onlyScenarios(rtcScenarios(saved), *gateRustLiveScenarios)
+		// S8R, Kontur Talk's relay cell with the Rust client as its relay
+		// client (zz_rust_relay_test.go), is asked for by name.
+		if *gateRustLiveScenarios != "" {
+			registry = withRelayCell(registry, strings.Split(*gateRustLiveScenarios, ","))
+		}
+	}
+	registryMu.Unlock()
+	t.Cleanup(func() {
+		registryMu.Lock()
+		registry = saved
+		registryMu.Unlock()
+	})
+
+	var rust Client = guest
 	if provider == providerSaluteJazz {
 		rust = &onceClient{Client: rust}
 	}

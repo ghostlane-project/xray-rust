@@ -146,7 +146,7 @@ jobs:
           set -o pipefail
           bash olc/interop/ktalk.sh "$PWD/target/release/olc-client" rust 2>&1 | tee ktalk-rust.log
 
-      - name: Bitrix24 fake conference, S0-S5 and S7
+      - name: Bitrix24 fake conference, S0-S5, S7, S9 and S10
         run: |
           set -o pipefail
           bash olc/interop/bitrix24.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee bitrix24.log

@@ -15,7 +15,8 @@
 //	    -olcrtc.gate-target=bitrix24fake -olcrtc.gate-rust-bin=<olc-client>
 //
 // The cells are the Jitsi fake's without S6 (S0-S5 and S7: S7 the memory cell,
-// for the rust flavour alone). S6 starts a server that opens its bridge late
+// for the rust flavour alone), and S9 and S10 with Rust guests
+// (zz_rust_bitrix24_host_test.go). S6 starts a server that opens its bridge late
 // through testhooks.BeforeBridgeOpen, which the pinned engine calls for Jitsi's
 // bridge only. Beyond the cells the test holds:
 //
@@ -41,6 +42,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/openlibrecommunity/olcrtc/internal/engine/bitrix24fake"
 )
@@ -175,6 +177,24 @@ type bitrix24FakeTarget struct {
 	builder *InteropTarget // builds the server binary with the overlay's providers
 	watch   *bitrix24Watch
 	front   *bitrix24fake.Front
+
+	mu      sync.Mutex
+	running map[string]*server // each cell's server by its log's path
+}
+
+// restartServer stops the server behind ep and starts it again on the same
+// log, for S9; the fake's pair file stays. It returns when the new one joined.
+func (t *bitrix24FakeTarget) restartServer(ctx context.Context, ep Endpoint) (time.Time, error) {
+	t.mu.Lock()
+	srv := t.running[ep.ServerLog]
+	t.mu.Unlock()
+	if srv == nil {
+		return time.Time{}, fmt.Errorf("restart: %w", ErrServerExited)
+	}
+	if err := srv.restart(ctx, t.linkWait, func() error { return nil }); err != nil {
+		return time.Time{}, fmt.Errorf("restart: %w", err)
+	}
+	return time.Now(), nil
 }
 
 // Open implements Target: LocalTarget.Open, with the server's provider the
@@ -208,6 +228,12 @@ func (t *bitrix24FakeTarget) Open(ctx context.Context, p Pair, dir string, opt O
 		return Endpoint{}, nil, fmt.Errorf("%w; last server line: %s", err, tail)
 	}
 	ep.ServerJoined = serverJoined(srv.log)
+	t.mu.Lock()
+	if t.running == nil {
+		t.running = map[string]*server{}
+	}
+	t.running[srv.log] = srv
+	t.mu.Unlock()
 	return ep, stop, nil
 }
 
@@ -257,10 +283,26 @@ func TestGateRustBitrix24Fake(t *testing.T) {
 	}
 	rec := NewRecorder(Report{Target: targetBitrix24Fake, Runner: runnerName()})
 
+	guest := rustClient{
+		bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
+		extra: func(cfg *rustConfig) {
+			cfg.Provider = providerBitrix24
+			cfg.IceLocalIP, cfg.Debug = "127.0.0.1", true
+			cfg.ProviderBase = front.Base()
+			cfg.EngineExtra = map[string]string{"ws_url": front.WSURL()}
+		}}
+
 	registryMu.Lock()
 	saved := registry
-	registry = slices.DeleteFunc(jitsiScenarios(saved, rec.Withhold),
+	cells := slices.DeleteFunc(jitsiScenarios(saved, rec.Withhold),
 		func(s Scenario) bool { return s.ID == "S6" })
+	// S9 and S10 with Rust guests, as the live step runs them.
+	for _, s := range saved {
+		if s.ID == "S9" || s.ID == idTenGuests {
+			cells = append(cells, rustHostScenario(s, guest, target.restartServer))
+		}
+	}
+	registry = cells
 	registryMu.Unlock()
 	t.Cleanup(func() {
 		registryMu.Lock()
@@ -270,14 +312,7 @@ func TestGateRustBitrix24Fake(t *testing.T) {
 
 	var clients []Client
 	for range flavours {
-		clients = append(clients, mtsWatched{watch: watch.mtsLogWatch, Client: rustClient{
-			bin: *gateRustBin, start: startBudget, stop: stopBudget, logf: t.Logf,
-			extra: func(cfg *rustConfig) {
-				cfg.Provider = providerBitrix24
-				cfg.IceLocalIP, cfg.Debug = "127.0.0.1", true
-				cfg.ProviderBase = front.Base()
-				cfg.EngineExtra = map[string]string{"ws_url": front.WSURL()}
-			}}})
+		clients = append(clients, mtsWatched{watch: watch.mtsLogWatch, Client: guest})
 	}
 	secrets := []string{}
 	opt := Options{

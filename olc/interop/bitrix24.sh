@@ -14,7 +14,7 @@
 #         without olcrtc_lean over the carrier's packages and the gate, and
 #         which of the sets below the overlay holds today; runs no test;
 #   gate  TestGateRustBitrix24Fake (internal/gate/zz_rust_bitrix24fake_test.go):
-#         S0-S5 and S7 over datachannel on the bitrix24fake target, the Go server
+#         S0-S5, S7, S9 and S10 over datachannel on the bitrix24fake target, the Go server
 #         (provider bitrix24fake: the engine's own Bitrix24 provider on the
 #         fake, as the call's host) and the client as a guest; it also reads
 #         the client's log for the portal, the alias, the chat, the
