@@ -517,7 +517,7 @@ async fn a_silent_answer_costs_a_call_five_seconds() {
     a_silent_address_is_left(Mute::Request, Duration::from_secs(7)).await;
 }
 
-/// An answer that has begun is read to its end, however slowly: the request
+/// An answer that keeps coming is read to its end, however slowly: the request
 /// is not sent again.
 #[tokio::test]
 async fn a_slow_answer_is_not_asked_twice() {

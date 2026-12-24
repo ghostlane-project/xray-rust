@@ -55,13 +55,16 @@ pub const COOKIE_LIMIT: usize = 4096;
 /// The bound of one TLS handshake: a portal address that takes the hello and
 /// says nothing is left for another, before anything of the request has left.
 pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(4);
-/// The bound from a portal call written to the first of its answer: an
-/// address can finish the handshake, take the request and say nothing.
-/// Then the same call goes to the next address. It may reach the server
-/// twice, which is allowed for this carrier's posted calls alone: a second
-/// `register` gives a second guest token and a second `tryJoinCall` or
+/// The longest a portal call's connection may give no byte. An address can
+/// finish the handshake, take the request and say nothing, or pass the first
+/// 14 to 24 KB of an answer and then nothing (`tryJoinCall`'s, 14 to 22 KB,
+/// grows with the call's roster). Then the same call goes to the next
+/// address; an answer that keeps coming is read to its end. It may reach the
+/// server twice, which is allowed for this carrier's posted calls alone: a
+/// second `register` gives a second guest token and a second `tryJoinCall` or
 /// balancer question a second join token, nobody having joined yet, and Go
-/// sends them again too.
+/// sends them again too. Go has no bound on a silence: it waits its whole
+/// `requestTimeout` ([`REQUEST_TIMEOUT`]) and asks no other address.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// One call's limit, its dials included (`requestTimeout`).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);

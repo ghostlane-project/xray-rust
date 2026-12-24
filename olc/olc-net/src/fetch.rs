@@ -19,12 +19,13 @@
 //! is a few hundred bytes.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 use crate::http::{self, HttpError, HttpRequest, HttpResponse};
 use crate::stream::{self, Dialed, Offer, Target};
@@ -76,32 +77,55 @@ pub async fn request_h2<S>(io: S, req: &HttpRequest<'_>) -> Result<HttpResponse,
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    h2_answering(io, req, &AtomicBool::new(false)).await
+    let call = async {
+        let (send, conn) = h2::client::Builder::new()
+            .header_table_size(H2_HEADER_TABLE_SIZE)
+            .enable_push(false)
+            .initial_window_size(H2_STREAM_WINDOW)
+            .max_header_list_size(H2_MAX_HEADER_LIST)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            // Chrome's order: :method, :authority, :scheme, :path.
+            .authority_after_method(true)
+            .handshake::<_, Bytes>(io)
+            .await
+            .map_err(h2_error)?;
+        // The connection runs until the exchange ends; when it fails first,
+        // the exchange's own futures report that.
+        let drive = async {
+            let _ = conn.await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = exchange(send, req) => r,
+            () = drive => unreachable!("the drive never ends"),
+        }
+    };
+    bounded(req.timeout, call).await
 }
 
-/// [`on`], setting `answered` when the answer begins: at HTTP/1.1's first
-/// byte, at HTTP/2's response headers (its server sends frames of its own
-/// before them).
-pub(crate) async fn on_answering(
+/// [`on`] that keeps in `heard` when the connection last gave a byte: what
+/// [`crate::retry::fetch_route`] bounds a silence by. The bytes counted are
+/// the connection's own, HTTP/2's settings and frames with them.
+pub(crate) async fn on_heard(
     dialed: Dialed,
     req: &HttpRequest<'_>,
-    answered: &AtomicBool,
+    heard: &Mutex<Instant>,
 ) -> Result<HttpResponse, HttpError> {
+    let mut s = Marking {
+        inner: dialed.stream,
+        heard,
+    };
     if dialed.h2 {
-        h2_answering(dialed.stream, req, answered).await
+        request_h2(s, req).await
     } else {
-        let mut s = Marking {
-            inner: dialed.stream,
-            answered,
-        };
         http::request(&mut s, req).await
     }
 }
 
-/// A stream that sets `answered` at the first byte read.
+/// A stream that notes in `heard` the time of each read that gave bytes.
 struct Marking<'a, S> {
     inner: S,
-    answered: &'a AtomicBool,
+    heard: &'a Mutex<Instant>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Marking<'_, S> {
@@ -113,7 +137,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Marking<'_, S> {
         let before = buf.filled().len();
         let out = Pin::new(&mut self.inner).poll_read(cx, buf);
         if buf.filled().len() > before {
-            self.answered.store(true, Ordering::Release);
+            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         }
         out
     }
@@ -135,40 +159,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Marking<'_, S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
-}
-
-async fn h2_answering<S>(
-    io: S,
-    req: &HttpRequest<'_>,
-    answered: &AtomicBool,
-) -> Result<HttpResponse, HttpError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let call = async {
-        let (send, conn) = h2::client::Builder::new()
-            .header_table_size(H2_HEADER_TABLE_SIZE)
-            .enable_push(false)
-            .initial_window_size(H2_STREAM_WINDOW)
-            .max_header_list_size(H2_MAX_HEADER_LIST)
-            .initial_connection_window_size(H2_CONNECTION_WINDOW)
-            // Chrome's order: :method, :authority, :scheme, :path.
-            .authority_after_method(true)
-            .handshake::<_, Bytes>(io)
-            .await
-            .map_err(h2_error)?;
-        // The connection runs until the exchange ends; when it fails first,
-        // the exchange's own futures report that.
-        let drive = async {
-            let _ = conn.await;
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            r = exchange(send, req, answered) => r,
-            () = drive => unreachable!("the drive never ends"),
-        }
-    };
-    bounded(req.timeout, call).await
 }
 
 pub(crate) async fn bounded<F>(limit: Duration, call: F) -> Result<HttpResponse, HttpError>
@@ -201,7 +191,6 @@ fn connection_specific(name: &str) -> bool {
 async fn exchange(
     send: h2::client::SendRequest<Bytes>,
     req: &HttpRequest<'_>,
-    answered: &AtomicBool,
 ) -> Result<HttpResponse, HttpError> {
     let bad = |e: &dyn std::fmt::Display| HttpError::Protocol(format!("request: {e}"));
     let mut b = ::http::Request::builder()
@@ -230,7 +219,6 @@ async fn exchange(
             .map_err(h2_error)?;
     }
     let response = response.await.map_err(h2_error)?;
-    answered.store(true, Ordering::Release);
     let (parts, mut body) = response.into_parts();
     let headers: Vec<(String, String)> = parts
         .headers
@@ -286,7 +274,7 @@ fn h2_error(e: h2::Error) -> HttpError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 

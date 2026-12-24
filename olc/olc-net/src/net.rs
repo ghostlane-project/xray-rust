@@ -296,10 +296,10 @@ pub struct Route<'a> {
     pub dialling: Option<&'a Mutex<Option<IpAddr>>>,
     /// The bound of the TLS handshake ([`crate::stream::dial_route`]).
     pub handshake: Option<Duration>,
-    /// The bound from a request written to the first of its answer
-    /// ([`crate::retry::fetch_route`]): a request that runs it out is written
-    /// again, to the next address. Only for a request that is harmless when
-    /// the server has it twice.
+    /// The longest a request's connection may give no byte, before the answer
+    /// or in the middle of it ([`crate::retry::fetch_route`]): a request that
+    /// runs it out is written again, to the next address. Only for a request
+    /// that is harmless when the server has it twice.
     pub answer: Option<Duration>,
 }
 
@@ -441,15 +441,17 @@ mod tests {
 
     #[test]
     fn a_protector_is_handed_the_sockets_raw_handle() {
-        let seen = Arc::new(Mutex::new(None));
+        // The protector is the process's: other tests' dials pass through it
+        // while it is installed, so every handle is kept.
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         set_protector(Some(Arc::new(move |handle| {
-            *record.lock().unwrap() = Some(handle);
+            record.lock().unwrap().push(handle);
             true
         })));
         let socket = tcp_socket("127.0.0.1:9".parse().unwrap(), None).unwrap();
         set_protector(None);
-        assert_eq!(*seen.lock().unwrap(), Some(test_handle(&socket)));
+        assert!(seen.lock().unwrap().contains(&test_handle(&socket)));
     }
 
     #[test]
