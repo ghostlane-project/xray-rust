@@ -23,6 +23,7 @@ members = [
     "olc/olc-rtc",
     "olc/olc-relaywin",
     "olc/olc-lkdata",
+    "olc/olc-bitrix24",
     "olc/olc-salutejazz",
     "olc/olc-jitsi",
     "olc/olc-ktalk",

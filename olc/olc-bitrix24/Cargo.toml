@@ -1,0 +1,22 @@
+[package]
+name = "olc-bitrix24"
+description = "The olcRTC Bitrix24 conference carrier's guest, ported from the Go engine (internal/auth/bitrix24): the room link, the conference page, the guest's calls and the load balancer's join"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+olc-net = { path = "../olc-net" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

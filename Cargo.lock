@@ -2157,6 +2157,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-bitrix24"
+version = "0.10.0"
+dependencies = [
+ "flate2",
+ "olc-net",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "olc-client"
 version = "0.10.0"
 dependencies = [

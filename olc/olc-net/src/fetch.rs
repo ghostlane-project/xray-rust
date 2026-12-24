@@ -175,7 +175,7 @@ async fn exchange(
             .map(|(_, v)| v.trim())
     };
     if let Some(enc) = find("content-encoding") {
-        if !enc.is_empty() && !enc.eq_ignore_ascii_case("identity") {
+        if !http::coding_allowed(enc, req.headers) {
             return Err(HttpError::Unsupported(format!("content-encoding {enc}")));
         }
     }
