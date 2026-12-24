@@ -6,12 +6,15 @@
 //! refusals. The web client's upgrade carries no credential; the address
 //! holds the join data.
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use olc_net::form::query_escape;
-use olc_net::stream::{self, BoxStream};
+use olc_net::net::{Known, Route};
+use olc_net::stream::{self, BoxStream, Offer};
 use olc_net::ws::{self, WsError};
 
+use crate::auth::HANDSHAKE_WAIT;
 use crate::identity;
 
 /// `dialTimeout`.
@@ -79,14 +82,25 @@ pub(crate) fn ping_every(join_secs: u64) -> Duration {
 /// Dials the signalling socket from a protected socket. `origin` is the
 /// portal's; `Accept-Language`, `Cache-Control` and `Pragma` are the
 /// handshake's own.
-pub(crate) async fn dial(url: &str, origin: &str) -> Result<(Reader, Writer), DialError> {
+pub(crate) async fn dial(
+    url: &str,
+    origin: &str,
+    known: &Known,
+) -> Result<(Reader, Writer), DialError> {
     // The parse error quotes the URL, which holds the join data.
     let target = stream::parse_url(url).map_err(|_| DialError::MediaUrl)?;
     let failed = |why: String| DialError::Failed(why);
+    let dialling = Mutex::new(None);
+    let route = Route {
+        known: Some(known),
+        dialling: Some(&dialling),
+        handshake: Some(HANDSHAKE_WAIT),
+    };
     let connect = async {
-        let stream = stream::dial(&target)
+        let stream = stream::dial_route(&target, Offer::WebSocket, &route)
             .await
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| failed(e.to_string()))?
+            .stream;
         let request = ws::Request {
             host: &target.authority,
             path: &target.path,
@@ -109,9 +123,15 @@ pub(crate) async fn dial(url: &str, origin: &str) -> Result<(Reader, Writer), Di
             e => failed(e.to_string()),
         })
     };
-    tokio::time::timeout(DIAL_TIMEOUT, connect)
-        .await
-        .map_err(|_| failed("i/o timeout".into()))?
+    let got = tokio::time::timeout(DIAL_TIMEOUT, connect).await;
+    if let Some(ip) = *dialling.lock().unwrap_or_else(PoisonError::into_inner) {
+        match &got {
+            Ok(Ok(_)) => known.good(&stream::host_port(&target), ip),
+            Err(_) => known.stalled(&stream::host_port(&target), ip),
+            Ok(Err(_)) => {}
+        }
+    }
+    got.map_err(|_| failed("i/o timeout".into()))?
 }
 
 #[cfg(test)]
@@ -155,7 +175,9 @@ mod tests {
     async fn the_upgrade_carries_the_browser_and_nothing_else() {
         let fake = FakeSfu::start().await;
         let url = signal_url(&fake.url(), &fakesfu::room_data("7700771", "a")).unwrap();
-        let _socket = dial(&url, "https://acme.bitrix24.ru").await.unwrap();
+        let _socket = dial(&url, "https://acme.bitrix24.ru", &Known::default())
+            .await
+            .unwrap();
         let (target, headers) = fake.upgrade_seen().await;
         let header = |name: &str| {
             headers
@@ -182,7 +204,9 @@ mod tests {
             let fake = FakeSfu::start().await;
             fake.refuse_upgrades(1, status);
             let url = signal_url(&fake.url(), ROOM_DATA).unwrap();
-            let got = dial(&url, "https://acme.bitrix24.ru").await.map(|_| ());
+            let got = dial(&url, "https://acme.bitrix24.ru", &Known::default())
+                .await
+                .map(|_| ());
             let want = if gone {
                 DialError::RoomNotFound
             } else {

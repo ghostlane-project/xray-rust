@@ -207,7 +207,9 @@ fn bitrix24_config(cfg: &Config) -> Result<olc_bitrix24::Config, LinkError> {
         let base = base.trim_end_matches('/');
         guest = guest.with_endpoints(base, &format!("{base}/v2/join"));
     }
+    let known = guest.known();
     let mut settings = olc_bitrix24::Config::new(olc_bitrix24::refresher(guest));
+    settings.known = known;
     settings.host_ip = cfg.host_ip()?;
     settings.relay_only = cfg.relay_only()?;
     settings.ws_url = ws_url.cloned();

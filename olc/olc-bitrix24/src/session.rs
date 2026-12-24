@@ -45,6 +45,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use olc_lkdata::{Lanes, Participant, Plane, LABEL_LOSSY, LABEL_RELIABLE};
 use olc_net::link::{DataSink, DatagramSink, LinkEvent};
+use olc_net::net::Known;
 use olc_net::stream::parse_url;
 use olc_rtc::pcstate::{PcState, PcWatcher};
 use olc_rtc::peer::{IceMode, PathKind, Peer, PeerConfig, PeerEvent};
@@ -234,6 +235,10 @@ pub struct Config {
     /// address instead of the media server a join names, with the same query.
     /// Whoever sets it holds it to loopback.
     pub ws_url: Option<String>,
+    /// What dials have learnt of addresses, the guest's
+    /// ([`Refresh::known`](crate::Refresh::known)): cleared when a join fails
+    /// and when a reconnect is asked for.
+    pub known: Arc<Known>,
 }
 
 impl Config {
@@ -245,6 +250,7 @@ impl Config {
             host_ip: None,
             relay_only: false,
             ws_url: None,
+            known: Arc::default(),
         }
     }
 }
@@ -318,6 +324,7 @@ pub(crate) struct Seams {
 }
 
 pub(crate) struct Shared {
+    known: Arc<Known>,
     issue: Issue,
     relay_only: bool,
     /// [`Config::ws_url`].
@@ -728,6 +735,8 @@ impl Link {
             return;
         }
         olc_net::info!("bitrix24: reconnect requested: {}", masked(reason));
+        // A change of network is asked for this way.
+        self.sh.known.clear();
         // The call is marked first, or the rejoin would find it healthy.
         if let Some(call) = self.sh.current().filter(|c| c.joined()) {
             call.fail(Error::Asked);
@@ -779,6 +788,7 @@ impl Shared {
                 }
             }));
             Shared {
+                known: cfg.known.clone(),
                 issue: cfg.issue,
                 relay_only: cfg.relay_only,
                 ws_url: cfg.ws_url,
@@ -1028,7 +1038,11 @@ impl Shared {
 
     /// Gets the session into the conference.
     async fn join(self: &Arc<Self>, creds: Option<Credentials>) -> Result<(), Error> {
-        self.try_join(creds).await?;
+        if let Err(e) = self.try_join(creds).await {
+            // The network may not be the one the addresses were learnt on.
+            self.known.clear();
+            return Err(e);
+        }
         let now = self.now();
         lock(&self.pace).joined(now);
         Ok(())
@@ -1074,6 +1088,14 @@ impl Shared {
     }
 
     /// Dials the call's socket and waits for both peer connections.
+    ///
+    /// Its waits on a connection that is open and silent: the socket's TLS
+    /// handshake has [`auth::HANDSHAKE_WAIT`] and the dial [`signal`]'s own
+    /// limit, both under [`JOIN_TIMEOUT`]. What follows the upgrade, the
+    /// join's answer, the peer connections and their channels, has the
+    /// join's limit and none of its own: the address has by then completed
+    /// TLS and answered, and the silence seen in packets is before the
+    /// server's first byte. After the join, [`watch_silence`].
     async fn open(self: &Arc<Self>, call: &Arc<Call>, creds: &Credentials) -> Result<(), Error> {
         let url = match &self.ws_url {
             Some(fake) => signal::with_query(fake, &creds.room_data),
@@ -1082,7 +1104,7 @@ impl Shared {
         };
         let url = Zeroizing::new(url);
         let dialled = tokio::select! {
-            d = signal::dial(&url, &creds.origin) => d,
+            d = signal::dial(&url, &creds.origin, &self.known) => d,
             () = self.stop.cancelled() => return Err(Error::SessionClosed),
         };
         let (reader, writer) = dialled.map_err(|e| call.dial_error(e))?;
@@ -1607,6 +1629,7 @@ mod offer_tests {
             host_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
             relay_only: false,
             ws_url: None,
+            known: Arc::default(),
         };
         let (sh, _requests) = Shared::new(
             cfg,

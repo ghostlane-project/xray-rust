@@ -273,8 +273,8 @@ fn ktalk_rows() -> [Row; 3] {
 fn bitrix24_rows() -> [Row; 5] {
     use olc_bitrix24::auth::{COOKIE_LIMIT, FIELD_LIMIT, JAR_COOKIES, PAGE_LIMIT, PAGE_RAW_LIMIT};
     use olc_bitrix24::{
-        CAPPED_NAME_LEN, MAX_CANDIDATE_LEN, MAX_QUEUED_CANDIDATES, PEERS_KEPT, PUB_SCTP_BUFFERED,
-        SUB_SCTP_BUFFERED,
+        CAPPED_NAME_LEN, KNOWN_ADDRS, KNOWN_HOSTS, KNOWN_NAME_LEN, MAX_CANDIDATE_LEN,
+        MAX_QUEUED_CANDIDATES, PEERS_KEPT, PUB_SCTP_BUFFERED, SUB_SCTP_BUFFERED,
     };
     [
         Row {
@@ -291,11 +291,15 @@ fn bitrix24_rows() -> [Row; 5] {
         },
         Row {
             layer: "Bitrix24 jar, page fields and roster",
-            cap: JAR_COOKIES * COOKIE_LIMIT + 4 * FIELD_LIMIT + PEERS_KEPT * 2 * CAPPED_NAME_LEN,
+            cap: JAR_COOKIES * COOKIE_LIMIT
+                + 4 * FIELD_LIMIT
+                + PEERS_KEPT * 2 * CAPPED_NAME_LEN
+                + KNOWN_HOSTS * (KNOWN_NAME_LEN + (KNOWN_ADDRS + 1) * 17),
             burst: 16 << 10,
             formula: "JAR_COOKIES * COOKIE_LIMIT (an issue's jar) + 4 * FIELD_LIMIT (the page's \
                       fields, kept between joins with the hash) + PEERS_KEPT sids and \
-                      identities of CAPPED_NAME_LEN bytes each (a call's roster)",
+                      identities of CAPPED_NAME_LEN bytes each (a call's roster) + KNOWN_HOSTS \
+                      names with KNOWN_ADDRS + 1 addresses (what dials have learnt)",
         },
         Row {
             layer: "Bitrix24 SCTP send buffers",

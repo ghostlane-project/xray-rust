@@ -20,11 +20,12 @@
 //! [`FIELD_LIMIT`] bytes each.
 
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use olc_net::cookies;
 use olc_net::http::{HttpError, HttpRequest, HttpResponse};
+use olc_net::net::{Known, Route};
 use olc_net::stream::{self, Target};
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,6 +52,9 @@ pub const FIELD_LIMIT: usize = 4096;
 pub const JAR_COOKIES: usize = 64;
 /// The most bytes of one of them, name and value.
 pub const COOKIE_LIMIT: usize = 4096;
+/// The bound of one TLS handshake: a portal address that takes the hello and
+/// says nothing is left for another, before anything of the request has left.
+pub const HANDSHAKE_WAIT: Duration = Duration::from_secs(4);
 /// One call's limit, its dials included (`requestTimeout`).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// A guest whose host has not opened the call yet asks again after this
@@ -192,6 +196,9 @@ pub struct Refresh {
     portal_base: Option<String>,
     balancer_url: Option<String>,
     memory: Mutex<Memory>,
+    /// What the calls have learnt of their hosts' addresses; the session's
+    /// socket shares it.
+    known: Arc<Known>,
     pub(crate) stall: Duration,
     #[cfg(test)]
     pub(crate) clock: Option<std::sync::Arc<Mutex<FakeClock>>>,
@@ -220,6 +227,7 @@ impl Refresh {
             portal_base: None,
             balancer_url: None,
             memory: Mutex::default(),
+            known: Arc::default(),
             stall: page::STALL,
             #[cfg(test)]
             clock: None,
@@ -234,6 +242,13 @@ impl Refresh {
         self.portal_base = Some(portal_base.trim_end_matches('/').to_owned());
         self.balancer_url = Some(balancer_url.to_owned());
         self
+    }
+
+    /// What this guest's calls learn of addresses, for the session's
+    /// [`crate::Config`]: one join's knowledge for the next.
+    #[must_use]
+    pub fn known(&self) -> Arc<Known> {
+        self.known.clone()
     }
 
     /// Fresh credentials (`Provider.Issue`, the guest's path). A host that
@@ -252,9 +267,11 @@ impl Refresh {
         for secret in [&*self.room.portal, label, &*self.room.alias] {
             flight.hide(secret);
         }
-        self.guest(&mut flight)
-            .await
-            .map_err(|e| e.masked(&flight.secrets))
+        self.guest(&mut flight).await.map_err(|e| {
+            // What was learnt may be what failed it.
+            self.known.clear();
+            e.masked(&flight.secrets)
+        })
     }
 
     fn memory(&self) -> MutexGuard<'_, Memory> {
@@ -386,7 +403,7 @@ impl Refresh {
             headers.push(("Cookie", cookies::header(&f.jar)));
         }
         let pairs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        let got = page::load(&target, &pairs, self.stall)
+        let got = page::load(&target, &pairs, self.stall, &self.known)
             .await
             .map_err(|e| unreachable(STEP_PAGE, e))?;
         f.remember(&got.headers);
@@ -441,12 +458,26 @@ impl Refresh {
             max_body: BODY_LIMIT,
             timeout: REQUEST_TIMEOUT,
         };
-        olc_net::retry::fetch(target, &req)
-            .await
-            .map_err(|e| match e {
-                HttpError::Timeout => unreachable(step, "context deadline exceeded"),
-                e => unreachable(step, page::cause(e)),
-            })
+        let dialling = Mutex::new(None);
+        let route = Route {
+            known: Some(&self.known),
+            dialling: Some(&dialling),
+            handshake: Some(HANDSHAKE_WAIT),
+        };
+        let got = olc_net::retry::fetch_route(target, &req, &route).await;
+        if let Some(ip) = *dialling.lock().unwrap_or_else(PoisonError::into_inner) {
+            match &got {
+                Ok(_) => self.known.good(&stream::host_port(target), ip),
+                // The request has left and is not sent again; the next one
+                // goes elsewhere.
+                Err(HttpError::Timeout) => self.known.stalled(&stream::host_port(target), ip),
+                Err(_) => {}
+            }
+        }
+        got.map_err(|e| match e {
+            HttpError::Timeout => unreachable(step, "context deadline exceeded"),
+            e => unreachable(step, page::cause(e)),
+        })
     }
 
     async fn register(

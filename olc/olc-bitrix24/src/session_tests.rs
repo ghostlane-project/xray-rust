@@ -161,6 +161,7 @@ fn config(issue: Issue) -> Config {
         host_ip: Some(LOOPBACK),
         relay_only: false,
         ws_url: None,
+        known: Arc::default(),
     }
 }
 
@@ -1072,4 +1073,32 @@ async fn no_log_line_names_the_portal_the_conference_or_a_token() {
             assert!(!line.contains(name), "{name:?} is named in: {line}");
         }
     }
+}
+
+/// The media server's first address takes the socket's hello and says
+/// nothing: the next is dialled after four seconds, inside the join.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_media_address_is_left_for_another() {
+    let f = FakeSfu::start().await;
+    let at = f.url();
+    let authority = at
+        .trim_start_matches("wss://")
+        .trim_end_matches("/rtc")
+        .to_owned();
+    let port: u16 = authority.rsplit(':').next().unwrap().parse().unwrap();
+    let silent = testing::front(port, 0).await;
+    let provider = Arc::new(Provider::default());
+    let cfg = config(issue_of(&provider, &guest(0), "a", &at));
+    cfg.known.fix(&authority, &[testing::FRONT, LOOPBACK]);
+    let (events, _events) = mpsc::channel(16);
+    let began = Instant::now();
+    let link = tokio::time::timeout(Duration::from_secs(9), Link::connect(cfg, events))
+        .await
+        .expect("the join waited on the silent address")
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_secs(6));
+    assert_eq!(silent.load(Ordering::Acquire), 1);
+    assert_eq!(f.dials(), 1);
+    link.close().await;
 }

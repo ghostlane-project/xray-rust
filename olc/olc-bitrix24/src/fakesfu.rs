@@ -182,9 +182,15 @@ impl Drop for FakeSfu {
     }
 }
 
-fn plain_streams() {
-    stream::set_tls_connector(Some(Arc::new(|tcp: TcpStream, _, offer| {
+pub(crate) fn plain_streams() {
+    stream::set_tls_connector(Some(Arc::new(|mut tcp: TcpStream, _, offer| {
         Box::pin(async move {
+            // At the silent front's address, a handshake: a hello, and the
+            // byte that says the connection is one it forwards.
+            if tcp.peer_addr()?.ip() == crate::testing::FRONT {
+                tcp.write_all(b"h").await?;
+                tcp.read_exact(&mut [0]).await?;
+            }
             // What the shipped connector says after its handshake.
             stream::log_tls_picked(offer, Some(b"http/1.1"));
             Ok(Dialed {

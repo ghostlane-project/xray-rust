@@ -473,3 +473,42 @@ async fn a_guest_hash_over_its_bound_is_skipped() {
     let registers = fake.of(Step::Register);
     assert!(registers[1].body.contains("&user_hash=&"));
 }
+
+/// An address that takes the hello of register, tryJoinCall or the load
+/// balancer's call and says nothing is left after four seconds: each request
+/// reaches the server once.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_address_costs_a_call_four_seconds() {
+    crate::fakesfu::plain_streams();
+    // The page comes by the front, so the next calls go there first.
+    for forwards in [1, 2, 3] {
+        let fake = Fake::start().await;
+        let port: u16 = fake.base.rsplit(':').next().unwrap().parse().unwrap();
+        let silent = front(port, forwards).await;
+        let base = format!("https://127.0.0.1:{port}");
+        let guest = fake
+            .guest("Guest")
+            .with_endpoints(&base, &format!("{base}/v2/join"));
+        guest.known().fix(
+            &format!("127.0.0.1:{port}"),
+            &[FRONT, "127.0.0.1".parse().unwrap()],
+        );
+        let began = std::time::Instant::now();
+        check_credentials(&bounded(guest.issue()).await.unwrap());
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(6), "{forwards}: {took:?}");
+        assert_eq!(silent.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(fake.counts(), [1, 1, 1, 1], "{forwards}");
+    }
+}
+
+/// A call that fails leaves nothing learnt of any address.
+#[tokio::test]
+async fn a_failed_call_clears_what_was_learnt() {
+    let fake = Fake::start().await;
+    fake.queue(Step::Balancer, vec![Answer::new(500, "no")]);
+    let guest = fake.guest("Guest");
+    bounded(guest.issue()).await.unwrap_err();
+    assert!(guest.known().is_empty());
+}

@@ -296,3 +296,41 @@ pub(crate) fn engine_vectors(name: &str) -> serde_json::Value {
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     serde_json::from_slice(&raw).unwrap()
 }
+
+/// The address the silent front listens at, beside a fake at 127.0.0.1.
+pub(crate) const FRONT: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3));
+
+/// An address of a fake's host that forwards its first `forwards`
+/// connections to the fake at `port`, then takes the hello and says nothing
+/// (Linux). Gives how many it left unanswered.
+#[cfg(target_os = "linux")]
+pub(crate) async fn front(port: u16, forwards: usize) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ln = TcpListener::bind((FRONT, port)).await.unwrap();
+    let silent = Arc::new(AtomicUsize::new(0));
+    let count = silent.clone();
+    tokio::spawn(async move {
+        let mut taken = 0;
+        let mut held = Vec::new();
+        while let Ok((mut s, _)) = ln.accept().await {
+            if s.read_exact(&mut [0]).await.is_err() {
+                continue;
+            }
+            if taken < forwards {
+                taken += 1;
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .unwrap();
+                    s.write_all(b"k").await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut s, &mut to).await;
+                });
+            } else {
+                count.fetch_add(1, Ordering::AcqRel);
+                held.push(s);
+            }
+        }
+    });
+    silent
+}

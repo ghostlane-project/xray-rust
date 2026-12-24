@@ -13,9 +13,8 @@
 //! [`PAGE_RAW_LIMIT`](crate::auth::PAGE_RAW_LIMIT), and the body decoded, at
 //! most [`PAGE_LIMIT`](crate::auth::PAGE_LIMIT).
 
-use olc_net::net::Route;
+use olc_net::net::{Known, Route};
 use std::io::{self, Read};
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -24,7 +23,7 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use olc_net::fetch;
 use olc_net::http::{self, HttpError, HttpRequest, HttpResponse};
-use olc_net::stream::{Offer, Target};
+use olc_net::stream::{host_port, Offer, Target};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
@@ -152,16 +151,7 @@ pub(crate) async fn load(
     target: &Target,
     headers: &[(&str, &str)],
     stall: Duration,
-) -> Result<HttpResponse, String> {
-    load_at(target, headers, stall, None).await
-}
-
-/// [`load`] with the host's addresses given, or looked up.
-async fn load_at(
-    target: &Target,
-    headers: &[(&str, &str)],
-    stall: Duration,
-    addrs: Option<&[IpAddr]>,
+    known: &Known,
 ) -> Result<HttpResponse, String> {
     let req = HttpRequest {
         method: "GET",
@@ -173,14 +163,14 @@ async fn load_at(
         timeout: LIMIT,
     };
     let tries = async {
-        // The addresses that stalled, one a try at most.
-        let mut stalled: Vec<IpAddr> = Vec::new();
+        let name = host_port(target);
         for _ in 0..TRIES {
             let dialling = Mutex::new(None);
+            // A handshake is part of the try: the stall covers it.
             let route = Route {
-                stalled: &stalled,
+                known: Some(known),
                 dialling: Some(&dialling),
-                addrs,
+                handshake: None,
             };
             if let Some(got) = ask(target, &req, stall, &route).await {
                 let mut got = got?;
@@ -188,15 +178,20 @@ async fn load_at(
                 // of its body.
                 if got.status == 200 {
                     decoded(&mut got)?;
+                    // The whole page came: the portal's other calls go there
+                    // first.
+                    if let Some(ip) = *dialling.lock().unwrap_or_else(PoisonError::into_inner) {
+                        known.good(&name, ip);
+                    }
                 }
                 return Ok(got);
             }
             let at = *dialling.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ip) = at {
-                stalled.retain(|a| *a != ip);
-                stalled.push(ip);
+                known.stalled(&name, ip);
             }
         }
+        known.forget(&name);
         Err("no bytes arrived".to_owned())
     };
     tokio::time::timeout(LIMIT, tries)
@@ -239,7 +234,9 @@ mod tests {
         tokio::spawn(answering(good, true));
         let addrs = ["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
         let target = olc_net::stream::parse_url(&format!("http://portal.test:{port}/x")).unwrap();
-        let got = load_at(&target, &[], Duration::from_millis(300), Some(&addrs))
+        let known = Known::default();
+        known.fix(&format!("portal.test:{port}"), &addrs);
+        let got = load(&target, &[], Duration::from_millis(300), &known)
             .await
             .unwrap();
         assert_eq!(got.body, b"ok");

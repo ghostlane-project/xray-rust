@@ -9,11 +9,11 @@
 //! without one cannot reach a TLS server at all rather than reach it with a
 //! hello that does not look like a browser's.
 
-use crate::net::Route;
+use crate::net::{Known, Route};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -199,14 +199,84 @@ pub(crate) async fn dial_tcp(t: &Target) -> io::Result<TcpStream> {
 
 /// [`dial_tcp`] along `route`.
 pub(crate) async fn dial_tcp_route(t: &Target, route: &Route<'_>) -> io::Result<TcpStream> {
-    let host_port = if t.host.contains(':') {
-        format!("[{}]:{}", t.host, t.port)
-    } else {
-        format!("{}:{}", t.host, t.port)
-    };
+    let host_port = host_port(t);
     let tcp = crate::net::dial_tcp_route(&host_port, None, route).await?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
+}
+
+/// `t` as `host:port`, an IPv6 literal in brackets: what a dial's
+/// [`crate::net::Known`] keeps a host under.
+#[must_use]
+pub fn host_port(t: &Target) -> String {
+    if t.host.contains(':') {
+        format!("[{}]:{}", t.host, t.port)
+    } else {
+        format!("{}:{}", t.host, t.port)
+    }
+}
+
+/// How many addresses a bounded handshake is tried at, at most.
+pub const HANDSHAKES: u32 = 6;
+
+/// [`dial_for`] along `route`. Where the route bounds the handshake, one that
+/// runs out counts the address as stalled and the next is dialled, up to
+/// [`HANDSHAKES`] times: nothing of a request has left. The caller bounds
+/// the whole.
+///
+/// # Errors
+/// As [`dial_for`], or `TimedOut` when every handshake ran out.
+pub async fn dial_route(t: &Target, offer: Offer, route: &Route<'_>) -> io::Result<Dialed> {
+    route_dial(t, offer, route, false).await
+}
+
+/// [`dial_route`], with the TCP dial tried again when `retried`
+/// ([`crate::retry`]).
+pub(crate) async fn route_dial(
+    t: &Target,
+    offer: Offer,
+    route: &Route<'_>,
+    retried: bool,
+) -> io::Result<Dialed> {
+    async fn tcp(t: &Target, route: &Route<'_>, retried: bool) -> io::Result<TcpStream> {
+        if retried {
+            crate::retry::dial(|| dial_tcp_route(t, route)).await
+        } else {
+            dial_tcp_route(t, route).await
+        }
+    }
+    let Some(limit) = route.handshake else {
+        let stream = tcp(t, route, retried).await?;
+        return secure(stream, t, offer).await;
+    };
+    let local = Known::default();
+    let known = route.known.unwrap_or(&local);
+    let name = host_port(t);
+    for _ in 0..HANDSHAKES {
+        let dialling = Mutex::new(None);
+        let this = Route {
+            known: Some(known),
+            dialling: Some(&dialling),
+            handshake: route.handshake,
+        };
+        let stream = tcp(t, &this, retried).await?;
+        let at = *dialling.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(told) = route.dialling {
+            *told.lock().unwrap_or_else(PoisonError::into_inner) = at;
+        }
+        if let Ok(done) = tokio::time::timeout(limit, secure(stream, t, offer)).await {
+            return done;
+        }
+        if let Some(ip) = at {
+            crate::debug!("tls: a handshake did not end: another address");
+            known.stalled(&name, ip);
+        }
+    }
+    known.forget(&name);
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "tls handshake timeout",
+    ))
 }
 
 /// The second half of [`dial_for`]: `tcp` as it is for a plain URL, in TLS

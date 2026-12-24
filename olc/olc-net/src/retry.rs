@@ -86,13 +86,28 @@ pub async fn dial_for(t: &Target, offer: Offer) -> io::Result<Dialed> {
     stream::secure(tcp, t, offer).await
 }
 
-/// [`dial_for`] along `route` ([`crate::net::Route`]).
+/// [`dial_for`] along `route` ([`stream::dial_route`]).
 ///
 /// # Errors
-/// As [`dial_for`].
+/// As [`stream::dial_route`].
 pub async fn dial_for_route(t: &Target, offer: Offer, route: &Route<'_>) -> io::Result<Dialed> {
-    let tcp = dial(|| stream::dial_tcp_route(t, route)).await?;
-    stream::secure(tcp, t, offer).await
+    stream::route_dial(t, offer, route, true).await
+}
+
+/// [`fetch`] along `route`. The request is written at most once.
+///
+/// # Errors
+/// As [`fetch::fetch`].
+pub async fn fetch_route(
+    t: &Target,
+    req: &HttpRequest<'_>,
+    route: &Route<'_>,
+) -> Result<HttpResponse, HttpError> {
+    let call = async {
+        let dialed = dial_for_route(t, Offer::Fetch, route).await?;
+        fetch::on(dialed, req).await
+    };
+    fetch::bounded(req.timeout, call).await
 }
 
 /// [`fetch::fetch`] with the TCP dial tried again. The request is written
