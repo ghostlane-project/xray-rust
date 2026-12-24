@@ -25,6 +25,27 @@ ARCHIVE_ALLOWLIST = "Nine verified file digests in the v0.7 automated evidence i
 
 
 class EvidenceAllowlists(unittest.TestCase):
+    def test_vendored_history_exception_is_one_commit(self):
+        path = "crates/xray-transport/vendor/aws-lc-sys/aws-lc/crypto/pem/pem_test.cc"
+        begin, end = ("-----%s RSA PRIVATE KEY-----" % word for word in ("BEGIN", "END"))
+        key = "\n".join([begin, "MIIEowIBAAKCAQEA" + "q8Zk3" * 20, end])
+        # As the job scans, by history: a folder has no commit to hold the exception to.
+        self.assertIn((path, "private-key"), self.scan({path: key}, history=True))
+
+    def test_websocket_sample_key_exception_is_narrow(self):
+        paths = ["crates/%s/tests/httpupgrade_key_fallback_tests.rs" % name for name in ("xray-core-rs", "xray-transport")]
+        sample = "dGhlIHNhbXBsZSBub25jZQ" + "=="
+        lines = ['    "headers":{"Sec-WebSocket-Key":"%s"}}}}]', '        &[("Sec-WebSocket-Key", "%s")][..],']
+        reviewed = {path: line % sample + "\n" for path, line in zip(paths, lines)}
+        self.assertEqual(self.scan(reviewed), set())
+        other = "q7Zk3vXw9Rt2" + "LmPb5sYc1A=="
+        changed = {path: line % other + "\n" for path, line in zip(paths, lines)}
+        outside = {"unreviewed/" + path: content for path, content in reviewed.items()}
+        for path in changed:
+            self.assertIn((path, "generic-api-key"), self.scan(changed))
+        for path in outside:
+            self.assertIn((path, "generic-api-key"), self.scan(outside))
+
     def test_v090_evidence_exceptions_are_narrow(self):
         base = "docs/device-results/2026-11-02-v090-candidate/"
         names = ("performance-protocols/manifest.json",
@@ -581,7 +602,7 @@ class EvidenceAllowlists(unittest.TestCase):
             "unreviewed.json": signed,
         }), {(name, "generic-api-key") for name in (path, "unreviewed.json")})
 
-    def scan(self, files):
+    def scan(self, files, history=False):
         binary = os.environ["GITLEAKS_BINARY"]
         with tempfile.TemporaryDirectory(prefix="xray-gitleaks-guards-") as name:
             root = Path(name)
@@ -592,8 +613,12 @@ class EvidenceAllowlists(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content)
             report = root / "report.json"
+            if history:
+                author = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+                for command in (["init", "-q"], ["add", "-A"], [*author, "commit", "-qm", "planted"]):
+                    subprocess.run(["git", *command], cwd=source, check=True)
             result = subprocess.run(
-                [binary, "dir", ".", "--config", str(ROOT / ".gitleaks.toml"),
+                [binary, "git" if history else "dir", ".", "--config", str(ROOT / ".gitleaks.toml"),
                  "--redact=100", "--no-banner", "--report-format", "json",
                  "--report-path", str(report)],
                 cwd=source, capture_output=True, text=True, timeout=60,

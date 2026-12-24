@@ -1,0 +1,6 @@
+[advisories]
+# curve25519-dalek below 5.1.0 multiplies wrongly in its AVX-512 backend. That
+# backend is compiled only by a nightly toolchain, and the core is built by the
+# stable one in rust-toolchain.toml. The fixed line needs x25519-dalek and the
+# crates above it to move first.
+ignore = ["RUSTSEC-2026-0620"]

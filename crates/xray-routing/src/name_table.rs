@@ -328,9 +328,9 @@ mod tests {
         assert_eq!(set, table(&["c.test", "a.test", "b.test"]));
     }
 
-    /// Names that differ in one byte, at any place and of any length, spread as
-    /// evenly as chance would have them: a hash that left bytes out or a tag
-    /// that said nothing would show here.
+    /// Names that differ in one byte, at any place and of any length, spread
+    /// over the table whatever its key: a hash that left bytes out or a tag that
+    /// said nothing would show here.
     #[test]
     fn close_names_spread_over_the_table() {
         let key = HashKey::random();
@@ -356,12 +356,48 @@ mod tests {
             .map(|&count| (f64::from(count) - mean).powi(2) / mean)
             .sum::<f64>()
             / slots as f64;
-        // One is chance itself; with 4,096 slots its own scatter is about 0.02.
-        assert!((0.8..1.2).contains(&spread), "slots: {spread}");
+        // One is chance itself. Names this close keep a trace of their order: over 6,000 keys
+        // the middle was 1.17 and the most 1.28. With one byte of a word left out it is above 2.
+        assert!((0.8..1.5).contains(&spread), "slots: {spread}");
         let used = tags.iter().filter(|&&count| count > 0).count();
         let most = tags.iter().max().unwrap();
         assert_eq!(used, 128);
         assert!(*most < 2 * total / 128, "tags: {most} of {total}");
+    }
+
+    /// What the spread is for: a lookup in a table three quarters full takes the
+    /// steps that chance gives it, 2.5 for a name that is there and 8.5 for one
+    /// that is not.
+    #[test]
+    fn a_lookup_takes_the_steps_of_chance() {
+        const NAMES: usize = 40_000;
+        let name = |index: usize| format!("site-{index}.example");
+        let mut builder = NameTableBuilder::default();
+        (0..NAMES).for_each(|index| builder.push(&name(index)));
+        let set = builder.build().unwrap();
+        let slots = set.tags.len();
+        let steps = |name: &str| {
+            let (mut slot, tag) = place_of(set.key, name.as_bytes(), slots);
+            let mut steps = 1;
+            while set.tags[slot] != EMPTY {
+                if set.tags[slot] == tag {
+                    let (from, to) = name_at(&set.text, set.places[slot] as usize);
+                    if &set.text[from..to] == name.as_bytes() {
+                        break;
+                    }
+                }
+                slot = next_slot(slot, slots);
+                steps += 1;
+            }
+            steps
+        };
+        let mean = |names: std::ops::Range<usize>| {
+            let count = names.len() as f64;
+            names.map(|index| steps(&name(index))).sum::<usize>() as f64 / count
+        };
+        let (found, absent) = (mean(0..NAMES), mean(NAMES..2 * NAMES));
+        assert!(found < 3.0, "found in {found} steps");
+        assert!(absent < 11.0, "absent after {absent} steps");
     }
 
     #[test]

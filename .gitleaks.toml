@@ -1087,3 +1087,23 @@ paths = [
   '''^docs/benchmarks/results/2026-10-30-xhttp-h3-send-budget/scripts/stream_ab\.py$''',
   '''^docs/benchmarks/results/2026-10-30-v26\.10\.21-three-engine/commands\.sh$''',
 ]
+
+# AWS-LC's own test keys and ASN.1 tags, in the published crate as it stood
+# under crates/xray-transport for one commit. The copy the core builds from is
+# vendor/aws-lc-sys, held to the crate's archive by check-vendored-sources.sh.
+[[allowlists]]
+description = "AWS-LC test vectors in the commit that first vendored the crate"
+condition = "AND"
+commits = ["55b9c8a40c95e15f0eabc6671288f100cf682bc7"]
+paths = ['''^crates/xray-transport/vendor/aws-lc-sys/aws-lc/''']
+
+[[allowlists]]
+description = "The sample Sec-WebSocket-Key of RFC 6455"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^crates/xray-core-rs/tests/httpupgrade_key_fallback_tests\.rs$''',
+  '''^crates/xray-transport/tests/httpupgrade_key_fallback_tests\.rs$''',
+]
+regexes = ['''^\s*("headers":\{|&\[\()"Sec-WebSocket-Key"[:,] ?"dGhlIHNhbXBsZSBub25jZQ=="''']
