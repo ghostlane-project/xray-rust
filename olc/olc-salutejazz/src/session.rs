@@ -513,9 +513,8 @@ impl Link {
     /// # Errors
     /// The timeout (`salutejazz wait for peer: ...`) or a closed session.
     pub async fn wait_for_peer(&self, timeout: Duration) -> Result<(), Error> {
-        let gone = || {
-            self.sh.closed.load(Ordering::Acquire) && self.sh.terminated.load(Ordering::Acquire)
-        };
+        let gone =
+            || self.sh.closed.load(Ordering::Acquire) && self.sh.terminated.load(Ordering::Acquire);
         self.sh
             .lanes
             .wait_for_peer(|| self.sh.current_plane(), gone, timeout)

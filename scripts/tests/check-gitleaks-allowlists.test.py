@@ -531,7 +531,7 @@ class EvidenceAllowlists(unittest.TestCase):
         # tok+/=0123456789abcdef) in the tests, the fake room and the vectors.
         reviewed = [
             "olc/interop/go-overlay/internal/gate/zz_rust_ktalkfake_test.go",
-            "olc/interop/vectors/00189eff/ktalk/credentials.json",
+            "olc/interop/vectors/41e5de09/ktalk/credentials.json",
             "olc/olc-jitsi/src/join.rs",
             "olc/olc-jitsi/src/reissue.rs",
             "olc/olc-jitsi/src/signal.rs",

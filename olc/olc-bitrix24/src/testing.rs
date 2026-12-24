@@ -287,3 +287,12 @@ pub(crate) async fn bounded<F: std::future::Future>(f: F) -> F::Output {
         .await
         .expect("the test did not end")
 }
+
+/// A vector file of the Go engine at the pin.
+pub(crate) fn engine_vectors(name: &str) -> serde_json::Value {
+    let path = olc_interop::engine_vectors_dir()
+        .join("bitrix24")
+        .join(name);
+    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_slice(&raw).unwrap()
+}

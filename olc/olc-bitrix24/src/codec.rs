@@ -368,13 +368,14 @@ pub(crate) fn ping(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     //! `codec_test.go` and `vectors_test.go`: the signalling's contract with
-    //! the Go engine, whose `testdata/bitrix24_signal.json` is copied here
-    //! byte for byte.
+    //! the Go engine, whose `testdata/bitrix24_signal.json` is
+    //! `bitrix24/signal.json` of the engine pin's vectors, byte for byte
+    //! (`olc/interop/regen.sh`).
 
     use super::*;
 
     fn vectors() -> Value {
-        serde_json::from_str(include_str!("../testdata/bitrix24_signal.json")).unwrap()
+        crate::testing::engine_vectors("signal.json")
     }
 
     fn members(v: &Value) -> Vec<Member> {

@@ -21,9 +21,10 @@ use tokio::sync::mpsc;
 
 use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarriers};
 use crate::config::{
-    Config, ConfigError, ENGINE_DION, ENGINE_INTEROP_P2P, ENGINE_INTEROP_PIPE, ENGINE_JITSI,
-    ENGINE_MTSLINK, ENGINE_MYTEAM, ENGINE_SALUTEJAZZ, ENGINE_VKCALLS, PROVIDER_JITSI,
-    PROVIDER_KTALK, PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
+    is_loopback_http_base, Config, ConfigError, ENGINE_BITRIX24, ENGINE_DION, ENGINE_INTEROP_P2P,
+    ENGINE_INTEROP_PIPE, ENGINE_JITSI, ENGINE_MTSLINK, ENGINE_MYTEAM, ENGINE_SALUTEJAZZ,
+    ENGINE_VKCALLS, PROVIDER_BITRIX24, PROVIDER_JITSI, PROVIDER_KTALK, PROVIDER_SALUTEJAZZ,
+    TRANSPORT_VP8CHANNEL,
 };
 use crate::lane::Lane;
 use crate::pipe::PipeLink;
@@ -50,6 +51,10 @@ pub enum LinkError {
     /// the room, the conference nor the token.
     #[error(transparent)]
     Ktalk(#[from] olc_ktalk::auth::AuthError),
+    /// Bitrix24's. The text holds neither the portal, the conference, a
+    /// token nor the media server.
+    #[error(transparent)]
+    Bitrix24(#[from] olc_bitrix24::Error),
     /// The settings.
     #[error(transparent)]
     Config(#[from] ConfigError),
@@ -82,6 +87,8 @@ pub enum Link {
     SaluteJazz(Arc<olc_salutejazz::Link>),
     /// The Jitsi carrier: datachannel over the bridge.
     Jitsi(Arc<olc_jitsi::link::Link>),
+    /// The Bitrix24 carrier: datachannel over its media server.
+    Bitrix24(Arc<olc_bitrix24::Link>),
     /// vp8channel over an engine that carries video.
     Vp8(Arc<Vp8Link>),
 }
@@ -176,6 +183,35 @@ async fn ktalk_config(cfg: &Config) -> Result<olc_jitsi::link::LinkConfig, LinkE
         frame,
         refresh: Some(refresh),
     })
+}
+
+/// Bitrix24's link settings: one guest for the tunnel, which asks the portal
+/// and the load balancer again at every join. `provider_base` and
+/// `engine_extra.ws_url` (tests only, loopback only) point the calls and the
+/// media server's socket at a fake.
+fn bitrix24_config(cfg: &Config) -> Result<olc_bitrix24::Config, LinkError> {
+    let base = cfg.checked_provider_base()?;
+    let ws_url = cfg.engine_extra.get("ws_url");
+    if let Some(url) = ws_url {
+        let loopback = url
+            .strip_prefix("ws://")
+            .is_some_and(|rest| is_loopback_http_base(&format!("http://{rest}")));
+        if !loopback {
+            return Err(ConfigError::WsUrl.into());
+        }
+    }
+    let name = cfg.participant_name();
+    let mut guest = olc_bitrix24::Refresh::new(&cfg.url, &name, crate::names::generate)
+        .map_err(olc_bitrix24::Error::Refresh)?;
+    if let Some(base) = base {
+        let base = base.trim_end_matches('/');
+        guest = guest.with_endpoints(base, &format!("{base}/v2/join"));
+    }
+    let mut settings = olc_bitrix24::Config::new(olc_bitrix24::refresher(guest));
+    settings.host_ip = cfg.host_ip()?;
+    settings.relay_only = cfg.relay_only()?;
+    settings.ws_url = ws_url.cloned();
+    Ok(settings)
 }
 
 impl DataSink for Lane {
@@ -299,6 +335,11 @@ impl Link {
                     olc_jitsi::link::Link::connect(settings, events).await?,
                 ))
             }
+            // Under its provider alone: there are no direct credentials to
+            // join with.
+            ENGINE_BITRIX24 if cfg.provider == PROVIDER_BITRIX24 => Ok(Link::Bitrix24(
+                olc_bitrix24::Link::connect(bitrix24_config(cfg)?, events).await?,
+            )),
             other => Err(ConfigError::Engine(other.to_owned()).into()),
         }
     }
@@ -315,6 +356,7 @@ impl Link {
             Link::Pipe(p) => p.wait_peer_settled().await,
             Link::SaluteJazz(j) => j.wait_peer_settled().await,
             Link::Jitsi(j) => j.wait_peer_settled().await,
+            Link::Bitrix24(b) => b.wait_peer_settled().await,
             Link::Vp8(v) => v.wait_peer_settled().await,
         }
     }
@@ -325,6 +367,7 @@ impl Link {
             Link::Pipe(p) => p.set_data(lane),
             Link::SaluteJazz(j) => j.set_data(lane.map(|l| l as Arc<dyn DataSink>)),
             Link::Jitsi(j) => j.set_data(lane.map(|l| l as Arc<dyn DataSink>)),
+            Link::Bitrix24(b) => b.set_data(lane.map(|l| l as Arc<dyn DataSink>)),
             Link::Vp8(_) => {}
         }
     }
@@ -353,6 +396,7 @@ impl Link {
             Link::Pipe(p) => p.set_datagram(sink),
             Link::SaluteJazz(j) => j.set_datagram(sink),
             Link::Jitsi(j) => j.set_datagram(sink),
+            Link::Bitrix24(b) => b.set_datagram(sink),
             Link::Vp8(v) => v.set_datagram(sink),
         }
     }
@@ -364,6 +408,7 @@ impl Link {
             Link::Pipe(p) => p.peer_seen(),
             Link::SaluteJazz(j) => j.peer_seen(),
             Link::Jitsi(j) => j.peer_seen(),
+            Link::Bitrix24(b) => b.peer_seen(),
             Link::Vp8(v) => v.peer_seen(),
         }
     }
@@ -375,6 +420,7 @@ impl Link {
             Link::Pipe(p) => p.can_send(),
             Link::SaluteJazz(j) => j.can_send(),
             Link::Jitsi(j) => j.can_send(),
+            Link::Bitrix24(b) => b.can_send(),
             Link::Vp8(v) => v.can_send(),
         }
     }
@@ -385,6 +431,7 @@ impl Link {
             Link::Pipe(p) => p.wait_ready(limit).await,
             Link::SaluteJazz(j) => j.wait_ready(limit).await,
             Link::Jitsi(j) => j.wait_ready(limit).await,
+            Link::Bitrix24(b) => b.wait_ready(limit).await,
             Link::Vp8(v) => v.wait_ready(limit, false).await,
         }
     }
@@ -398,6 +445,7 @@ impl Link {
             Link::Pipe(p) => p.send(payload).await,
             Link::SaluteJazz(j) => j.send(payload).await,
             Link::Jitsi(j) => j.send(payload).await,
+            Link::Bitrix24(b) => b.send(payload).await,
             Link::Vp8(v) => v.send(payload).await,
         }
     }
@@ -411,6 +459,7 @@ impl Link {
             Link::Pipe(p) => p.send_datagram(payload).await,
             Link::SaluteJazz(j) => j.send_datagram(payload).await,
             Link::Jitsi(j) => j.send_datagram(payload).await,
+            Link::Bitrix24(b) => b.send_datagram(payload).await,
             Link::Vp8(v) => v.send_datagram(payload),
         }
     }
@@ -434,6 +483,10 @@ impl Link {
                 .confirm_peer(peer_id)
                 .await
                 .map_err(|e| io::Error::other(format!("confirm peer: {e}"))),
+            Link::Bitrix24(b) => b
+                .confirm_peer(peer_id)
+                .await
+                .map_err(|e| io::Error::other(format!("confirm peer: {e}"))),
             Link::Vp8(v) => v
                 .confirm_peer(peer_id)
                 .map_err(|e| io::Error::other(format!("confirm peer: {e}"))),
@@ -445,6 +498,7 @@ impl Link {
         match self {
             Link::SaluteJazz(j) => j.reset_peer(),
             Link::Jitsi(j) => j.reset_peer(),
+            Link::Bitrix24(b) => b.reset_peer(),
             Link::Vp8(v) => v.reset_peer(),
             Link::Pipe(_) => {}
         }
@@ -465,6 +519,10 @@ impl Link {
                 .wait_for_peer(PEER_WAIT_TIMEOUT)
                 .await
                 .map_err(|e| io::Error::other(format!("wait for peer: {e}"))),
+            Link::Bitrix24(b) => b
+                .wait_for_peer(PEER_WAIT_TIMEOUT)
+                .await
+                .map_err(|e| io::Error::other(format!("wait for peer: {e}"))),
             Link::Vp8(v) => v
                 .wait_for_peer(PEER_WAIT_TIMEOUT)
                 .await
@@ -478,6 +536,7 @@ impl Link {
             Link::Pipe(p) => p.reconnect(reason),
             Link::SaluteJazz(j) => j.reconnect(reason),
             Link::Jitsi(j) => j.reconnect(reason),
+            Link::Bitrix24(b) => b.reconnect(reason),
             Link::Vp8(v) => v.reconnect(reason),
         }
     }
@@ -488,6 +547,7 @@ impl Link {
             Link::Pipe(p) => p.close().await,
             Link::SaluteJazz(j) => j.close().await,
             Link::Jitsi(j) => j.close().await,
+            Link::Bitrix24(b) => b.close().await,
             Link::Vp8(v) => v.close().await,
         }
     }
@@ -532,6 +592,10 @@ mod tests {
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","provider":"dion"}"#,
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"datachannel","engine":"dion"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","provider":"jitsi"}"#,
+                r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","transport":"vp8channel","provider":"bitrix24"}"#,
+                // No direct credentials: a media room is gone within seconds,
+                // so the engine runs under its provider alone.
+                r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","engine":"bitrix24"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","engine":"jitsi"}"#,
             ] {
                 let cfg = Config::from_json(json.as_bytes()).unwrap();
@@ -577,9 +641,9 @@ mod tests {
     const TALK_CONFERENCE: &str =
         "abcdefghijkl_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    /// The Talk service's three guest calls on loopback (plain HTTP): what
-    /// each request line was, in order.
-    async fn talk_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    /// A service's guest calls on loopback (plain HTTP), each answered by
+    /// `answer` from its request line: what each line was, in order.
+    async fn http_stub(answer: fn(&str) -> String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", ln.local_addr().unwrap());
@@ -615,13 +679,7 @@ mod tests {
                         }
                     }
                     let line = head.lines().next().unwrap_or("").to_owned();
-                    let body = if line.starts_with("GET /api/context") {
-                        "{}".to_owned()
-                    } else if line.starts_with("POST /api/authorize/session") {
-                        format!(r#"{{"token":"{TALK_TOKEN}"}}"#)
-                    } else {
-                        format!(r#"{{"allowAnonymous":true,"conferenceId":"{TALK_CONFERENCE}"}}"#)
-                    };
+                    let body = answer(&line);
                     log.lock().unwrap().push(line);
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -633,6 +691,40 @@ mod tests {
             }
         });
         (base, seen)
+    }
+
+    /// The Talk service's three guest calls.
+    async fn talk_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        http_stub(|line| {
+            if line.starts_with("GET /api/context") {
+                "{}".to_owned()
+            } else if line.starts_with("POST /api/authorize/session") {
+                format!(r#"{{"token":"{TALK_TOKEN}"}}"#)
+            } else {
+                format!(r#"{{"allowAnonymous":true,"conferenceId":"{TALK_CONFERENCE}"}}"#)
+            }
+        })
+        .await
+    }
+
+    /// A Bitrix24 portal's three calls and the load balancer's join.
+    async fn bitrix_stub() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        http_stub(|line| {
+            if line.starts_with("GET /video/") {
+                "conferenceId: '8800880', chatId: '7700770', alias: 'abcd1234', \
+                 bitrix_sessid: '0123456789abcdef'"
+                    .to_owned()
+            } else if line.starts_with("POST /rest/") {
+                r#"{"result":{"userToken":"made.user.token"}}"#.to_owned()
+            } else if line.starts_with("POST /bitrix/") {
+                r#"{"status":"success","data":{"success":true,"call":{"UUID":"made-up-call"},"callToken":"made.call.token"}}"#
+                    .to_owned()
+            } else {
+                r#"{"result":{"roomData":"made-up-room-data","mediaServerUrl":"wss://media.example.test/rtc"}}"#
+                    .to_owned()
+            }
+        })
+        .await
     }
 
     /// A Talk link asks the service for a guest (context, session, room, in
@@ -722,6 +814,69 @@ mod tests {
             olc_ktalk::identity::ACCEPT_LANGUAGE,
             olc_net::ws::ACCEPT_LANGUAGE
         );
+    }
+
+    /// A conference link asks the portal for a guest (page, register, join,
+    /// balancer), then dials the media server the fake's `ws_url` names, on a
+    /// closed port: the join ends and the error names nothing.
+    #[tokio::test]
+    async fn a_bitrix24_link_issues_then_dials_the_media_server() {
+        crate::testing::bounded_for(Duration::from_secs(20), async {
+            let (base, seen) = bitrix_stub().await;
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = closed.local_addr().unwrap().port();
+            drop(closed);
+            let json = format!(
+                r#"{{"url":"https://acme.bitrix24.ru/video/abcd1234","key":"k","provider":"bitrix24","ice_local_ip":"127.0.0.1","provider_base":"{base}","engine_extra":{{"ws_url":"ws://127.0.0.1:{port}/rtc"}}}}"#
+            );
+            let Err(err) = pick(&json).await else {
+                panic!("a join on a closed port connected");
+            };
+            let text = err.to_string();
+            assert!(text.starts_with("bitrix24: dial signalling"), "{err:?}");
+            let lines = seen.lock().unwrap().clone();
+            let starts = [
+                "GET /video/abcd1234 ",
+                "POST /rest/call.user.register.json ",
+                "POST /bitrix/services/main/ajax.php?action=call.Call.tryJoinCall",
+                "POST /v2/join?mustCreate=false ",
+            ];
+            assert_eq!(lines.len(), starts.len(), "{lines:?}");
+            for (line, start) in lines.iter().zip(starts) {
+                assert!(line.starts_with(start), "{line}");
+            }
+            for shown in [text, format!("{err:?}")] {
+                for secret in ["acme", "abcd1234", "made-up-room-data", "made.call.token"] {
+                    assert!(!shown.contains(secret), "{shown}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The fake's `ws_url` names a loopback `ws://` address and nothing else.
+    #[tokio::test]
+    async fn a_bitrix24_ws_url_off_loopback_is_refused_before_any_call() {
+        crate::testing::bounded_for(Duration::from_secs(10), async {
+            let (base, seen) = bitrix_stub().await;
+            for bad in [
+                "ws://10.0.0.1/rtc",
+                "wss://127.0.0.1/rtc",
+                "ws://127.0.0.1@acme.bitrix24.ru/rtc",
+            ] {
+                let json = format!(
+                    r#"{{"url":"acme.bitrix24.ru/abcd1234","key":"k","provider":"bitrix24","ice_local_ip":"127.0.0.1","provider_base":"{base}","engine_extra":{{"ws_url":"{bad}"}}}}"#
+                );
+                let Err(err) = pick(&json).await else {
+                    panic!("{bad} connected");
+                };
+                let text = err.to_string();
+                assert!(text.contains("ws_url"), "{err:?}");
+                assert!(!text.contains("10.0.0") && !text.contains("acme"), "{text}");
+            }
+            assert!(seen.lock().unwrap().is_empty());
+        })
+        .await;
     }
 
     /// A carrier's engine in memory: VP9 for MTS Link, VP8 for VK Calls.

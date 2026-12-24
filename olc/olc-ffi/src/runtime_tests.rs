@@ -880,6 +880,7 @@ fn a_start_refuses_what_go_refuses() {
     // VK Teams by the name a line gives it (the 1.0.531 apps refused it here).
     assert_eq!(rt.set_provider("vkteams".into()), Ok(()));
     assert_eq!(rt.set_provider("myteam".into()), Ok(()));
+    assert_eq!(rt.set_provider("bitrix24".into()), Ok(()));
     assert_eq!(
         rt.set_transport("carrier-pigeon".into())
             .unwrap_err()

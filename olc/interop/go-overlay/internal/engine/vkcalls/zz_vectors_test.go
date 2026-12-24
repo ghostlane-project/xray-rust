@@ -1267,14 +1267,14 @@ func zzURL(t *testing.T) {
 	}
 	for i := range cases {
 		c := &cases[i]
-		got, err := signalingURL(c.Endpoint)
+		got, err := signalingURL(c.Endpoint, vkProfile)
 		if err != nil {
 			if !errors.Is(err, ErrSignalingEndpoint) {
 				t.Fatalf("%s: %v", c.Name, err)
 			}
 			c.Error = err.Error()
 		}
-		c.URL, c.Self = got, selfParticipant(c.Endpoint)
+		c.URL, c.Self = got, selfParticipant(c.Endpoint, vkProfile)
 	}
 	if cases[0].Error != "" || !strings.Contains(cases[0].URL, "peerId=10020030040") {
 		t.Fatalf("the issued endpoint became %q", cases[0].URL)

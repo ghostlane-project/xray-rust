@@ -49,11 +49,16 @@ pub(crate) fn signal_url(media_url: &str, room_data: &str) -> Result<String, Dia
     if !plain {
         return Err(DialError::MediaUrl);
     }
-    Ok(format!(
-        "{media_url}?auto_subscribe=1&sdk=js&version=1.6.7&protocol=8&roomData={}\
+    Ok(with_query(media_url, room_data))
+}
+
+/// `base` with the web client's query, whatever the address.
+pub(crate) fn with_query(base: &str, room_data: &str) -> String {
+    format!(
+        "{base}?auto_subscribe=1&sdk=js&version=1.6.7&protocol=8&roomData={}\
          &clientVersion=1.0.0&clientPlatform=web",
         query_escape(room_data)
-    ))
+    )
 }
 
 /// The interval between pings, the join's (seconds) or the default.

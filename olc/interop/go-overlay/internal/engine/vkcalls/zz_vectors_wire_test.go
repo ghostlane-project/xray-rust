@@ -325,7 +325,7 @@ func zzFrames(t *testing.T) {
 	sfu := zzNewSFU(t)
 	host := sfu.ln.Addr().String()
 	query := "/ws2?conversationId=c&peerId=10020030040&token=join-token&userId=100200300400&entityType=USER"
-	client, err := dialSignaling(context.Background(), "ws://"+host+query, nil)
+	client, err := dialSignaling(context.Background(), "ws://"+host+query, vkProfile, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

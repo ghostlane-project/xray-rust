@@ -130,7 +130,7 @@ is a complete build at a pinned commit.
 - What works in the Ghostlane apps today is what the
   [app repository](https://github.com/ghostlane-project/ghostlane) says.
 - The olcRTC client on this branch reaches six meeting services: Sber
-  SaluteJazz, VK Calls, VK Teams, MTS Link, DION and Kontur Talk.
+  SaluteJazz, VK Calls, VK Teams, MTS Link, DION, Kontur Talk and Bitrix24.
 - No independent security audit: upstream says so of the proxy core in its
   [security policy](SECURITY.md), and none is recorded here for what we added.
 

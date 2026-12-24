@@ -128,49 +128,49 @@
     "name": "https",
     "endpoint": "https://videowebrtc.okcdn.ru/ws2?token=t\u0026userId=5",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: %!w(\u003cnil\u003e)",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": "5"
    },
    {
     "name": "http",
     "endpoint": "http://127.0.0.1/ws2?userId=5",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: %!w(\u003cnil\u003e)",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": "5"
    },
    {
     "name": "no scheme",
     "endpoint": "videowebrtc.okcdn.ru/ws2?token=t\u0026userId=5",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: %!w(\u003cnil\u003e)",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": "5"
    },
    {
     "name": "scheme-relative",
     "endpoint": "//videowebrtc.okcdn.ru/ws2?userId=5",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: %!w(\u003cnil\u003e)",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": "5"
    },
    {
     "name": "empty",
     "endpoint": "",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: %!w(\u003cnil\u003e)",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": ""
    },
    {
     "name": "a control byte",
     "endpoint": "wss://h.okcdn.ru/ws2?userId=5",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: parse \"wss://h.okcdn.ru/ws2?userId=5\\x7f\": net/url: invalid control character in URL",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": ""
    },
    {
     "name": "a scheme with nothing in front",
     "endpoint": "://nothing",
     "url": "",
-    "error": "vkcalls: invalid signaling endpoint: parse \"://nothing\": missing protocol scheme",
+    "error": "vkcalls: invalid signaling endpoint",
     "self": ""
    }
   ],

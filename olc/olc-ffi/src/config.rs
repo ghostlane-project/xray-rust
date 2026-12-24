@@ -27,8 +27,9 @@ pub const CARRIED_TRANSPORTS: &[&str] = &[TRANSPORT_DATACHANNEL, TRANSPORT_VP8];
 /// `providerNone`: the room is an engine's URL, dialed directly.
 pub const PROVIDER_NONE: &str = "none";
 /// The providers this build carries: the client's (SaluteJazz, MTS Link,
-/// VK Calls, VK Teams, DION, Jitsi, Kontur Talk) and `none`; `set_provider` refuses any other, as Go refuses
-/// one it was built without (telemost, wbstream, max are not ported). VK Teams
+/// VK Calls, VK Teams, DION, Jitsi, Kontur Talk, Bitrix24) and `none`;
+/// `set_provider` refuses any other, as Go refuses one it was built without
+/// (telemost, wbstream, max are not ported). VK Teams
 /// answers to both of its names, `myteam` and `vkteams`, as the client does: a
 /// line names the carrier `vkteams`, and the app hands that name on as it is.
 pub const PROVIDERS: &[&str] = &[
@@ -41,6 +42,7 @@ pub const PROVIDERS: &[&str] = &[
     olc_client::config::PROVIDER_DION,
     olc_client::config::PROVIDER_JITSI,
     olc_client::config::PROVIDER_KTALK,
+    olc_client::config::PROVIDER_BITRIX24,
 ];
 /// The engine `none` reaches: the interop hub's pipe (`interop-pipe`),
 /// whose rooms are `tcp://host:port/name`.
@@ -631,6 +633,46 @@ mod tests {
         c.transport = "datachannel".into();
         c.provider = "zoom".into();
         assert!(c.validate().is_err());
+    }
+
+    /// The whole list of carriers the core says it has: an app treats a name
+    /// it does not find as unknown to the core.
+    #[test]
+    fn the_providers_are_these() {
+        assert_eq!(
+            PROVIDERS,
+            [
+                "none",
+                "salutejazz",
+                "mtslink",
+                "vkcalls",
+                "myteam",
+                "vkteams",
+                "dion",
+                "jitsi",
+                "ktalk",
+                "bitrix24",
+            ]
+        );
+    }
+
+    /// Bitrix24 is a provider the runtime takes, on datachannel alone; its
+    /// engine takes no direct credentials.
+    #[test]
+    fn set_provider_takes_bitrix24() {
+        assert!(PROVIDERS.contains(&"bitrix24"));
+        assert!(!direct_engine("bitrix24"));
+        let mut c = RuntimeConfig::default();
+        c.key_hex = "00".repeat(32);
+        c.provider = "bitrix24".into();
+        c.transport = "datachannel".into();
+        c.room = "acme.bitrix24.ru/abcd1234".into();
+        assert_eq!(c.validate(), Ok(()));
+        c.transport = "vp8channel".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "invalid mobile runtime configuration: transport \"vp8channel\" for engine \"bitrix24\""
+        );
     }
 
     /// DION is a provider the runtime takes, on vp8channel alone, and a

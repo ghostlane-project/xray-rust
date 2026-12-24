@@ -39,6 +39,11 @@ pub const ENGINE_DION: &str = "dion";
 /// The Jitsi engine: XMPP signalling, the bridge's data channel; datachannel
 /// transport alone (no video track, no vp8channel).
 pub const ENGINE_JITSI: &str = "jitsi";
+/// The Bitrix24 conference carrier's engine: the media server's data channel;
+/// datachannel transport alone. It runs under its provider alone, since a
+/// media room that is not entered within seconds is gone and each join asks
+/// for its own credentials.
+pub const ENGINE_BITRIX24: &str = "bitrix24";
 
 /// No auth provider: the engine joins `url` with `token` and `room_id` as
 /// given (Go's `none`, the default).
@@ -73,6 +78,10 @@ pub const PROVIDER_JITSI: &str = "jitsi";
 /// Jitsi, over `datachannel`; a guest's credentials come from the service's
 /// guest-session API.
 pub const PROVIDER_KTALK: &str = "ktalk";
+/// Bitrix24's auth provider: `url` is the conference's link,
+/// `<portal>/<alias>` or `https://<portal>/video/<alias>`; a guest joins the
+/// call a host holds there.
+pub const PROVIDER_BITRIX24: &str = "bitrix24";
 
 /// The ICE mode the client side asks of a carrier whose room link names
 /// none (`linkRole`'s `DefaultICE`, `internal/client/link.go:846-852`,
@@ -96,13 +105,14 @@ pub struct Config {
     pub url: String,
     /// The engine (`engine.name`): [`ENGINE_INTEROP_PIPE`] when empty, or
     /// [`ENGINE_SALUTEJAZZ`], [`ENGINE_INTEROP_P2P`], [`ENGINE_MTSLINK`],
-    /// [`ENGINE_VKCALLS`], [`ENGINE_MYTEAM`], [`ENGINE_DION`], [`ENGINE_JITSI`]; a provider's own engine when it
-    /// names one.
+    /// [`ENGINE_VKCALLS`], [`ENGINE_MYTEAM`], [`ENGINE_DION`], [`ENGINE_JITSI`],
+    /// [`ENGINE_BITRIX24`]; a provider's own engine when it names one.
     #[serde(default)]
     pub engine: String,
     /// The auth provider (`auth.provider`): [`PROVIDER_NONE`] when empty, or
     /// [`PROVIDER_SALUTEJAZZ`], [`PROVIDER_MTSLINK`], [`PROVIDER_VKCALLS`],
-    /// [`PROVIDER_MYTEAM`], [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`].
+    /// [`PROVIDER_MYTEAM`], [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`],
+    /// [`PROVIDER_BITRIX24`].
     #[serde(default)]
     pub provider: String,
     /// `engine.Credentials.Extra` for a carrier's engine joined without its
@@ -281,13 +291,13 @@ pub enum ConfigError {
     Rule(String),
     /// An engine the port does not carry.
     #[error(
-        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi and ktalk (datachannel) and interop-p2p, mtslink, vkcalls, myteam (also under the vkteams name) and dion (vp8channel)"
+        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi, ktalk and bitrix24 (datachannel) and interop-p2p, mtslink, vkcalls, myteam (also under the vkteams name) and dion (vp8channel)"
     )]
     Engine(String),
     /// A provider the port does not carry, or one whose engine is not the
     /// one named.
     #[error(
-        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, myteam (also under the vkteams name), dion, jitsi and ktalk"
+        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, myteam (also under the vkteams name), dion, jitsi, ktalk and bitrix24"
     )]
     Provider(String),
     /// `ice_local_ip` is not an address.
@@ -300,6 +310,10 @@ pub enum ConfigError {
     /// only. The text holds no part of the value.
     #[error("provider_base must be an http:// or https:// URL on a loopback host")]
     ProviderBase,
+    /// Bitrix24's `engine_extra.ws_url` is a test seam and names a loopback
+    /// `ws://` address only. The text holds no part of the value.
+    #[error("engine_extra.ws_url must be a ws:// URL on a loopback host")]
+    WsUrl,
     /// The SOCKS listen address cannot be used (`ErrInvalidConfig`).
     #[error("invalid config: {0}")]
     Socks(&'static str),
@@ -424,10 +438,17 @@ impl Config {
     /// Teams room by its host alone: an MTS join link names the owner's
     /// account and the event (Go's gate withholds both ids), a VK Calls or
     /// VK Teams join link is the call's whole secret, and an engine's own URL
-    /// carries the guest's tokens. A room under a provider or engine the client does not know is
-    /// `<hidden>`. Another engine's room is an address and is named as it is.
+    /// carries the guest's tokens. A Bitrix24 conference by the service's
+    /// name alone: its portal is as secret as its alias. A room under a
+    /// provider or engine the client does not know is `<hidden>`. Another engine's room is an address and is named as it is.
     #[must_use]
     pub fn room_label(&self, room: &str) -> String {
+        if [self.provider.as_str(), self.engine.as_str()].contains(&PROVIDER_BITRIX24) {
+            return match olc_bitrix24::room::parse_room(room) {
+                Ok(_) => "bitrix24/<hidden>".to_owned(),
+                Err(_) => "<malformed room link>".to_owned(),
+            };
+        }
         if self.is_video_carrier() {
             return match link_host(room) {
                 Some(host) => format!("{host}/<hidden>"),
@@ -512,6 +533,9 @@ impl Config {
                 if self.engine.is_empty() || self.engine == ENGINE_JITSI =>
             {
                 Ok(ENGINE_JITSI)
+            }
+            PROVIDER_BITRIX24 if self.engine.is_empty() || self.engine == ENGINE_BITRIX24 => {
+                Ok(ENGINE_BITRIX24)
             }
             other => Err(ConfigError::Provider(other.to_owned())),
         }
@@ -938,6 +962,67 @@ mod tests {
             cfg.room_label("https://acme.ktalk.example/abcdefghijkl"),
             "acme.ktalk.example/<hidden>"
         );
+    }
+
+    /// Bitrix24's provider and engine are one name, over datachannel alone.
+    #[test]
+    fn the_bitrix24_provider_runs_bitrix24_over_datachannel() {
+        let cfg = |raw: &str| Config::from_json(raw.as_bytes()).unwrap();
+        for json in [
+            r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","provider":"bitrix24"}"#,
+            r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","provider":"bitrix24","engine":"bitrix24"}"#,
+            r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","engine":"bitrix24"}"#,
+        ] {
+            assert_eq!(cfg(json).engine_name(), Ok("bitrix24"), "{json}");
+        }
+        assert_eq!(
+            cfg(r#"{"url":"u","key":"k","provider":"bitrix24","engine":"jitsi"}"#).engine_name(),
+            Err(ConfigError::Provider("bitrix24".to_owned()))
+        );
+        assert!(!Config::engine_carries_video("bitrix24"));
+    }
+
+    /// A conference's link names its portal and its alias: no label and no
+    /// `Debug` shows either, in any spelling of the link or of the carrier.
+    #[test]
+    fn a_bitrix24_room_is_hidden() {
+        for room in [
+            "acme.bitrix24.ru/abcd1234",
+            "https://acme.bitrix24.ru/video/abcd1234",
+            "HTTPS://ACME.bitrix24.ru/abcd1234?x=1",
+        ] {
+            for who in [r#""provider":"bitrix24""#, r#""engine":"bitrix24""#] {
+                let cfg = Config::from_json(
+                    format!(r#"{{"url":"{room}","rooms":["{room}"],"key":"k",{who}}}"#).as_bytes(),
+                )
+                .unwrap();
+                assert_eq!(cfg.room_label(room), "bitrix24/<hidden>", "{room}");
+                let shown = format!("{cfg:?}");
+                for secret in ["acme", "ACME", "abcd1234"] {
+                    assert!(!shown.contains(secret), "{room}: {shown}");
+                }
+            }
+        }
+        let cfg = Config::from_json(br#"{"url":"x","key":"k","provider":"bitrix24"}"#).unwrap();
+        assert_eq!(cfg.room_label("abcd1234"), "<malformed room link>");
+        assert_eq!(
+            cfg.room_label("https://acme.bitrix24.example/abcd1234"),
+            "<malformed room link>"
+        );
+        // A spelling the client does not know is no carrier, and hides all.
+        for name in ["Bitrix24", "bitrix", "bitrix24 "] {
+            let cfg = Config::from_json(
+                format!(r#"{{"url":"acme.bitrix24.ru/abcd1234","key":"k","provider":"{name}"}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert!(cfg.engine_name().is_err(), "{name:?}");
+            let shown = format!("{cfg:?} {}", cfg.room_label("acme.bitrix24.ru/abcd1234"));
+            assert!(
+                !shown.contains("acme") && !shown.contains("abcd1234"),
+                "{shown}"
+            );
+        }
     }
 
     /// The client takes canonical names; a Talk spelling it does not know

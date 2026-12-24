@@ -1,5 +1,5 @@
 {
- "pin": "00189effcb03c7a3ca1f5a8d0dc46b8f64283b7e",
+ "pin": "41e5de0913b99c1a9cdda5cf482e974104e131a7",
  "generator": "internal/engine/jitsi/zz_vectors_talk_test.go",
  "sources": [
   "internal/engine/jitsi/seqframe.go, jitsi.go, relaywindow.go, presence.go, reissue.go, withhold.go",

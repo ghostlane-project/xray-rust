@@ -160,6 +160,7 @@ fn config(issue: Issue) -> Config {
         issue,
         host_ip: Some(LOOPBACK),
         relay_only: false,
+        ws_url: None,
     }
 }
 
@@ -332,6 +333,28 @@ async fn a_host_and_a_guest_carry_bytes_both_ways() {
         g.link.send(b"x").await.unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
+}
+
+/// The tests' fakes: `ws_url` replaces the media server the join names, and
+/// the socket carries the same query to it.
+#[tokio::test]
+async fn a_ws_url_replaces_the_joins_media_server() {
+    let f = FakeSfu::start().await;
+    let provider = Arc::new(Provider::default());
+    let elsewhere = "wss://media.example.test/rtc";
+    let mut cfg = config(issue_of(&provider, &guest(0), "a", elsewhere));
+    cfg.ws_url = Some(f.url().replacen("wss://", "ws://", 1));
+    let (sh, requests, _events) = built(cfg);
+    let link = Link::start(sh, requests, creds(&guest(0), "a", elsewhere))
+        .await
+        .unwrap();
+    assert_eq!(f.dials(), 1);
+    let (target, _) = f.upgrade_seen().await;
+    assert!(
+        target.starts_with("/rtc?auto_subscribe=1&sdk=js&"),
+        "{target}"
+    );
+    link.close().await;
 }
 
 #[tokio::test]

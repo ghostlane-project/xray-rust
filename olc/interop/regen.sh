@@ -105,6 +105,10 @@ expected=(
 	dion/refusal_wss.json
 	# The offer (a text of its own, and the frame's params).
 	dion/offer.json dion/offer.sdp
+	# Bitrix24 (engine pin only): the engine's own two vector files, which its
+	# tests hold it to (testdata of internal/auth/bitrix24 and
+	# internal/engine/bitrix24), copied as they are; olc-bitrix24 replays them.
+	bitrix24/auth.json bitrix24/signal.json
 )
 # internal/zzvectors' own generator (olc-net: Go's form encoding and its
 # Set-Cookie rules) writes net/; its files are expected once it is there.
@@ -126,6 +130,9 @@ for run in 1 2; do
 	mkdir -p "$out"
 	OLC_VECTORS_OUT=$out OLC_VECTORS_PIN=$OLC_PIN GOFLAGS=-mod=readonly \
 		go test -count=1 -tags "$OLC_GO_TAGS" -run '^TestZZVectors(Talk)?$' "${pkgs[@]}"
+	mkdir -p "$out/bitrix24"
+	cp internal/auth/bitrix24/testdata/bitrix24_auth.json "$out/bitrix24/auth.json"
+	cp internal/engine/bitrix24/testdata/bitrix24_signal.json "$out/bitrix24/signal.json"
 done
 cd "$OLC_INTEROP"
 olc_guard "$engine"

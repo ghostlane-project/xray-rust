@@ -634,7 +634,7 @@ func (f *FakeVK) serveWS(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// The socket as the engine dials it.
-	if want, wantErr := signalingURL(guest.endpoint); wantErr != nil {
+	if want, wantErr := signalingURL(guest.endpoint, vkProfile); wantErr != nil {
 		room.trip(leg, "the endpoint: %v", wantErr)
 	} else if _, query, _ := strings.Cut(want, "?"); query != req.URL.RawQuery {
 		room.trip(leg, "the socket's query is not the engine's: %d bytes of %d values, the engine's has %d bytes",

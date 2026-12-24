@@ -228,6 +228,10 @@ pub struct Config {
     pub host_ip: Option<IpAddr>,
     /// Only relayed candidates.
     pub relay_only: bool,
+    /// For a test against a fake service only: the socket is dialled at this
+    /// address instead of the media server a join names, with the same query.
+    /// Whoever sets it holds it to loopback.
+    pub ws_url: Option<String>,
 }
 
 impl Config {
@@ -238,6 +242,7 @@ impl Config {
             issue,
             host_ip: None,
             relay_only: false,
+            ws_url: None,
         }
     }
 }
@@ -313,6 +318,8 @@ pub(crate) struct Seams {
 pub(crate) struct Shared {
     issue: Issue,
     relay_only: bool,
+    /// [`Config::ws_url`].
+    ws_url: Option<String>,
     host_ip: IpAddr,
     crypto: Arc<CryptoProvider>,
     events: mpsc::Sender<LinkEvent>,
@@ -768,6 +775,7 @@ impl Shared {
             Shared {
                 issue: cfg.issue,
                 relay_only: cfg.relay_only,
+                ws_url: cfg.ws_url,
                 host_ip,
                 crypto: olc_rtc::crypto(),
                 events,
@@ -1061,8 +1069,11 @@ impl Shared {
 
     /// Dials the call's socket and waits for both peer connections.
     async fn open(self: &Arc<Self>, call: &Arc<Call>, creds: &Credentials) -> Result<(), Error> {
-        let url = signal::signal_url(&creds.media_url, &creds.room_data)
-            .map_err(|e| call.dial_error(e))?;
+        let url = match &self.ws_url {
+            Some(fake) => signal::with_query(fake, &creds.room_data),
+            None => signal::signal_url(&creds.media_url, &creds.room_data)
+                .map_err(|e| call.dial_error(e))?,
+        };
         let url = Zeroizing::new(url);
         let dialled = tokio::select! {
             d = signal::dial(&url, &creds.origin) => d,

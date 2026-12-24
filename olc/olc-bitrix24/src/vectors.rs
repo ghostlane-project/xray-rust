@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The golden vectors of the Go engine's guest path, replayed.
-//! `testdata/bitrix24_auth.json` is the engine's
+//! `bitrix24/auth.json` of the engine pin's vectors is the engine's
 //! `internal/auth/bitrix24/testdata/bitrix24_auth.json`, which its
-//! `vectors_test.go` writes, copied byte for byte. The `ask` rows and the
+//! `vectors_test.go` writes, copied byte for byte by `olc/interop/regen.sh`.
+//! The `ask` rows and the
 //! host's balancer body are the host's half, which this crate does not have.
 
 use serde_json::Value;
@@ -15,7 +16,7 @@ use crate::testing::{bounded, Answer, Fake, Step, CALL_TOKEN, GUEST_TOKEN};
 use crate::{guest, identity, slb};
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../testdata/bitrix24_auth.json")).unwrap()
+    crate::testing::engine_vectors("auth.json")
 }
 
 fn str_of(v: &Value) -> &str {

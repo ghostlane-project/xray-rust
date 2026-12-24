@@ -11,6 +11,7 @@ publish = false
 ghostlane-atomic64.workspace = true
 ghostlane-runtime = { path = "../../crates/ghostlane-runtime" }
 libc.workspace = true
+olc-bitrix24 = { path = "../olc-bitrix24" }
 olc-dion = { path = "../olc-dion" }
 olc-jitsi = { path = "../olc-jitsi" }
 olc-ktalk = { path = "../olc-ktalk" }
@@ -44,7 +45,7 @@ shaped-tls = ["olc-net/shaped-tls"]
 # configures it (Chrome's ClientHello and certificate); a build for a
 # censored network needs it. Built on a GitHub runner: it needs cmake and
 # libclang.
-boring = ["olc-salutejazz/boring"]
+boring = ["olc-bitrix24/boring", "olc-salutejazz/boring"]
 # A test build only: the Jitsi carrier's relay-only test hook
 # (`OLCRTC_TEST_ICE_RELAY=turns443`). No shipped build enables it.
 ice-test-relay = ["olc-jitsi/ice-test-relay"]

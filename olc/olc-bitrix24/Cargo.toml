@@ -29,6 +29,7 @@ boring = ["olc-rtc/boring"]
 
 [dev-dependencies]
 base64.workspace = true
+olc-interop = { path = "../interop/oracle-client" }
 olc-wire = { path = "../olc-wire" }
 sha1.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

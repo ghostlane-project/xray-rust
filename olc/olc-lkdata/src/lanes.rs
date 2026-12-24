@@ -75,7 +75,10 @@ impl Lanes {
 
     /// Where datagrams go (`OnDatagram`).
     pub fn set_datagram(&self, sink: Option<DatagramSink>) {
-        *self.datagram.write().unwrap_or_else(PoisonError::into_inner) = sink;
+        *self
+            .datagram
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = sink;
     }
 
     /// Resolves at the next [`Lanes::wake`] or lane opening.
@@ -191,8 +194,7 @@ impl Lanes {
             self.await_relay_window(plane, &key, epoch).await?;
         } else {
             let over = peer.buffered_amount(chan).is_none_or(|n| n > HIGH_WATER)
-                || (!key.is_empty()
-                    && lock(&plane.win).over(&key, DATAGRAM_SLACK, Instant::now()));
+                || (!key.is_empty() && lock(&plane.win).over(&key, DATAGRAM_SLACK, Instant::now()));
             if over {
                 plane.drop_lossy();
                 return Ok(());
@@ -439,15 +441,22 @@ impl Lanes {
             if self.is_closed() {
                 return false;
             }
+            // The send buffer is waited on only while the lane is open: a
+            // closed lane's has room, or is gone, and the wait would return at
+            // once for ever. What opens or takes a lane moves `moved`.
             let publisher = current()
-                .filter(|p| !p.is_done())
+                .filter(|p| !p.is_done() && p.lane_open(true))
                 .and_then(|p| p.publisher());
             tokio::select! {
                 () = moved => {}
                 () = async {
-                    match publisher {
-                        Some((peer, rel, _)) => { let _ = peer.wait_buffered(rel, HIGH_WATER).await; }
-                        None => std::future::pending::<()>().await,
+                    let drained = match publisher {
+                        Some((peer, rel, _)) => peer.wait_buffered(rel, HIGH_WATER).await.is_ok(),
+                        None => false,
+                    };
+                    // A channel or a peer that went has nothing to drain.
+                    if !drained {
+                        std::future::pending::<()>().await;
                     }
                 } => {}
                 () = tokio::time::sleep_until(until) => return self.can_send(current().as_deref()),
@@ -614,7 +623,7 @@ mod tests {
     /// Lanes with one plane whose publisher runs to a far end over loopback.
     struct Rig {
         lanes: Lanes,
-        plane: Plane,
+        plane: Arc<Plane>,
         near: Peer,
         far: Peer,
         far_rx: mpsc::Receiver<PeerEvent>,
@@ -640,7 +649,7 @@ mod tests {
             lanes.set_datagram(Some(Arc::new(move |b: &mut [u8]| {
                 lock(&into).push(b.to_vec());
             })));
-            let plane = lanes.new_plane();
+            let plane = Arc::new(lanes.new_plane());
             let (near, mut near_rx) = Peer::start(&config("near")).unwrap();
             let (far, far_rx) = Peer::start(&config("far")).unwrap();
             let (offer, pending, rel, lossy) = near
@@ -751,6 +760,27 @@ mod tests {
             .expect("the test did not end")
     }
 
+    /// A publisher whose channels are not open (a new call's, or a call torn
+    /// down) is waited for asleep: its send buffer has room, so waiting on the
+    /// buffer would return at once and loop without yielding, and the runtime
+    /// would starve, the join that opens the channels with it.
+    #[tokio::test]
+    async fn a_closed_lane_is_waited_for_without_spinning() {
+        let r = Rig::new(by_sid()).await;
+        r.plane.lanes_down();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        // Past a thousand asks there is no plane, so a loop that never yields
+        // ends too and the test fails instead of hanging.
+        let current = || (asked.fetch_add(1, Ordering::SeqCst) < 1000).then(|| r.plane.clone());
+        assert!(
+            !r.lanes
+                .wait_ready(current, Duration::from_millis(200))
+                .await
+        );
+        let asked = asked.load(Ordering::SeqCst);
+        assert!(asked < 20, "the plane was asked for {asked} times");
+    }
+
     #[tokio::test]
     async fn by_sid_a_packet_is_addressed_to_the_members_identity() {
         bounded(async {
@@ -786,10 +816,7 @@ mod tests {
             assert_eq!(r.plane.confirmed(), "PA_7700771");
             assert!(r.lanes.peer_seen(Some(&r.plane)));
             let mark = window_frame(WINDOW_MARK, 0);
-            assert_eq!(
-                r.next().await,
-                to("7700771", &mark, Some(lk::WINDOW_TOPIC))
-            );
+            assert_eq!(r.next().await, to("7700771", &mark, Some(lk::WINDOW_TOPIC)));
             // A payload to the room goes to the confirmed server.
             r.send(None, b"room").await.unwrap();
             assert_eq!(r.next().await, to("7700771", b"room", None));

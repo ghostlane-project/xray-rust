@@ -1072,6 +1072,40 @@ mod carried {
                     && found.path.as_deref() == Some("$.transport")));
         }
 
+        /// Bitrix24 runs datachannel, and nothing this engine says about a
+        /// refused room names the conference.
+        #[test]
+        fn bitrix24_runs_datachannel_and_names_no_conference() {
+            assert_eq!(carrier_transport("bitrix24"), "datachannel");
+            assert_eq!(engine_transport("bitrix24"), "datachannel");
+            let room = |transport: &str| {
+                json!({
+                    "provider": "bitrix24",
+                    "transport": transport,
+                    "rooms": ["https://acme.bitrix24.ru/video/abcd1234"],
+                    "key": "6b".repeat(32)
+                })
+            };
+            let errors = |spec: &Value| {
+                check(spec)
+                    .into_iter()
+                    .filter(|found| found.severity == Severity::Error)
+                    .collect::<Vec<_>>()
+            };
+            assert!(errors(&room("datachannel")).is_empty());
+            let refused = errors(&room("vp8channel"));
+            assert!(refused
+                .iter()
+                .any(|found| found.path.as_deref() == Some("$.transport")));
+            let mut based = room("datachannel");
+            based["provider_base"] = json!("https://acme.bitrix24.ru");
+            let refused = [refused, errors(&based)].concat();
+            assert_eq!(refused.len(), 2);
+            assert!(refused.iter().all(
+                |found| !found.message.contains("acme") && !found.message.contains("abcd1234")
+            ));
+        }
+
         #[test]
         fn a_plain_room_reads_no_interop_field() {
             let spec = json!({
