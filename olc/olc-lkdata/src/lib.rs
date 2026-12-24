@@ -20,7 +20,7 @@
 //! # Memory
 //!
 //! Per [`Plane`]: the departed set ([`LEFT_KEPT`]), one relay window and one
-//! [`RelayPeer`](plane) of at most 96 bytes (with at most 64 marks) per
+//! `RelayPeer` of at most 96 bytes (with at most 64 marks) per
 //! participant that has spoken, and the roster, one entry a participant of
 //! the room. Each publisher lane holds at most [`HIGH_WATER`] plus one
 //! message. Nothing is kept per packet.

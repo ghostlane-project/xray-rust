@@ -86,7 +86,7 @@ const DEFAULT_SILENCE: Duration = Duration::from_secs(30);
 /// repeats (`helloRun`). It outlasts one hello
 /// (`olc_wire::handshake::DEFAULT_TIMEOUT`), or a member that comes and goes
 /// would cut every hello short. A newcomer inside it is held over to its end
-/// ([`Shared::on_arrive`]).
+/// (`Shared::on_arrive`).
 pub const HELLO_RUN: Duration = Duration::from_secs(16);
 /// The server's word that somebody else joined with this end's own
 /// credentials (`reasonReplaced`).

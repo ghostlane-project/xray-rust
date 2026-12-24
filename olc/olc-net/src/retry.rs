@@ -97,7 +97,7 @@ pub async fn dial_for_route(t: &Target, offer: Offer, route: &Route<'_>) -> io::
     stream::route_dial(t, offer, route, true).await
 }
 
-/// [`fetch`] along `route`, the whole within `req.timeout`. The request is
+/// [`fetch()`] along `route`, the whole within `req.timeout`. The request is
 /// written once, unless the route bounds a silence ([`Route::answer`]): then
 /// an address that gives no byte for that long, before its answer or in the
 /// middle of it, is counted as stalled and the same request goes to the next,
