@@ -12,7 +12,7 @@
 //! ring over a protected socket instead.
 //!
 //! A query for one of the tunnel's own resolvers ([`TUN_RESOLVERS`]) goes
-//! to whichever operator works from the exit ([`Operators`]): the first one
+//! to whichever operator works from the exit (`Operators`): the first one
 //! is asked of all of them at once, and the one that answers it is asked
 //! alone from then on. An operator that turns away the exit's country
 //! (OpenDNS answers France REFUSED) left every name unanswered while fixed

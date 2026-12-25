@@ -30,7 +30,7 @@
 //! nothing for [`SLOW_ANSWER`], the same query goes to all the others too,
 //! [`HEAD_START`] apart in their order, and the first that looks the name up
 //! answers it. That one is preferred from then on, unless the first was
-//! merely slow ([`Ring::ask`]). Not all of them from the start: a query
+//! merely slow (`Ring::ask`). Not all of them from the start: a query
 //! that leaves for eight operators at once is seen by the network and tells
 //! this client from others.
 
@@ -530,7 +530,7 @@ impl Resolver {
     }
 
     /// Sends `query` as it is and returns the answer as sent (`Exchange`,
-    /// [`Ring::ask`]). A dark ring is asked all the same, and the query is
+    /// `Ring::ask`). A dark ring is asked all the same, and the query is
     /// not retried here, since the resolver that sent it will.
     ///
     /// # Errors
