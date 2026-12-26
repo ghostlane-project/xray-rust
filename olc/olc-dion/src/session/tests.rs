@@ -124,6 +124,65 @@ pub(crate) fn gaps(recs: &[Rec]) -> Vec<Duration> {
         .collect()
 }
 
+/// A generation of `session`'s on a socket of its own, with nothing joined
+/// over it: the loss of a join and its peer's news, told by hand.
+async fn a_generation(session: &Arc<Session>) -> Arc<Generation> {
+    let (token, api) = {
+        let held = locked(&session.creds);
+        (held.token.clone(), held.api.clone())
+    };
+    let id = uuid::Uuid::new_v4().hyphenated().to_string();
+    let url = signal::connect_wss(&api, &token, &id).await.unwrap();
+    let (socket, _events) = Signal::dial(&url, &session.waits).await.unwrap();
+    Generation::new(Arc::downgrade(session), socket, id, session.waits).0
+}
+
+/// The call ends a join in the moment its media comes up: the loss was
+/// told first, to a join that had not connected, so the join has to hear
+/// it. A join that went on would be one nobody rejoins: a loss is told
+/// once.
+#[tokio::test]
+async fn a_join_lost_as_its_media_comes_up_fails() {
+    let fake = FakeDion::start().await;
+    let (session, _events) = Session::new(settings(&fake, fast())).unwrap();
+    let gen = bounded(a_generation(&session)).await;
+    gen.lose("the call was ended (you_kicked)");
+    gen.moved(PcState::Connected);
+    // More than once: of two things that are ready, a wait picks either.
+    for _ in 0..64 {
+        assert_eq!(
+            bounded(gen.await_connected()).await,
+            Err(Error::ConnectFailed)
+        );
+    }
+    assert!(!gen.connected_now());
+    assert_eq!(session.rejoins_asked(), 0);
+}
+
+/// The other order, from the first moment at which anyone can know that the
+/// media is up: the loss is a rejoin's.
+#[tokio::test]
+async fn a_loss_right_after_the_media_came_up_asks_for_a_rejoin() {
+    let fake = FakeDion::start().await;
+    let (session, _events) = Session::new(settings(&fake, fast())).unwrap();
+    for asked in 1..=64 {
+        let gen = bounded(a_generation(&session)).await;
+        let kicker = std::thread::spawn({
+            let gen = gen.clone();
+            move || {
+                while *gen.pc.borrow() != PcState::Connected {
+                    std::hint::spin_loop();
+                }
+                gen.lose("the call was ended (you_kicked)");
+            }
+        });
+        gen.moved(PcState::Connected);
+        kicker.join().unwrap();
+        assert_eq!(session.rejoins_asked(), asked);
+        assert_eq!(bounded(gen.await_connected()).await, Ok(()));
+    }
+}
+
 #[tokio::test]
 async fn a_session_without_an_event_id_is_refused() {
     let fake = FakeDion::start().await;

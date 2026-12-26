@@ -209,6 +209,19 @@ struct Media {
     packetizer: Packetizer,
 }
 
+/// Where a join is: what a loss of it means ([`Generation::lose`]). One
+/// value, because the loss and the media's coming up are told by two tasks,
+/// the socket's and the peer's: whichever is first, both see one order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The media is not up yet: a loss is the join's to report.
+    Joining,
+    /// The media came up: a loss asks for a rejoin.
+    Up,
+    /// Lost. It stays so: a loss is told once.
+    Lost,
+}
+
 /// The client's state in one generation.
 struct State {
     choice: SharerChoice,
@@ -235,10 +248,9 @@ pub(crate) struct Generation {
     rx: Arc<RxClock>,
     candidates: Mutex<Candidates>,
     pc: watch::Sender<PcState>,
-    was_connected: AtomicBool,
+    phase: Mutex<Phase>,
     done: watch::Sender<bool>,
     failed: watch::Sender<bool>,
-    lost: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     watching: Mutex<Option<JoinHandle<()>>>,
     joined_tx: mpsc::Sender<Vec<IceServer>>,
@@ -272,10 +284,9 @@ impl Generation {
             rx: Arc::new(RxClock::default()),
             candidates: Mutex::new(Candidates::default()),
             pc: watch::channel(PcState::New).0,
-            was_connected: AtomicBool::new(false),
+            phase: Mutex::new(Phase::Joining),
             done: watch::channel(false).0,
             failed: watch::channel(false).0,
-            lost: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             watching: Mutex::new(None),
             joined_tx,
@@ -330,11 +341,12 @@ impl Generation {
     /// `lose`: this join is over. A join that never connected hears it
     /// through `failed`; one that did asks the supervisor for a rejoin.
     fn lose(&self, reason: &str) {
-        if self.lost.swap(true, Ordering::AcqRel) || self.is_done() {
+        let was = std::mem::replace(&mut *locked(&self.phase), Phase::Lost);
+        if was == Phase::Lost || self.is_done() {
             return;
         }
         olc_net::info!("dion: join lost: {reason}");
-        if !self.was_connected.load(Ordering::Acquire) {
+        if was == Phase::Joining {
             self.failed.send_replace(true);
             return;
         }
@@ -768,16 +780,29 @@ impl Generation {
         }
     }
 
+    /// The media is up. False when the join was lost first: it has heard so
+    /// through `failed`, and must not take itself for one that connected.
+    fn came_up(&self) -> bool {
+        let mut phase = locked(&self.phase);
+        if *phase == Phase::Joining {
+            *phase = Phase::Up;
+        }
+        *phase == Phase::Up
+    }
+
     /// The peer connection moved to `pc` (`OnConnectionStateChange`): a
     /// failure or a close before it ever connected is the join's to
     /// report, after it a rejoin is asked for ([`Generation::lose`]).
     fn moved(&self, pc: PcState) {
+        // Before anybody can know of it, a reader of the log included: from
+        // then on a loss is a rejoin's.
+        let told = pc != PcState::Connected || self.came_up();
         olc_net::info!("dion: peer connection {pc}");
-        self.pc.send_replace(pc);
-        match pc {
-            PcState::Connected => self.was_connected.store(true, Ordering::Release),
-            PcState::Failed | PcState::Closed => self.lose(&format!("peer connection {pc}")),
-            _ => {}
+        if told {
+            self.pc.send_replace(pc);
+        }
+        if matches!(pc, PcState::Failed | PcState::Closed) {
+            self.lose(&format!("peer connection {pc}"));
         }
     }
 
