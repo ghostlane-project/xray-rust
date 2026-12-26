@@ -65,7 +65,7 @@ mod tests {
     use serde_json::{json, Map};
 
     use super::*;
-    use crate::escape::{Escape, TAKEN_OVER};
+    use crate::escape::Escape;
     use crate::moves::{address_towards, leaving_from};
 
     fn bind_of(interface: &str) -> Bind {
