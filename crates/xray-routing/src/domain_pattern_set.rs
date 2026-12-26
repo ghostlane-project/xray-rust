@@ -262,21 +262,22 @@ impl DomainPatternSetBuilder {
     }
 
     pub fn build(self) -> Result<DomainPatternSet, DomainMatcherSetError> {
-        let keyword_automaton = if self.keywords.is_empty() {
+        let keywords = PackedStrings::build(self.keywords)?;
+        let keyword_automaton = if keywords.len() == 0 {
             None
         } else {
             Some(
                 AhoCorasick::builder()
                     .kind(Some(AhoCorasickKind::ContiguousNFA))
                     .start_kind(StartKind::Unanchored)
-                    .build(self.keywords.iter())?,
+                    .build(keywords.iter())?,
             )
         };
         Ok(DomainPatternSet {
             full: PackedNameTable::build(self.full)?,
             suffix: PackedNameTable::build(self.suffix)?,
             suffix_leading_dot: self.suffix_leading_dot,
-            keywords: PackedStrings::build(self.keywords)?,
+            keywords,
             keyword_automaton,
             regex: self.regex.into_boxed_slice(),
             source_count: self.source_count,
@@ -288,7 +289,9 @@ impl DomainPatternSetBuilder {
 #[derive(Debug, Default)]
 struct NameList {
     bytes: Vec<u8>,
-    ends: Vec<usize>,
+    /// Where each name ends. [`Self::check_size`] refuses the list whose
+    /// offsets these four bytes do not hold.
+    ends: Vec<u32>,
 }
 
 impl NameList {
@@ -300,7 +303,17 @@ impl NameList {
     fn push_lowercase(&mut self, name: &str) {
         self.bytes
             .extend(name.bytes().map(|byte| byte.to_ascii_lowercase()));
-        self.ends.push(self.bytes.len());
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    /// Whether offsets into `bytes` bytes made of this list fit a `u32`.
+    fn check_size(&self, bytes: usize) -> Result<(), DomainMatcherSetError> {
+        u32::try_from(bytes)
+            .map(drop)
+            .map_err(|_| DomainMatcherSetError::TooLarge {
+                names: self.len(),
+                bytes: self.bytes.len(),
+            })
     }
 
     fn is_empty(&self) -> bool {
@@ -314,8 +327,8 @@ impl NameList {
     fn get(&self, index: usize) -> &[u8] {
         let start = index
             .checked_sub(1)
-            .map_or(0, |previous| self.ends[previous]);
-        &self.bytes[start..self.ends[index]]
+            .map_or(0, |previous| self.ends[previous] as usize);
+        &self.bytes[start..self.ends[index] as usize]
     }
 
     fn iter(&self) -> impl Iterator<Item = &[u8]> {
@@ -362,62 +375,62 @@ impl PackedNameTable {
                 key,
             });
         }
+        names.check_size(names.bytes.len())?;
+        // Room for every name, duplicates included; it bounds every offset
+        // below.
+        let room = names.iter().map(packed_len).sum();
+        names.check_size(room)?;
         let bucket_count = (names.len() / NAMES_PER_BUCKET).max(1).next_power_of_two();
         let mask = bucket_count - 1;
-        let too_large = || DomainMatcherSetError::TooLarge {
-            names: names.len(),
-            bytes: names.bytes.len(),
-        };
-        let mut order = Vec::with_capacity(names.len());
-        for index in 0..names.len() {
-            let bucket = key.hash(names.get(index)) as usize & mask;
-            order.push((
-                u32::try_from(bucket).map_err(|_| too_large())?,
-                u32::try_from(index).map_err(|_| too_large())?,
-            ));
+        // Where each bucket begins, so that every name goes straight to its
+        // place: an index of the names, sorted by bucket, would take eight
+        // bytes a name and three times as long.
+        let mut starts = vec![0_u32; bucket_count];
+        for name in names.iter() {
+            starts[key.hash(name) as usize & mask] += packed_len(name) as u32;
         }
-        let name = |entry: &(u32, u32)| names.get(entry.1 as usize);
-        order.sort_unstable_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| name(left).cmp(name(right)))
-        });
-        order.dedup_by(|later, earlier| later.0 == earlier.0 && name(later) == name(earlier));
-
-        let data_len = order
+        let mut next = 0;
+        for start in &mut starts {
+            next += std::mem::replace(start, next);
+        }
+        let mut data = vec![0; room];
+        let mut buckets = starts
             .iter()
-            .map(|entry| {
-                let len = name(entry).len();
-                len_prefix_size(len) + len
+            .map(|&start| Bucket {
+                end: start,
+                filter: 0,
             })
-            .sum::<usize>();
-        if u32::try_from(data_len).is_err() {
-            return Err(too_large());
-        }
-        let mut data = Vec::with_capacity(data_len);
-        let mut buckets = Vec::with_capacity(bucket_count);
-        let mut name_bytes = 0;
-        let mut entries = order.iter().peekable();
-        for bucket in 0..bucket_count {
-            let mut filter = 0;
-            while let Some(entry) = entries.next_if(|entry| entry.0 as usize == bucket) {
-                let bytes = name(entry);
-                filter |= filter_bit(key.hash(bytes));
-                push_len_prefix(&mut data, bytes.len());
-                data.extend_from_slice(bytes);
-                name_bytes += bytes.len();
+            .collect::<Box<[_]>>();
+        let (mut len, mut name_bytes) = (0, 0);
+        for name in names.iter() {
+            let hash = key.hash(name);
+            let start = starts[hash as usize & mask] as usize;
+            let bucket = &mut buckets[hash as usize & mask];
+            let end = bucket.end as usize;
+            let known = bucket.filter & filter_bit(hash) != 0
+                && PackedNames::new(&data[start..end]).any(|candidate| candidate == name);
+            if !known {
+                bucket.end = write_packed(&mut data, end, name) as u32;
+                bucket.filter |= filter_bit(hash);
+                len += 1;
+                name_bytes += name.len();
             }
-            buckets.push(Bucket {
-                // Bounded by `data_len`, checked above.
-                end: data.len() as u32,
-                filter,
-            });
         }
-        debug_assert_eq!(data.len(), data_len);
+        if len < names.len() {
+            // A name that came twice left room behind the last of its bucket.
+            let mut packed = 0;
+            for (start, bucket) in starts.iter().zip(&mut buckets) {
+                let names = *start as usize..bucket.end as usize;
+                bucket.end = (packed + names.len()) as u32;
+                data.copy_within(names, packed);
+                packed = bucket.end as usize;
+            }
+            data.truncate(packed);
+        }
         Ok(Self {
             data: data.into_boxed_slice(),
-            buckets: buckets.into_boxed_slice(),
-            len: order.len(),
+            buckets,
+            len,
             name_bytes,
             key,
         })
@@ -469,18 +482,10 @@ struct PackedStrings {
 
 impl PackedStrings {
     fn build(list: NameList) -> Result<Self, DomainMatcherSetError> {
-        let too_large = || DomainMatcherSetError::TooLarge {
-            names: list.len(),
-            bytes: list.bytes.len(),
-        };
-        let ends = list
-            .ends
-            .iter()
-            .map(|end| u32::try_from(*end).map_err(|_| too_large()))
-            .collect::<Result<Box<[u32]>, _>>()?;
+        list.check_size(list.bytes.len())?;
         Ok(Self {
             bytes: list.bytes.into_boxed_slice(),
-            ends,
+            ends: list.ends.into_boxed_slice(),
         })
     }
 
@@ -506,7 +511,7 @@ impl PackedStrings {
     }
 }
 
-/// Iterates length-prefixed names written by [`push_len_prefix`].
+/// Iterates length-prefixed names written by [`write_packed`].
 struct PackedNames<'a> {
     data: &'a [u8],
 }
@@ -541,12 +546,23 @@ impl<'a> Iterator for PackedNames<'a> {
     }
 }
 
-fn push_len_prefix(output: &mut Vec<u8>, mut len: usize) {
+/// Writes `name` behind its length at `at` and returns where it ends.
+fn write_packed(data: &mut [u8], mut at: usize, name: &[u8]) -> usize {
+    let mut len = name.len();
     while len >= 0x80 {
-        output.push(len as u8 | 0x80);
+        data[at] = len as u8 | 0x80;
         len >>= 7;
+        at += 1;
     }
-    output.push(len as u8);
+    data[at] = len as u8;
+    at += 1;
+    data[at..at + name.len()].copy_from_slice(name);
+    at + name.len()
+}
+
+/// What [`write_packed`] writes for `name`.
+fn packed_len(name: &[u8]) -> usize {
+    len_prefix_size(name.len()) + name.len()
 }
 
 fn len_prefix_size(len: usize) -> usize {
@@ -586,12 +602,11 @@ mod tests {
     #[test]
     fn length_prefixes_round_trip_across_varint_widths() {
         for len in [0, 1, 0x7f, 0x80, 0x3fff, 0x4000, 70_000] {
-            let mut data = Vec::new();
-            push_len_prefix(&mut data, len);
-            assert_eq!(data.len(), len_prefix_size(len), "len {len}");
-            data.extend(std::iter::repeat_n(b'a', len));
-            push_len_prefix(&mut data, 1);
-            data.push(b'z');
+            let long = vec![b'a'; len];
+            let mut data = vec![0; packed_len(&long) + packed_len(b"z")];
+            let end = write_packed(&mut data, 0, &long);
+            assert_eq!(end, len_prefix_size(len) + len, "len {len}");
+            assert_eq!(write_packed(&mut data, end, b"z"), data.len());
             let names = PackedNames::new(&data).collect::<Vec<_>>();
             assert_eq!(names.len(), 2);
             assert_eq!(names[0].len(), len);
@@ -626,6 +641,57 @@ mod tests {
         assert!(!set.matches(&"x".repeat(299)));
         assert!(!set.matches("host-5000.example"));
         assert_eq!(set.full_names().count(), 5_001);
+    }
+
+    /// Names that come again are dropped wherever they stand, and the room
+    /// they were given is closed: the tables are those of the names once.
+    #[test]
+    fn repeated_names_leave_no_room_behind() {
+        let names = (0..3_000)
+            .map(|index| format!("{}host-{index}.example", "x".repeat(index % 140)))
+            .collect::<Vec<_>>();
+        let list = |names: &mut dyn Iterator<Item = &String>| {
+            let mut builder = DomainPatternSet::builder();
+            for name in names {
+                builder.insert_full(name, DomainNameMode::Routing);
+            }
+            builder.build().unwrap()
+        };
+        let once = list(&mut names.iter());
+        let thrice = list(&mut names.iter().chain(names.iter().rev()).chain(&names));
+        let one = list(&mut std::iter::repeat_n(&names[139], 20_000));
+
+        assert_eq!((once.source_count(), once.full_count()), (3_000, 3_000));
+        assert_eq!((thrice.source_count(), thrice.full_count()), (9_000, 3_000));
+        assert_eq!(thrice.pattern_bytes(), once.pattern_bytes());
+        assert_eq!(thrice.full.data.len(), once.full.data.len());
+        assert_eq!((one.source_count(), one.full_count()), (20_000, 1));
+        assert_eq!(one.full.data.len(), names[139].len() + 2);
+        for set in [&once, &thrice] {
+            let mut held = set.full_names().collect::<Vec<_>>();
+            held.sort_unstable();
+            let mut wanted = names.iter().map(String::as_bytes).collect::<Vec<_>>();
+            wanted.sort_unstable();
+            assert_eq!(held, wanted);
+            for name in &names {
+                assert!(set.matches(name), "{name}");
+                assert!(!set.matches(&format!("{name}s")), "{name}");
+            }
+        }
+        assert!(one.matches(&names[139]));
+        assert!(!one.matches(&names[138]));
+    }
+
+    #[test]
+    fn a_list_whose_offsets_do_not_fit_is_refused() {
+        let mut list = NameList::default();
+        list.push_lowercase("a.example");
+        assert!(list.check_size(u32::MAX as usize).is_ok());
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            list.check_size(u32::MAX as usize + 1),
+            Err(DomainMatcherSetError::TooLarge { names: 1, bytes: 9 })
+        ));
     }
 
     #[test]
