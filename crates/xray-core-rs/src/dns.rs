@@ -15,8 +15,9 @@ use xray_proxy::vless::{
 };
 use xray_routing::{Network as RoutingNetwork, Target, TargetAddr};
 use xray_transport::{
-    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
-    protect_udp_socket, BoxedTransportStream, ConnectorConfig, DnsQueryDispatch, DnsQueryMetadata,
+    dns_response_matches_query, exchange_dns_https_pooled, exchange_dns_quic_candidates,
+    protect_udp_socket, BoxedTransportStream, ConnectorConfig, DnsConnectionKey,
+    DnsConnectionPools, DnsConnectionRoute, DnsHttpsDialer, DnsQueryDispatch, DnsQueryMetadata,
     DnsQueryTransport, DnsQueryTransportKind, DnsResolver, HappyEyeballsConfig, NameServer,
     TlsClientConfig, TlsConnector, TransportDialer,
 };
@@ -24,7 +25,8 @@ use xray_transport::{
 use crate::dns_outbound_runtime::DnsDirectExecutor;
 use crate::outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_udp_stream_with_resolver_and_dialer,
-    DnsHappyEyeballsMode, DnsOutbound, TcpOutbound, UdpOutbound, VlessUdpFraming,
+    DnsHappyEyeballsMode, DnsOutbound, SelectedTcpOutbound, TcpOutbound, UdpOutbound,
+    VlessUdpFraming,
 };
 use crate::OutboundRouter;
 
@@ -36,6 +38,14 @@ const MAX_DIRECT_DNS_UNRELATED_TCP_RESPONSES: usize = 8;
 const DNS_LOCAL_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const DNS_DIRECT_UDP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_DIRECT_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a query waits for its answer before it goes out again over a
+/// carrier that can lose it: the first interval of the system resolvers
+/// that ask the tunnel, so their own second query finds ours on its way.
+const DNS_DATAGRAM_RESEND_INTERVAL: Duration = Duration::from_secs(1);
+/// How many managed exchanges may wait for a place for every one that runs.
+/// A wait ends with its lookup's own time, so the queue holds what the
+/// ingresses admit within a server's few seconds and no more than this.
+const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
 
 /// DNS roles used by one runtime ingress context.
 ///
@@ -61,7 +71,71 @@ pub(crate) struct RoutedDnsQueryTransport {
     forbidden_servers: Arc<[SocketAddr]>,
     direct_executor: Arc<DnsDirectExecutor>,
     operation_permits: Arc<Semaphore>,
+    /// The places in the queue for `operation_permits`.
+    waiter_permits: Semaphore,
     tls_connector: Result<Arc<TlsConnector>, String>,
+    /// The HTTP/2 and QUIC connections kept between queries. They follow the
+    /// dialer's network changes and close with this transport.
+    connections: DnsConnectionPools,
+}
+
+/// The way one DNS TCP stream leaves, chosen once so that the connection
+/// kept for it and its dial agree.
+enum DnsTcpRoute {
+    /// Past configured routing, to the bootstrap-resolved server.
+    Local,
+    /// Through a `dns` outbound that takes the query.
+    Dns(DnsOutbound),
+    /// Through the outbound that routing picked.
+    Outbound(SelectedTcpOutbound),
+}
+
+impl DnsTcpRoute {
+    fn connection_route(&self, inbound_tag: Option<&str>) -> DnsConnectionRoute {
+        let (outbound_tag, dns_outbound) = match self {
+            Self::Local => return DnsConnectionRoute::Local,
+            Self::Dns(outbound) => (None, Some(outbound.runtime_identity())),
+            Self::Outbound(selected) => (selected.tag.clone(), None),
+        };
+        DnsConnectionRoute::Routed {
+            inbound_tag: inbound_tag.map(str::to_owned),
+            outbound_tag,
+            dns_outbound,
+        }
+    }
+}
+
+/// Dials a routed or local HTTP/2 DNS connection.
+struct RoutedDnsHttp2Dialer<'a> {
+    transport: &'a RoutedDnsQueryTransport,
+    server: &'a NameServer,
+    route: &'a DnsTcpRoute,
+    tls_connector: Option<&'a TlsConnector>,
+}
+
+#[async_trait]
+impl DnsHttpsDialer for RoutedDnsHttp2Dialer<'_> {
+    fn is_h2c(&self) -> bool {
+        self.tls_connector.is_none()
+    }
+
+    async fn dial(
+        &self,
+        _failed: &[SocketAddr],
+    ) -> io::Result<(BoxedTransportStream, Option<SocketAddr>)> {
+        let stream = self
+            .transport
+            .open_tcp_route(self.server, self.route)
+            .await?;
+        let Some(connector) = self.tls_connector else {
+            return Ok((stream, None));
+        };
+        let stream = connector
+            .connect_stream(stream, &dns_https_tls_client_config(self.server))
+            .await
+            .map_err(io::Error::other)?;
+        Ok((stream, None))
+    }
 }
 
 impl RoutedDnsQueryTransport {
@@ -99,10 +173,16 @@ impl RoutedDnsQueryTransport {
         Self {
             outbound_router,
             bootstrap_resolver,
+            connections: DnsConnectionPools::new(transport_dialer.network_changes().clone()),
             transport_dialer,
             forbidden_servers: forbidden_servers.into(),
             direct_executor,
             operation_permits: Arc::new(Semaphore::new(max_concurrent_operations.max(1))),
+            waiter_permits: Semaphore::new(
+                max_concurrent_operations
+                    .max(1)
+                    .saturating_mul(MANAGED_DNS_WAITERS_PER_OPERATION),
+            ),
             tls_connector: TlsConnector::system()
                 .map(Arc::new)
                 .map_err(|error| error.to_string()),
@@ -115,15 +195,34 @@ impl RoutedDnsQueryTransport {
         self
     }
 
-    fn try_reserve_operation(&self) -> io::Result<OwnedSemaphorePermit> {
+    /// A place among the exchanges that run at once. When all are taken the
+    /// exchange waits its turn, for as long as its caller's deadline lets
+    /// it, in a queue of [`MANAGED_DNS_WAITERS_PER_OPERATION`] for each
+    /// place; only past that queue is it refused.
+    ///
+    /// It used to be refused at once, which a TUN answers with SERVFAIL. A
+    /// phone asks for a dozen names in one moment when its network changes
+    /// or its tunnel starts, the moments when the exchanges before them are
+    /// slow, and a system resolver keeps a SERVFAIL for the name: iOS for
+    /// half a minute and more.
+    async fn reserve_operation(&self) -> io::Result<OwnedSemaphorePermit> {
         match Arc::clone(&self.operation_permits).try_acquire_owned() {
-            Ok(permit) => Ok(permit),
-            Err(tokio::sync::TryAcquireError::NoPermits) => Err(io::Error::new(
+            Ok(permit) => return Ok(permit),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+            Err(error @ tokio::sync::TryAcquireError::Closed) => {
+                return Err(io::Error::other(error))
+            }
+        }
+        let _waiter = self.waiter_permits.try_acquire().map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "managed DNS operation limit reached",
-            )),
-            Err(error @ tokio::sync::TryAcquireError::Closed) => Err(io::Error::other(error)),
-        }
+            )
+        })?;
+        Arc::clone(&self.operation_permits)
+            .acquire_owned()
+            .await
+            .map_err(io::Error::other)
     }
 
     fn target(&self, server: &NameServer, network: RoutingNetwork) -> Target {
@@ -216,6 +315,17 @@ impl RoutedDnsQueryTransport {
             .outbound_router
             .select_udp_outbound_for_session(metadata.inbound_tag, &target)
             .map_err(io::Error::other)?;
+        // A chain's outbound opens through its hops.
+        let (outbound, chained) = outbound
+            .into_flow(
+                &target,
+                self.bootstrap_resolver.as_ref(),
+                self.transport_dialer.as_ref(),
+                None,
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let dialer = chained.as_ref().unwrap_or(self.transport_dialer.as_ref());
 
         match outbound {
             UdpOutbound::Freedom(freedom) => {
@@ -240,7 +350,7 @@ impl RoutedDnsQueryTransport {
                     &outbound,
                     &target,
                     self.bootstrap_resolver.as_ref(),
-                    self.transport_dialer.as_ref(),
+                    dialer,
                 )
                 .await
                 .map_err(io::Error::other)?;
@@ -276,21 +386,12 @@ impl RoutedDnsQueryTransport {
                     &target,
                     self.bootstrap_resolver.as_ref(),
                     self.bootstrap_resolver.as_ref(),
-                    self.transport_dialer.as_ref(),
+                    dialer,
                     [0; 8],
                 )
                 .await
                 .map_err(io::Error::other)?;
-                session
-                    .send(&target, query)
-                    .await
-                    .map_err(io::Error::other)?;
-                loop {
-                    let reply = session.recv().await.map_err(io::Error::other)?;
-                    if dns_response_matches_query(query, &reply.payload) {
-                        return Ok(reply.payload);
-                    }
-                }
+                exchange_over_datagrams(&session, &target, query).await
             }
         }
     }
@@ -343,27 +444,32 @@ impl RoutedDnsQueryTransport {
         exchange_dns_tcp_message(&mut stream, query).await
     }
 
-    async fn exchange_https(
+    async fn exchange_http2(
         &self,
         server: &NameServer,
+        transport: DnsQueryTransportKind,
         metadata: DnsQueryMetadata<'_>,
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
         let https_path = metadata.https_path.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "DNS-over-HTTPS exchange is missing its request path",
+                "HTTP/2 DNS exchange is missing its request path",
             )
         })?;
-        let stream = self.open_tcp_stream(server, metadata).await?;
-        let tls_connector = self.tls_connector.as_deref().map_err(|message| {
-            io::Error::other(format!("DNS TLS connector unavailable: {message}"))
-        })?;
-        let stream = tls_connector
-            .connect_stream(stream, &dns_https_tls_client_config(server))
-            .await
-            .map_err(io::Error::other)?;
-        exchange_dns_https_h2(stream, server, https_path, query).await
+        let tls_connector = transport.http2_tls_connector(&self.tls_connector)?;
+        let route = self.select_tcp_route(server, metadata)?;
+        let key = DnsConnectionKey {
+            server: server.clone(),
+            route: route.connection_route(metadata.inbound_tag),
+        };
+        let dialer = RoutedDnsHttp2Dialer {
+            transport: self,
+            server,
+            route: &route,
+            tls_connector,
+        };
+        exchange_dns_https_pooled(&self.connections, &key, &dialer, https_path, query).await
     }
 
     async fn exchange_quic(
@@ -383,6 +489,7 @@ impl RoutedDnsQueryTransport {
         })?;
         let candidates = self.resolved_servers(server).await?;
         exchange_dns_quic_candidates(
+            &self.connections,
             server,
             &candidates,
             query,
@@ -397,12 +504,19 @@ impl RoutedDnsQueryTransport {
         server: &NameServer,
         metadata: DnsQueryMetadata<'_>,
     ) -> io::Result<BoxedTransportStream> {
-        let target = self.target(server, RoutingNetwork::Tcp);
+        let route = self.select_tcp_route(server, metadata)?;
+        self.open_tcp_route(server, &route).await
+    }
+
+    fn select_tcp_route(
+        &self,
+        server: &NameServer,
+        metadata: DnsQueryMetadata<'_>,
+    ) -> io::Result<DnsTcpRoute> {
         if metadata.dispatch == DnsQueryDispatch::Local {
-            let candidates = self.resolved_servers(server).await?;
-            return open_local_dns_tcp_stream(self.transport_dialer.as_ref(), &target, &candidates)
-                .await;
+            return Ok(DnsTcpRoute::Local);
         }
+        let target = self.target(server, RoutingNetwork::Tcp);
         // Keep routed TCP name-server selection non-recursive for the same
         // SkipDNSResolve reason as the UDP path above.
         if let Some(outbound) = self
@@ -413,26 +527,49 @@ impl RoutedDnsQueryTransport {
             if !self.outbound_router.is_dns_client_tag(metadata.inbound_tag) {
                 return Err(untrusted_dns_outbound_error());
             }
-            let session = DirectDnsTcpSession::open(
-                &target,
-                &outbound,
-                self.bootstrap_resolver.as_ref(),
-                self.transport_dialer.as_ref(),
-                self.forbidden_servers.as_ref(),
-            )
-            .await?;
-            return Ok(session.into_stream());
+            return Ok(DnsTcpRoute::Dns(outbound));
         }
-        let selected = self
-            .outbound_router
+        self.outbound_router
             .select_tcp_outbound_for_session_with_tag(
                 &xray_config::RouteContext::inbound(metadata.inbound_tag),
                 &target,
-                false,
+                true,
             )
-            .map_err(io::Error::other)?;
+            .map(DnsTcpRoute::Outbound)
+            .map_err(io::Error::other)
+    }
 
-        Ok(match selected.outbound {
+    async fn open_tcp_route(
+        &self,
+        server: &NameServer,
+        route: &DnsTcpRoute,
+    ) -> io::Result<BoxedTransportStream> {
+        let target = self.target(server, RoutingNetwork::Tcp);
+        let selected = match route {
+            DnsTcpRoute::Local => {
+                let candidates = self.resolved_servers(server).await?;
+                return open_local_dns_tcp_stream(
+                    self.transport_dialer.as_ref(),
+                    &target,
+                    &candidates,
+                )
+                .await;
+            }
+            DnsTcpRoute::Dns(outbound) => {
+                let session = DirectDnsTcpSession::open(
+                    &target,
+                    outbound,
+                    self.bootstrap_resolver.as_ref(),
+                    self.transport_dialer.as_ref(),
+                    self.forbidden_servers.as_ref(),
+                )
+                .await?;
+                return Ok(session.into_stream());
+            }
+            DnsTcpRoute::Outbound(selected) => selected,
+        };
+
+        Ok(match &selected.outbound {
             outbound @ TcpOutbound::Freedom(_) => {
                 let candidates = self.resolved_servers(server).await?;
                 open_routed_freedom_dns_tcp_stream(
@@ -459,7 +596,7 @@ impl RoutedDnsQueryTransport {
                     ));
                 }
                 open_tcp_stream_with_resolver_and_dialer(
-                    &outbound,
+                    outbound,
                     &target,
                     self.bootstrap_resolver.as_ref(),
                     self.transport_dialer.as_ref(),
@@ -484,7 +621,7 @@ impl RoutedDnsQueryTransport {
                     ));
                 }
                 open_tcp_stream_with_resolver_and_dialer(
-                    &outbound,
+                    outbound,
                     &target,
                     self.bootstrap_resolver.as_ref(),
                     self.transport_dialer.as_ref(),
@@ -566,12 +703,7 @@ where
     F: Fn() -> io::Result<G> + Send + Sync,
 {
     let target = outbound.rewrite_target(original);
-    if target.port == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "direct DNS target port cannot be zero",
-        ));
-    }
+    validate_direct_dns_port(target.port)?;
     if query.len() > usize::from(u16::MAX) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -589,11 +721,12 @@ where
         if let (RoutingNetwork::Udp, Some(servers)) = (target.network, outbound.servers()) {
             // Boxed: this future lives inside every DNS flow's future, and
             // most outbounds have one server.
-            let protector = dialer.socket_protector_arc();
+            let protector = outbound.dialer(dialer).socket_protector_arc();
             return Box::pin(servers.exchange(query, forbidden, protector, acquire_udp_guard))
                 .await;
         }
-        let candidates = resolve_direct_dns_candidates(&target, bootstrap, forbidden).await?;
+        let (dialer, candidates) =
+            prepare_direct_dns_dial(outbound, &target, bootstrap, dialer, forbidden).await?;
         match target.network {
             RoutingNetwork::Udp => {
                 let _udp_guard = acquire_udp_guard()?;
@@ -602,7 +735,7 @@ where
             }
             RoutingNetwork::Tcp => {
                 let mut session =
-                    DirectDnsTcpSession::open_resolved(dialer, outbound, &target, &candidates)
+                    DirectDnsTcpSession::open_resolved(&dialer, outbound, &target, &candidates)
                         .await?;
                 session.exchange(query).await
             }
@@ -632,14 +765,10 @@ impl DirectDnsTcpSession {
                 "reusable direct DNS session requires a TCP target",
             ));
         }
-        if target.port == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "direct DNS target port cannot be zero",
-            ));
-        }
-        let candidates = resolve_direct_dns_candidates(&target, bootstrap, forbidden).await?;
-        Self::open_resolved(dialer, outbound, &target, &candidates).await
+        validate_direct_dns_port(target.port)?;
+        let (dialer, candidates) =
+            prepare_direct_dns_dial(outbound, &target, bootstrap, dialer, forbidden).await?;
+        Self::open_resolved(&dialer, outbound, &target, &candidates).await
     }
 
     async fn open_resolved(
@@ -665,11 +794,19 @@ impl DirectDnsTcpSession {
     }
 }
 
-pub(crate) async fn resolve_direct_dns_candidates(
+/// Resolve the physical endpoint after the DNS rewrite. Only a fresh socket
+/// needs the SRV/TXT lookup, using the same protected dialer as that socket.
+async fn prepare_direct_dns_dial<'a>(
+    outbound: &DnsOutbound,
     target: &Target,
     bootstrap: &dyn DnsResolver,
+    dialer: &'a TransportDialer,
     forbidden: &[SocketAddr],
-) -> io::Result<Vec<SocketAddr>> {
+) -> io::Result<(std::borrow::Cow<'a, TransportDialer>, Vec<SocketAddr>)> {
+    let dialer = outbound.dialer(dialer);
+    let redirected = outbound.redirected_dial_target(target, &dialer).await;
+    let target = redirected.as_ref().unwrap_or(target);
+    validate_direct_dns_port(target.port)?;
     let mut candidates = Vec::with_capacity(MAX_DIRECT_DNS_CANDIDATES);
     match &target.addr {
         TargetAddr::Ip(ip) => push_direct_dns_candidate(
@@ -705,7 +842,17 @@ pub(crate) async fn resolve_direct_dns_candidates(
             "direct DNS target has no resolved address",
         ));
     }
-    Ok(candidates)
+    Ok((dialer, candidates))
+}
+
+fn validate_direct_dns_port(port: u16) -> io::Result<()> {
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "direct DNS target port cannot be zero",
+        ));
+    }
+    Ok(())
 }
 
 fn push_direct_dns_candidate(
@@ -933,8 +1080,13 @@ impl DnsQueryTransport for RoutedDnsQueryTransport {
         metadata: DnsQueryMetadata<'_>,
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
-        let _operation_permit = self.try_reserve_operation()?;
+        let _operation_permit = self.reserve_operation().await?;
         match transport {
+            // Xray-core's `localhost`: the bootstrap resolver, never routed.
+            DnsQueryTransportKind::System => {
+                xray_transport::exchange_system_dns_query(self.bootstrap_resolver.as_ref(), query)
+                    .await
+            }
             DnsQueryTransportKind::Udp if metadata.dispatch == DnsQueryDispatch::Local => {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -944,10 +1096,59 @@ impl DnsQueryTransport for RoutedDnsQueryTransport {
             DnsQueryTransportKind::Udp => self.exchange_udp(server, metadata, query).await,
             DnsQueryTransportKind::Tcp => self.exchange_tcp(server, metadata, query).await,
             DnsQueryTransportKind::Tls => self.exchange_tls(server, metadata, query).await,
-            DnsQueryTransportKind::Https => self.exchange_https(server, metadata, query).await,
+            DnsQueryTransportKind::Https | DnsQueryTransportKind::H2c => {
+                self.exchange_http2(server, transport, metadata, query)
+                    .await
+            }
             DnsQueryTransportKind::Quic => self.exchange_quic(server, metadata, query).await,
         }
     }
+}
+
+/// One query over a datagram session of an outbound; the caller's deadline
+/// ends it. Where the carrier can lose a datagram the query goes out again
+/// every [`DNS_DATAGRAM_RESEND_INTERVAL`], which Xray-core does not do: its
+/// one query, like ours before, turned one lost datagram into a lookup
+/// that failed after the server's four seconds, for every lookup of the
+/// name that had joined it. A tunnel over QUIC datagrams loses the ones on
+/// their way when its network goes away.
+async fn exchange_over_datagrams(
+    session: &crate::outbound::datagram::Session,
+    target: &Target,
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
+    session
+        .send(target, query)
+        .await
+        .map_err(io::Error::other)?;
+    let resends = session.loses_datagrams();
+    let mut resend = dns_datagram_resend();
+    loop {
+        tokio::select! {
+            reply = session.recv() => {
+                let reply = reply.map_err(io::Error::other)?;
+                if dns_response_matches_query(query, &reply.payload) {
+                    return Ok(reply.payload);
+                }
+            }
+            _ = resend.tick(), if resends => {
+                session
+                    .send(target, query)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+        }
+    }
+}
+
+/// The ticks at which an unanswered query goes out again.
+pub(crate) fn dns_datagram_resend() -> tokio::time::Interval {
+    let mut resend = tokio::time::interval_at(
+        tokio::time::Instant::now() + DNS_DATAGRAM_RESEND_INTERVAL,
+        DNS_DATAGRAM_RESEND_INTERVAL,
+    );
+    resend.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    resend
 }
 
 pub(crate) async fn exchange_freedom_udp(
@@ -1099,6 +1300,8 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 
 #[cfg(test)]
 mod tests {
+    mod direct_sockopt;
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1210,6 +1413,7 @@ mod tests {
             settings,
             dns,
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -1223,6 +1427,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -1247,6 +1452,7 @@ mod tests {
             default_outbound_tag: Some("dns-out".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns,
             policy: PolicyConfig::default(),
         })
@@ -1263,6 +1469,7 @@ mod tests {
             tag: Some("direct".to_owned()),
             proxy_settings: None,
             stream: StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -1276,6 +1483,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -1287,6 +1495,7 @@ mod tests {
             tag: Some("dns-out".to_owned()),
             proxy_settings: None,
             stream: StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -1300,6 +1509,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -1334,6 +1544,7 @@ mod tests {
                 domain_strategy: RoutingDomainStrategy::IpIfNonMatch,
             },
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig {
                 servers: vec![DnsServerConfig::Domain {
                     domain: server_domain.to_owned(),
@@ -1350,6 +1561,7 @@ mod tests {
         selected_dns_outbound_with_stream(
             settings,
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -1363,6 +1575,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -1933,6 +2146,7 @@ mod tests {
                 tag: Some("direct".to_owned()),
                 proxy_settings: None,
                 stream: StreamSettings {
+                    tcp_proxy_protocol: None,
                     network: Network::Tcp,
                     transport: StreamTransport::Raw,
                     security: StreamSecurity::None,
@@ -1946,6 +2160,7 @@ mod tests {
                     udp_realm: None,
                     udp_xicmp: None,
                     udp_salamander: None,
+                    raw_http_header: None,
                     udp_sudoku: None,
                     udp_noise: None,
                     socket_options: None,
@@ -1955,6 +2170,7 @@ mod tests {
             default_outbound_tag: Some("direct".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -1994,17 +2210,20 @@ mod tests {
             .await
             .expect("Freedom query should occupy both managed and UDP budgets");
 
+        // A second managed operation waits for the place and opens nothing
+        // while it does.
         let second_query = dns_query(0x2362, "second-freedom-budget.test");
-        let error = transport
-            .exchange(
+        timeout(
+            Duration::from_millis(150),
+            transport.exchange(
                 &NameServer::Socket(server_addr),
                 DnsQueryTransportKind::Udp,
                 DnsQueryMetadata::new(None),
                 &second_query,
-            )
-            .await
-            .expect_err("second managed DNS operation must fail closed at the global cap");
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            ),
+        )
+        .await
+        .expect_err("the second managed DNS operation waits at the global cap");
 
         let ingress_outbound = selected_dns_outbound(DnsOutboundSettings {
             rewrite_network: Some(Network::Udp),
@@ -2057,6 +2276,100 @@ mod tests {
         );
     }
 
+    /// An exchange past the operation cap waits for a place and is then
+    /// answered; only past the queue for places is one refused. On an iPhone
+    /// (2026-11-15) the seventeenth lookup at once was refused, with
+    /// SERVFAIL, whenever sixteen were slow: after the tunnel's start and
+    /// after Wi-Fi went away.
+    #[tokio::test]
+    async fn an_exchange_past_the_operation_cap_waits_for_a_place() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind DNS UDP server");
+        let server_addr = socket.local_addr().expect("read DNS address");
+        let (observed_tx, observed_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        // Holds the first answer until released, then answers everything.
+        let server = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let (read, peer) = socket.recv_from(&mut buffer).await.unwrap();
+            let response = dns_response(&buffer[..read]);
+            observed_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            socket.send_to(&response, peer).await.unwrap();
+            loop {
+                let (read, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                let response = dns_response(&buffer[..read]);
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        });
+        let config = xray_config::parse_xray_json(r#"{"outbounds": [{"protocol": "freedom"}]}"#)
+            .expect("the freedom outbound parses")
+            .config;
+        let bootstrap: Arc<dyn DnsResolver> = Arc::new(xray_transport::SystemDnsResolver);
+        let dialer = Arc::new(TransportDialer::system().expect("build DNS dialer"));
+        let direct_executor = Arc::new(DnsDirectExecutor::with_pool_config(
+            Arc::clone(&bootstrap),
+            Arc::clone(&dialer),
+            Vec::new(),
+            DnsDirectPoolConfig::from_runtime_limit(1, Duration::from_secs(30)),
+        ));
+        // One exchange at a time, and so four places in the queue.
+        let transport = Arc::new(RoutedDnsQueryTransport::with_direct_executor(
+            Arc::new(OutboundRouter::new(Arc::new(config))),
+            bootstrap,
+            dialer,
+            Vec::new(),
+            direct_executor,
+            1,
+        ));
+        let exchange = |id: u16| {
+            let transport = Arc::clone(&transport);
+            tokio::spawn(async move {
+                let query = dns_query(id, "waits-its-turn.test");
+                let response = transport
+                    .exchange(
+                        &NameServer::Socket(server_addr),
+                        DnsQueryTransportKind::Udp,
+                        DnsQueryMetadata::new(None),
+                        &query,
+                    )
+                    .await?;
+                assert_eq!(response, dns_response(&query));
+                io::Result::Ok(())
+            })
+        };
+        let first = exchange(0x3001);
+        observed_rx.await.expect("the first exchange has the place");
+        let waiting: Vec<_> = (0x3002..=0x3005).map(exchange).collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            waiting.iter().all(|exchange| !exchange.is_finished()),
+            "an exchange past the cap waits instead of failing"
+        );
+        // The queue is full: the next one is refused at once.
+        let refused = timeout(Duration::from_millis(500), exchange(0x3006))
+            .await
+            .expect("an exchange past the queue is refused without waiting")
+            .expect("join the refused exchange")
+            .expect_err("an exchange past the queue is refused");
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+
+        release_tx.send(()).unwrap();
+        first
+            .await
+            .unwrap()
+            .expect("the first exchange is answered");
+        for exchange in waiting {
+            timeout(Duration::from_secs(2), exchange)
+                .await
+                .expect("a waiting exchange gets its place")
+                .unwrap()
+                .expect("a waiting exchange is answered");
+        }
+        server.abort();
+    }
+
     /// A query routed through freedom over UDP leaves on a socket with
     /// freedom's socket options, as the socket Xray-core's freedom dials for
     /// it does.
@@ -2080,6 +2393,7 @@ mod tests {
                     tag: Some("direct".to_owned()),
                     proxy_settings: None,
                     stream: StreamSettings {
+                        tcp_proxy_protocol: None,
                         network: Network::Tcp,
                         transport: StreamTransport::Raw,
                         security: StreamSecurity::None,
@@ -2093,6 +2407,7 @@ mod tests {
                         udp_realm: None,
                         udp_xicmp: None,
                         udp_salamander: None,
+                        raw_http_header: None,
                         udp_sudoku: None,
                         udp_noise: None,
                         socket_options: Some(xray_config::SocketOptions {
@@ -2105,6 +2420,7 @@ mod tests {
                 default_outbound_tag: Some("direct".to_owned()),
                 routing: RoutingConfig::default(),
                 observatory: None,
+                burst_observatory: None,
                 dns: DnsConfig::default(),
                 policy: PolicyConfig::default(),
             });
@@ -2411,6 +2727,7 @@ mod tests {
                 ..DnsOutboundSettings::default()
             },
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::Tls(TlsSettings {
@@ -2431,6 +2748,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -2480,6 +2798,7 @@ mod tests {
                 ..DnsOutboundSettings::default()
             },
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::Tls(TlsSettings {
@@ -2500,6 +2819,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -2600,6 +2920,7 @@ mod tests {
                 ..DnsOutboundSettings::default()
             },
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::Tls(TlsSettings {
@@ -2620,6 +2941,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -2678,6 +3000,7 @@ mod tests {
                 ..DnsOutboundSettings::default()
             },
             StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::Tls(TlsSettings {
@@ -2698,6 +3021,7 @@ mod tests {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -2921,6 +3245,7 @@ mod tests {
             default_outbound_tag: None,
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig {
                 hosts: DomainHostIndex::from_iter([
                     (
@@ -2998,6 +3323,7 @@ mod tests {
             default_outbound_tag: None,
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -3072,6 +3398,7 @@ mod tests {
             default_outbound_tag: None,
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -3141,6 +3468,7 @@ mod tests {
                 tag: Some("direct".to_owned()),
                 proxy_settings: None,
                 stream: StreamSettings {
+                    tcp_proxy_protocol: None,
                     network: Network::Tcp,
                     transport: StreamTransport::Raw,
                     security: StreamSecurity::None,
@@ -3154,6 +3482,7 @@ mod tests {
                     udp_realm: None,
                     udp_xicmp: None,
                     udp_salamander: None,
+                    raw_http_header: None,
                     udp_sudoku: None,
                     udp_noise: None,
                     socket_options: None,
@@ -3163,6 +3492,7 @@ mod tests {
             default_outbound_tag: Some("direct".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -3201,6 +3531,101 @@ mod tests {
         assert_eq!(bootstrap.calls.load(Ordering::Relaxed), 1);
         assert!(protector.calls.load(Ordering::Relaxed) >= 2);
         server.await.expect("join routed fallback DNS server");
+    }
+
+    /// A SOCKS5 server for one UDP association whose relay loses the first
+    /// `lost` datagrams and answers the rest as a DNS server. Returns its
+    /// control address and how many datagrams reached the relay.
+    async fn spawn_lossy_socks_dns_relay(lost: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let control_addr = listener.local_addr().unwrap();
+        let relay = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&received);
+        tokio::spawn(async move {
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            control.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            control.write_all(&[5, 0]).await.unwrap();
+            let mut head = [0; 4];
+            control.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..3], &[5, 3, 0]);
+            let mut declared = vec![0; if head[3] == 1 { 6 } else { 18 }];
+            control.read_exact(&mut declared).await.unwrap();
+            let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            reply.extend_from_slice(&relay_port.to_be_bytes());
+            control.write_all(&reply).await.unwrap();
+
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let (read, peer) = relay.recv_from(&mut buffer).await.unwrap();
+                if counter.fetch_add(1, Ordering::SeqCst) < lost {
+                    continue;
+                }
+                // RSV, FRAG, an IPv4 destination and its port, then the query.
+                assert_eq!(&buffer[..4], &[0, 0, 0, 1]);
+                let mut datagram = buffer[..10].to_vec();
+                datagram.extend_from_slice(&dns_response(&buffer[10..read]));
+                relay.send_to(&datagram, peer).await.unwrap();
+                // The association lives as long as its control connection.
+                let _ = &control;
+            }
+        });
+        (control_addr, received)
+    }
+
+    /// A query whose datagram is lost goes out again on a carrier that can
+    /// lose one, here SOCKS's UDP relay. An iPhone back on Wi-Fi lost the
+    /// answer to one query in its MASQUE tunnel (2026-11-15): the lookup
+    /// failed after the server's four seconds for every query of the name
+    /// that had joined it, and iOS kept that failure for half a minute.
+    #[tokio::test]
+    async fn a_query_lost_on_a_datagram_carrier_goes_out_again() {
+        let (socks, received) = spawn_lossy_socks_dns_relay(1).await;
+        let config = xray_config::parse_xray_json(&format!(
+            r#"{{"outbounds": [{{"tag": "via-socks", "protocol": "socks",
+                "settings": {{"address": "127.0.0.1", "port": {}}}}}]}}"#,
+            socks.port()
+        ))
+        .expect("the SOCKS outbound parses")
+        .config;
+        let transport = RoutedDnsQueryTransport::new(
+            Arc::new(OutboundRouter::new(Arc::new(config))),
+            Arc::new(CandidateBootstrapResolver {
+                expected_domain: "unused.test",
+                expected_port: 0,
+                candidates: Vec::new(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(TransportDialer::system().expect("build DNS dialer")),
+            Vec::new(),
+        );
+        let query = dns_query(0x1dea, "lost-once.test");
+        let started = tokio::time::Instant::now();
+
+        // The resolver gives a server four seconds.
+        let response = timeout(
+            Duration::from_secs(4),
+            transport.exchange(
+                &NameServer::Socket(SocketAddr::from(([192, 0, 2, 53], 53))),
+                DnsQueryTransportKind::Udp,
+                DnsQueryMetadata::new(None),
+                &query,
+            ),
+        )
+        .await
+        .expect("the query lost on its way is sent again within the server's time")
+        .expect("the second query is answered");
+
+        assert_eq!(response, dns_response(&query));
+        assert_eq!(received.load(Ordering::SeqCst), 2, "one resend");
+        assert!(
+            started.elapsed() >= DNS_DATAGRAM_RESEND_INTERVAL,
+            "the query is not sent twice at once: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -3356,6 +3781,7 @@ mod tests {
                 tag: Some("direct".to_owned()),
                 proxy_settings: None,
                 stream: StreamSettings {
+                    tcp_proxy_protocol: None,
                     network: Network::Tcp,
                     transport: StreamTransport::Raw,
                     security: StreamSecurity::None,
@@ -3369,6 +3795,7 @@ mod tests {
                     udp_realm: None,
                     udp_xicmp: None,
                     udp_salamander: None,
+                    raw_http_header: None,
                     udp_sudoku: None,
                     udp_noise: None,
                     socket_options: None,
@@ -3378,6 +3805,7 @@ mod tests {
             default_outbound_tag: Some("direct".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -3439,6 +3867,7 @@ mod tests {
                 tag: Some("direct".to_owned()),
                 proxy_settings: None,
                 stream: StreamSettings {
+                    tcp_proxy_protocol: None,
                     network: Network::Tcp,
                     transport: StreamTransport::Raw,
                     security: StreamSecurity::None,
@@ -3452,6 +3881,7 @@ mod tests {
                     udp_realm: None,
                     udp_xicmp: None,
                     udp_salamander: None,
+                    raw_http_header: None,
                     udp_sudoku: None,
                     udp_noise: None,
                     socket_options: None,
@@ -3461,6 +3891,7 @@ mod tests {
             default_outbound_tag: Some("direct".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: DnsConfig::default(),
             policy: PolicyConfig::default(),
         });
@@ -3494,6 +3925,192 @@ mod tests {
         assert_eq!(response, expected_response);
         assert_eq!(bootstrap.calls.load(Ordering::Relaxed), 1);
         assert_eq!(protector.calls.load(Ordering::Relaxed), 1);
+        // The connection is kept for the next query until the transport goes.
+        drop(transport);
         server.await.expect("join managed DNS-over-HTTPS server");
+    }
+
+    /// Serves both HTTPS and h2c on one port. Check each socket's first
+    /// byte so pool reuse cannot hide a request on the wrong transport.
+    async fn spawn_counting_dns_http2_server(
+        server_config: Arc<rustls::ServerConfig>,
+    ) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind DNS HTTPS test server");
+        let address = listener.local_addr().expect("read DNS HTTPS test address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let clear = Arc::new(AtomicUsize::new(0));
+        let clear_count = Arc::clone(&clear);
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut first = [0];
+                if stream.peek(&mut first).await.unwrap_or_default() != 1 {
+                    continue;
+                }
+                let h2c = first[0] == b'P';
+                if h2c {
+                    clear_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let acceptor = TlsAcceptor::from(Arc::clone(&server_config));
+                tokio::spawn(async move {
+                    if h2c {
+                        serve_dns_http2(stream).await;
+                    } else if let Ok(stream) = acceptor.accept(stream).await {
+                        serve_dns_http2(stream).await;
+                    }
+                });
+            }
+        });
+        (address, accepted, clear)
+    }
+
+    async fn serve_dns_http2<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: S) {
+        let Ok(mut connection) = h2::server::handshake(stream).await else {
+            return;
+        };
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            tokio::spawn(async move {
+                let mut body = request.into_body();
+                let mut query = BytesMut::new();
+                while let Some(Ok(chunk)) = body.data().await {
+                    query.extend_from_slice(&chunk);
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                let headers = Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/dns-message")
+                    .body(())
+                    .unwrap();
+                if let Ok(mut send) = respond.send_response(headers, false) {
+                    let _ = send.send_data(Bytes::from(dns_response(&query)), true);
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_dns_over_https_reuses_one_connection_per_server_and_route() {
+        let server_domain = "pooled-doh.test";
+        let (client_config, server_config) = dns_https_tls_configs(server_domain);
+        let (server_addr, accepted, clear) = spawn_counting_dns_http2_server(server_config).await;
+        let bootstrap = Arc::new(CandidateBootstrapResolver {
+            expected_domain: server_domain,
+            expected_port: server_addr.port(),
+            candidates: vec![server_addr],
+            calls: AtomicUsize::new(0),
+        });
+        let protector = Arc::new(CountingSocketProtector::default());
+        let dialer = Arc::new(
+            TransportDialer::system_with_socket_protector(Some(protector.clone()))
+                .expect("build protected DNS-over-HTTPS dialer"),
+        );
+        let config = Arc::new(CoreConfig {
+            inbounds: Vec::new(),
+            outbounds: vec![OutboundConfig {
+                mux: None,
+                tag: Some("direct".to_owned()),
+                proxy_settings: None,
+                stream: StreamSettings {
+                    tcp_proxy_protocol: None,
+                    raw_http_header: None,
+                    network: Network::Tcp,
+                    transport: StreamTransport::Raw,
+                    security: StreamSecurity::None,
+                    quic_params: None,
+                    tcp_fragment: None,
+                    tcp_header_custom: None,
+                    udp_header_custom: None,
+                    tcp_sudoku: None,
+                    tcp_xmc: None,
+                    udp_xdns: None,
+                    udp_realm: None,
+                    udp_xicmp: None,
+                    udp_salamander: None,
+                    udp_sudoku: None,
+                    udp_noise: None,
+                    socket_options: None,
+                },
+                settings: OutboundSettings::Freedom(Default::default()),
+            }],
+            default_outbound_tag: Some("direct".to_owned()),
+            routing: RoutingConfig::default(),
+            observatory: None,
+            burst_observatory: None,
+            dns: DnsConfig::default(),
+            policy: PolicyConfig::default(),
+        });
+        let transport = RoutedDnsQueryTransport::new(
+            Arc::new(OutboundRouter::new(config)),
+            bootstrap.clone(),
+            Arc::clone(&dialer),
+            Vec::new(),
+        )
+        .with_tls_connector(Arc::new(TlsConnector::with_pinned_client_config(
+            client_config,
+        )));
+        let server = NameServer::Domain {
+            domain: server_domain.to_owned(),
+            port: server_addr.port(),
+        };
+        let request = |id: u16, metadata: DnsQueryMetadata<'static>, kind| {
+            let (transport, server) = (&transport, &server);
+            async move {
+                let query = dns_query(id, "answer-over-pooled-doh.test");
+                let response = timeout(
+                    Duration::from_secs(5),
+                    transport.exchange(
+                        server,
+                        kind,
+                        metadata.with_https_path("/dns-query"),
+                        &query,
+                    ),
+                )
+                .await
+                .expect("managed DNS-over-HTTPS exchange should not stall")
+                .expect("managed DNS-over-HTTPS exchange should succeed");
+                assert_eq!(response, dns_response(&query));
+            }
+        };
+        let routed = DnsQueryMetadata::new(Some("managed-dns"));
+        let exchange = |id, meta| request(id, meta, DnsQueryTransportKind::Https);
+        let clear_exchange = |id, meta| request(id, meta, DnsQueryTransportKind::H2c);
+
+        exchange(1, routed).await;
+        exchange(2, routed).await;
+        tokio::join!(exchange(3, routed), exchange(4, routed));
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.connections.https_connections(), 1);
+
+        // Another inbound tag may be routed elsewhere, and a local query
+        // leaves past routing: neither rides the routed connection.
+        exchange(5, DnsQueryMetadata::new(Some("other-inbound"))).await;
+        exchange(6, DnsQueryMetadata::local(Some("managed-dns"))).await;
+        exchange(7, DnsQueryMetadata::local(Some("managed-dns"))).await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 3);
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 3);
+
+        // A network change costs no rebind request and retires them all.
+        assert_eq!(dialer.network_changes().notify(), 0);
+        exchange(8, routed).await;
+        exchange(9, routed).await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 4);
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 4);
+
+        tokio::join!(clear_exchange(10, routed), clear_exchange(11, routed));
+        assert_eq!(clear.load(Ordering::Relaxed), 1);
+        clear_exchange(12, DnsQueryMetadata::local(Some("managed-dns"))).await;
+        clear_exchange(13, DnsQueryMetadata::new(Some("other-inbound"))).await;
+        assert_eq!(clear.load(Ordering::Relaxed), 3);
+        exchange(14, routed).await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 4);
+        assert_eq!(dialer.network_changes().notify(), 0);
+        clear_exchange(15, routed).await;
+        assert_eq!(clear.load(Ordering::Relaxed), 4);
+        assert_eq!(protector.calls.load(Ordering::Relaxed), 8);
     }
 }

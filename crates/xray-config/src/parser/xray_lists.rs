@@ -3,7 +3,7 @@
 //! `NetworkList`, `PortList` and the domain rules `geodata.ParseDomainRule`
 //! reads.
 
-use super::{normalize_u16_ranges, Parser, U16SelectorKind};
+use super::{insert_domain_matchers, normalize_u16_ranges, Parser, U16SelectorKind};
 use crate::{DomainMatcherSet, DomainNameMode, Network, RoutingPortRange};
 use serde_json::Value;
 use xray_routing::{DomainMatcher, RegexMatcher};
@@ -201,23 +201,16 @@ impl Parser<'_> {
     /// A domain rule as Xray-core's `geodata.ParseDomainRule` reads it:
     /// `geosite:` and the `ext:` spellings name geodata, whose selection may
     /// hold no domain; the custom prefixes take any value, even an empty one;
-    /// anything else, even text with a colon, is `plain`. Gives `insert` the
-    /// matchers one at a time and returns how many there were.
+    /// anything else, even text with a colon, is `plain`.
     pub(super) fn domain_rule(
         &mut self,
         value: &str,
         path: &str,
         max_matchers: usize,
         plain: PlainDomain,
-        insert: &mut dyn FnMut(DomainMatcher),
-    ) -> Option<usize> {
-        if let Some(spec) = value.strip_prefix("geosite:") {
-            return self.parse_geosite_matchers("geosite.dat", spec, path, max_matchers, insert);
-        }
-        for prefix in ["ext:", "ext-domain:", "ext-site:"] {
-            if let Some(spec) = value.strip_prefix(prefix) {
-                return self.parse_external_geosite_matchers(spec, path, max_matchers, insert);
-            }
+    ) -> Option<Vec<DomainMatcher>> {
+        if let Some((file_name, spec)) = self.geosite_reference(value, path)? {
+            return self.parse_geosite_matchers(file_name, spec, path, max_matchers);
         }
         let matcher = if let Some(pattern) = value.strip_prefix("regexp:") {
             self.domain_regex(pattern.to_owned(), path)?
@@ -239,23 +232,58 @@ impl Parser<'_> {
                 PlainDomain::Full => DomainMatcher::Full(value.to_owned()),
             }
         };
-        insert(matcher);
-        Some(1)
+        Some(vec![matcher])
+    }
+
+    /// The geodata file and `code@attributes` a `geosite:` or `ext:`,
+    /// `ext-domain:` or `ext-site:` rule names. `Some(None)` is a rule that
+    /// names no geodata; `None` is a malformed external reference, already
+    /// reported.
+    fn geosite_reference<'v>(
+        &mut self,
+        value: &'v str,
+        path: &str,
+    ) -> Option<Option<(&'v str, &'v str)>> {
+        if let Some(spec) = value.strip_prefix("geosite:") {
+            return Some(Some(("geosite.dat", spec)));
+        }
+        for prefix in ["ext:", "ext-domain:", "ext-site:"] {
+            if let Some(spec) = value.strip_prefix(prefix) {
+                return self.parse_external_geodata_ref(spec, path).map(Some);
+            }
+        }
+        Some(None)
     }
 
     /// A `StringList` of domain rules as `geodata.ParseDomainRules` reads
     /// them, plain text being a substring, compiled for `mode`. `None`
     /// inside is an absent, `null` or empty list, which Xray-core treats as
-    /// no condition.
+    /// no condition. A geodata category joins the set as the compiled,
+    /// shared set the geodata cache holds, not as copies of its names.
     pub(super) fn domain_rule_list(
         &mut self,
         raw: Option<&Value>,
         path: &str,
         mode: DomainNameMode,
     ) -> Option<Option<DomainMatcherSet>> {
-        let Some(entries) = self.string_list(raw, path)? else {
-            return Some(None);
-        };
+        self.domain_rule_list_with(raw, path, mode, &[])
+    }
+
+    /// [`domain_rule_list`](Self::domain_rule_list) with `implicit` rules
+    /// after the configured ones, as Xray-core adds rules of its own to a
+    /// `localhost` DNS client. They count against the matcher budget too.
+    pub(super) fn domain_rule_list_with(
+        &mut self,
+        raw: Option<&Value>,
+        path: &str,
+        mode: DomainNameMode,
+        implicit: &[&'static str],
+    ) -> Option<Option<DomainMatcherSet>> {
+        let mut entries = self.string_list(raw, path)?.unwrap_or_default();
+        entries.extend(implicit.iter().map(|text| ListEntry {
+            text,
+            path: path.to_owned(),
+        }));
         if entries.is_empty() {
             return Some(None);
         }
@@ -266,17 +294,26 @@ impl Parser<'_> {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;
             }
-            let parsed = self.domain_rule(
-                entry.text,
-                &entry.path,
-                remaining,
-                PlainDomain::Substring,
-                &mut |matcher| matchers.insert(&matcher, mode),
-            )?;
-            if !self.matcher_budget.consume_domain_matchers(parsed) {
+            if let Some((file_name, spec)) = self.geosite_reference(entry.text, &entry.path)? {
+                let patterns =
+                    self.parse_geosite_patterns(file_name, spec, &entry.path, remaining, mode)?;
+                if !self
+                    .matcher_budget
+                    .consume_domain_matchers(patterns.source_count())
+                {
+                    self.domain_matcher_budget_error(&entry.path);
+                    return None;
+                }
+                matchers.insert_shared(&patterns);
+                continue;
+            }
+            let parsed =
+                self.domain_rule(entry.text, &entry.path, remaining, PlainDomain::Substring)?;
+            if !self.matcher_budget.consume_domain_matchers(parsed.len()) {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;
             }
+            insert_domain_matchers(&mut matchers, &parsed, mode);
         }
         Some(Some(self.build_domain_matcher_set(matchers, path)?))
     }

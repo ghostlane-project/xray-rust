@@ -14,7 +14,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::slice;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use xray_config::{
@@ -32,7 +32,12 @@ use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
 
 pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
-pub const XRAY_FFI_ABI_MINOR: u32 = 19;
+/// 1.18 to 1.20 are the original core's: the worker threads of a handle's
+/// runtime, the TUN path counters and `xray_core_network_changed`. 1.21 is the
+/// first minor that also promises `xray_core_reset_network`,
+/// `xray_core_set_log_callback` and the hosts' own geodata folder, which this
+/// line had under 1.18 and 1.19 before it took those three.
+pub const XRAY_FFI_ABI_MINOR: u32 = 21;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -66,6 +71,10 @@ pub const XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT: u64 = 1 << 27;
 pub const XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL: u64 = 1 << 28;
 pub const XRAY_FFI_CAPABILITY_TUN_MTU: u64 = 1 << 29;
 pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
+/// ABI 1.18: `xray_core_set_runtime_worker_threads`.
+pub const XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS: u64 = 1 << 31;
+/// ABI 1.20: `xray_core_network_changed`.
+pub const XRAY_FFI_CAPABILITY_NETWORK_CHANGE: u64 = 1 << 32;
 
 pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_GEODATA_SEARCH
@@ -97,7 +106,17 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT
     | XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL
     | XRAY_FFI_CAPABILITY_TUN_MTU
-    | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT;
+    | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
+    | HANDLE_RUNTIME_WORKER_THREADS
+    | XRAY_FFI_CAPABILITY_NETWORK_CHANGE;
+
+/// A handle's worker threads can be set only where a handle has a runtime of
+/// its own.
+const HANDLE_RUNTIME_WORKER_THREADS: u64 = if cfg!(feature = "shared-runtime") {
+    0
+} else {
+    XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +395,12 @@ pub struct XrayTunStats {
     pub tun_fd_transient_io_errors: u64,
     /// Appended in ABI 1.16.
     pub udp_oversize_datagrams: u64,
+    /// Appended in ABI 1.19: the TUN path counters of `xray_tun::TunStats`.
+    pub tun_loop_turns: u64,
+    pub tun_stack_polls: u64,
+    pub tun_fd_read_calls: u64,
+    pub tun_fd_read_would_block: u64,
+    pub tun_fd_write_calls: u64,
 }
 
 /// The original ABI-major-1 `XrayTunStats` prefix, before the three TUN-fd
@@ -461,6 +486,11 @@ impl Default for XrayTunStats {
             tun_fd_write_loop_exits: 0,
             tun_fd_transient_io_errors: 0,
             udp_oversize_datagrams: 0,
+            tun_loop_turns: 0,
+            tun_stack_polls: 0,
+            tun_fd_read_calls: 0,
+            tun_fd_read_would_block: 0,
+            tun_fd_write_calls: 0,
         }
     }
 }
@@ -527,8 +557,14 @@ pub struct XrayUdpQuicBlockedEvent {
 pub struct XrayCoreHandle {
     core: Option<Core>,
     runtime: FfiRuntime,
+    /// The worker threads `runtime` was built with.
+    #[cfg(not(feature = "shared-runtime"))]
+    runtime_worker_threads: usize,
+    /// The count the host set, which overrides this platform's.
+    #[cfg(not(feature = "shared-runtime"))]
+    requested_runtime_worker_threads: Option<usize>,
     pending_outbound_packets: Mutex<VecDeque<Bytes>>,
-    socket_protector: Option<Arc<dyn SocketProtector>>,
+    socket_protector: Option<Arc<FfiSocketProtector>>,
     geodata_search: GeodataSearch,
     startup_probe_options: Option<StartupProbeOptions>,
     file_log_config: Option<RuntimeLogConfig>,
@@ -558,28 +594,39 @@ impl FfiRuntime {
         }
         #[cfg(not(feature = "shared-runtime"))]
         {
-            let plan = runtime_plan();
-            let mut builder = tokio::runtime::Builder::new_multi_thread();
-            builder
-                .enable_all()
-                .thread_name("xray-ffi")
-                .worker_threads(plan.workers);
-            if let Some(max) = plan.max_blocking {
-                builder.max_blocking_threads(max);
-            }
-            if let Some(keep_alive) = plan.keep_alive {
-                builder.thread_keep_alive(keep_alive);
-            }
-            builder.build().map(Self::Own)
+            Self::own(runtime_worker_threads())
+        }
+    }
+
+    /// The core's own runtime, with `workers` worker threads and the rest of
+    /// this platform's plan.
+    #[cfg(not(feature = "shared-runtime"))]
+    fn own(workers: usize) -> std::io::Result<Self> {
+        let plan = runtime_plan();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
+            .enable_all()
+            .thread_name("xray-ffi")
+            .worker_threads(workers);
+        if let Some(max) = plan.max_blocking {
+            builder.max_blocking_threads(max);
+        }
+        if let Some(keep_alive) = plan.keep_alive {
+            builder.thread_keep_alive(keep_alive);
+        }
+        builder.build().map(Self::Own)
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            Self::Own(runtime) => runtime.handle(),
+            #[cfg(feature = "shared-runtime")]
+            Self::Shared(handle) => handle,
         }
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        match self {
-            Self::Own(runtime) => runtime.block_on(future),
-            #[cfg(feature = "shared-runtime")]
-            Self::Shared(handle) => handle.block_on(future),
-        }
+        self.handle().block_on(future)
     }
 }
 
@@ -601,10 +648,35 @@ pub type XraySocketProtectCallback =
 struct FfiSocketProtector {
     callback: unsafe extern "C" fn(fd: c_int, user_data: *mut c_void) -> c_int,
     user_data: usize,
+    /// Set by `xray_core_free`. Read for as long as a call into the host
+    /// lasts, so setting it waits for the calls under way.
+    closed: RwLock<bool>,
+}
+
+impl FfiSocketProtector {
+    /// Waits for every call into the host under way and lets no later one
+    /// in. Freeing a handle does not end every task that can dial: a stale
+    /// DNS answer, for one, is refreshed by a detached task, and on the
+    /// process's shared runtime that task outlives the handle. The host lets
+    /// go of the callback and its context once `xray_core_free` returned.
+    fn close(&self) {
+        *self.closed.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
 }
 
 unsafe impl Send for FfiSocketProtector {}
 unsafe impl Sync for FfiSocketProtector {}
+
+/// Closes the protector as it goes, a panic that unwinds past it included.
+struct ClosesProtector(Option<Arc<FfiSocketProtector>>);
+
+impl Drop for ClosesProtector {
+    fn drop(&mut self) {
+        if let Some(protector) = &self.0 {
+            protector.close();
+        }
+    }
+}
 
 impl SocketProtector for FfiSocketProtector {
     fn protect(&self, socket: SocketHandle) -> io::Result<()> {
@@ -615,7 +687,15 @@ impl SocketProtector for FfiSocketProtector {
                 format!("socket handle {raw} cannot be represented as c_int fd"),
             )
         })?;
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the core this socket was opened for has been freed",
+            ));
+        }
         let ok = unsafe { (self.callback)(fd, self.user_data as *mut c_void) };
+        drop(closed);
         if ok == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -693,6 +773,10 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
     Box::into_raw(Box::new(XrayCoreHandle {
         core: None,
         runtime,
+        #[cfg(not(feature = "shared-runtime"))]
+        runtime_worker_threads: runtime_worker_threads(),
+        #[cfg(not(feature = "shared-runtime"))]
+        requested_runtime_worker_threads: None,
         pending_outbound_packets: Mutex::new(VecDeque::new()),
         socket_protector: None,
         geodata_search: GeodataSearch::Defaults,
@@ -826,7 +910,7 @@ unsafe fn xray_core_set_geodata_search_dir_inner(
 ///
 /// When enabled, `log_dir` is used to create `xray-access.log` and
 /// `xray-error.log` during config load. Set this before loading config.
-/// Since ABI 1.19 the files hold what the config's `log` object asks for:
+/// Since ABI 1.21 the files hold what the config's `log` object asks for:
 /// error-log lines from its `loglevel` (default `warning`) up, and access
 /// lines only when its `access` names a log; a file that would get no line is
 /// not created. Each file is capped at 1 MiB, then moved to `<name>.1`,
@@ -947,11 +1031,16 @@ pub unsafe extern "C" fn xray_core_load_config_json(
     json: *const c_char,
     error: *mut *mut XrayError,
 ) -> XrayStatus {
-    unsafe {
+    let status = unsafe {
         ffi_status(error, || {
             xray_core_load_config_json_inner(handle, json, error)
         })
-    }
+    };
+    // A failed load drops the configuration it parsed, and a successful one
+    // can leave a cached category unused, as when a rule merges a GeoIP code
+    // with its other entries.
+    trim_geodata_cache();
+    status
 }
 
 unsafe fn xray_core_load_config_json_inner(
@@ -1028,16 +1117,19 @@ unsafe fn xray_core_load_config_json_inner(
     let config_warnings = format_config_diagnostics(&parsed.diagnostics);
     let log = parsed.log;
 
-    let transport_dialer =
-        match TransportDialer::system_with_socket_protector((*handle).socket_protector.clone()) {
-            Ok(dialer) => Arc::new(dialer),
-            Err(err) => {
-                unsafe {
-                    set_error(error, XrayStatus::RuntimeError, err.to_string());
-                }
-                return XrayStatus::RuntimeError;
+    let socket_protector = (*handle)
+        .socket_protector
+        .clone()
+        .map(|protector| protector as Arc<dyn SocketProtector>);
+    let transport_dialer = match TransportDialer::system_with_socket_protector(socket_protector) {
+        Ok(dialer) => Arc::new(dialer),
+        Err(err) => {
+            unsafe {
+                set_error(error, XrayStatus::RuntimeError, err.to_string());
             }
-        };
+            return XrayStatus::RuntimeError;
+        }
+    };
 
     let mut core = match Core::with_transport_dialer_and_tun_options(
         parsed.config,
@@ -1314,11 +1406,15 @@ pub unsafe extern "C" fn xray_core_replace_routing_policy_json(
     json: *const c_char,
     error: *mut *mut XrayError,
 ) -> XrayStatus {
-    unsafe {
+    let status = unsafe {
         ffi_status(error, || {
             xray_core_replace_routing_policy_json_inner(handle, json, error)
         })
-    }
+    };
+    // The replaced policy, or the rejected one, has been dropped; one that a
+    // routing decision still holds is released by the next trim.
+    trim_geodata_cache();
+    status
 }
 
 unsafe fn xray_core_replace_routing_policy_json_inner(
@@ -1341,17 +1437,18 @@ unsafe fn xray_core_replace_routing_policy_json_inner(
         Ok(core) => core,
         Err(status) => return status,
     };
-    let document: serde_json::Value = match serde_json::from_str(raw) {
-        Ok(document) => document,
-        Err(source) => unsafe {
-            set_error(
-                error,
-                XrayStatus::ConfigError,
-                format!("routing policy JSON is invalid: {source}"),
-            );
-            return XrayStatus::ConfigError;
-        },
-    };
+    let document: serde_json::Value =
+        match serde_json::from_str(&xray_config::strip_json_comments(raw)) {
+            Ok(document) => document,
+            Err(source) => unsafe {
+                set_error(
+                    error,
+                    XrayStatus::ConfigError,
+                    format!("routing policy JSON is invalid: {source}"),
+                );
+                return XrayStatus::ConfigError;
+            },
+        };
     let valid_scope = document.as_object().is_some_and(|object| {
         object.len() == 1
             && object
@@ -1693,7 +1790,7 @@ pub unsafe extern "C" fn xray_core_rebind_hysteria(
     }
 }
 
-/// Resets the network under a running core (ABI 1.18,
+/// Resets the network under a running core (ABI 1.21,
 /// `CONNECTION_MANAGEMENT`), as a host does when the device moved to another
 /// network: the connections kept for later flows are let go, the core's DNS
 /// caches forget their answers, QUIC and WireGuard carriers rebind as
@@ -1730,6 +1827,75 @@ pub unsafe extern "C" fn xray_core_reset_network(
                 Err(status) => return status,
             };
             *closed = core.reset_network().closed_connections;
+            XrayStatus::Ok
+        })
+    }
+}
+
+/// Tells the core that the OS network changed, Wi-Fi to cellular or back
+/// (ABI 1.20, `NETWORK_CHANGE`). The one call a host makes for the event:
+/// nothing the core keeps of the old network serves a new flow.
+///
+/// - What is kept between flows over stream connections is retired: the
+///   pooled connections of Mux.Cool and XUDP, of gRPC, of XHTTP over
+///   HTTP/1.1 and HTTP/2, an HTTP outbound's shared HTTP/2 connection,
+///   MASQUE tunnels over HTTP/2, an XDRIVE storage's HTTP/1.1 and HTTP/2
+///   connections, and DNS over TCP and TLS. One that carries no flow is
+///   closed, as are the VLESS `testpre` connections opened ahead. One that
+///   carries flows keeps them until they end or fail on the old network and
+///   then closes. No flow is closed by this call, and a connection being
+///   dialed across it serves the flow that asked for it and is not kept.
+/// - The cached DNS answers are dropped, failures and `serveStale` answers
+///   included, and so are the kept DNS-over-HTTPS and DNS-over-QUIC
+///   connections. FakeDNS mappings stay.
+/// - What can move is moved, exactly as `xray_core_rebind_wireguard` and
+///   `xray_core_rebind_hysteria` would: `wireguard_accepted` and
+///   `quic_accepted` receive the counts those two calls return, with their
+///   meaning. A host that makes this call needs neither of them.
+///
+/// Nonblocking, and safe to repeat for every path update the OS delivers: a
+/// repeat finds nothing kept and coalesces its rebind requests. Both counts
+/// are zero, with `XRAY_STATUS_OK`, when no config is loaded, when nothing
+/// is live and once the core has stopped. The call makes no guess at when
+/// the new network is usable and starts no connection itself.
+///
+/// # Safety
+/// `handle` must be null or live; `wireguard_accepted` and `quic_accepted`
+/// must each be null or writable. May run with data-path/snapshot calls, but
+/// not lifecycle calls or `xray_core_free`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_network_changed(
+    handle: *mut XrayCoreHandle,
+    wireguard_accepted: *mut u64,
+    quic_accepted: *mut u64,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            clear_error(error);
+            if wireguard_accepted.is_null() || quic_accepted.is_null() {
+                if !wireguard_accepted.is_null() {
+                    *wireguard_accepted = 0;
+                }
+                if !quic_accepted.is_null() {
+                    *quic_accepted = 0;
+                }
+                set_error(error, XrayStatus::NullArgument, "accepted count is null");
+                return XrayStatus::NullArgument;
+            }
+            *wireguard_accepted = 0;
+            *quic_accepted = 0;
+            let handle = match shared_handle(handle, error) {
+                Ok(handle) => handle,
+                Err(status) => return status,
+            };
+            // A network monitor outlives configs: before the first load
+            // there is nothing of any network to let go of.
+            if let Some(core) = handle.core.as_ref() {
+                let report = core.network_changed();
+                *wireguard_accepted = report.wireguard;
+                *quic_accepted = report.quic;
+            }
             XrayStatus::Ok
         })
     }
@@ -2234,7 +2400,8 @@ unsafe fn xray_core_set_socket_protect_callback_inner(
         Arc::new(FfiSocketProtector {
             callback,
             user_data: user_data as usize,
-        }) as Arc<dyn SocketProtector>
+            closed: RwLock::new(false),
+        })
     });
 
     XrayStatus::Ok
@@ -2400,8 +2567,10 @@ unsafe fn xray_core_set_tun_collect_tcp_timings_inner(
 }
 
 /// Sets per-outbound Hysteria concurrency before config load (ABI 1.10).
-/// TCP must be 1..=1024 and UDP 1..=128, which are also the defaults. Rejection
-/// preserves previous settings; no sockets or sessions are created here.
+/// TCP must be 1..=1024 and UDP 1..=128, which are also the defaults. A TCP
+/// stream past its limit fails; a UDP session past its limit closes the least
+/// recently active one. Rejection preserves previous settings; no sockets or
+/// sessions are created here.
 ///
 /// # Safety
 /// `handle` must be null or a live handle. This lifecycle call must not race
@@ -2548,6 +2717,100 @@ unsafe fn xray_core_set_tun_runtime_profile_inner(
 
     handle.tun_runtime_options.profile = profile.into();
     XrayStatus::Ok
+}
+
+/// Sets the worker threads of the handle's Tokio runtime before config load
+/// (ABI 1.18, `RUNTIME_WORKER_THREADS`): 1..=64, or 0 for the default, which
+/// no TUN runtime profile changes: one worker on iOS, the available
+/// parallelism within 1..=6 elsewhere. Rejection preserves the previous
+/// runtime. A library whose cores share the process's one runtime (the
+/// `shared-runtime` feature) has no count of a handle's to set: it leaves the
+/// capability bit out and answers every count with `RuntimeError`.
+///
+/// # Safety
+/// `handle` must be null or a live handle. This lifecycle call must not race
+/// other handle calls. `error`, when non-null, must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_set_runtime_worker_threads(
+    handle: *mut XrayCoreHandle,
+    worker_threads: u32,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            clear_error(error);
+            let Some(handle) = handle.as_mut() else {
+                set_error(error, XrayStatus::NullArgument, "core handle is null");
+                return XrayStatus::NullArgument;
+            };
+            let requested = match worker_threads {
+                0 => None,
+                1..=MAX_RUNTIME_WORKER_THREADS => Some(worker_threads as usize),
+                _ => {
+                    set_error(
+                        error,
+                        XrayStatus::InvalidArgument,
+                        "runtime worker threads must be 0 (default) or 1..=64",
+                    );
+                    return XrayStatus::InvalidArgument;
+                }
+            };
+            if handle.core.is_some() {
+                set_error(
+                    error,
+                    XrayStatus::RuntimeError,
+                    "runtime worker threads must be set before config load",
+                );
+                return XrayStatus::RuntimeError;
+            }
+            #[cfg(feature = "shared-runtime")]
+            {
+                let _ = requested;
+                set_error(
+                    error,
+                    XrayStatus::RuntimeError,
+                    "this library runs every core on the process's one runtime, \
+                     whose worker threads no handle sets",
+                );
+                XrayStatus::RuntimeError
+            }
+            #[cfg(not(feature = "shared-runtime"))]
+            {
+                if let Err(message) = handle.rebuild_runtime(requested) {
+                    set_error(error, XrayStatus::RuntimeError, message);
+                    return XrayStatus::RuntimeError;
+                }
+                XrayStatus::Ok
+            }
+        })
+    }
+}
+
+#[cfg(not(feature = "shared-runtime"))]
+impl XrayCoreHandle {
+    /// Applies the requested count or restores the default before config load.
+    fn rebuild_runtime(&mut self, requested: Option<usize>) -> Result<(), String> {
+        let worker_threads = requested.unwrap_or_else(runtime_worker_threads);
+        if worker_threads == self.runtime_worker_threads {
+            self.requested_runtime_worker_threads = requested;
+            return Ok(());
+        }
+        let runtime = FfiRuntime::own(worker_threads)
+            .map_err(|err| format!("failed to create tokio runtime: {err}"))?;
+        let previous = std::mem::replace(&mut self.runtime, runtime);
+        self.runtime_worker_threads = worker_threads;
+        self.requested_runtime_worker_threads = requested;
+
+        // The old runtime has no application tasks before config load. Inside
+        // a Tokio context, let its workers exit without blocking the caller.
+        let FfiRuntime::Own(previous) = previous;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            previous.shutdown_background();
+        } else {
+            drop(previous);
+        }
+        Ok(())
+    }
 }
 
 /// Selects the DNS bootstrap policy used by managed runtime DNS.
@@ -3865,6 +4128,11 @@ unsafe fn xray_tun_stats_inner(
         tun_fd_write_loop_exits: snapshot.tun_fd_write_loop_exits,
         tun_fd_transient_io_errors: snapshot.tun_fd_transient_io_errors,
         udp_oversize_datagrams: snapshot.udp_oversize_datagrams,
+        tun_loop_turns: snapshot.tun_loop_turns,
+        tun_stack_polls: snapshot.tun_stack_polls,
+        tun_fd_read_calls: snapshot.tun_fd_read_calls,
+        tun_fd_read_would_block: snapshot.tun_fd_read_would_block,
+        tun_fd_write_calls: snapshot.tun_fd_write_calls,
     };
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -3893,6 +4161,7 @@ pub unsafe extern "C" fn xray_core_free(handle: *mut XrayCoreHandle) {
 unsafe fn xray_core_free_inner(handle: *mut XrayCoreHandle) {
     if !handle.is_null() {
         let mut handle = unsafe { Box::from_raw(handle) };
+        let protector = ClosesProtector(handle.socket_protector.take());
         if let Some(runtime) = handle.tun_fd_runtime.take() {
             handle.runtime.block_on(runtime.stop());
         }
@@ -3902,7 +4171,28 @@ unsafe fn xray_core_free_inner(handle: *mut XrayCoreHandle) {
         if let Some(config) = handle.tun_fd_config.take() {
             config.close_if_owned();
         }
+        // Once this returns no thread is inside the socket-protect callback
+        // and none enters it again, and the host may let go of the callback
+        // and its context.
+        drop(protector);
+        // The handle's fields drop here, the core and then its runtime.
+        // Dropping a runtime of the core's own waits for every thread of it,
+        // without a limit. Work that cannot be cancelled therefore stays off
+        // the runtime, as the system DNS lookup does
+        // (`xray_transport::SystemDnsResolver`).
+        drop(handle);
+        // The core's geodata categories are now unused unless another handle
+        // shares them; keep only the small budget left for the next core.
+        trim_geodata_cache();
     }
+}
+
+/// Releases the cached geodata categories no configuration references
+/// beyond the budget kept for the next core. Every call that parses or drops
+/// a configuration ends with it, so the cache is within its budget between
+/// calls.
+fn trim_geodata_cache() {
+    let _ = catch_unwind(xray_config::trim_geodata_cache);
 }
 
 /// Frees an error returned through an FFI error out-parameter.
@@ -4502,6 +4792,15 @@ fn c_string_lossy_without_nuls(message: &str) -> CString {
     CString::new(filtered).unwrap_or_else(|_| CString::default())
 }
 
+/// The most worker threads `xray_core_set_runtime_worker_threads` accepts.
+const MAX_RUNTIME_WORKER_THREADS: u32 = 64;
+
+/// The worker count of a handle's runtime, unless the host sets one.
+#[cfg(not(feature = "shared-runtime"))]
+fn runtime_worker_threads() -> usize {
+    runtime_plan().workers
+}
+
 /// What the tokio runtime of a core is built with.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "shared-runtime", allow(dead_code))]
@@ -4598,6 +4897,109 @@ mod tests {
         OutStrArgs, OutStrBuf, RuntimePlan, XrayCoreHandle, XrayDnsBootstrapMode, XrayError,
         XrayStatus,
     };
+
+    /// What the protect callback of the test below is given.
+    struct SlowHost {
+        entered: std::sync::mpsc::Sender<()>,
+        returned: std::sync::atomic::AtomicUsize,
+    }
+
+    unsafe extern "C" fn slow_protect(_fd: libc::c_int, host: *mut libc::c_void) -> libc::c_int {
+        let host = unsafe { &*host.cast::<SlowHost>() };
+        host.entered.send(()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        host.returned
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        1
+    }
+
+    /// Stop joins the tasks it owns, but not every task that can dial: a
+    /// stale DNS answer, for one, is refreshed by a detached task. Freeing
+    /// the handle waits for a thread still inside the host's socket-protect
+    /// callback and lets none in after it, so the host may let go of the
+    /// callback and its context, on the core's own runtime and on the
+    /// process's shared one alike.
+    #[test]
+    fn free_ends_the_calls_into_the_hosts_protect_callback() {
+        use super::{xray_core_set_socket_protect_callback, FfiSocketProtector};
+        use std::sync::atomic::Ordering;
+        use std::sync::{mpsc, Arc};
+
+        let (entered, has_entered) = mpsc::channel();
+        let host = SlowHost {
+            entered,
+            returned: Default::default(),
+        };
+        let protects_a_socket = |protector: &FfiSocketProtector| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            xray_transport::protect_std_udp_socket(&socket, Some(protector))
+        };
+        let mut error = ptr::null_mut();
+        let handle = unsafe { xray_core_new(&mut error) };
+        assert!(!handle.is_null());
+        assert_eq!(
+            unsafe {
+                xray_core_set_socket_protect_callback(
+                    handle,
+                    Some(slow_protect),
+                    ptr::from_ref(&host).cast_mut().cast(),
+                    &mut error,
+                )
+            },
+            XrayStatus::Ok
+        );
+        let config = CString::new(r#"{"outbounds":[{"protocol":"freedom"}]}"#).unwrap();
+        assert_eq!(
+            unsafe { xray_core_load_config_json(handle, config.as_ptr(), &mut error) },
+            XrayStatus::Ok
+        );
+        let protector = unsafe { (*handle).socket_protector.clone().unwrap() };
+        // A detached task of the core's, inside the host as the core goes.
+        unsafe { (*handle).runtime.handle() }.spawn({
+            let protector = Arc::clone(&protector);
+            async move { protects_a_socket(&protector).unwrap() }
+        });
+        has_entered.recv().unwrap();
+        unsafe { xray_core_free(handle) };
+        assert_eq!(
+            host.returned.load(Ordering::SeqCst),
+            1,
+            "xray_core_free returned with a thread still inside the host's callback"
+        );
+
+        // One that comes later never reaches the host.
+        assert!(protects_a_socket(&protector).is_err());
+        assert!(has_entered.try_recv().is_err());
+    }
+
+    /// A stop that panics inside the free is caught there, and the host is
+    /// told nothing of it, so the callback is closed on that way too.
+    #[test]
+    fn a_panic_on_the_way_closes_the_hosts_protect_callback() {
+        use super::{ClosesProtector, FfiSocketProtector};
+        use std::sync::{mpsc, Arc, RwLock};
+
+        let (entered, has_entered) = mpsc::channel();
+        let host = SlowHost {
+            entered,
+            returned: Default::default(),
+        };
+        let protector = Arc::new(FfiSocketProtector {
+            callback: slow_protect,
+            user_data: ptr::from_ref(&host) as usize,
+            closed: RwLock::new(false),
+        });
+        let closes = ClosesProtector(Some(Arc::clone(&protector)));
+        let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _closes = closes;
+            panic!("a stop that panics");
+        }));
+        assert!(stop.is_err());
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(xray_transport::protect_std_udp_socket(&socket, Some(&*protector)).is_err());
+        assert!(has_entered.try_recv().is_err());
+    }
 
     #[test]
     fn tun_mtu_is_validated_atomically_and_frozen_at_config_load() {
@@ -4789,7 +5191,7 @@ mod tests {
         let handle = unsafe { loaded_routing_test_core() };
         for invalid in [
             r#"{"routing":{"rules":[]},"dns":{}}"#,
-            r#"{"routing":{"domainStrategy":"IPAlways","rules":[]}}"#,
+            r#"{"routing":{"domainStrategy":1,"rules":[]}}"#,
             r#"{"routing":{"rules":[{"type":"field","network":"tcp","outboundTag":"missing"}]}}"#,
         ] {
             let invalid = CString::new(invalid).unwrap();
@@ -4883,6 +5285,146 @@ mod tests {
         for bad in ["0", "65", "-1", "two", ""] {
             let plan = runtime_plan_for(true, 6, Some(bad), Some(bad));
             assert_eq!((plan.workers, plan.max_blocking), (1, Some(4)), "{bad:?}");
+        }
+    }
+
+    #[cfg(not(feature = "shared-runtime"))]
+    #[test]
+    fn runtime_worker_threads_keep_their_default_unless_the_host_sets_them() {
+        use super::{
+            runtime_worker_threads, xray_core_set_runtime_worker_threads,
+            xray_core_set_tun_runtime_profile,
+        };
+
+        let worker_counts = |handle: *mut XrayCoreHandle| unsafe {
+            let handle = &*handle;
+            let built = handle.runtime.handle().metrics().num_workers();
+            assert_eq!(built, handle.runtime_worker_threads);
+            (built, handle.requested_runtime_worker_threads)
+        };
+        let default = runtime_worker_threads();
+        unsafe {
+            let mut error = ptr::null_mut();
+            let handle = xray_core_new(&mut error);
+            assert!(!handle.is_null());
+            assert_eq!(worker_counts(handle), (default, None));
+
+            // No TUN runtime profile changes the count: mobile (1), desktop
+            // (2), low memory (3), mobile plus (5).
+            for profile in [1, 2, 3, 5] {
+                assert_eq!(
+                    xray_core_set_tun_runtime_profile(handle, profile, &mut error),
+                    XrayStatus::Ok
+                );
+                assert_eq!(worker_counts(handle), (default, None));
+            }
+
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(handle, default as u32, &mut error),
+                XrayStatus::Ok
+            );
+            assert_eq!(worker_counts(handle), (default, Some(default)));
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(handle, 1, &mut error),
+                XrayStatus::Ok
+            );
+            assert_eq!(worker_counts(handle), (1, Some(1)));
+            assert_eq!(
+                xray_core_set_tun_runtime_profile(handle, 1, &mut error),
+                XrayStatus::Ok
+            );
+            assert_eq!(
+                worker_counts(handle),
+                (1, Some(1)),
+                "a profile overrode the host's count"
+            );
+
+            for rejected in [65, u32::MAX] {
+                assert_eq!(
+                    xray_core_set_runtime_worker_threads(handle, rejected, &mut error),
+                    XrayStatus::InvalidArgument
+                );
+                assert_eq!(worker_counts(handle), (1, Some(1)));
+            }
+            // Zero restores the default.
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(handle, 0, &mut error),
+                XrayStatus::Ok
+            );
+            assert_eq!(worker_counts(handle), (default, None));
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(ptr::null_mut(), 2, &mut error),
+                XrayStatus::NullArgument
+            );
+
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(handle, 2, &mut error),
+                XrayStatus::Ok
+            );
+            let config = CString::new(r#"{"outbounds":[{"protocol":"freedom"}]}"#).unwrap();
+            assert_eq!(
+                xray_core_load_config_json(handle, config.as_ptr(), &mut error),
+                XrayStatus::Ok
+            );
+            assert_eq!(
+                xray_core_set_runtime_worker_threads(handle, 4, &mut error),
+                XrayStatus::RuntimeError
+            );
+            assert_eq!(worker_counts(handle), (2, Some(2)));
+            free_error(error);
+            xray_core_free(handle);
+        }
+    }
+
+    #[cfg(not(feature = "shared-runtime"))]
+    #[test]
+    fn runtime_worker_threads_can_be_rebuilt_inside_tokio() {
+        use super::{runtime_worker_threads, xray_core_set_runtime_worker_threads};
+
+        let host_runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut error = ptr::null_mut();
+        let handle = unsafe { xray_core_new(&mut error) };
+        assert!(!handle.is_null());
+        let mut handle = unsafe { Box::from_raw(handle) };
+
+        for (requested, workers, override_count) in
+            [(1, 1, Some(1)), (0, runtime_worker_threads(), None)]
+        {
+            let status = host_runtime.block_on(async {
+                unsafe { xray_core_set_runtime_worker_threads(&mut *handle, requested, &mut error) }
+            });
+            assert_eq!(status, XrayStatus::Ok);
+            assert!(error.is_null());
+            assert_eq!(handle.runtime.handle().metrics().num_workers(), workers);
+            assert_eq!(handle.runtime_worker_threads, workers);
+            assert_eq!(handle.requested_runtime_worker_threads, override_count);
+        }
+    }
+
+    /// On the process's one runtime a handle has no worker threads to set,
+    /// and the call says so instead of answering for a count it ignores.
+    #[cfg(feature = "shared-runtime")]
+    #[test]
+    fn the_shared_runtime_refuses_a_handles_worker_count() {
+        use super::xray_core_set_runtime_worker_threads;
+        unsafe {
+            let mut error = ptr::null_mut();
+            let handle = xray_core_new(&mut error);
+            assert!(!handle.is_null());
+            for (count, status) in [
+                (0, XrayStatus::RuntimeError),
+                (2, XrayStatus::RuntimeError),
+                (65, XrayStatus::InvalidArgument),
+            ] {
+                assert_eq!(
+                    xray_core_set_runtime_worker_threads(handle, count, &mut error),
+                    status
+                );
+            }
+            free_error(error);
+            xray_core_free(handle);
         }
     }
 

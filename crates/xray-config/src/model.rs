@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     time::Duration,
 };
 
@@ -49,6 +50,9 @@ pub struct CoreConfig {
     pub default_outbound_tag: Option<String>,
     pub routing: RoutingConfig,
     pub observatory: Option<ObservatoryConfig>,
+    /// Xray's `burstObservatory`. When [`CoreConfig::observatory`] is also
+    /// present that one drives selection, as in Xray-core, and this is unused.
+    pub burst_observatory: Option<BurstObservatoryConfig>,
     pub dns: DnsConfig,
     pub policy: PolicyConfig,
 }
@@ -98,6 +102,83 @@ pub struct ObservatoryConfig {
     pub probe_url: String,
     pub probe_interval: Duration,
     pub enable_concurrency: bool,
+}
+
+/// `pingConfig.destination` of a burst observatory that names none.
+pub const DEFAULT_BURST_OBSERVATORY_DESTINATION: &str =
+    "https://connectivitycheck.gstatic.com/generate_204";
+/// `pingConfig.interval` of a burst observatory that names none: the average
+/// time between two pings of one outbound.
+pub const DEFAULT_BURST_OBSERVATORY_INTERVAL: Duration = Duration::from_secs(60);
+/// Xray-core raises a shorter nonzero `pingConfig.interval` to this.
+pub const MIN_BURST_OBSERVATORY_INTERVAL: Duration = Duration::from_secs(10);
+/// A longer `pingConfig.interval` is lowered to this, which keeps the
+/// sampling period and the validity of a sample well inside a `Duration`.
+pub const MAX_BURST_OBSERVATORY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// `pingConfig.sampling` of a burst observatory that names none.
+pub const DEFAULT_BURST_OBSERVATORY_SAMPLING: u32 = 10;
+/// A larger `pingConfig.sampling` is lowered to this. It bounds the memory of
+/// one outbound's sample window and the pings scheduled for one period.
+pub const MAX_BURST_OBSERVATORY_SAMPLING: u32 = 100;
+/// `pingConfig.timeout` of a burst observatory that names none.
+pub const DEFAULT_BURST_OBSERVATORY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A longer `pingConfig.timeout` is lowered to this, the bound of every
+/// outbound URL probe.
+pub const MAX_BURST_OBSERVATORY_TIMEOUT: Duration = Duration::from_secs(60);
+/// `pingConfig.httpMethod` of a burst observatory that names none.
+pub const DEFAULT_BURST_OBSERVATORY_HTTP_METHOD: &str = "HEAD";
+
+/// Xray's `burstObservatory`: outbound health from a window of pings spread
+/// at random over a sampling period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BurstObservatoryConfig {
+    pub subject_selectors: Vec<String>,
+    pub ping: BurstPingConfig,
+}
+
+/// `burstObservatory.pingConfig` with Xray-core's defaults applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BurstPingConfig {
+    /// URL pinged through every observed outbound.
+    pub destination: String,
+    /// URL requested without any outbound after a failed ping. While it also
+    /// fails the network is taken to be down and the ping is not counted.
+    pub connectivity: Option<String>,
+    /// Average time between two pings of one outbound.
+    pub interval: Duration,
+    /// Pings of one outbound per period and the size of its sample window.
+    pub sampling: u32,
+    pub timeout: Duration,
+    /// Request method, sent as written.
+    pub http_method: String,
+}
+
+impl BurstPingConfig {
+    /// The time over which `sampling` pings of one outbound are spread.
+    #[must_use]
+    pub fn sampling_period(&self) -> Duration {
+        self.interval.saturating_mul(self.sampling)
+    }
+
+    /// How long a sample counts. Xray-core keeps it for two periods because
+    /// pings fall anywhere within one.
+    #[must_use]
+    pub fn sample_validity(&self) -> Duration {
+        self.sampling_period().saturating_mul(2)
+    }
+}
+
+impl Default for BurstPingConfig {
+    fn default() -> Self {
+        Self {
+            destination: DEFAULT_BURST_OBSERVATORY_DESTINATION.to_owned(),
+            connectivity: None,
+            interval: DEFAULT_BURST_OBSERVATORY_INTERVAL,
+            sampling: DEFAULT_BURST_OBSERVATORY_SAMPLING,
+            timeout: DEFAULT_BURST_OBSERVATORY_TIMEOUT,
+            http_method: DEFAULT_BURST_OBSERVATORY_HTTP_METHOD.to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,15 +234,32 @@ pub struct RoutingLeastLoadSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingLeastLoadCost {
-    /// Literal substring matched against an outbound tag.
-    pub tag_substring: String,
-    /// Positive cost multiplier normalized to millionths.
-    pub value_millionths: u64,
+    /// How the cost is matched against an outbound tag.
+    pub pattern: RoutingLeastLoadCostPattern,
+    /// Explicit positive cost multiplier normalized to millionths. `None`
+    /// selects Xray's automatic weight from the first decimal number in the
+    /// matched text.
+    pub value_millionths: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutingLeastLoadCostPattern {
+    /// Literal substring matched against the outbound tag.
+    Substring(String),
+    /// Regular expression matched against the outbound tag with Rust's
+    /// bounded `regex` engine, as Go's `regexp.FindString` matches it.
+    Regex(RegexMatcher),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsConfig {
     pub fake_ip: Option<DnsFakeIpConfig>,
+    /// Xray-core's `fakedns` servers when they fake only some names: kept
+    /// in place among `servers`, which then lists the other servers only.
+    pub fake_dns_split: Option<DnsFakeSplitConfig>,
+    /// The plain first `fakedns` and its domain overrides for application
+    /// queries. Destination lookups keep using the real servers alone.
+    pub fake_dns_overrides: Vec<DnsFakeServerConfig>,
     pub servers: Vec<DnsServerConfig>,
     /// `dns.hosts` entries, keyed by DNS-normalized `full:` names with the
     /// remaining matchers scanned in config order.
@@ -216,8 +314,16 @@ pub enum DnsServerTransport {
     HttpsRouted,
     /// DNS over HTTPS dialed directly through the local network stack.
     HttpsLocal,
+    /// DNS POST over cleartext HTTP/2 through Xray routing.
+    H2cRouted,
+    /// DNS POST over cleartext HTTP/2 through a local TCP socket.
+    H2cLocal,
     /// DNS over QUIC dialed directly through the local network stack.
     QuicLocal,
+    /// Xray-core's `localhost`: the platform resolver the core bootstraps
+    /// with, asked directly rather than over the wire. Its endpoint is the
+    /// placeholder `localhost:53`, which nothing dials.
+    System,
 }
 
 pub const DEFAULT_DNS_SERVER_TIMEOUT_MS: u64 = 4_000;
@@ -245,7 +351,7 @@ pub enum DnsServerConfig {
 pub struct DnsNameServerConfig {
     pub endpoint: DnsServerEndpoint,
     pub transport: DnsServerTransport,
-    /// HTTP path and optional query for DoH transports.
+    /// HTTP path and optional query for HTTP/2 DNS transports.
     pub https_path: Option<String>,
     /// Compiled with [`compile_dns_domain_matchers`] semantics.
     pub domains: DomainMatcherSet,
@@ -294,7 +400,7 @@ impl DnsServerConfig {
         }
     }
 
-    /// Returns the HTTP path and optional query used by a DoH server.
+    /// Returns the HTTP path and optional query used by an HTTP/2 DNS server.
     pub fn https_path(&self) -> Option<&str> {
         match self {
             Self::Policy(server) => server.https_path.as_deref(),
@@ -369,6 +475,28 @@ pub struct DnsFakeIpConfig {
     pub ipv4_pool: IpCidr,
     pub pool_size: u32,
     pub ttl: u32,
+}
+
+/// `fakedns` entries that Xray-core asks for some names only, and the pool
+/// they share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsFakeSplitConfig {
+    pub fake_ip: DnsFakeIpConfig,
+    pub servers: Vec<DnsFakeServerConfig>,
+}
+
+/// One `fakedns` entry: its index in `dns.servers` as written, and the
+/// fields Xray-core's client reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsFakeServerConfig {
+    pub position: usize,
+    pub domains: DomainMatcherSet,
+    pub expected_ips: DnsIpFilter,
+    pub unexpected_ips: DnsIpFilter,
+    pub skip_fallback: bool,
+    pub final_query: bool,
+    pub query_strategy: DnsQueryStrategy,
+    pub check_system_routes: bool,
 }
 
 /// A routing rule. Each condition is `None` when the rule sets none and
@@ -934,7 +1062,7 @@ pub(crate) fn build_domain_matcher_set(
     builder.build().map_err(domain_matcher_set_error)
 }
 
-fn domain_matcher_set_error(error: DomainMatcherSetError) -> ConfigModelError {
+pub(crate) fn domain_matcher_set_error(error: DomainMatcherSetError) -> ConfigModelError {
     ConfigModelError::InvalidDomainMatcherSet {
         message: error.to_string(),
     }
@@ -980,8 +1108,8 @@ pub struct InboundConfig {
     pub protocol: InboundProtocol,
     pub listen: String,
     pub port: u16,
-    /// Explicit consent to expose an unauthenticated SOCKS/HTTP listener
-    /// beyond loopback. Runtime code enforces this even for programmatically
+    /// Explicit consent to expose an unauthenticated SOCKS/HTTP listener or
+    /// a dokodemo-door forwarder beyond loopback. Runtime code enforces this even for programmatically
     /// constructed configurations.
     pub allow_unauthenticated_lan: bool,
     pub sniffing: Option<InboundSniffingConfig>,
@@ -1021,6 +1149,9 @@ pub enum SniffingDestination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundProtocol {
     Tproxy(TproxySettings),
+    /// `dokodemo-door` (or `tunnel`) without `followRedirect`: every flow
+    /// goes to one fixed destination.
+    Forward(ForwardSettings),
     Socks(SocksInboundSettings),
     Http(HttpInboundSettings),
     Tun,
@@ -1064,6 +1195,23 @@ impl Default for SocksInboundSettings {
     }
 }
 
+/// A `dokodemo-door` forwarder, as Xray-core's `proxy/dokodemo` runs one
+/// without `followRedirect`: a TCP and/or UDP listener on one port whose
+/// every flow is routed to `address`:`port`. A `portMap` entry for the
+/// inbound's port is already folded into these two fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardSettings {
+    pub tcp: bool,
+    pub udp: bool,
+    /// The destination host. `None` is Xray-core's default: the loopback
+    /// address of the family of the address the flow arrived on (`127.0.0.1`
+    /// or `::1`).
+    pub address: Option<TargetAddr>,
+    /// The destination port; 0 is the port the flow arrived on, the
+    /// inbound's own.
+    pub port: u16,
+}
+
 /// Linux transparent interception; the operator owns routing/firewall rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TproxySettings {
@@ -1081,22 +1229,36 @@ pub struct OutboundConfig {
     pub settings: OutboundSettings,
 }
 
+/// The Mux.Cool pools of an outbound, from `settings.multiplex` or the older
+/// top-level `mux`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuxSettings {
-    /// Children a parent carries at once. Zero up to 128 is normalized to
-    /// 128, see [`mux_tcp_concurrency`]; a negative value disables TCP
-    /// multiplexing.
+    /// Children a parent connection carries at once, taken as it is. Zero and
+    /// negative values disable TCP multiplexing. The parser has already put
+    /// `mux.concurrency` through [`legacy_mux_concurrency`].
     pub concurrency: i16,
-    /// Zero shares the TCP pool; a negative value uses native UDP; a
-    /// positive one is a UDP pool's children per parent, taken as it is.
+    /// Zero shares the TCP pool, if there is one; a negative value uses
+    /// native UDP; a positive one is a UDP pool's children per parent, taken
+    /// as it is.
     pub xudp_concurrency: i16,
     pub udp443: MuxUdp443,
+    /// Children a TCP pool's parent connection carries over its life.
+    pub max_reuse_times: NonZeroU16,
+    /// Children a UDP pool's parent connection carries over its life.
+    pub xudp_max_reuse_times: NonZeroU16,
 }
 
-/// The TCP `concurrency` Xray-core's outbound handler runs a Mux pool with:
-/// since v26.11.9 every value from zero up to 128 becomes 128, a larger one
-/// stays, and a negative one turns TCP multiplexing off.
-pub fn mux_tcp_concurrency(concurrency: i16) -> i16 {
+impl MuxSettings {
+    /// Children a parent carries over its life when the config names no
+    /// number, as in Xray-core.
+    pub const DEFAULT_REUSE_TIMES: NonZeroU16 = NonZeroU16::new(1024).unwrap();
+}
+
+/// The TCP concurrency a top-level `mux.concurrency` stands for. Xray-core
+/// v26.11.9, the last release to run that setting, turns every value from
+/// zero up to 128 into 128, keeps a larger one, and disables TCP multiplexing
+/// on a negative one.
+pub fn legacy_mux_concurrency(concurrency: i16) -> i16 {
     if (0..=128).contains(&concurrency) {
         128
     } else {
@@ -1170,6 +1332,9 @@ pub enum ProxyProtocolVersion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreedomFinalRule {
     pub action: FreedomRuleAction,
+    /// The `reply` a block rule sends before holding the connection open.
+    /// `None` sends nothing.
+    pub reply: FreedomFinalReply,
     /// The networks the rule applies to; `None` applies to every network.
     /// Xray-core keeps a name it doesn't know as a network nothing travels
     /// over, so a list of only such names applies to nothing.
@@ -1187,6 +1352,17 @@ pub struct FreedomFinalRule {
     /// The rule's `logLevel`. Only a block rule sets one; an allow rule keeps
     /// the default.
     pub log_level: FreedomRuleLogLevel,
+}
+
+/// The reply a blocking freedom final rule sends before blocking.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FreedomFinalReply {
+    #[default]
+    None,
+    /// Xray-core's fixed HTTP/1.1 403 response.
+    Http,
+    /// Custom bytes decoded from standard base64.
+    Custom(Vec<u8>),
 }
 
 /// What a matching final rule does.
@@ -1256,7 +1432,7 @@ pub struct FreedomRedirect {
     /// an empty host, `0.0.0.0` and `::`, which parse to `None`.
     pub address: Option<TargetAddr>,
     /// Replaces the destination port; Xray-core keeps it for port 0.
-    pub port: Option<std::num::NonZeroU16>,
+    pub port: Option<NonZeroU16>,
 }
 
 impl FreedomRedirect {
@@ -1577,6 +1753,10 @@ pub struct WireguardOutboundSettings {
     pub mtu: u16,
     /// Literal DNS servers contacted through the WireGuard tunnel.
     pub remote_dns: Vec<std::net::IpAddr>,
+    /// Xray-core's `reserved`: written over bytes 1..3 of every datagram
+    /// sent, for every peer. An absent, empty or all-zero value is `None`;
+    /// both send the zeros WireGuard puts there.
+    pub reserved: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2013,6 +2193,11 @@ pub struct StreamSettings {
     /// The `header-custom` TCP mask: the handshake every TCP carrier sends
     /// and checks before anything else.
     pub tcp_header_custom: Option<HeaderCustomTcp>,
+    /// The `proxy-protocol` TCP mask: the header every TCP carrier starts
+    /// with, on the bare connection beneath the other masks.
+    pub tcp_proxy_protocol: Option<ProxyProtocolVersion>,
+    /// RAW's `http` header obfuscation; only the raw transport has one.
+    pub raw_http_header: Option<RawHttpHeader>,
     /// The `header-custom` UDP mask, at its place among the stream's UDP
     /// masks.
     pub udp_header_custom: Option<HeaderCustomUdp>,
@@ -2039,6 +2224,25 @@ pub struct StreamSettings {
     /// [`HysteriaSettings`].
     pub udp_salamander: Option<SalamanderMask>,
     pub socket_options: Option<SocketOptions>,
+}
+
+/// RAW's `header` of type `http`, Xray-core's HTTP header obfuscation: each
+/// connection sends a request head before its first bytes and drops the
+/// server's response head before its first read, as
+/// `transport/internet/headers/http` does on the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpHeader {
+    /// `request.method`; `GET` when absent or empty.
+    pub method: String,
+    /// `request.version`; `1.1` when absent or empty.
+    pub version: String,
+    /// `request.path`, a `StringList` one entry of which each connection
+    /// draws; `/` when absent or empty.
+    pub paths: Vec<String>,
+    /// `request.headers` in the order Xray-core sends them, by name, each
+    /// with the values one is drawn from. `None` sends Xray-core's default
+    /// browser headers.
+    pub headers: Option<Vec<(String, Vec<String>)>>,
 }
 
 /// A `salamander` UDP mask: every datagram behind a random salt and XORed
@@ -2187,6 +2391,9 @@ pub struct XdnsDomain {
     pub types: Vec<u16>,
     /// The UDP size the client's OPT record advertises, 0 for none.
     pub edns0: u16,
+    /// The base32 alphabet of the queries' names, in lower case; `None` for
+    /// the usual one.
+    pub alphabet: Option<[u8; 32]>,
 }
 
 /// A resolver the client sends its queries to.
@@ -2606,7 +2813,8 @@ impl Default for XhttpXmuxSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XhttpSettings {
     pub download: Option<Box<XhttpDownloadSettings>>,
-    /// Rust-specific H2 receive credit per stream, in bytes. None uses 4 MiB.
+    /// Rust-specific fixed H2 stream window in bytes. With `None`, constrained
+    /// hosts adapt up to 4 MiB and standard hosts use a fixed 4 MiB.
     /// Does not change H1/H3 or the 16 MiB H2 connection window.
     pub h2_stream_receive_window: Option<u32>,
     pub host: Option<String>,
@@ -2686,6 +2894,11 @@ pub struct XhttpDownloadSettings {
     pub address: TargetAddr,
     pub port: u16,
     pub stream: StreamSettings,
+    /// `downloadSettings.sockopt.dialerProxy`: the outbound whose carrier
+    /// carries the download leg's TCP dial. When the upload outbound's own
+    /// `sockopt.penetrate` is true, Xray-core replaces the download leg's
+    /// socket options with the upload's, so this tag is inert as well.
+    pub proxy_settings: Option<OutboundProxySettings>,
 }
 
 /// `grpcSettings`. Key spellings are Xray's, inconsistencies included: five of

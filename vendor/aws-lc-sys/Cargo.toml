@@ -13,10 +13,10 @@
 edition = "2021"
 rust-version = "1.71.0"
 name = "aws-lc-sys"
-version = "0.45.0"
+version = "0.47.0"
 authors = ["AWS-LC"]
 build = "builder/main.rs"
-links = "aws_lc_0_45_0"
+links = "aws_lc_0_47_0"
 include = [
     "LICENSE",
     "/aws-lc/**/*.c",
@@ -77,7 +77,7 @@ license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause A
 repository = "https://github.com/aws/aws-lc-rs"
 
 [package.metadata.aws-lc-sys]
-commit-hash = "02561621ffa4cf17c0c4f70bc11a82df36b42ae9"
+commit-hash = "cd481c207e38f06aeb5766f4a1cdfce10a4c0af8"
 
 [features]
 all-bindings = []
@@ -91,6 +91,7 @@ ssl = [
     "bindgen",
     "all-bindings",
 ]
+unstable = []
 
 [lib]
 name = "aws_lc_sys"
@@ -101,11 +102,11 @@ name = "sanity-tests"
 path = "tests/sanity-tests.rs"
 
 [build-dependencies.bindgen]
-version = "0.72.0"
+version = "0.73"
 optional = true
 
 [build-dependencies.cc]
-version = "1.2.26"
+version = "1.2.41"
 features = ["parallel"]
 
 [build-dependencies.cmake]

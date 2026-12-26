@@ -49,7 +49,7 @@ use super::request::{
 use super::session::{generate_session_id, XhttpSessionIdError};
 use crate::{
     utls_tls::TlsAlpnPolicy, BoxedTransportStream, ConnectorConfig, HappyEyeballsConfig,
-    NetworkResets, TransportDialer, TransportError, TransportStream,
+    NetworkChanges, TransportDialer, TransportError, TransportStream,
 };
 
 const PACKET_RESPONSE_CAP_FALLBACK: usize = 1;
@@ -293,13 +293,14 @@ impl XhttpTransport {
         xmux_policy: XhttpXmuxPolicy,
         mut h3_quic: H3QuicConfig,
     ) -> Result<Self, XhttpTransportError> {
-        if http_version == XhttpHttpVersion::Http3
-            && h3_quic.keep_alive_interval.is_none()
-            && xmux_policy.h_keep_alive_period_secs == 0
-        {
-            h3_quic.keep_alive_interval = Some(Duration::from_secs(10));
-        }
         if http_version == XhttpHttpVersion::Http3 {
+            if h3_quic.keep_alive_interval.is_none() {
+                h3_quic.keep_alive_interval = match xmux_policy.h_keep_alive_period_secs {
+                    0 => Some(Duration::from_secs(10)),
+                    period if period > 0 => Some(Duration::from_secs(period as u64)),
+                    _ => None,
+                };
+            }
             h3_quic.diagnostics()?;
             // Xray's XHTTP dialer has no case for it and panics on dial.
             if matches!(h3_quic.congestion, super::H3Congestion::Brutal { .. }) {
@@ -418,6 +419,14 @@ impl XhttpTransport {
         Arc::ptr_eq(&self.xmux, &other.xmux)
     }
 
+    /// Follows `changes` as the first dial through a
+    /// [`TransportDialer`](crate::TransportDialer) does: a seam for the
+    /// integration tests, which dial through closures of their own.
+    #[doc(hidden)]
+    pub fn follow_network_changes(&self, changes: &NetworkChanges) {
+        self.xmux.follow(changes);
+    }
+
     #[doc(hidden)]
     pub async fn xmux_client_count(&self) -> usize {
         self.xmux.clients.lock().await.len()
@@ -476,7 +485,6 @@ impl XhttpTransport {
         candidates: &[SocketAddr],
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, XhttpTransportError> {
-        self.follow_network_resets(dialer.network_resets());
         self.open_stream_with_mode_dial(self.mode_dial(
             dialer,
             connector,
@@ -499,8 +507,6 @@ impl XhttpTransport {
         down_dialer: &TransportDialer,
         down: XhttpConnectTarget<'_>,
     ) -> Result<BoxedTransportStream, XhttpTransportError> {
-        self.follow_network_resets(dialer.network_resets());
-        download.follow_network_resets(down_dialer.network_resets());
         let up_dial = self.mode_dial(
             dialer,
             upload.connector,
@@ -528,21 +534,6 @@ impl XhttpTransport {
     ) -> Result<BoxedTransportStream, XhttpTransportError> {
         self.open_with_download(upload, Some((download, down)))
             .await
-    }
-
-    /// Lets every client slot go, with the connections it keeps, when
-    /// `resets` moves on, and hands no flow after a reset a slot made before
-    /// it. The first call binds the transport to its core's resets; later
-    /// calls change nothing. HTTP/3 is not let go: a change of network moves
-    /// its QUIC connections to a fresh socket ([`crate::NetworkChanges`]).
-    ///
-    /// The flows open on a slot keep it until they end. `pub` only for the
-    /// integration tests, which open flows through dials of their own.
-    #[doc(hidden)]
-    pub fn follow_network_resets(&self, resets: &NetworkResets) {
-        if self.http_version != XhttpHttpVersion::Http3 {
-            self.xmux.follow_network_resets(resets);
-        }
     }
 
     fn mode_dial(
@@ -590,6 +581,9 @@ impl XhttpTransport {
             return Ok(XhttpModeDial::Http3(dial));
         }
 
+        // Over HTTP/1.1 and HTTP/2 a connection stays on the network it was
+        // dialed on; over HTTP/3 its socket moves with the QUIC rebind.
+        self.xmux.follow(dialer.network_changes());
         let dialer = dialer.clone();
         let connector = connector.clone();
         let original_target = original_target.clone();
@@ -884,7 +878,6 @@ impl XhttpTransport {
             .map_err(|_| XhttpTransportError::WorkerLimitTooLarge)?
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
         let (uplink, worker_input) = shared_packet_pipe(pipe_capacity);
-        let uplink: BoxedWrite = Box::new(uplink);
         let worker_failure = Arc::clone(&failure);
         let response_failure = Arc::clone(&failure);
         let transport = self.clone();
@@ -906,7 +899,7 @@ impl XhttpTransport {
 
         Ok(Box::new(XhttpLogicalStream::new(
             downlink,
-            uplink,
+            Box::new(uplink),
             failure,
             vec![downlink_opener.into_handle(), worker],
             connection_activity,
@@ -1233,7 +1226,22 @@ impl XhttpTransport {
                     client.h2_client(Arc::clone(&dial)).await?
                 };
                 let request = self.h2_request(&prepared.request, Some(body.remaining()))?;
-                match checkout.client.start_streaming(request).await {
+                // Go's HTTP/2 client ends a bodyless request on its HEADERS
+                // frame; header/cookie data placement has no body at all.
+                let started = if body.has_remaining() {
+                    checkout
+                        .client
+                        .start_streaming(request)
+                        .await
+                        .map(|(upload, pending)| (Some(upload), pending))
+                } else {
+                    checkout
+                        .client
+                        .start_fixed(request, Bytes::new())
+                        .await
+                        .map(|pending| (None, pending))
+                };
+                match started {
                     Ok((upload, pending)) => return Ok((checkout, upload, pending)),
                     Err(error)
                         if !force_fresh
@@ -1248,21 +1256,27 @@ impl XhttpTransport {
             }
         }
         .await;
-        let (checkout, mut upload, pending) = match exchange {
+        let (checkout, upload, pending) = match exchange {
             Ok(exchange) => exchange,
             Err(error) => {
                 let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
                 return Err(error);
             }
         };
+        // Headers and any header/cookie padding in `prepared` are no longer
+        // needed once the request head has been handed to H2.
+        drop(prepared);
         let _activity = checkout.activity;
 
         let mut uploaded = Some(uploaded);
         let mut upload_future = Box::pin(async move {
-            upload
-                .send_owned(body)
-                .await
-                .map_err(XhttpTransportError::Http2)
+            match upload {
+                Some(mut upload) => upload
+                    .send_owned(body)
+                    .await
+                    .map_err(XhttpTransportError::Http2),
+                None => Ok(()),
+            }
         });
         let mut response_future = Box::pin(pending.open());
         let mut response = None;
@@ -1353,6 +1367,7 @@ impl XhttpTransport {
                 return Err(error);
             }
         };
+        drop(prepared);
         let (mut upload, pending) = match checkout.client.start_streaming(request).await {
             Ok(exchange) => exchange,
             Err(error) => {
@@ -1369,6 +1384,7 @@ impl XhttpTransport {
                 .write_all_buf(&mut body)
                 .await
                 .map_err(XhttpTransportError::Io)?;
+            drop(body);
             upload.shutdown().await.map_err(XhttpTransportError::Io)
         });
         let mut response_future = Box::pin(pending.open());
@@ -2430,6 +2446,11 @@ impl AsyncRead for DeferredReader {
 /// HTTP/2 connection pool and HTTP/1.1 raw upload pool; moving either pool to
 /// the transport would collapse distinct XMUX client slots into one shared
 /// pool, bypassing limits such as the v26.7.28 default `maxConnections == 3`.
+///
+/// A slot also belongs to the network it was made on: once the host reports
+/// that the network changed, no new flow takes a slot made before. The flows
+/// a slot already carries keep it, and its connections, until they end; one
+/// that carries none closes its connections as it leaves the manager.
 struct XmuxManager {
     policy: XhttpXmuxPolicy,
     h2_window: H2ReceiveWindow,
@@ -2441,9 +2462,10 @@ struct XmuxManager {
     rng: Arc<StdMutex<Box<dyn RngCore + Send>>>,
     clock: XhttpClock,
     clients: AsyncMutex<Vec<Arc<XmuxClient>>>,
-    /// The core's network resets, once a flow has been opened through one
-    /// of its dialers.
-    resets: OnceLock<NetworkResets>,
+    /// The network changes of the core whose dialer opened the first flow.
+    /// Unset for a transport over HTTP/3 and for one dialed by a test's own
+    /// closure, whose slots then belong to generation 0 for good.
+    network_changes: OnceLock<NetworkChanges>,
 }
 
 impl XmuxManager {
@@ -2494,38 +2516,37 @@ impl XmuxManager {
             rng,
             clock,
             clients: AsyncMutex::new(Vec::new()),
-            resets: OnceLock::new(),
+            network_changes: OnceLock::new(),
         })
     }
 
-    /// The network generation new client slots belong to.
-    fn generation(&self) -> u64 {
-        self.resets.get().map_or(0, NetworkResets::generation)
-    }
-
-    /// Binds the manager to `resets` and, on the first call, starts the task
-    /// that lets every slot of an earlier generation go when it moves on.
-    fn follow_network_resets(self: &Arc<Self>, resets: &NetworkResets) {
-        if self.resets.set(resets.clone()).is_err() {
+    /// Follows `changes` from the first call on: a slot made before the
+    /// network changed is taken by no later flow, and leaves the manager at
+    /// once instead of at the next flow.
+    fn follow(self: &Arc<Self>, changes: &NetworkChanges) {
+        if self.network_changes.set(changes.clone()).is_err() {
             return;
         }
         let manager = Arc::downgrade(self);
-        let mut follower = resets.follow();
+        let mut pooled = changes.follow_pooled();
         tokio::spawn(async move {
-            while follower.changed().await.is_ok() {
-                let generation = *follower.borrow_and_update();
+            // Ends with the core, whose signal closes, or at the first
+            // change after the transport is gone.
+            while pooled.changed().await.is_ok() {
                 let Some(manager) = manager.upgrade() else {
                     return;
                 };
-                manager.clients.lock().await.retain(|client| {
-                    let current = client.generation == generation;
-                    if !current {
-                        client.mark_closed();
-                    }
-                    current
-                });
+                let mut clients = manager.clients.lock().await;
+                let generation = manager.pooled_generation();
+                clients.retain(|client| client.generation == generation);
             }
         });
+    }
+
+    fn pooled_generation(&self) -> u64 {
+        self.network_changes
+            .get()
+            .map_or(0, NetworkChanges::pooled_generation)
     }
 
     async fn select_client(
@@ -2533,9 +2554,10 @@ impl XmuxManager {
     ) -> Result<(Arc<XmuxClient>, XmuxUsageLease), XhttpTransportError> {
         let now = (self.clock)();
         let mut clients = self.clients.lock().await;
-        // Read under the lock the reset follower takes, so a slot made after
-        // the follower emptied the list belongs to the new generation.
-        let generation = self.generation();
+        // Read under the lock the follower takes too: a flow that finds the
+        // slots gone with a network change makes one in the generation that
+        // began with it.
+        let generation = self.pooled_generation();
         clients.retain(|client| client.generation == generation && client.is_reusable(now));
 
         if clients.is_empty() || (self.connections > 0 && clients.len() < self.connections as usize)

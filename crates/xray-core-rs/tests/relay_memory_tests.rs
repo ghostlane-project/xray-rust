@@ -1,4 +1,5 @@
-//! What the core's relays hold, counted by this binary's allocator.
+//! What the core's relays hold, counted by this binary's allocator, and with
+//! it the relay buffers the core maps beside the allocator.
 //!
 //! The core runs on a runtime of its own whose threads are counted; the
 //! far ends of its flows (SOCKS clients, a TLS VLESS Vision server, a sink)
@@ -32,10 +33,17 @@ fn counted() -> bool {
     COUNTED.try_with(Cell::get).unwrap_or(false)
 }
 
+/// The relay buffers that are mappings: the allocator never sees them. A
+/// session that is handed one allocates while the relay still holds it, so
+/// the peak below sees them too.
+fn mapped() -> isize {
+    xray_core_rs::relay_buffers_mapped() as isize
+}
+
 fn count(delta: isize) {
     let live = LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
     if delta > 0 {
-        PEAK.fetch_max(live, Ordering::Relaxed);
+        PEAK.fetch_max(live + mapped(), Ordering::Relaxed);
     }
 }
 
@@ -83,7 +91,7 @@ fn count_this_thread() {
 fn leave_this_thread() {}
 
 fn live() -> isize {
-    LIVE.load(Ordering::Relaxed)
+    LIVE.load(Ordering::Relaxed) + mapped()
 }
 
 /// Starts the peak again from what is live now.
@@ -349,7 +357,7 @@ fn quiesce(
 /// that each gets such a read, and the same bound for its flows. rustls
 /// took 64 KiB of such a write, its default limit, and the rest waited with
 /// the whole buffer held, so those 64 KiB sat in both places; a session now
-/// takes a write whole (`tls_send`'s `take_writes_whole`). Its downloads
+/// takes a write whole (`tls_send`'s rule). Its downloads
 /// read less at once than its uploads, so a first upload leaves the pool
 /// 128 KiB buffers the measured one borrows. The workers' spares after are
 /// a 128 KiB read each.
@@ -379,12 +387,12 @@ fn quiesce(
 /// arm held, against about 1.4 to 1.6 MB, 885,748 and 1,000,590 B with no
 /// budget, 344,526 and 377,338 B with a relay direction that keeps its
 /// buffer while it waits, and up to 1,229,394 B with a session that keeps
-/// rustls's 64 KiB limit (`take_writes_whole` a no-op). The arm's permits
+/// rustls's 64 KiB limit. The arm's permits
 /// tell the first apart: with no budget its flows take 1,015,808 B of
 /// them, a 128 KiB read less its floor each, so each limited arm's uploads
 /// must take no more than `B`. The guard for `tls_send`'s rule is its unit
-/// test, on both of its paths (`TlsClientStream`, and the
-/// `PenetratingTlsStream` of REALITY and of Vision over TLS): its 32 KiB
+/// test, on both kinds of session (`ClientTlsStream` as a transport's, and
+/// the one Vision may unwrap, REALITY's too): its 32 KiB
 /// write for a session that takes a write only once the records before it
 /// have gone, and its 128 KiB write for one that takes it whole.
 ///

@@ -54,8 +54,8 @@ lifetime guarantee. Caller JSON/string buffers also remain caller-owned; the
 runtime guarantees redaction and cleanup for its decoded key owners, not removal
 of every compiler/crypto temporary or memory locking against swap/core dumps.
 
-The shared guard verifies all six patches with zero fuzz, compares the vendor tree,
-runs all 90 engine tests, and tests PSK TCP/UDP and failed authentication against
+The shared guard verifies all eight patches with zero fuzz, compares the vendor tree,
+runs all 91 engine tests, and tests PSK TCP/UDP and failed authentication against
 Xray-core v26.7.28. Algorithm code and both upstream reference revisions remain
 unchanged.
 
@@ -71,16 +71,43 @@ feature set, retaining all device, memory and protocol library tests.
 
 ## Receive backpressure patch
 
-Apply [gotatun-mobile-progress.patch](gotatun-mobile-progress.patch) last. A full
+Apply [gotatun-mobile-progress.patch](gotatun-mobile-progress.patch) after the build patch. A full
 inner IP receive queue must not hold the peer encryption lock: draining that
 queue can require outgoing TCP ACKs through the same peer. Release the peer and
 device locks after authentication/allowed-IP validation, before awaiting delivery.
 Packet and queue budgets are unchanged. The regression test saturates the bounded
 receive path and verifies that reverse traffic still arrives without draining it.
 
+## Windows oversized-datagram patch
+
+Apply [gotatun-windows-msgsize.patch](gotatun-windows-msgsize.patch) after the progress patch. It is
+upstream commit `891e2137` (GotaTun 0.10.0), unchanged: the fix for
+RUSTSEC-2026-0663. On Windows, a datagram larger than the receive buffer made
+Winsock return `WSAEMSGSIZE`, and the receive worker ended instead of dropping
+it, so one oversized datagram stopped inbound processing. The patched receive
+path discards such a datagram and keeps receiving. Only
+`src/udp/socket/windows.rs` changes; it is compiled for Windows alone.
+
+## TAI64N base patch
+
+Apply [gotatun-tai64n-base.patch](gotatun-tai64n-base.patch) after the oversized-datagram patch. GotaTun kept
+boringtun's TAI64 label of the Unix epoch, 2^62 + 37, for the timestamp in a
+handshake initiation. wireguard-go (`tai64n.base = 0x400000000000000a`, module
+`golang.zx2c4.com/wireguard` v0.0.0-20250521234502-f333402bd9cb, the one
+Xray-core v26.11.9 builds on) and the Linux kernel module use 2^62 + 10. A
+responder accepts an initiation only with a timestamp after the last one it took
+from that peer, so a wireguard-go client that took over a key right after this
+one was refused for 27 seconds. The patch sets the base to 2^62 + 10 and moves
+the arithmetic into `tai64n_stamp`, whose test pins the stamp of a fixed time to
+wireguard-go's formula. wireguard-go also clears the low 24 bits of the
+nanoseconds ("whitening"); GotaTun does not, and the patch leaves that: the
+seconds decide every comparison more than 16.7 ms apart, and a responder
+throttles initiations from one peer to one per 20 ms in any case. Only
+`src/noise/handshake.rs` changes.
+
 ## Windows build patch
 
-Apply [gotatun-windows-build.patch](gotatun-windows-build.patch) after the progress patch.
+Apply [gotatun-windows-build.patch](gotatun-windows-build.patch) after the TAI64N patch.
 `is_fatal_tun_error` downcasts to `wintun_bindings::Error` on Windows, but that
 crate is a dependency only with the `tun` feature, which production does not
 select (`ring,device`). Gate the downcast on `tun`; the `ERROR_HANDLE_EOF` check

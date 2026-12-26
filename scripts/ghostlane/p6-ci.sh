@@ -36,8 +36,8 @@ say() { echo "== $*"; }
 
 # The crates, in dependency order. The first group is what the app links.
 SHIPPED="ghostlane-core xray-ffi olc-ffi"
-# The core half under xray-ffi (xray-ffi -> xray-core-rs -> xray-wireguard -> gotatun).
-CORE_CRATES="xray-ffi xray-core-rs xray-wireguard gotatun"
+# The core half under xray-ffi (xray-ffi -> xray-core-rs -> xray-wireguard -> xray-gotatun).
+CORE_CRATES="xray-ffi xray-core-rs xray-wireguard xray-gotatun"
 OLC_CRATES="olc-wire olc-kcp olc-vp8channel olc-muxconn olc-net olc-rtc olc-relaywin olc-salutejazz olc-jitsi olc-ktalk olc-mtslink olc-vkcalls olc-myteam olc-dion olc-lkdata olc-bitrix24 olc-client olc-ffi"
 
 host_tests() {

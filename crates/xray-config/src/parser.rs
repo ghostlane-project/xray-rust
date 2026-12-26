@@ -1,6 +1,8 @@
 mod blackhole;
+mod burst_observatory;
 mod dns;
 mod filter;
+mod forward;
 mod fragment;
 mod freedom;
 use xray_proxy::go_url;
@@ -12,6 +14,7 @@ mod kcp;
 mod log;
 mod loopback;
 mod masque;
+mod mux;
 mod noise;
 mod realm;
 mod routing;
@@ -37,30 +40,34 @@ use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::surface;
 use serde_json::Value;
-use xray_routing::{DomainMatcherSet, DomainMatcherSetBuilder, IpMatcherSet, IpMatcherSetBuilder};
+use xray_routing::{
+    DomainMatcherSet, DomainMatcherSetBuilder, DomainPatternSet, IpMatcherSet, IpMatcherSetBuilder,
+};
 
 use crate::model::build_domain_matcher_set;
 use crate::LogConfig;
 use crate::{
     geodata::{default_geodata_dirs, GeodataLoader},
     AddressPortStrategy, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode, DomainStrategy,
-    FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
-    HttpUpgradeSettings, InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, Network,
-    ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
-    PolicyConfig, PolicyLevelConfig, PolicySystemConfig, QuicBbrProfile, QuicCongestion,
-    QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RealitySettings, RealityShortId,
-    SniffingDestination, SocketOptions, StreamSecurity, StreamSettings, StreamTransport,
-    TargetAddr, TlsSettings, TproxyMode, WebSocketSettings, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
-    XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL, DEFAULT_OBSERVATORY_PROBE_URL,
-    MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
+    DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig,
+    DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy,
+    DnsServerConfig, DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher,
+    DomainNameMode, DomainStrategy, FreedomOutboundSettings, FreedomRedirect, GrpcSettings,
+    HappyEyeballsSettings, HttpUpgradeSettings, InboundConfig, InboundProtocol,
+    InboundSniffingConfig, IpCidr, Network, ObservatoryConfig, OutboundConfig, OutboundProtocol,
+    OutboundProxySettings, OutboundSettings, PolicyConfig, PolicyLevelConfig, PolicySystemConfig,
+    QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings,
+    RealitySettings, RealityShortId, SniffingDestination, SocketOptions, StreamSecurity,
+    StreamSettings, StreamTransport, TargetAddr, TlsSettings, TproxyMode, WebSocketSettings,
+    XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange,
+    XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
+    DEFAULT_OBSERVATORY_PROBE_URL, MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS,
+    OBSERVATORY_PROBE_TIMEOUT,
 };
 
 const MAX_ROUTING_RULES: usize = 4_096;
@@ -71,12 +78,21 @@ const MAX_OBSERVATORY_PROBE_INTERVAL: std::time::Duration =
 const MAX_DNS_OUTBOUND_RULES: usize = 4_096;
 const MAX_DNS_QTYPE_SELECTORS: usize = 65_536;
 const MAX_ROUTING_PORT_SELECTORS: usize = 65_536;
+/// Domain matchers a configuration may hold, geosite entries and inline
+/// domains together. A compiled geosite domain takes about 26 bytes, so the
+/// budget is some 13 MB of routing state at most. It was 250,000 until two
+/// common geosite categories together no longer fitted: an ad list of 203,000
+/// domains beside a country list of 110,000.
 pub const MAX_CONFIG_DOMAIN_MATCHERS: usize = 500_000;
 const MAX_CONFIG_IP_MATCHERS: usize = 750_000;
 const MAX_CONFIG_MATCHERS: usize = 1_250_000;
 const MAX_CONFIG_GEODATA_ATTR_FILTERS: usize = 32;
 const MAX_CONFIG_GEODATA_ATTRIBUTE_SIZE: usize = 256;
-const MAX_DNS_SERVERS: usize = 8;
+/// Xray-core sets no limit; full subscriptions list a dozen or two
+/// servers. Each entry costs one compiled policy, so the bound only keeps
+/// a config's server list small. A parallel lookup asks at most eight of
+/// them at a time, and the TUN DNS proxy forwards to the first eight.
+const MAX_DNS_SERVERS: usize = 32;
 const DEFAULT_FAKE_IP_POOL_SIZE: u32 = 32_768;
 const TUN_DNS_ANCHOR: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const TUN_CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
@@ -151,6 +167,15 @@ fn parse_xray_duration(raw: &str) -> Option<std::time::Duration> {
     }
 
     std::time::Duration::try_from_secs_f64(total_seconds).ok()
+}
+fn insert_domain_matchers(
+    builder: &mut DomainMatcherSetBuilder,
+    matchers: &[DomainMatcher],
+    mode: DomainNameMode,
+) {
+    for matcher in matchers {
+        builder.insert(matcher, mode);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,9 +353,14 @@ fn parse_xray_json_with_loader_and_limits(
     geodata_loader: GeodataLoader,
     matcher_budget_limits: MatcherBudgetLimits,
 ) -> Result<ParsedConfig, ConfigParseError> {
-    let value = serde_json::from_str::<Value>(raw).map_err(|err| ConfigParseError {
-        diagnostics: vec![Diagnostic::error("$", err.to_string())],
-    })?;
+    // Xray-core strips comments from every local configuration before
+    // decoding it (`infra/conf/serial/loader.go`, `DecodeJSONConfig`).
+    let value =
+        serde_json::from_str::<Value>(&crate::json_comments::strip(raw)).map_err(|err| {
+            ConfigParseError {
+                diagnostics: vec![Diagnostic::error("$", err.to_string())],
+            }
+        })?;
 
     let mut parser = Parser {
         root: &value,
@@ -376,6 +406,7 @@ impl Parser<'_> {
         let outbounds = self.parse_outbounds();
         let routing = self.parse_routing();
         let observatory = self.parse_observatory();
+        let burst_observatory = self.parse_burst_observatory();
         let dns = self.parse_dns();
         let policy = self.parse_policy();
         let default_outbound_tag = outbounds.first().and_then(|outbound| outbound.tag.clone());
@@ -386,6 +417,7 @@ impl Parser<'_> {
             default_outbound_tag,
             routing,
             observatory,
+            burst_observatory,
             dns,
             policy,
         }
@@ -410,6 +442,7 @@ impl Parser<'_> {
         {
             self.error("$.meta", "field `meta` must be an object or null");
         }
+        self.warn_ignored_root_apps();
         // Xray-core v26.10.31 refuses any legacy reverse proxy, bridges and
         // portals alike, before reading it.
         if self
@@ -421,6 +454,69 @@ impl Parser<'_> {
                 "$.reverse",
                 "The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation.",
             );
+        }
+    }
+
+    /// Root apps that Xray-core v26.10.31 builds and xray-rust has no runtime
+    /// for. Each decodes into a Go struct pointer there, so a value other
+    /// than an object or null fails; an object is accepted with a warning and
+    /// changes nothing here. None of them alters how traffic is carried.
+    fn warn_ignored_root_apps(&mut self) {
+        const IGNORED: [(&str, &str); 5] = [
+            (
+                "stats",
+                "`stats` is ignored: xray-rust keeps no Xray traffic counters",
+            ),
+            (
+                "api",
+                "`api` is ignored: xray-rust runs no Xray gRPC API service, so its tag and inbound reach nothing",
+            ),
+            (
+                "metrics",
+                "`metrics` is ignored: xray-rust serves no metrics endpoint",
+            ),
+            (
+                "version",
+                "`version` is ignored: xray-rust does not check the config's Xray-core version range",
+            ),
+            (
+                "geodata",
+                "`geodata` is ignored: xray-rust never downloads or refreshes geodata files; it reads the geosite and geoip files it finds",
+            ),
+        ];
+        for (key, message) in IGNORED {
+            let Some(value) = self.root.get(key).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let path = format!("$.{key}");
+            if !value.is_object() {
+                self.error(path, format!("field `{key}` must be an object or null"));
+                continue;
+            }
+            if key == "version" {
+                // `min` and `max` decode into Go strings.
+                for bound in ["min", "max"] {
+                    if value
+                        .get(bound)
+                        .is_some_and(|bound| !bound.is_string() && !bound.is_null())
+                    {
+                        self.error(
+                            format!("$.version.{bound}"),
+                            format!("field `{bound}` must be a string or null"),
+                        );
+                    }
+                }
+            }
+            self.warning(path, message);
+        }
+    }
+
+    /// A key Xray-core v26.10.31 does not decode, which older releases read
+    /// and current subscriptions still write: Go's JSON decoding skips it, so
+    /// it is accepted with `message` as a warning, whatever its value.
+    fn warn_inert_key(&mut self, value: &Value, key: &str, base_path: &str, message: &str) {
+        if value.get(key).is_some() {
+            self.warning(child_path(base_path, key), message);
         }
     }
 
@@ -436,40 +532,7 @@ impl Parser<'_> {
         }
         self.reject_unknown_fields(observatory, path, &surface::OBSERVATORY);
 
-        let subject_selectors = match observatory.get("subjectSelector") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(values)) => {
-                if values.len() > MAX_OBSERVATORY_SUBJECT_SELECTORS {
-                    self.error(
-                        format!("{path}.subjectSelector"),
-                        format!(
-                            "observatory contains {} subject selectors; maximum supported per configuration is {MAX_OBSERVATORY_SUBJECT_SELECTORS}",
-                            values.len()
-                        ),
-                    );
-                    return None;
-                }
-                let mut selectors = Vec::with_capacity(values.len());
-                for (index, value) in values.iter().enumerate() {
-                    let Some(value) = value.as_str() else {
-                        self.error(
-                            format!("{path}.subjectSelector[{index}]"),
-                            "observatory subject selector must be a string",
-                        );
-                        return None;
-                    };
-                    selectors.push(value.to_owned());
-                }
-                selectors
-            }
-            Some(_) => {
-                self.error(
-                    format!("{path}.subjectSelector"),
-                    "observatory subjectSelector must be an array",
-                );
-                return None;
-            }
-        };
+        let subject_selectors = self.parse_subject_selectors(observatory, path, "observatory")?;
         let probe_url = match observatory.get("probeURL") {
             None | Some(Value::Null) => DEFAULT_OBSERVATORY_PROBE_URL.to_owned(),
             Some(Value::String(value)) if value.is_empty() => {
@@ -690,8 +753,12 @@ impl Parser<'_> {
             Some("http") => InboundProtocol::Http(self.parse_http_inbound_settings(inbound, index)),
             Some("tun") => InboundProtocol::Tun,
             // Xray registers `tunnel` as the newer name of `dokodemo-door`.
-            Some("dokodemo-door" | "tunnel") => {
+            // With followRedirect it is Linux TPROXY; without, a forwarder.
+            Some("dokodemo-door" | "tunnel") if Self::dokodemo_follows_redirect(inbound) => {
                 InboundProtocol::Tproxy(self.parse_tproxy(inbound, index)?)
+            }
+            Some("dokodemo-door" | "tunnel") => {
+                InboundProtocol::Forward(self.parse_forward(inbound, index))
             }
             Some(protocol) => {
                 self.error(
@@ -711,8 +778,12 @@ impl Parser<'_> {
         let port = if matches!(&protocol, InboundProtocol::Tun) && inbound.get("port").is_none() {
             0
         } else {
-            self.u16_at(inbound, "port", port_path).unwrap_or(0)
+            self.inbound_port_at(inbound, port_path).unwrap_or(0)
         };
+        let mut protocol = protocol;
+        if let InboundProtocol::Forward(settings) = &mut protocol {
+            self.apply_forward_port_map(inbound, index, port, settings);
+        }
 
         let listen = self
             .string_at(inbound, "listen")
@@ -736,6 +807,21 @@ impl Parser<'_> {
                 self.error(
                     format!("$.inbounds[{index}].listen"),
                     "unauthenticated SOCKS/HTTP inbounds may only listen on loopback; set settings.allowUnauthenticatedLan=true to explicitly permit LAN exposure",
+                );
+            }
+        }
+        if matches!(protocol, InboundProtocol::Forward(_)) && !is_loopback_listener(&listen) {
+            if allow_unauthenticated_lan {
+                if !matches!(listen.as_str(), "0.0.0.0" | "::") {
+                    self.warning(
+                        format!("$.inbounds[{index}].listen"),
+                        "dokodemo-door forwarder is explicitly exposed beyond loopback: anyone who reaches it reaches its destination",
+                    );
+                }
+            } else {
+                self.error(
+                    format!("$.inbounds[{index}].listen"),
+                    "a dokodemo-door forwarder relays anyone who reaches it to its destination, so it may only listen on loopback; set settings.allowUnauthenticatedLan=true to explicitly permit LAN exposure",
                 );
             }
         }
@@ -777,7 +863,7 @@ impl Parser<'_> {
     ) -> bool {
         if !matches!(
             protocol,
-            InboundProtocol::Socks(_) | InboundProtocol::Http(_)
+            InboundProtocol::Socks(_) | InboundProtocol::Http(_) | InboundProtocol::Forward(_)
         ) {
             return false;
         }
@@ -803,7 +889,10 @@ impl Parser<'_> {
         self.reject_unknown_fields(
             inbound,
             &inbound_path,
-            if matches!(protocol, InboundProtocol::Tproxy(_)) {
+            if matches!(
+                protocol,
+                InboundProtocol::Tproxy(_) | InboundProtocol::Forward(_)
+            ) {
                 &surface::TPROXY_INBOUND
             } else {
                 &surface::INBOUND
@@ -818,7 +907,7 @@ impl Parser<'_> {
             InboundProtocol::Socks(_) => self.validate_socks_inbound_settings(settings, index),
             InboundProtocol::Http(_) => self.validate_http_inbound_settings(settings, index),
             InboundProtocol::Tun => self.validate_tun_inbound_settings(settings, index),
-            InboundProtocol::Tproxy(_) => {}
+            InboundProtocol::Tproxy(_) | InboundProtocol::Forward(_) => {}
         }
     }
 
@@ -826,16 +915,36 @@ impl Parser<'_> {
     /// Xray `settings.mtu` (matched case-insensitively, as Go's JSON does)
     /// would silently disagree with the interface. Warn instead of using it.
     fn validate_tun_inbound_settings(&mut self, settings: &Value, index: usize) {
-        let Some(key) = settings
-            .as_object()
-            .and_then(|settings| settings.keys().find(|key| key.eq_ignore_ascii_case("mtu")))
-        else {
+        let Some(object) = settings.as_object() else {
             return;
         };
-        self.warning(
-            format!("$.inbounds[{index}].settings.{key}"),
-            "TUN MTU is ignored here: the host sets it as a runtime option (xray_core_set_tun_mtu) together with its interface",
-        );
+        if let Some(key) = object.keys().find(|key| key.eq_ignore_ascii_case("mtu")) {
+            self.warning(
+                format!("$.inbounds[{index}].settings.{key}"),
+                "TUN MTU is ignored here: the host sets it as a runtime option (xray_core_set_tun_mtu) together with its interface",
+            );
+        }
+        if let Some((key, value)) = object
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("guid"))
+        {
+            let path = format!("$.inbounds[{index}].settings.{key}");
+            match value {
+                Value::Null => {}
+                Value::String(guid) if guid.is_empty() => {}
+                Value::String(guid) => {
+                    if guid.len() != 36 || crate::xray_uuid::parse_google(guid).is_none() {
+                        self.error(
+                            path,
+                            format!(
+                                "invalid guid: {guid}, want xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                            ),
+                        );
+                    }
+                }
+                _ => self.error(path, "field `guid` must be a string"),
+            }
+        }
     }
 
     fn parse_inbound_user_level(&mut self, inbound: &Value, index: usize) -> Option<u32> {
@@ -1053,14 +1162,6 @@ impl Parser<'_> {
         }
         for (index, outbound) in parsed.iter().enumerate() {
             self.validate_tcp_fragment_scope(outbound, index);
-            if outbound.proxy_settings.is_some()
-                && matches!(outbound.stream.security, StreamSecurity::Reality(_))
-            {
-                self.error(
-                    format!("$.outbounds[{index}]"),
-                    "outbound chaining over REALITY is unsupported",
-                );
-            }
             // Xray-core hands the address and port it looks up to the
             // dialerProxy outbound as its destination; a chain here takes
             // the configured server instead.
@@ -1184,18 +1285,51 @@ impl Parser<'_> {
                     "targetStrategy is supported only on freedom outbounds",
                 );
             }
-            // WireGuard reads it for its peer endpoints, MASQUE for its server.
-            if !matches!(
-                protocol,
-                OutboundProtocol::Wireguard | OutboundProtocol::Masque
-            ) && stream
+            // WireGuard reads it for its peer endpoints, MASQUE for its
+            // server, and the proxies for their server's address, as
+            // Xray-core's `DialSystem` resolves a domain server before dialing.
+            let strategy = stream
                 .socket_options
                 .as_ref()
-                .is_some_and(|options| options.domain_strategy.has_strategy())
+                .is_some_and(|options| options.domain_strategy.has_strategy());
+            let strategy_path =
+                format!("$.outbounds[{index}].streamSettings.sockopt.domainStrategy");
+            if strategy
+                && !matches!(
+                    protocol,
+                    OutboundProtocol::Wireguard
+                        | OutboundProtocol::Masque
+                        | OutboundProtocol::Vless
+                        | OutboundProtocol::Vmess
+                        | OutboundProtocol::Trojan
+                        | OutboundProtocol::Shadowsocks2022
+                        | OutboundProtocol::Socks
+                        | OutboundProtocol::Http
+                        | OutboundProtocol::Hysteria
+                )
             {
                 self.error(
-                    format!("$.outbounds[{index}].streamSettings.sockopt.domainStrategy"),
-                    "sockopt.domainStrategy is supported only on freedom, WireGuard and MASQUE outbounds",
+                    strategy_path,
+                    "sockopt.domainStrategy is supported only on outbounds that dial a server",
+                );
+            } else if strategy
+                && !matches!(
+                    protocol,
+                    OutboundProtocol::Wireguard | OutboundProtocol::Masque
+                )
+                && (outbound
+                    .pointer("/streamSettings/sockopt/dialerProxy")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tag| !tag.is_empty())
+                    || outbound
+                        .get("proxySettings")
+                        .is_some_and(|proxy| !proxy.is_null()))
+            {
+                // Xray-core resolves the server here and hands the chain an
+                // address; a chain here carries the server's name instead.
+                self.error(
+                    strategy_path,
+                    "sockopt.domainStrategy cannot be combined with dialerProxy or proxySettings on a proxy outbound: the chain receives the server's name, which the strategy would not resolve",
                 );
             }
         }
@@ -1228,9 +1362,15 @@ impl Parser<'_> {
         if let (OutboundSettings::Freedom(freedom), Some(_)) = (&mut settings, &proxy_settings) {
             if !freedom.final_rules.is_empty() {
                 // Freedom is not the final outbound then, as Xray-core warns.
+                let named = |name: &str| !outbound["settings"][name].is_null();
+                let name = if named("firewall") {
+                    "firewall"
+                } else {
+                    "finalRules"
+                };
                 self.warning(
-                    format!("$.outbounds[{index}].settings.finalRules"),
-                    "freedom `finalRules` are ignored when freedom dials through `dialerProxy`",
+                    format!("$.outbounds[{index}].settings.{name}"),
+                    format!("freedom `{name}` is ignored when freedom dials through `dialerProxy`"),
                 );
                 freedom.final_rules.clear();
             }
@@ -1298,26 +1438,8 @@ impl Parser<'_> {
             }
         }
 
-        let mux = self.parse_mux(outbound, index, &settings);
+        let mux = self.parse_outbound_mux(outbound, index, &settings, &stream);
         self.validate_xdrive_pair(&settings, &stream, mux.as_ref(), index);
-        // Xray's XHTTP inbound and its VLESS inbound for a Vision account both
-        // restrict a Mux.Cool connection to UDP children and break the whole
-        // connection on the first TCP child. Refuse the TCP pool up front.
-        if mux.as_ref().is_some_and(|mux| mux.concurrency >= 0) {
-            let vision = matches!(&settings, OutboundSettings::Vless(vless)
-                if vless.users.first().is_some_and(|user| user.flow.is_some()));
-            if matches!(&stream.transport, StreamTransport::Xhttp(_)) {
-                self.error(
-                    format!("$.outbounds[{index}].mux.concurrency"),
-                    "XHTTP requires negative TCP Mux concurrency; use xudpConcurrency for UDP pooling",
-                );
-            } else if vision {
-                self.error(
-                    format!("$.outbounds[{index}].mux.concurrency"),
-                    "VLESS Vision requires negative TCP Mux concurrency; use xudpConcurrency for UDP pooling",
-                );
-            }
-        }
         Some(OutboundConfig {
             tag: self.string_at(outbound, "tag").map(ToOwned::to_owned),
             mux,
@@ -1337,78 +1459,6 @@ impl Parser<'_> {
                 "outbound sendThrough is unsupported",
             );
         }
-    }
-
-    fn parse_mux(
-        &mut self,
-        outbound: &Value,
-        index: usize,
-        settings: &OutboundSettings,
-    ) -> Option<crate::MuxSettings> {
-        let mux = outbound.get("mux")?;
-        let outbound_path = format!("$.outbounds[{index}]");
-        let mux_path = format!("{outbound_path}.mux");
-        if !mux.is_object() {
-            self.error(mux_path, "outbound mux must be an object");
-            return None;
-        }
-        self.reject_unknown_fields(mux, &mux_path, &surface::MUX);
-        let enabled = self
-            .optional_bool_at(mux, "enabled", format!("{mux_path}.enabled"))
-            .unwrap_or(false);
-        let mut numbers = [0i16; 2];
-        for (slot, key) in numbers.iter_mut().zip(["concurrency", "xudpConcurrency"]) {
-            if let Some(value) = mux.get(key) {
-                // Xray-core decodes both into an int16.
-                if let Some(n) = value.as_i64().and_then(|n| i16::try_from(n).ok()) {
-                    *slot = n;
-                } else {
-                    self.error(
-                        format!("{mux_path}.{key}"),
-                        "Mux concurrency must be an integer between -32768 and 32767",
-                    );
-                }
-            }
-        }
-        let udp443 = match self
-            .optional_string_at(
-                mux,
-                "xudpProxyUDP443",
-                format!("{mux_path}.xudpProxyUDP443"),
-            )
-            .unwrap_or("reject")
-        {
-            "" | "reject" => crate::MuxUdp443::Reject,
-            "allow" => crate::MuxUdp443::Allow,
-            "skip" => crate::MuxUdp443::Skip,
-            _ => {
-                self.error(
-                    format!("{mux_path}.xudpProxyUDP443"),
-                    "unsupported Mux UDP/443 policy",
-                );
-                crate::MuxUdp443::Reject
-            }
-        };
-        if !enabled {
-            return None;
-        }
-        if !matches!(
-            settings,
-            OutboundSettings::Vless(_)
-                | OutboundSettings::Trojan(_)
-                | OutboundSettings::Shadowsocks2022(_)
-                | OutboundSettings::Vmess(_)
-        ) {
-            self.error(
-                format!("{mux_path}.enabled"),
-                "Mux requires VLESS, Trojan, Shadowsocks or VMess",
-            );
-        }
-        Some(crate::MuxSettings {
-            concurrency: crate::mux_tcp_concurrency(numbers[0]),
-            xudp_concurrency: numbers[1],
-            udp443,
-        })
     }
 
     fn parse_outbound_proxy_settings(
@@ -1496,7 +1546,7 @@ impl Parser<'_> {
                 .unwrap_or_default(),
             proxy_protocol: self
                 .freedom_proxy_protocol(settings, &format!("{settings_path}.proxyProtocol")),
-            final_rules: self.freedom_final_rules(settings, &format!("{settings_path}.finalRules")),
+            final_rules: self.freedom_final_rules(settings, &settings_path),
             noises: self.freedom_noises(settings, &settings_path),
         }
     }
@@ -1687,34 +1737,45 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_external_geosite_matchers(
-        &mut self,
-        spec: &str,
-        path: &str,
-        max_matchers: usize,
-        insert: &mut dyn FnMut(DomainMatcher),
-    ) -> Option<usize> {
-        let (file_name, code_spec) = self.parse_external_geodata_ref(spec, path)?;
-        self.parse_geosite_matchers(file_name, code_spec, path, max_matchers, insert)
-    }
-
-    /// Gives `insert` the domains a geosite code selects and returns their
-    /// number. As in Xray-core, a code whose attributes select no domain is
-    /// allowed, and the rule it makes matches no domain.
+    /// The domains a geosite code selects, one matcher each. As in
+    /// Xray-core, a code whose attributes select no domain is allowed, and
+    /// the rule it makes matches no domain.
     fn parse_geosite_matchers(
         &mut self,
         file_name: &str,
         code_spec: &str,
         path: &str,
         max_matchers: usize,
-        insert: &mut dyn FnMut(DomainMatcher),
-    ) -> Option<usize> {
+    ) -> Option<Vec<DomainMatcher>> {
         let (code, attrs) = self.parse_geosite_code_and_attrs(code_spec, path)?;
         match self
             .geodata_loader
-            .load_site_matchers(file_name, code, &attrs, max_matchers, insert)
+            .load_site_matchers(file_name, code, &attrs, max_matchers)
         {
-            Ok(count) => Some(count),
+            Ok(matchers) => Some(matchers),
+            Err(error) => {
+                self.error(path, error.to_string());
+                None
+            }
+        }
+    }
+
+    /// The domains a geosite code selects, compiled for `mode` into one set
+    /// that every rule and core referencing the same category shares.
+    fn parse_geosite_patterns(
+        &mut self,
+        file_name: &str,
+        code_spec: &str,
+        path: &str,
+        max_matchers: usize,
+        mode: DomainNameMode,
+    ) -> Option<Arc<DomainPatternSet>> {
+        let (code, attrs) = self.parse_geosite_code_and_attrs(code_spec, path)?;
+        match self
+            .geodata_loader
+            .load_site_patterns(file_name, code, &attrs, mode, max_matchers)
+        {
+            Ok(patterns) => Some(patterns),
             Err(error) => {
                 self.error(path, error.to_string());
                 None
@@ -2020,6 +2081,43 @@ impl Parser<'_> {
         }
     }
 
+    /// An inbound's `port`, Xray-core's `PortList` (`infra/conf/common.go`):
+    /// a number, or a string of comma-separated ports and ranges, each
+    /// trimmed. An inbound listens on one port here, so the string must name
+    /// exactly one, written as Go reads a JSON number into a `uint32`.
+    fn inbound_port_at(&mut self, value: &Value, path: String) -> Option<u16> {
+        let Some(Value::String(text)) = value.get("port") else {
+            return self.u16_at(value, "port", path);
+        };
+        let mut entries = text
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty());
+        let (Some(entry), None) = (entries.next(), entries.next()) else {
+            self.error(
+                path,
+                "inbound port must name exactly one port; port lists are unsupported",
+            );
+            return None;
+        };
+        if entry.contains('-') || entry.contains("env:") {
+            self.error(
+                path,
+                "inbound port ranges and `env:` ports are unsupported; give one port",
+            );
+            return None;
+        }
+        let canonical = entry.bytes().all(|byte| byte.is_ascii_digit())
+            && (entry == "0" || !entry.starts_with('0'));
+        match entry.parse::<u16>() {
+            Ok(port) if canonical => Some(port),
+            _ => {
+                self.error(path, format!("invalid inbound port `{entry}`"));
+                None
+            }
+        }
+    }
+
     fn optional_u32_at(&mut self, value: &Value, key: &str, path: String) -> Option<u32> {
         match value.get(key) {
             None => None,
@@ -2222,7 +2320,8 @@ fn xhttp_session_id_room_is_large_enough(table_size: usize, length: XhttpRange) 
 }
 
 /// Parses Xray's `Bandwidth` spelling. JSON values are bits per second with
-/// binary unit multipliers; the normalized runtime value is bytes per second.
+/// decimal unit multipliers (v26.12.22); the normalized runtime value is
+/// bytes per second.
 fn parse_quic_bandwidth(value: &str) -> Result<u64, String> {
     let normalized = value.trim().to_lowercase();
     if normalized.is_empty() {
@@ -2239,10 +2338,10 @@ fn parse_quic_bandwidth(value: &str) -> Result<u64, String> {
         .map_err(|_| "bandwidth must start with a decimal number".to_owned())?;
     let multiplier = match unit.trim() {
         "" | "b" | "bps" => 1_u64,
-        "k" | "kb" | "kbps" => 1_024,
-        "m" | "mb" | "mbps" => 1_024_u64.pow(2),
-        "g" | "gb" | "gbps" => 1_024_u64.pow(3),
-        "t" | "tb" | "tbps" => 1_024_u64.pow(4),
+        "k" | "kb" | "kbps" => 1_000,
+        "m" | "mb" | "mbps" => 1_000_u64.pow(2),
+        "g" | "gb" | "gbps" => 1_000_u64.pow(3),
+        "t" | "tb" | "tbps" => 1_000_u64.pow(4),
         unit => return Err(format!("unsupported bandwidth unit `{unit}`")),
     };
     let scaled_bits = bits * multiplier as f64;

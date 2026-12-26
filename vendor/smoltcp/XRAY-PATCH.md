@@ -48,7 +48,17 @@ ACK-division overgrowth. Credit is cleared on loss. Upstream defaults remain
 unchanged. Four regression tests fail before the implementation and pass after.
 
 Apply `XRAY-PATCH.diff` to the checksum-verified published archive with zero fuzz.
-All other upstream files, including licenses and Cargo.lock, are unchanged.
+Upstream's licenses are unchanged.
+
+## Package
+
+The copy is the package `xray-smoltcp` 0.14.3: smoltcp 0.14.0, fork release 3
+(`docs/vendored-forks.md`). The library is still named `smoltcp`.
+`XRAY-PATCH.diff` carries that in three more files: the manifest, the root
+entry of `Cargo.lock`, and a notice above upstream's README. The manifest
+changes the name, description, `documentation` and `repository`, drops
+`homepage`, and excludes `Cargo.toml.orig` and `.cargo_vcs_info.json`: both
+came with upstream's archive, and cargo writes its own into every package.
 
 
 ## Shared receive budgets without retracting advertised credit
@@ -198,3 +208,106 @@ waits for the timer, duplicate ACKs after a timeout start a fast retransmit,
 SACK blocks start none, and no FIN is resent for duplicates. Controller tests
 cover the partial ACK. With the adapter's features the library suite runs 471
 tests.
+
+## Buffers that grow and shrink with use
+
+`Socket::grow_recv_buffer` and `Socket::grow_send_buffer` replace a socket's
+buffer with a larger one, and `RingBuffer::grow` moves a ring's contents into
+the larger storage. Every byte keeps its offset from the read position, the
+unallocated ones too: the receive ring holds out-of-order data there until
+reassembly. A smaller storage is refused and changes nothing. A socket that
+has not taken a SYN derives its window scale from the new receive capacity,
+as `Socket::new` does; afterwards the negotiated scale stays, and a window
+beyond what it expresses is advertised as the largest one it can. The grown
+window is announced as any window update is, through `window_to_update`.
+
+`Socket::shrink_send_buffer` goes the other way for the transmit buffer: it
+replaces an empty one with smaller storage, possibly none. It refuses, changing
+nothing, while the buffer holds a byte, sent or not, since a byte's sequence
+number is its offset from the acknowledged edge, and refuses storage larger
+than the current buffer. A FIN takes no room in the buffer, so one in flight is
+retransmitted and acknowledged as before. A socket left without room cannot
+send until it grows again, like one created with an empty transmit buffer.
+There is no counterpart for the receive buffer: the window it advertised is a
+promise to the peer that a smaller buffer could not keep.
+
+The TUN stack in `xray-core-rs` uses this so that a socket holds its full
+buffers only while it carries data: a listening socket starts with an 8 KiB
+receive buffer and an empty send buffer, the receive buffer grows once the
+flow's bridge reads the client's data, and the send buffer with the remote's
+first bytes. A flow whose remote has had nothing for it for about five
+seconds, and whose bytes the client has all acknowledged, gives the send buffer
+back. Nothing changes for a socket that never grows or shrinks.
+
+Tests cover a wrapped ring with out-of-order bytes beyond its data, a refused
+smaller storage and an empty ring; a receive buffer that grows while
+reassembly waits on a hole, the window it then advertises and the scale before
+and after the SYN; a send buffer that grows from nothing with data in
+flight, which is then retransmitted from the new storage; and one that is
+shrunk only once its data is acknowledged, refuses larger storage, sends from
+where the stream left off once grown again, and keeps a FIN in flight working.
+The selected-feature library suite runs 477 tests and the default-feature suite
+707.
+
+## An ACK without delay in a gap the assembler dropped
+
+The assembler records a bounded number of out-of-order ranges: four by
+default, `assembler-max-segment-count-32` at most. A segment that would need
+one more is dropped and answered with a duplicate ACK (see above), and the gap
+in front of it is forgotten with it. Upstream acknowledges at once a segment
+that fills a gap the assembler shows, as RFC 5681 section 4.2 asks. It does
+not for the forgotten one: the peer resends into it, each of those segments
+arrives in order with the assembler empty, and its ACK waits for the delayed
+ACK timer, 10 ms by default, unless more than a segment's worth of data
+arrives first. A peer that resends one segment for each ACK that moves
+forward, as a NewReno sender does on a partial ACK and as Xray-core's own TCP
+does, therefore refills the gap at one segment per delay: about 110 KiB/s on a
+loopback, and one segment per round trip plus the delay on a real path.
+Xray-core's MASQUE server drops the tail of a 512-packet queue, which leaves
+hundreds of small holes; one download flow through it stopped for 1.5 to 3
+seconds at every such loss.
+
+`Socket::set_quick_ack` is off by default, and then nothing here applies: the
+socket keeps no state for it and delays its ACKs as upstream does. A socket
+that asks for it remembers `rx_high`, the end of the highest data the peer was
+seen to send inside the window, whether the assembler kept that segment or
+dropped it. A segment that arrives while the data in order ends short of
+`rx_high` fills all or part of a gap, recorded or not, and is answered with an
+ACK at once, by the same reply upstream gives for a recorded gap. The segment
+that closes the gap is answered that way too; what follows it in order is
+delayed again. `rx_high` never passes the right edge of the window, so a peer
+can make the socket acknowledge without delay for one window of data at most.
+The setting outlives `reset`; `rx_high` does not. It costs eight bytes per
+socket.
+
+The adapter's sockets ask for it, for WireGuard and for a CONNECT-IP tunnel
+alike, and the adapter builds this crate with 32 ranges, so that less is
+dropped and resent to begin with. The sockets that terminate the TUN link in
+`xray-core-rs` do not ask for it.
+
+Tests cover a gap past the assembler's ranges refilled one segment at a time,
+with the sequence numbers taken across both wraps, the delayed ACK of data in
+order before and after such a gap, a gap the assembler records, which is
+answered as without the setting, the setting disabled and a reset. One more
+runs the forgotten gap on a socket that did not ask and finds what upstream
+does: one segment per delay. The crate's own tests are built with four ranges
+whatever the feature (`config` is fixed under `cfg(test)`), so the adapter
+has a wire test of its own with 32. The selected-feature library suite runs
+482 tests and the default-feature suite 712.
+
+## FIN retransmission without fast recovery
+
+When only a FIN remains in flight, a socket with loss recovery disabled
+retries it on the retransmission timer. A third duplicate ACK used to replace
+that timer with a fast retransmit that had no buffered data to send. TUN
+sockets now keep the original deadline. The regression test checks that the
+FIN goes out again at that deadline and that duplicate ACKs send nothing
+earlier. Fast recovery on WireGuard and MASQUE sockets is unchanged.
+
+## ICMPv6 Parameter Problem replies
+
+For an unrecognized Next Header, RFC 8200 section 4 specifies the offset
+of the field containing the unrecognized value. The base header carries
+this field at byte 6. With a Hop-by-Hop header, the field is at byte 40.
+The ICMPv6 quote keeps the Hop-by-Hop header so the pointer identifies
+the same byte in the original packet and in the reply.

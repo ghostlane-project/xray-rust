@@ -32,6 +32,7 @@ fn runtime_config() -> CoreConfig {
             tag: Some("proxy".to_owned()),
             proxy_settings: None,
             stream: StreamSettings {
+                tcp_proxy_protocol: None,
                 network: Network::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -45,6 +46,7 @@ fn runtime_config() -> CoreConfig {
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -66,6 +68,7 @@ fn runtime_config() -> CoreConfig {
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -123,6 +126,7 @@ async fn core_selector_override_is_available_before_and_during_runtime() {
         tag: Some("proxy-b".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -136,6 +140,7 @@ async fn core_selector_override_is_available_before_and_during_runtime() {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,

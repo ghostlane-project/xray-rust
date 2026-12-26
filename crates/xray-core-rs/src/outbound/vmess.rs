@@ -36,7 +36,7 @@ impl VmessOutbound {
             parallel_duplex: cipher == Cipher::ChaCha20Poly1305,
             flow_ids: xray_proxy::mux::FlowIds::default(),
             level: settings.level,
-            mux: super::mux::Runtime::new(&config.mux, &config.stream.transport)?,
+            mux: super::mux::Runtime::new(&config.mux),
         })))
     }
     pub(super) fn close(&self) {
@@ -44,10 +44,11 @@ impl VmessOutbound {
             m.close();
         }
     }
-    /// Lets the Mux.Cool parents go; later flows dial new ones.
-    pub(super) fn reset(&self) {
+    /// The network changed: Mux.Cool and XUDP connections take no more
+    /// flows.
+    pub(super) fn network_changed(&self) {
         if let Some(m) = &self.0.mux {
-            m.reset();
+            m.retire();
         }
     }
     pub(super) async fn join(&self) {
@@ -55,6 +56,18 @@ impl VmessOutbound {
             m.join().await;
         }
     }
+    /// Whether a UDP flow to `target` may share its session with the
+    /// client port's other destinations: on its own XUDP stream, whose
+    /// frames name each datagram's address, and not on a Mux.Cool child or
+    /// native UDP, which have one destination.
+    pub(crate) fn udp_full_cone(&self, target: &Target) -> bool {
+        match self.mux_pool(target) {
+            Ok(Some(_)) => false,
+            Ok(None) => !matches!(target.port, 53 | 443),
+            Err(_) => false,
+        }
+    }
+
     fn mux_pool(&self, target: &Target) -> Result<Option<&super::mux::Pool>, CoreError> {
         self.0.mux.as_ref().map_or(Ok(None), |m| m.pool(target))
     }
@@ -93,7 +106,7 @@ impl VmessOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         if target.network == RoutingNetwork::Tcp {
@@ -109,7 +122,7 @@ impl VmessOutbound {
     async fn open_parent(
         &self,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         let mut inner = self.0.carrier.open(candidates, download, dialer).await?;
@@ -123,7 +136,7 @@ impl VmessOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         Account::validate_target(target)?;

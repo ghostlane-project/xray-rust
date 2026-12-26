@@ -169,6 +169,30 @@ public struct XrayFFICapabilities: OptionSet, Equatable, Sendable {
     public static let vlessProfileImport = Self(
         rawValue: UInt64(XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT.rawValue)
     )
+    /// Bit 31 is a 64-bit macro in the header, not an enum constant.
+    public static let runtimeWorkerThreads = Self(
+        rawValue: UInt64(XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS)
+    )
+    /// Bit 32, `XrayCore.networkChanged()` (ABI 1.20).
+    public static let networkChange = Self(
+        rawValue: UInt64(XRAY_FFI_CAPABILITY_NETWORK_CHANGE)
+    )
+}
+
+/// What `XrayCore.networkChanged()` asked to move to the new network: requests
+/// accepted, not sockets bound, handshakes completed or connections that
+/// survive.
+public struct XrayNetworkChangeResult: Equatable, Sendable {
+    /// What `XrayCore.rebindWireGuard()` would have returned.
+    public let wireGuardAccepted: UInt64
+    /// What `XrayCore.rebindHysteria()` would have returned: Hysteria and
+    /// every other QUIC carrier, and the mKCP connections told.
+    public let quicAccepted: UInt64
+
+    public init(wireGuardAccepted: UInt64, quicAccepted: UInt64) {
+        self.wireGuardAccepted = wireGuardAccepted
+        self.quicAccepted = quicAccepted
+    }
 }
 
 /// MTU of the host's TUN interface (ABI 1.16). Give the interface and the core
@@ -194,6 +218,7 @@ public struct XrayTunMtu: Equatable, Sendable {
 }
 
 /// Host concurrency policy for each Hysteria outbound, shared across inbounds.
+/// A UDP session past `maxUdpSessions` closes the least recently active one.
 public struct XrayHysteriaStreamLimits: Equatable, Sendable {
     public let maxTcpStreams: UInt32
     public let maxUdpSessions: UInt32
@@ -769,6 +794,14 @@ public struct XrayTunStatsSnapshot: Equatable, Sendable {
     public let tunFdTransientIoErrors: UInt64
     /// ABI 1.16: UDP datagrams dropped because their outbound path carries less.
     public var udpOversizeDatagrams: UInt64 = 0
+    /// ABI 1.19: TUN path counters, always on, wrapping modulo 2^64 (subtract
+    /// two snapshots): loop turns, stack polls, and the fd pump's `read` calls,
+    /// reads that found no packet (`EAGAIN`) and `write` calls.
+    public var tunLoopTurns: UInt64 = 0
+    public var tunStackPolls: UInt64 = 0
+    public var tunFdReadCalls: UInt64 = 0
+    public var tunFdReadWouldBlock: UInt64 = 0
+    public var tunFdWriteCalls: UInt64 = 0
 }
 
 public extension XrayTunStatsSnapshot {
@@ -776,6 +809,7 @@ public extension XrayTunStatsSnapshot {
         [
             "\(prefix) core inbound=\(inboundPackets) outbound=\(outboundPackets) dropped=\(droppedPackets) inboundDropped=\(inboundDroppedPackets) outboundDropped=\(outboundDroppedPackets) activeTCPFlows=\(activeTCPFlows) activeUDPFlows=\(activeUDPFlows)",
             "\(prefix) queues inboundQueueDepth=\(inboundQueueDepth) outboundQueueDepth=\(outboundQueueDepth) inboundQueueMaxPackets=\(inboundQueueMaxPackets) outboundQueueMaxPackets=\(outboundQueueMaxPackets) tunFdWriteBatches=\(tunFdWriteBatches) tunFdWriteBatchPackets=\(tunFdWriteBatchPackets) tunFdWriteBatchMaxPackets=\(tunFdWriteBatchMaxPackets) tunFdReadLoopExits=\(tunFdReadLoopExits) tunFdWriteLoopExits=\(tunFdWriteLoopExits) tunFdTransientIoErrors=\(tunFdTransientIoErrors)",
+            "\(prefix) path tunLoopTurns=\(tunLoopTurns) tunStackPolls=\(tunStackPolls) tunFdReadCalls=\(tunFdReadCalls) tunFdReadWouldBlock=\(tunFdReadWouldBlock) tunFdWriteCalls=\(tunFdWriteCalls)",
             "\(prefix) tcpBytes tcpStackToRemoteBytes=\(tcpStackToRemoteBytes) tcpRemoteWrittenBytes=\(tcpRemoteWrittenBytes) tcpRemoteReadBytes=\(tcpRemoteReadBytes) tcpBackpressure=\(tcpBackpressureEvents) tcpStackToRemoteBackpressure=\(tcpStackToRemoteBackpressureEvents) tcpRemoteToStackBackpressure=\(tcpRemoteToStackBackpressureEvents)",
             "\(prefix) tcpBuffers tcpRemoteWriteBatches=\(tcpRemoteWriteBatches) tcpRemoteWriteBatchMessages=\(tcpRemoteWriteBatchMessages) tcpRemoteWriteBatchMaxMessages=\(tcpRemoteWriteBatchMaxMessages) tcpRemoteWriteBatchMaxBytes=\(tcpRemoteWriteBatchMaxBytes) tcpPendingRemoteBytes=\(tcpPendingRemoteBytes) tcpPendingRemoteFlows=\(tcpPendingRemoteFlows) tcpPendingRemoteMaxBytes=\(tcpPendingRemoteMaxBytes) tcpWriteErrors=\(tcpRemoteWriteErrors) tcpRemoteClosed=\(tcpRemoteClosedEvents) tcpReadErrors=\(tcpRemoteReadErrors) tcpOpenErrors=\(tcpOpenErrors)",
             "\(prefix) tcpBudget tcpPendingUploadBytes=\(tcpPendingUploadBytes) tcpPendingUploadMaxBytes=\(tcpPendingUploadMaxBytes) tcpPendingTotalBytes=\(tcpPendingTotalBytes) tcpRemoteBufferLimitBytes=\(tcpRemoteBufferLimitBytes) tcpBufferHardLimitBytes=\(tcpBufferHardLimitBytes) tcpRemoteBufferPressureActive=\(tcpRemoteBufferPressureActive)",
@@ -966,7 +1000,8 @@ public final class XrayCore: @unchecked Sendable {
         fileLogDirectory: URL? = nil,
         hysteriaStreamLimits: XrayHysteriaStreamLimits? = nil,
         tunAdmission: XrayTunAdmissionOptions? = nil,
-        tunMtu: XrayTunMtu = .standard
+        tunMtu: XrayTunMtu = .standard,
+        runtimeWorkerThreads: UInt32? = nil
     ) throws {
         try self.init(
             configJSON: configJSON,
@@ -982,7 +1017,8 @@ public final class XrayCore: @unchecked Sendable {
             tunClosePolicy: XRAY_TUN_FD_CLOSE_POLICY_BORROWED,
             hysteriaStreamLimits: hysteriaStreamLimits,
             tunAdmission: tunAdmission,
-            tunMtu: tunMtu
+            tunMtu: tunMtu,
+            runtimeWorkerThreads: runtimeWorkerThreads
         )
     }
 
@@ -1001,7 +1037,8 @@ public final class XrayCore: @unchecked Sendable {
         tunClosePolicy: XrayTunFdClosePolicy = XRAY_TUN_FD_CLOSE_POLICY_BORROWED,
         hysteriaStreamLimits: XrayHysteriaStreamLimits? = nil,
         tunAdmission: XrayTunAdmissionOptions? = nil,
-        tunMtu: XrayTunMtu = .standard
+        tunMtu: XrayTunMtu = .standard,
+        runtimeWorkerThreads: UInt32? = nil
     ) throws {
         let ffiInfo = Self.ffiInfo
         try Self.validateFFIVersion(
@@ -1111,6 +1148,17 @@ public final class XrayCore: @unchecked Sendable {
                 ),
                 error: error
             )
+            // Omitted, the library's default count stays.
+            if let runtimeWorkerThreads {
+                guard ffiInfo.version.minor >= 18 else {
+                    throw XrayCoreError.incompatibleFFIMinorVersion(required: 18, actual: ffiInfo.version.minor)
+                }
+                try requireCapability(.runtimeWorkerThreads)
+                try check(
+                    xray_core_set_runtime_worker_threads(handle, runtimeWorkerThreads, &error),
+                    error: error
+                )
+            }
             try check(
                 xray_core_set_tun_runtime_profile(
                     handle,
@@ -1395,6 +1443,41 @@ public final class XrayCore: @unchecked Sendable {
         }
     }
 
+    /// Tells the core that the OS network changed, Wi-Fi to cellular or back:
+    /// the one call to make for the event. Connections the core keeps between
+    /// flows are retired (Mux.Cool and XUDP, gRPC, XHTTP over HTTP/1.1 and
+    /// HTTP/2, an HTTP outbound's HTTP/2 connection, MASQUE over HTTP/2,
+    /// XDRIVE storages, DNS over TCP and TLS): the idle ones close, and those
+    /// carrying flows close once the flows end or fail. Cached DNS answers and
+    /// the kept DNS-over-HTTPS and DNS-over-QUIC connections are dropped. The
+    /// carriers that can move get fresh protected sockets, as
+    /// `rebindWireGuard()` and `rebindHysteria()` request, so neither needs
+    /// calling as well; the result carries their counts.
+    ///
+    /// No flow is closed and no connection is started. Thread-safe, does not
+    /// block, and is safe to repeat for every path update. Requires ABI 1.20.
+    @discardableResult
+    public func networkChanged() throws -> XrayNetworkChangeResult {
+        let version = Self.ffiInfo.version
+        guard version.minor >= 20 else {
+            throw XrayCoreError.incompatibleFFIMinorVersion(required: 20, actual: version.minor)
+        }
+        try requireCapability(.networkChange)
+        return try withSharedHandle { handle in
+            var error: OpaquePointer?
+            var wireGuardAccepted: UInt64 = 0
+            var quicAccepted: UInt64 = 0
+            try check(
+                xray_core_network_changed(handle, &wireGuardAccepted, &quicAccepted, &error),
+                error: error
+            )
+            return XrayNetworkChangeResult(
+                wireGuardAccepted: wireGuardAccepted,
+                quicAccepted: quicAccepted
+            )
+        }
+    }
+
     /// Cancels the `probeOutboundURL` calls already running on this core, for
     /// example when the user dismisses a health check, and leaves later probes
     /// and traffic untouched. Each cancelled call throws
@@ -1420,7 +1503,10 @@ public final class XrayCore: @unchecked Sendable {
     /// bypassed, and health snapshots are not updated. Blocks the caller for at
     /// most `timeoutMs` (1...60_000), so call it off the main thread.
     /// `cancelOutboundProbes()` ends it early and keeps later probes working;
-    /// lifecycle calls cancel probes before waiting for shared calls. Requires ABI 1.9.
+    /// lifecycle calls cancel probes before waiting for shared calls. A loaded
+    /// core that is not started, or was stopped, throws `XrayCoreError.notRunning`;
+    /// `preflightStartupProbe()` runs the configured startup probe before `start`.
+    /// Requires ABI 1.9.
     public func probeOutboundURL(
         _ url: String,
         timeoutMs: UInt64 = 5_000,
@@ -1690,7 +1776,12 @@ public final class XrayCore: @unchecked Sendable {
                 tunFdReadLoopExits: stats.tun_fd_read_loop_exits,
                 tunFdWriteLoopExits: stats.tun_fd_write_loop_exits,
                 tunFdTransientIoErrors: stats.tun_fd_transient_io_errors,
-                udpOversizeDatagrams: stats.udp_oversize_datagrams
+                udpOversizeDatagrams: stats.udp_oversize_datagrams,
+                tunLoopTurns: stats.tun_loop_turns,
+                tunStackPolls: stats.tun_stack_polls,
+                tunFdReadCalls: stats.tun_fd_read_calls,
+                tunFdReadWouldBlock: stats.tun_fd_read_would_block,
+                tunFdWriteCalls: stats.tun_fd_write_calls
             )
         }
     }

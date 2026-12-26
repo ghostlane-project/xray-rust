@@ -20,7 +20,6 @@ use rustls::{
     RootCertStore, SignatureScheme,
 };
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector as TokioTlsConnector;
 use zeroize::Zeroize;
 
 use crate::{
@@ -33,7 +32,7 @@ use crate::{
     reality_spider::{spider, RealitySpider},
     utls_profiles::{reality_profile_for_fingerprint, UtlsClientHelloProfile},
     utls_shaping::{apply_utls_profile, retain_profile_certificate_decompressors, HelloDraws},
-    BoxedTransportStream, CapturedStream, PenetratingTlsStream, ServerReadLog, TransportError,
+    BoxedTransportStream, ClientTlsStream, PenetratingTlsStream, ServerReadLog, TransportError,
 };
 
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
@@ -602,13 +601,37 @@ impl RustlsRealityTlsSession {
         )?);
         let server_name = ServerName::try_from(self.server_name.clone())
             .map_err(|_| TransportError::InvalidTlsServerName(self.server_name.clone()))?;
-        let connector = TokioTlsConnector::from(config);
-        let tcp_stream = CapturedStream::new(tcp_stream, server_read_log);
-        let connect = connector.connect(server_name, tcp_stream);
         let stream = match self.first_answer_window {
-            None => connect.await.map_err(TransportError::Tls)?,
-            Some(window) => connect_unless_unanswered(connect, window).await?,
-        };
+            None => {
+                ClientTlsStream::connect_record_aligned(
+                    config,
+                    server_name,
+                    tcp_stream,
+                    server_read_log,
+                )
+                .await
+            }
+            // The ClientHello is out, and `window` passed without one byte.
+            Some(window) => match ClientTlsStream::connect_record_aligned_if_answered(
+                config,
+                server_name,
+                tcp_stream,
+                server_read_log,
+                window,
+            )
+            .await
+            {
+                Ok(Some(stream)) => Ok(stream),
+                Ok(None) => {
+                    return Err(RealityError::ClientHelloUnanswered {
+                        waited_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+                    }
+                    .into())
+                }
+                Err(error) => Err(error),
+            },
+        }
+        .map_err(TransportError::Tls)?;
 
         if real_certificate.accepted.load(Ordering::Acquire) {
             // Xray-core finishes this handshake and crawls the real site
@@ -620,34 +643,6 @@ impl RustlsRealityTlsSession {
 
         Ok(Box::new(PenetratingTlsStream::new(stream)))
     }
-}
-
-/// Drives a handshake whose ClientHello `connect` writes, and gives up with
-/// [`RealityError::ClientHelloUnanswered`] when `window` passes without one
-/// byte from the server. A byte of any kind ends the watch: the handshake
-/// then ends as it would without one, however long that takes.
-///
-/// `connect` is polled before the clock, so a read that was ready when the
-/// window closed has been taken and counts as an answer.
-async fn connect_unless_unanswered<S>(
-    mut connect: tokio_rustls::Connect<CapturedStream<S>>,
-    window: Duration,
-) -> Result<tokio_rustls::client::TlsStream<CapturedStream<S>>, TransportError>
-where
-    S: crate::Carrier,
-{
-    tokio::select! {
-        biased;
-        result = &mut connect => return result.map_err(TransportError::Tls),
-        () = tokio::time::sleep(window) => {}
-    }
-    if connect.get_ref().is_some_and(|carrier| carrier.answered()) {
-        return connect.await.map_err(TransportError::Tls);
-    }
-    Err(RealityError::ClientHelloUnanswered {
-        waited_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
-    }
-    .into())
 }
 
 fn reality_client_config(

@@ -1,8 +1,8 @@
-# aws-lc-sys 0.45.0: wait for kernel entropy on old Linux kernels
+# aws-lc-sys 0.47.0: wait for kernel entropy on old Linux kernels
 
-Canonical archive: https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.45.0.crate
+Canonical archive: https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.47.0.crate
 
-SHA256: `9bff6c3b54fad79a2e60b8102caf565819711497c1f5f092f49508e2f5c31b27`. Upstream licenses and complete source are retained, including every CMakeLists.txt, the fiat MIT license and the published manifest and lockfile.
+SHA256: `8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52`. Upstream licenses and complete source are retained, including every CMakeLists.txt, the fiat MIT license and the published manifest and lockfile.
 
 One file differs: `aws-lc/crypto/rand_extra/urandom.c`.
 

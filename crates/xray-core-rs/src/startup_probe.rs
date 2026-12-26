@@ -7,7 +7,8 @@ use xray_transport::stream::{apply_masquerade, serialize_request, HeaderMap};
 use xray_transport::{DnsResolver, TlsClientConfig, TlsConnector, TransportDialer};
 
 use crate::outbound::{
-    open_tcp_stream_with_resolvers_and_dialer, OutboundGraph, OutboundHealthFailure,
+    open_tcp_stream_with_resolvers_and_dialer, FreedomOutbound, OutboundGraph,
+    OutboundHealthFailure, TcpOutbound,
 };
 use crate::{CoreError, OutboundRouter};
 
@@ -31,6 +32,32 @@ pub(crate) enum ProbeStatusPolicy {
     /// their documented FFI contract reports other statuses as `HttpStatus`,
     /// and nothing about the status check is visible on the wire.
     Success,
+}
+
+/// What a probe sends and which way, where Xray-core's observers differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeRequest<'a> {
+    /// Request method, written as it is.
+    pub(crate) method: &'a str,
+    pub(crate) path: ProbePath,
+}
+
+impl Default for ProbeRequest<'_> {
+    fn default() -> Self {
+        Self {
+            method: "GET",
+            path: ProbePath::Outbound,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbePath {
+    /// Through the outbound the probe options name.
+    Outbound,
+    /// Over the device's own network, through no configured outbound: the
+    /// burst observatory's connectivity check.
+    Direct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +240,28 @@ pub(crate) async fn run_outbound_url_probe(
     transport_dialer: &TransportDialer,
     status_policy: ProbeStatusPolicy,
 ) -> Result<Duration, StartupProbeError> {
+    run_health_probe(
+        outbound_router,
+        options,
+        ProbeRequest::default(),
+        destination_resolver,
+        bootstrap_resolver,
+        transport_dialer,
+        status_policy,
+    )
+    .await
+}
+
+/// One bounded URL probe with the request an observatory asks for.
+pub(crate) async fn run_health_probe(
+    outbound_router: &OutboundRouter,
+    options: StartupProbeOptions,
+    request: ProbeRequest<'_>,
+    destination_resolver: &dyn DnsResolver,
+    bootstrap_resolver: &dyn DnsResolver,
+    transport_dialer: &TransportDialer,
+    status_policy: ProbeStatusPolicy,
+) -> Result<Duration, StartupProbeError> {
     let timeout_ms = options.timeout.as_millis();
     let url = diagnostic_probe_url(&options.url);
     timeout(
@@ -220,6 +269,7 @@ pub(crate) async fn run_outbound_url_probe(
         run_startup_probe_inner(
             outbound_router,
             &options,
+            request,
             destination_resolver,
             bootstrap_resolver,
             transport_dialer,
@@ -237,9 +287,11 @@ pub(crate) fn diagnostic_probe_url(raw: &str) -> String {
         .unwrap_or_else(|_| "<redacted>".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_startup_probe_inner(
     outbound_router: &OutboundRouter,
     options: &StartupProbeOptions,
+    request: ProbeRequest<'_>,
     destination_resolver: &dyn DnsResolver,
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
@@ -250,12 +302,15 @@ async fn run_startup_probe_inner(
     let parsed = parse_probe_url(&options.url)?;
     let url = parsed.diagnostic_label();
     let step_timeout = options.timeout;
-    let outbound = outbound_router
-        .select_tcp_outbound_direct(options.outbound_tag.as_deref())
-        .map_err(|source| StartupProbeError::Core {
-            url: url.clone(),
-            source: Box::new(source),
-        })?;
+    let outbound = match request.path {
+        ProbePath::Outbound => outbound_router
+            .select_tcp_outbound_direct(options.outbound_tag.as_deref())
+            .map_err(|source| StartupProbeError::Core {
+                url: url.clone(),
+                source: Box::new(source),
+            })?,
+        ProbePath::Direct => TcpOutbound::Freedom(FreedomOutbound::direct()),
+    };
     let target = Target::new(
         probe_target_addr(&parsed.host),
         parsed.port,
@@ -319,7 +374,7 @@ async fn run_startup_probe_inner(
         })?;
     }
 
-    let request = probe_request(&parsed);
+    let request = probe_request(&parsed, request.method);
     timeout(step_timeout, stream.write_all(&request))
         .await
         .map_err(|_| StartupProbeError::Timeout {
@@ -354,27 +409,26 @@ async fn run_startup_probe_inner(
 
 /// The request Xray-core's observatory writes for a probe.
 ///
-/// Both observers build `http.NewRequest(GET, probeURL, nil)` and then call
-/// `utils.TryDefaultHeadersWith(req.Header, "nav")`
+/// Both observers call `utils.TryDefaultHeadersWith(req.Header, "nav")`
 /// (`app/observatory/observer.go:181-182`, `app/observatory/burst/ping.go`),
-/// so the probe carries the same Chrome navigation persona as Xray's other
-/// masqueraded requests rather than a header naming the client. `net/http`
-/// then writes `Host`, `User-Agent`, the sorted header map and finally the
-/// transport's own `Accept-Encoding: gzip` (`Transport.DisableCompression` is
-/// unset and the persona sets no `Accept-Encoding`).
-fn probe_request(parsed: &ParsedProbeUrl) -> Vec<u8> {
+/// giving the probe Xray's Chrome navigation headers. `net/http` writes
+/// `Host`, `User-Agent`, and the sorted header map. It then appends the
+/// transport's `Accept-Encoding: gzip` for methods other than `HEAD`.
+fn probe_request(parsed: &ParsedProbeUrl, method: &str) -> Vec<u8> {
     let mut headers = HeaderMap::new();
     apply_masquerade(&mut headers, "nav");
     let mut request = serialize_request(
-        "GET",
+        method,
         &parsed.path_and_query,
         &host_header_value(parsed),
         &headers,
     );
-    // `serialize_request` ends with the blank line; Go's extra transport
-    // headers go after the sorted map, so re-open the head to append them.
-    request.truncate(request.len() - 2);
-    request.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
+    if method != "HEAD" {
+        // Go's extra transport header goes after the sorted map and before
+        // the blank line that `serialize_request` adds.
+        request.truncate(request.len() - 2);
+        request.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
+    }
     request
 }
 
@@ -843,6 +897,7 @@ mod https_tests {
                 tag: Some("direct".to_owned()),
                 proxy_settings: None,
                 stream: StreamSettings {
+                    tcp_proxy_protocol: None,
                     network: Network::Tcp,
                     transport: StreamTransport::Raw,
                     security: StreamSecurity::None,
@@ -856,6 +911,7 @@ mod https_tests {
                     udp_realm: None,
                     udp_xicmp: None,
                     udp_salamander: None,
+                    raw_http_header: None,
                     udp_sudoku: None,
                     udp_noise: None,
                     socket_options: None,
@@ -865,6 +921,7 @@ mod https_tests {
             default_outbound_tag: Some("direct".to_owned()),
             routing: RoutingConfig::default(),
             observatory: None,
+            burst_observatory: None,
             dns: Default::default(),
             policy: Default::default(),
         }
@@ -876,7 +933,7 @@ mod https_tests {
     #[test]
     fn probe_request_carries_xray_navigation_persona_in_go_order() {
         let parsed = parse_probe_url("http://probe.test:8080/generate_204?x=1").unwrap();
-        let request = String::from_utf8(probe_request(&parsed)).unwrap();
+        let request = String::from_utf8(probe_request(&parsed, "GET")).unwrap();
 
         assert!(!request.to_ascii_lowercase().contains("xray"), "{request}");
         assert!(request.ends_with("\r\n\r\n"), "{request}");
@@ -1007,6 +1064,7 @@ mod https_tests {
             run_startup_probe_inner(
                 &outbound_router,
                 &options,
+                ProbeRequest::default(),
                 &resolver,
                 &resolver,
                 &transport_dialer,

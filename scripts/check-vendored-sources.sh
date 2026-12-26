@@ -7,7 +7,7 @@ trap 'rm -rf "$temporary"' EXIT
 
 # Include ignored files here: an upstream .gitignore can hide crate files on
 # the developer's filesystem even though a clean checkout will omit them.
-untracked="$(git -C "$ROOT" ls-files --others -- vendor/aws-lc-sys vendor/blake3 vendor/h2 vendor/h3 vendor/h3-quinn vendor/quinn vendor/quinn-proto vendor/gotatun vendor/smoltcp olc/vendor/str0m-0.25.0 olc/vendor/sctp-proto-0.10.8 olc/vendor/is-0.12.0 olc/vendor/stun-proto-2.0.5 olc/vendor/turn-client-proto-0.8.0)"
+untracked="$(git -C "$ROOT" ls-files --others -- vendor/aws-lc-sys vendor/h2 vendor/h3 vendor/h3-quinn vendor/quinn vendor/quinn-proto vendor/gotatun vendor/smoltcp vendor/tokio-rustls olc/vendor/str0m-0.25.0 olc/vendor/sctp-proto-0.10.8 olc/vendor/is-0.12.0 olc/vendor/stun-proto-2.0.5 olc/vendor/turn-client-proto-0.8.0)"
 if [[ -n "$untracked" ]]; then
   echo 'vendored source files are absent from the Git index:' >&2
   printf '%s\n' "$untracked" >&2
@@ -29,9 +29,36 @@ download_and_verify() {
   tar -xzf "$archive" -C "$temporary"
 }
 
-download_and_verify \
-  blake3 1.8.5 \
-  0aa83c34e62843d924f905e0f5c866eb1dd6545fc4d719e803d9ba6030371fce
+# A vendored crate published under a name of its own is `xray-<upstream>` at
+# X.Y.N, where N is upstream's patch release times 100 plus the fork's release
+# (docs/vendored-forks.md). check-vendored-advisories.sh audits the upstream
+# release it reads out of that version, so the version has to name the archive
+# this script verified.
+expect_fork_of() {
+  local name="$1"
+  local version="$2"
+  local manifest="$ROOT/vendor/$name/Cargo.toml"
+  local package
+  package="$(awk '
+    /^\[package\]/ { in_package = 1; next }
+    /^\[/ { in_package = 0 }
+    in_package && $1 == "name" { gsub(/"/, "", $3); name = $3 }
+    in_package && $1 == "version" { gsub(/"/, "", $3); version = $3 }
+    END { print name, version }
+  ' "$manifest")"
+  local fork_name="${package% *}"
+  local fork_version="${package#* }"
+  if [[ ! "$fork_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "$manifest: '$fork_version' is not a version" >&2
+    exit 1
+  fi
+  local carried="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} / 100))"
+  if [[ "$fork_name" != "xray-$name" || "$carried" != "$version" ]]; then
+    echo "$manifest names $fork_name $fork_version, which is not a fork release of $name $version" >&2
+    exit 1
+  fi
+}
+
 download_and_verify \
   h3-quinn 0.0.10 \
   8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4
@@ -46,24 +73,16 @@ patch --batch --fuzz=0 -p1 \
   <"$ROOT/vendor/quinn/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
   "$temporary/quinn-0.11.12" "$ROOT/vendor/quinn"
+expect_fork_of quinn 0.11.12
 
 download_and_verify \
-  aws-lc-sys 0.45.0 \
-  9bff6c3b54fad79a2e60b8102caf565819711497c1f5f092f49508e2f5c31b27
+  aws-lc-sys 0.47.0 \
+  8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52
 patch --batch --fuzz=0 -p1 \
-  -d "$temporary/aws-lc-sys-0.45.0" \
+  -d "$temporary/aws-lc-sys-0.47.0" \
   <"$ROOT/vendor/aws-lc-sys/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
-  "$temporary/aws-lc-sys-0.45.0" "$ROOT/vendor/aws-lc-sys"
-
-patch --batch --fuzz=0 -p1 \
-  -d "$temporary/blake3-1.8.5" \
-  <"$ROOT/vendor/blake3/XRAY-PATCH.diff"
-diff -ruN \
-  --exclude XRAY-PATCH.diff \
-  --exclude XRAY-PATCH.md \
-  "$temporary/blake3-1.8.5" \
-  "$ROOT/vendor/blake3"
+  "$temporary/aws-lc-sys-0.47.0" "$ROOT/vendor/aws-lc-sys"
 
 patch --batch --fuzz=0 -p1 \
   -d "$temporary/h3-quinn-0.0.10" \
@@ -73,6 +92,7 @@ for path in Cargo.toml LICENSE README.md src; do
     "$temporary/h3-quinn-0.0.10/$path" \
     "$ROOT/vendor/h3-quinn/$path"
 done
+expect_fork_of h3-quinn 0.0.10
 
 download_and_verify \
   h3 0.0.8 \
@@ -82,30 +102,68 @@ patch --batch --fuzz=0 -p1 \
   <"$ROOT/vendor/h3/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
   "$temporary/h3-0.0.8" "$ROOT/vendor/h3"
+expect_fork_of h3 0.0.8
 # The published tests module includes h3-quinn from upstream's repository
 # layout, which no release ships; run the crate's other unit tests.
 : >"$temporary/h3-0.0.8/src/tests/mod.rs"
 cargo test --locked --manifest-path "$temporary/h3-0.0.8/Cargo.toml" --lib
+
+# The rustls fork is the crates.io package `shaped-rustls`, which Cargo.lock
+# pins by checksum like any other registry package. The vendored quinn-proto,
+# quinn and tokio-rustls name it in place of the `rustls` package, so each
+# lockfile below is moved to the release this workspace builds before the
+# crate is tested or checked on it.
+shaped_rustls_version="$(awk '
+  /^\[\[package\]\]/ { n = "" }
+  $1 == "name" { gsub(/"/, "", $3); n = $3 }
+  $1 == "version" && n == "shaped-rustls" { gsub(/"/, "", $3); print $3 }
+' "$ROOT/Cargo.lock")"
+if [[ ! "$shaped_rustls_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Cargo.lock does not name exactly one shaped-rustls release: '$shaped_rustls_version'" >&2
+  exit 1
+fi
 
 patch --batch --fuzz=0 -p1 \
   -d "$temporary/quinn-proto-0.11.19" \
   <"$ROOT/vendor/quinn-proto/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
   "$temporary/quinn-proto-0.11.19" "$ROOT/vendor/quinn-proto"
+expect_fork_of quinn-proto 0.11.19
+# The copy's lockfile names the fork release it was last locked on; this is a
+# no-op while the workspace builds the same one.
+cargo update --manifest-path "$temporary/quinn-proto-0.11.19/Cargo.toml" \
+  -p shaped-rustls --precise "$shaped_rustls_version"
 cargo test --locked --manifest-path "$temporary/quinn-proto-0.11.19/Cargo.toml" \
   --no-default-features --features rustls-ring --lib
 
-# The quinn patch calls quinn-proto's patched `set_stream_receive_window`, so
-# quinn is tested against the reconstruction above. Its published lockfile
-# pins crates.io quinn-proto 0.11.18: move that entry, and only what 0.11.19
-# needs, before the locked test.
-quinn_proto_patch="patch.crates-io.quinn-proto.path=\"$temporary/quinn-proto-0.11.19\""
-cargo update --config "$quinn_proto_patch" \
-  --manifest-path "$temporary/quinn-0.11.12/Cargo.toml" \
-  -p quinn-proto --precise 0.11.19
-cargo test --locked --config "$quinn_proto_patch" \
-  --manifest-path "$temporary/quinn-0.11.12/Cargo.toml" \
+# The vendored quinn names quinn-proto by the path `../quinn-proto`, and its
+# patch calls quinn-proto's patched `set_stream_receive_window`: give that
+# path the reconstruction above, so quinn is tested against it.
+ln -s quinn-proto-0.11.19 "$temporary/quinn-proto"
+cargo update --manifest-path "$temporary/quinn-0.11.12/Cargo.toml" \
+  -p shaped-rustls --precise "$shaped_rustls_version"
+cargo test --locked --manifest-path "$temporary/quinn-0.11.12/Cargo.toml" \
   --no-default-features --features runtime-tokio,rustls-ring --lib
+
+# tokio-rustls serves the TLS of tests and benches only. Its tests directory
+# holds a private key and is not vendored; XRAY-PATCH.diff removes the test
+# targets with it and points the crate at the fork. Its own unit tests read
+# that directory, so they do not run here: the workspace's test suites are
+# what exercises this copy.
+download_and_verify \
+  tokio-rustls 0.26.4 \
+  1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61
+rm -rf "$temporary/tokio-rustls-0.26.4/tests"
+patch --batch --fuzz=0 -p1 \
+  -d "$temporary/tokio-rustls-0.26.4" \
+  <"$ROOT/vendor/tokio-rustls/XRAY-PATCH.diff"
+diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
+  "$temporary/tokio-rustls-0.26.4" "$ROOT/vendor/tokio-rustls"
+cargo update --manifest-path "$temporary/tokio-rustls-0.26.4/Cargo.toml" --workspace
+cargo update --manifest-path "$temporary/tokio-rustls-0.26.4/Cargo.toml" \
+  -p shaped-rustls --precise "$shaped_rustls_version"
+cargo check --locked --manifest-path "$temporary/tokio-rustls-0.26.4/Cargo.toml" \
+  --target-dir "$temporary/tokio-rustls-target" --lib
 
 download_and_verify \
   smoltcp 0.14.0 \
@@ -115,6 +173,7 @@ patch --batch --fuzz=0 -p1 \
   <"$ROOT/vendor/smoltcp/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
   "$temporary/smoltcp-0.14.0" "$ROOT/vendor/smoltcp"
+expect_fork_of smoltcp 0.14.0
 cargo test --locked --manifest-path "$temporary/smoltcp-0.14.0/Cargo.toml" \
   --no-default-features --features std,medium-ip,proto-ipv4,proto-ipv6,socket-tcp,socket-tcp-reno,socket-udp \
   --lib
@@ -127,6 +186,7 @@ patch --batch --fuzz=0 -p1 \
   <"$ROOT/vendor/h2/XRAY-PATCH.diff"
 diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
   "$temporary/h2-0.4.20" "$ROOT/vendor/h2"
+expect_fork_of h2 0.4.20
 # The published crate omits the HPACK fixture files its fixture tests read.
 cargo test --locked --manifest-path "$temporary/h2-0.4.20/Cargo.toml" \
   --lib -- --skip hpack::test::fixture
@@ -226,6 +286,8 @@ for path in Cargo.toml README.md src; do
 done
 cargo test --locked --manifest-path "$temporary/sctp-proto-0.10.8/Cargo.toml" --lib
 
+# The script names GotaTun's commit, and the normalizer it runs writes the
+# fork's version from the one in upstream's manifest at that commit.
 bash "$ROOT/scripts/check-wireguard-adapter-prototype.sh" --verify-vendor-only
 
 # Vendored crates are path dependencies, so Cargo enforces their own lint
@@ -234,5 +296,6 @@ bash "$ROOT/scripts/check-wireguard-adapter-prototype.sh" --verify-vendor-only
 # fuzz job compiles.
 RUSTFLAGS="--cfg fuzzing" cargo check --locked \
   --manifest-path "$ROOT/Cargo.toml" --target-dir "$temporary/fuzzing-target" \
-  -p blake3 -p gotatun -p h2 -p h3 -p h3-quinn -p quinn -p quinn-proto -p smoltcp
+  -p xray-gotatun -p xray-h2 -p xray-h3 -p xray-h3-quinn -p xray-quinn -p xray-quinn-proto \
+  -p xray-smoltcp
 echo "verified vendored sources against checksum-pinned archives"

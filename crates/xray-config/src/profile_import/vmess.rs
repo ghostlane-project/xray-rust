@@ -139,10 +139,11 @@ pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, Impo
         }
         insert(&mut params, "type", network.clone())?;
         let security = take(&mut fields, "tls", "none");
+        let plain = matches!(security.as_str(), "" | "none");
         insert(
             &mut params,
             "security",
-            if security.is_empty() {
+            if plain {
                 Zeroizing::new("none".into())
             } else {
                 security
@@ -150,6 +151,14 @@ pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, Impo
         )?;
         insert(&mut params, "encryption", take(&mut fields, "scy", "auto"))?;
         insert(&mut params, "alterId", take(&mut fields, "aid", "0"))?;
+        // Panels such as V2Board write `fp` on every link. v2rayN builds TLS
+        // settings only when `tls` names a security, so a plain link's TLS
+        // fields configure nothing there and are dropped here.
+        if plain {
+            for key in ["sni", "alpn", "fp"] {
+                fields.remove(key);
+            }
+        }
         for key in [
             "sni",
             "alpn",
@@ -197,9 +206,10 @@ pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, Impo
     if crate::xray_uuid::parse(&id).is_none() {
         return Err(ImportError::Configuration);
     }
-    if integer(&take(&mut params, "alterId", "0"))? != 0 {
-        return Err(ImportError::Unsupported);
-    }
+    // Xray-core always speaks AEAD and ignores alterId; a link still has to
+    // spell it as a number. The cipher goes through as written, and the
+    // parser maps it as Xray-core's `VMessAccount.Build` does.
+    integer(&take(&mut params, "alterId", "0"))?;
     let cipher = take(&mut params, "encryption", "auto");
     let experiments = take(&mut params, "experiments", "");
     if params

@@ -1201,8 +1201,8 @@
     },
     {
       "name": "mux-enabled",
-      "accepted": false,
-      "errorPath": "$.outbounds[0].mux.enabled",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].mux",
       "base": "loopback-policy",
       "set": {
         "/outbounds/0/mux/enabled": true
@@ -1617,11 +1617,83 @@
     },
     {
       "name": "regex-balancer-cost",
-      "accepted": false,
-      "errorPath": "$.routing.balancers[0].strategy.settings.costs[0].regexp",
+      "accepted": true,
       "base": "balancer",
       "set": {
-        "/routing/balancers/0/strategy/settings/costs/0/regexp": true
+        "/routing/balancers/0/strategy/settings/costs/0/regexp": true,
+        "/routing/balancers/0/strategy/settings/costs/0/match": "direct|fast"
+      }
+    },
+    {
+      "name": "balancer-ignores-object-settings",
+      "accepted": true,
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "leastPing",
+        "/routing/balancers/0/strategy/settings": {
+          "ignoredByXray": {
+            "nested": [1, true]
+          }
+        }
+      }
+    },
+    {
+      "name": "balancer-accepts-null-settings",
+      "accepted": true,
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "random",
+        "/routing/balancers/0/strategy/settings": null
+      }
+    },
+    {
+      "name": "balancer-rejects-array-settings",
+      "accepted": false,
+      "errorPath": "$.routing.balancers[0].strategy.settings",
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "roundRobin",
+        "/routing/balancers/0/strategy/settings": []
+      }
+    },
+    {
+      "name": "balancer-rejects-string-settings",
+      "accepted": false,
+      "errorPath": "$.routing.balancers[0].strategy.settings",
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "random",
+        "/routing/balancers/0/strategy/settings": "ignored"
+      }
+    },
+    {
+      "name": "balancer-rejects-number-settings",
+      "accepted": false,
+      "errorPath": "$.routing.balancers[0].strategy.settings",
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "roundRobin",
+        "/routing/balancers/0/strategy/settings": 1
+      }
+    },
+    {
+      "name": "balancer-rejects-boolean-settings",
+      "accepted": false,
+      "errorPath": "$.routing.balancers[0].strategy.settings",
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/type": "leastPing",
+        "/routing/balancers/0/strategy/settings": false
+      }
+    },
+    {
+      "name": "invalid-regex-balancer-cost",
+      "accepted": false,
+      "errorPath": "$.routing.balancers[0].strategy.settings.costs[0].match",
+      "base": "balancer",
+      "set": {
+        "/routing/balancers/0/strategy/settings/costs/0/regexp": true,
+        "/routing/balancers/0/strategy/settings/costs/0/match": "direct-("
       }
     },
     {
@@ -3204,8 +3276,8 @@
     },
     {
       "name": "socks-outbound-mux",
-      "accepted": false,
-      "errorPath": "$.outbounds[0].mux.enabled",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].mux",
       "base": "socks-outbound-flat",
       "set": {
         "/outbounds/0/mux": {
@@ -3476,8 +3548,8 @@
     },
     {
       "name": "http-outbound-mux",
-      "accepted": false,
-      "errorPath": "$.outbounds[0].mux.enabled",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].mux",
       "base": "http-outbound-flat",
       "set": {
         "/outbounds/0/mux": {
@@ -3851,6 +3923,43 @@
         "TPROXY_SETTINGS": "/inbounds/0/settings",
         "TPROXY_STREAM": "/inbounds/0/streamSettings",
         "TPROXY_SOCKOPT": "/inbounds/0/streamSettings/sockopt"
+      }
+    },
+    {
+      "name": "dokodemo-forwarder",
+      "accepted": true,
+      "config": {
+        "inbounds": [
+          {
+            "tag": "dns-in",
+            "protocol": "dokodemo-door",
+            "listen": "127.0.0.1",
+            "port": 10853,
+            "settings": {
+              "address": "192.0.2.53",
+              "port": 53,
+              "network": "tcp,udp",
+              "portMap": {
+                "10853": ":5353"
+              },
+              "userLevel": 0
+            },
+            "streamSettings": {
+              "network": "raw",
+              "security": "none"
+            }
+          }
+        ],
+        "outbounds": [
+          {
+            "protocol": "freedom"
+          }
+        ]
+      },
+      "objects": {
+        "TPROXY_INBOUND": "/inbounds/0",
+        "FORWARD_SETTINGS": "/inbounds/0/settings",
+        "FORWARD_STREAM": "/inbounds/0/streamSettings"
       }
     },
     {
@@ -4467,6 +4576,19 @@
       "accepted": true
     },
     {
+      "name": "download-sockopt-penetrate-ignores-dialerProxy-contract",
+      "base": "xhttp-download",
+      "set": {
+        "/outbounds/0/streamSettings/sockopt": {"penetrate": true},
+        "/outbounds/0/streamSettings/xhttpSettings/downloadSettings/sockopt": {
+          "dialerProxy": "missing",
+          "domainStrategy": "UseIPv6",
+          "addressPortStrategy": "TxtPortOnly"
+        }
+      },
+      "accepted": true
+    },
+    {
       "name": "download-sockopt-dialerProxy",
       "base": "xhttp-download",
       "set": {
@@ -4474,8 +4596,42 @@
           "dialerProxy": "proxy"
         }
       },
+      "accepted": true
+    },
+    {
+      "name": "download-sockopt-dialerProxy-number",
+      "base": "xhttp-download",
+      "set": {
+        "/outbounds/0/streamSettings/xhttpSettings/downloadSettings/sockopt": {
+          "dialerProxy": 7
+        }
+      },
       "accepted": false,
       "errorPath": "$.outbounds[0].streamSettings.xhttpSettings.downloadSettings.sockopt.dialerProxy"
+    },
+    {
+      "name": "download-sockopt-dialerProxy-domainStrategy",
+      "base": "xhttp-download",
+      "set": {
+        "/outbounds/0/streamSettings/xhttpSettings/downloadSettings/sockopt": {
+          "dialerProxy": "proxy",
+          "domainStrategy": "UseIPv6"
+        }
+      },
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.xhttpSettings.downloadSettings.sockopt.domainStrategy"
+    },
+    {
+      "name": "download-sockopt-dialerProxy-addressPortStrategy",
+      "base": "xhttp-download",
+      "set": {
+        "/outbounds/0/streamSettings/xhttpSettings/downloadSettings/sockopt": {
+          "dialerProxy": "proxy",
+          "addressPortStrategy": "TxtPortOnly"
+        }
+      },
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.xhttpSettings.downloadSettings.sockopt.addressPortStrategy"
     },
     {
       "name": "download-sockopt-domainStrategy",
@@ -4485,8 +4641,7 @@
           "domainStrategy": "UseIPv6"
         }
       },
-      "accepted": false,
-      "errorPath": "$.outbounds[0].streamSettings.xhttpSettings.downloadSettings.sockopt.domainStrategy"
+      "accepted": true
     },
     {
       "name": "freedom-settings-domainStrategy",
@@ -5637,7 +5792,7 @@
       "accepted": false,
       "base": "xdns-udp-kcp",
       "set": {
-        "/outbounds/0/streamSettings/finalmask/udp/1/settings/domains/0/names/0": "t.example.com."
+        "/outbounds/0/streamSettings/finalmask/udp/1/settings/domains/0/names/0": "t..example.com"
       },
       "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[1].settings.domains[0].names[0]"
     },
@@ -5979,6 +6134,378 @@
       "base": "xdrive",
       "set": {
         "/outbounds/0/mux/enabled": false
+      }
+    },
+    {
+      "name": "inert-xray-root-apps",
+      "accepted": true,
+      "warningPath": "$.stats",
+      "base": "loopback-policy",
+      "set": {
+        "/stats": {},
+        "/api": {
+          "tag": "api",
+          "services": [
+            "StatsService"
+          ]
+        },
+        "/metrics": {
+          "tag": "metrics_out"
+        },
+        "/version": {
+          "min": "25.1.1"
+        },
+        "/geodata": {
+          "cron": "0 4 * * *",
+          "assets": []
+        }
+      }
+    },
+    {
+      "name": "tls-min-version-ignored",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].streamSettings.tlsSettings.minVersion",
+      "base": "raw-tls-happy-eyeballs",
+      "set": {
+        "/outbounds/0/streamSettings/tlsSettings/minVersion": "1.2",
+        "/outbounds/0/streamSettings/tlsSettings/echConfigList": ""
+      }
+    },
+    {
+      "name": "tls-ech-config-list-rejected",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.tlsSettings.echConfigList",
+      "base": "raw-tls-happy-eyeballs",
+      "set": {
+        "/outbounds/0/streamSettings/tlsSettings/echConfigList": "AEX+DQBBpQAgACBzeW50aGV0aWM="
+      }
+    },
+    {
+      "name": "tls-disable-system-root-without-pin",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.tlsSettings.disableSystemRoot",
+      "base": "raw-tls-happy-eyeballs",
+      "set": {
+        "/outbounds/0/streamSettings/tlsSettings/disableSystemRoot": true
+      }
+    },
+    {
+      "name": "xray-fakedns-pools",
+      "config": {
+        "fakeDns": [
+          {
+            "ipPool": "198.18.0.0/15",
+            "poolSize": 65535
+          }
+        ],
+        "dns": {
+          "servers": [
+            "fakedns",
+            "192.0.2.53"
+          ]
+        },
+        "inbounds": [
+          {
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {},
+            "sniffing": {
+              "enabled": true,
+              "destOverride": [
+                "fakedns"
+              ]
+            }
+          }
+        ],
+        "outbounds": [
+          {
+            "protocol": "freedom",
+            "tag": "direct"
+          }
+        ]
+      },
+      "accepted": true,
+      "objects": {
+        "FAKE_DNS_POOL": "/fakeDns/0"
+      }
+    },
+    {
+      "name": "xray-fakedns-pool-too-large",
+      "accepted": false,
+      "errorPath": "$.fakeDns[0].poolSize",
+      "base": "xray-fakedns-pools",
+      "set": {
+        "/fakeDns/0/ipPool": "198.18.0.0/24"
+      }
+    },
+    {
+      "name": "xray-fakedns-after-another-server",
+      "accepted": true,
+      "base": "xray-fakedns-pools",
+      "set": {
+        "/dns/servers": [
+          "192.0.2.53",
+          "fakedns"
+        ]
+      }
+    },
+    {
+      "name": "xray-fakedns-split-parallel-query",
+      "accepted": false,
+      "errorPath": "$.dns.servers[1]",
+      "base": "xray-fakedns-pools",
+      "set": {
+        "/dns/servers": [
+          "192.0.2.53",
+          "fakedns"
+        ],
+        "/dns/enableParallelQuery": true
+      }
+    },
+    {
+      "name": "raw-http-header",
+      "config": {
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {
+              "vnext": [
+                {
+                  "address": "192.168.1.10",
+                  "port": 80,
+                  "users": [
+                    {
+                      "encryption": "none",
+                      "id": "00010203-0405-0607-0809-0a0b0c0d0e0f"
+                    }
+                  ]
+                }
+              ]
+            },
+            "streamSettings": {
+              "network": "tcp",
+              "tcpSettings": {
+                "header": {
+                  "type": "http",
+                  "request": {
+                    "version": "1.1",
+                    "method": "GET",
+                    "path": [
+                      "/"
+                    ],
+                    "headers": {
+                      "Host": [
+                        "www.example.com"
+                      ],
+                      "Connection": [
+                        "keep-alive"
+                      ]
+                    }
+                  },
+                  "response": {
+                    "version": "1.1",
+                    "status": "200",
+                    "reason": "OK",
+                    "headers": {
+                      "Content-Type": [
+                        "application/octet-stream"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "accepted": true,
+      "objects": {
+        "RAW_HTTP_REQUEST": "/outbounds/0/streamSettings/tcpSettings/header/request",
+        "RAW_HTTP_RESPONSE": "/outbounds/0/streamSettings/tcpSettings/header/response"
+      }
+    },
+    {
+      "name": "raw-http-header-on-freedom",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.tcpSettings.header.type",
+      "base": "raw-http-header",
+      "set": {
+        "/outbounds/0/protocol": "freedom",
+        "/outbounds/0/settings": {}
+      }
+    },
+    {
+      "name": "raw-http-header-injection",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.tcpSettings.header.request.path[0]",
+      "base": "raw-http-header",
+      "set": {
+        "/outbounds/0/streamSettings/tcpSettings/header/request/path": [
+          "/\r\nX-Injected: 1"
+        ]
+      }
+    },
+    {
+      "name": "burst-observatory",
+      "accepted": true,
+      "objects": {
+        "BURST_OBSERVATORY": "/burstObservatory",
+        "BURST_PING_CONFIG": "/burstObservatory/pingConfig"
+      },
+      "config": {
+        "inbounds": [],
+        "outbounds": [
+          {
+            "protocol": "freedom",
+            "tag": "direct"
+          }
+        ],
+        "burstObservatory": {
+          "subjectSelector": [
+            "direct"
+          ],
+          "pingConfig": {
+            "destination": "https://connectivitycheck.gstatic.com/generate_204",
+            "connectivity": "http://connectivitycheck.platform.hicloud.com/generate_204",
+            "interval": "1m",
+            "sampling": 10,
+            "timeout": "5s",
+            "httpMethod": "HEAD"
+          }
+        }
+      }
+    },
+    {
+      "name": "burst-observatory-without-ping-config",
+      "accepted": false,
+      "errorPath": "$.burstObservatory.pingConfig",
+      "base": "burst-observatory",
+      "set": {
+        "/burstObservatory/pingConfig": null
+      }
+    },
+    {
+      "name": "burst-observatory-interval-raised",
+      "accepted": true,
+      "warningPath": "$.burstObservatory.pingConfig.interval",
+      "base": "burst-observatory",
+      "set": {
+        "/burstObservatory/pingConfig/interval": "2s"
+      }
+    },
+    {
+      "name": "vless-multiplex",
+      "accepted": true,
+      "base": "reality-compatible-unknown",
+      "set": {
+        "/outbounds/0/settings/multiplex": {
+          "maxInnerConns": 4,
+          "xudpMaxInnerConns": 8,
+          "maxReuseTimes": 32,
+          "xudpMaxReuseTimes": 64,
+          "xudpProxyUDP443": "allow"
+        }
+      },
+      "objects": {
+        "MULTIPLEX": "/outbounds/0/settings/multiplex"
+      }
+    },
+    {
+      "name": "vless-multiplex-over-mux",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].mux",
+      "base": "reality-compatible-unknown",
+      "set": {
+        "/outbounds/0/settings/multiplex": {
+          "maxInnerConns": 4
+        },
+        "/outbounds/0/mux": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "name": "vless-vision-tcp-multiplex",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].settings.multiplex.maxInnerConns",
+      "base": "reality-compatible-unknown",
+      "set": {
+        "/outbounds/0/settings/multiplex": {
+          "maxInnerConns": 4
+        },
+        "/outbounds/0/settings/vnext/0/users/0/flow": "xtls-rprx-vision"
+      }
+    },
+    {
+      "name": "shadowsocks-mux-ignored",
+      "accepted": true,
+      "warningPath": "$.outbounds[0].mux",
+      "base": "shadowsocks-legacy",
+      "set": {
+        "/outbounds/0/mux": {
+          "enabled": true
+        }
+      }
+    },
+    {
+      "name": "freedom-firewall",
+      "accepted": true,
+      "base": "freedom-domain-strategy",
+      "set": {
+        "/outbounds/0/settings": {
+          "firewall": [
+            {
+              "action": "block",
+              "reply": {
+                "type": "custom",
+                "customResponseData": "cmVmdXNlZA=="
+              }
+            }
+          ]
+        }
+      },
+      "objects": {
+        "FREEDOM_FINAL_RULE": "/outbounds/0/settings/firewall/0",
+        "FREEDOM_FIREWALL_REPLY": "/outbounds/0/settings/firewall/0/reply"
+      }
+    },
+    {
+      "name": "proxy-protocol-mask",
+      "accepted": true,
+      "base": "reality-compatible-unknown",
+      "set": {
+        "/outbounds/0/streamSettings/finalmask": {
+          "tcp": [
+            {
+              "type": "proxy-protocol",
+              "settings": {
+                "version": 1
+              }
+            }
+          ]
+        }
+      },
+      "objects": {
+        "PROXY_PROTOCOL_MASK": "/outbounds/0/streamSettings/finalmask/tcp/0/settings"
+      }
+    },
+    {
+      "name": "proxy-protocol-mask-not-last",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.finalmask.tcp[1]",
+      "base": "reality-compatible-unknown",
+      "set": {
+        "/outbounds/0/streamSettings/finalmask": {
+          "tcp": [
+            {
+              "type": "proxy-protocol"
+            },
+            {
+              "type": "header-custom"
+            }
+          ]
+        }
       }
     }
   ]

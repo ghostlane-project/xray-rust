@@ -23,6 +23,10 @@ mod dialer;
 mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
+mod dns_pool;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod happy_eyeballs;
 pub mod header_custom;
 pub mod hysteria;
@@ -59,19 +63,24 @@ mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+#[cfg(test)]
 mod tls_send;
+mod tls_stream;
 mod utls_profiles;
 mod utls_shaping;
 mod utls_tls;
 
-pub use dialer::TransportDialer;
+pub use dialer::{TcpPreamble, TransportDialer};
 pub use dns::{
-    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
-    select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
-    ConfiguredDnsResolver, DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy,
-    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy,
+    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_https_pooled,
+    exchange_dns_quic_candidates, exchange_system_dns_query, select_name_server_indices,
+    CachingDnsResolver, CompiledNameServerPolicies, ConfiguredDnsResolver, DnsConnectionPools,
+    DnsHttpsDialer, DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy,
+    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, FakeAddressSource, FakeDnsPolicy,
+    FakeDnsSplit, FakeIpv4Error, FakeSplitDnsResolver, NameServer, NameServerPolicy,
     NameServerTransport, SystemDnsResolver, SystemRouteDnsResolver,
 };
+pub use dns_pool::{DnsConnectionKey, DnsConnectionRoute};
 pub use ghostlane_runtime::{memory_class, set_memory_class, MemoryClass};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
 pub use httpupgrade_key_fallback::{HttpUpgradeKeyEvent, HttpUpgradeKeyReport, Refusal};
@@ -79,8 +88,8 @@ pub use memory_budget::{
     byte_budget, byte_budget_usage, reset_byte_budget_peak, set_byte_budget, ByteBudgetSettings,
     ByteBudgetUsage,
 };
-pub use network_change::{NetworkChanges, NetworkResets};
-pub(crate) use penetrating_tls::{CapturedStream, Carrier, PenetratingTlsStream, ServerReadLog};
+pub use network_change::NetworkChanges;
+pub(crate) use penetrating_tls::{Carrier, PenetratingTlsStream};
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_hello_fallback::{RealityHelloEvent, RealityHelloReport, ShortHelloVerdict};
 pub use reality_runtime::{
@@ -97,10 +106,14 @@ pub use socket_options::{
     concerns_one_datagram, CustomSocketOption, SocketOptions, SocketOptionsProtector,
     SocketOptionsReport, DEFAULT_TCP_KEEPALIVE_SECS,
 };
-pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
+pub use system_records::{
+    is_domain_name, ConfiguredRecordResolver, RecordResolver, RecordResolverSlot, RecordServer,
+    SrvRecord, SystemRecordResolver,
+};
 pub use tls::{
     browser_tls_client_hello_bytes, plain_tls_client_hello_bytes, TlsConnector, WarpTls,
 };
+pub(crate) use tls_stream::{ClientTlsStream, ServerReadLog};
 pub use utls_profiles::draw_modern_fingerprint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +396,18 @@ pub trait ResolvedTcpConnector: Send + Sync {
         candidates: &[SocketAddr],
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, TransportError>;
+
+    /// Looks the next server's name up for a dial through this connector as
+    /// the hop it leads to would: no addresses when the far end looks the
+    /// name up itself, `None` to leave the lookup to the caller.
+    async fn lookup_server(
+        &self,
+        _domain: &str,
+        _port: u16,
+        _resolver: &dyn DnsResolver,
+    ) -> Option<Result<Vec<SocketAddr>, TransportError>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

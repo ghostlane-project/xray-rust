@@ -47,12 +47,6 @@ pub(crate) struct UtlsClientHelloProfile {
     /// extensions, padding and pre_shared_key stay where the spec has them.
     /// Empty for a profile whose order is fixed.
     pub unshuffled_extensions: &'static [u16],
-    /// Whether the hello lists every suite of `cipher_suites`, those the
-    /// crypto provider does not implement included, as the browser itself
-    /// does. A server that picks one of those ends the handshake with
-    /// `PeerIncompatible::ServerChoseAdvertisedOnlyCipherSuite`. Otherwise
-    /// the hello leaves out every suite this build cannot negotiate.
-    pub advertises_unimplemented_suites: bool,
     /// Whether the order of `unshuffled_extensions` is drawn for every hello
     /// as BoringSSL draws it (`ssl_setup_extension_permutation`), uniformly,
     /// rather than by uTLS's `ShuffleChromeTLSExtensions`.
@@ -454,7 +448,6 @@ const PROFILE_0: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_BORING),
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_133_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -563,7 +556,6 @@ const PROFILE_1: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_FIREFOX),
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -672,7 +664,6 @@ const PROFILE_2: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -778,7 +769,6 @@ const PROFILE_3: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -841,7 +831,6 @@ const PROFILE_4: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -954,7 +943,6 @@ const PROFILE_5: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1030,7 +1018,6 @@ const PROFILE_6: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1151,7 +1138,6 @@ const PROFILE_7: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1244,7 +1230,6 @@ const PROFILE_8: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1310,7 +1295,6 @@ const PROFILE_9: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1415,7 +1399,6 @@ const PROFILE_10: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_FIREFOX),
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1540,7 +1523,6 @@ const PROFILE_11: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_BORING),
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_120_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1665,7 +1647,6 @@ const PROFILE_12: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_BORING),
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_131_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1757,7 +1738,6 @@ const PROFILE_13: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1878,7 +1858,6 @@ const PROFILE_14: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -1995,7 +1974,6 @@ const PROFILE_15: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2065,7 +2043,6 @@ const PROFILE_16: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2137,7 +2114,6 @@ const PROFILE_17: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2209,7 +2185,6 @@ const PROFILE_18: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2310,7 +2285,6 @@ const PROFILE_19: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2411,7 +2385,6 @@ const PROFILE_20: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2516,7 +2489,6 @@ const PROFILE_21: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2621,7 +2593,6 @@ const PROFILE_22: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2726,7 +2697,6 @@ const PROFILE_23: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2814,7 +2784,6 @@ const PROFILE_24: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -2902,7 +2871,6 @@ const PROFILE_25: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3019,7 +2987,6 @@ const PROFILE_26: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3132,7 +3099,6 @@ const PROFILE_27: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3245,7 +3211,6 @@ const PROFILE_28: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3358,7 +3323,6 @@ const PROFILE_29: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3479,7 +3443,6 @@ const PROFILE_30: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3600,7 +3563,6 @@ const PROFILE_31: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3721,7 +3683,6 @@ const PROFILE_32: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3842,7 +3803,6 @@ const PROFILE_33: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_106_SHUFFLE_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -3926,7 +3886,6 @@ const PROFILE_34: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4010,7 +3969,6 @@ const PROFILE_35: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4119,7 +4077,6 @@ const PROFILE_36: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4236,7 +4193,6 @@ const PROFILE_37: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4353,7 +4309,6 @@ const PROFILE_38: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_112_PSK_SHUF_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4474,7 +4429,6 @@ const PROFILE_39: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_114_PADDING_PSK_SHUF_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4595,7 +4549,6 @@ const PROFILE_40: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_115_PQ_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4716,7 +4669,6 @@ const PROFILE_41: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_115_PQ_PSK_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4841,7 +4793,6 @@ const PROFILE_42: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: Some(ECH_GREASE_BORING),
     trust_anchor_ids: &[],
     unshuffled_extensions: CHROME_120_PQ_SPEC,
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -4937,7 +4888,6 @@ const PROFILE_43: UtlsClientHelloProfile = UtlsClientHelloProfile {
     encrypted_client_hello: None,
     trust_anchor_ids: &[],
     unshuffled_extensions: &[],
-    advertises_unimplemented_suites: false,
     boringssl_permutation: false,
 };
 
@@ -5075,7 +5025,6 @@ const PROFILE_44: UtlsClientHelloProfile = UtlsClientHelloProfile {
 // TLS-1.2-only ones rustls does not implement included, and the extensions
 // in BoringSSL's uniformly drawn order. `hellochrome_155` keeps uTLS's.
 const PROFILE_45: UtlsClientHelloProfile = UtlsClientHelloProfile {
-    advertises_unimplemented_suites: true,
     boringssl_permutation: true,
     ..PROFILE_44
 };
@@ -5260,7 +5209,6 @@ mod tests {
                 && a.trust_anchor_ids == b.trust_anchor_ids
                 && a.cipher_suites == b.cipher_suites
                 && extensions(a) == extensions(b)
-                && a.advertises_unimplemented_suites == b.advertises_unimplemented_suites
                 && a.boringssl_permutation == b.boringssl_permutation
         })
     }
@@ -5293,9 +5241,7 @@ mod tests {
     }
 
     /// Chrome 156 sends Chrome 155's lists; what differs is how they go out:
-    /// every suite advertised, the six this build cannot negotiate included,
-    /// and the extensions in BoringSSL's uniform order. Only Chrome 156 does
-    /// either.
+    /// the extensions in BoringSSL's uniform order. Only Chrome 156 does that.
     #[test]
     fn chrome_156_is_chrome_155_sent_as_chrome_sends_it() {
         let (old, new) = (&PROFILE_44, &PROFILE_45);
@@ -5307,16 +5253,12 @@ mod tests {
         assert_eq!(new.trust_anchor_ids, old.trust_anchor_ids);
         assert_eq!(new.unshuffled_extensions, old.unshuffled_extensions);
         assert_eq!(new.padding_length, old.padding_length);
-        assert!(new.advertises_unimplemented_suites && new.boringssl_permutation);
+        assert!(new.boringssl_permutation);
         for name in xray_utls::XRAY_UTLS_FINGERPRINTS {
             let Some(profile) = profile_for_fingerprint(name) else {
                 continue;
             };
             let chrome_156 = matches!(*name, "chrome" | "hellochrome_auto");
-            assert_eq!(
-                profile.advertises_unimplemented_suites, chrome_156,
-                "{name}"
-            );
             assert_eq!(profile.boringssl_permutation, chrome_156, "{name}");
         }
     }

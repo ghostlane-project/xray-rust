@@ -68,7 +68,9 @@ pub(crate) async fn exchange(
 
     let udp = prefer_udp
         .then(|| router.factory().cached_udp_outbound(node).ok())
-        .flatten();
+        .flatten()
+        // Nor does a chain carry UDP whose hop takes no datagrams.
+        .filter(|udp| udp.check_datagram_hops(Some(&udp_target(server))).is_ok());
     let Some(udp) = udp else {
         return timeout_at(
             deadline,
@@ -119,6 +121,14 @@ fn carrier_node(router: &OutboundRouter, tag: &str) -> io::Result<OutboundNodeId
     }
 }
 
+fn udp_target(server: SocketAddr) -> Target {
+    Target::new(
+        TargetAddr::Ip(server.ip()),
+        server.port(),
+        RoutingNetwork::Udp,
+    )
+}
+
 fn is_truncated(answer: &[u8]) -> bool {
     answer
         .get(2)
@@ -135,16 +145,18 @@ async fn exchange_udp(
     query: &[u8],
     executor: &DnsDirectExecutor,
 ) -> io::Result<Vec<u8>> {
-    let target = Target::new(
-        TargetAddr::Ip(server.ip()),
-        server.port(),
-        RoutingNetwork::Udp,
-    );
+    let target = udp_target(server);
+    // A chain's outbound opens through its hops.
+    let (outbound, chained) = outbound
+        .into_flow(&target, executor.bootstrap(), executor.dialer(), None)
+        .await
+        .map_err(io::Error::other)?;
+    let dialer = chained.as_ref().unwrap_or(executor.dialer());
     match outbound {
         UdpOutbound::Freedom(freedom) => {
             // Direct DNS and dns.servers share this budget of UDP sockets.
             let _udp_exchange_permit = executor.try_reserve_udp_exchange()?;
-            let dialer = freedom.dialer(executor.dialer());
+            let dialer = freedom.dialer(dialer);
             if freedom.has_udp_masks() {
                 return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
             }
@@ -155,7 +167,7 @@ async fn exchange_udp(
                 &outbound,
                 &target,
                 executor.bootstrap(),
-                executor.dialer(),
+                dialer,
             )
             .await
             .map_err(io::Error::other)?;
@@ -187,7 +199,7 @@ async fn exchange_udp(
                 &target,
                 executor.bootstrap(),
                 executor.bootstrap(),
-                executor.dialer(),
+                dialer,
                 [0; 8],
             ))
             .await

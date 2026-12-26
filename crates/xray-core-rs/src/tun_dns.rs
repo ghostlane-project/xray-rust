@@ -23,7 +23,7 @@ const XUDP_CMD_DISCARD: u8 = 4;
 const XUDP_OPT_DATA: u8 = 1;
 const DNS_PROXY_FREEDOM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_PROXY_VLESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-const DNS_PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DNS_PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_TCP_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_RAW_DNS_TCP_HIJACK_LOOKUPS: usize = 16;
 const MAX_RAW_DNS_TCP_PENDING_QUERIES: usize = 16;
@@ -42,6 +42,11 @@ pub(super) enum TunDnsMode {
 }
 
 impl TunDnsMode {
+    pub(super) fn handles_endpoint(&self, endpoint: IpEndpoint) -> bool {
+        endpoint.port == DNS_PORT
+            && (is_dns_anchor_endpoint(endpoint) || matches!(self, Self::FakeIp(_)))
+    }
+
     pub(super) fn from_config(
         config: &CoreConfig,
         fake_ip_mapper: Option<Arc<Mutex<FakeIpMapper>>>,
@@ -108,8 +113,29 @@ impl DnsProxyUpstream {
             self.transport(),
             xray_config::DnsServerTransport::TcpLocal
                 | xray_config::DnsServerTransport::HttpsLocal
+                | xray_config::DnsServerTransport::H2cLocal
                 | xray_config::DnsServerTransport::QuicLocal
+                | xray_config::DnsServerTransport::System
         )
+    }
+
+    /// Only a raw routed stream needs a route when the bridge opens.
+    /// Managed HTTP/2 selects its route for each query, so selecting one
+    /// here too would advance a stateful balancer twice.
+    pub(super) fn skip_bridge_routing(&self) -> bool {
+        self.is_local() || self.managed_query_kind().is_some()
+    }
+
+    pub(super) fn managed_query_kind(&self) -> Option<xray_transport::DnsQueryTransportKind> {
+        use xray_config::DnsServerTransport as Config;
+        use xray_transport::DnsQueryTransportKind as Kind;
+        match self.transport() {
+            Config::HttpsRouted | Config::HttpsLocal => Some(Kind::Https),
+            Config::H2cRouted | Config::H2cLocal => Some(Kind::H2c),
+            Config::QuicLocal => Some(Kind::Quic),
+            Config::System => Some(Kind::System),
+            Config::Classic | Config::TcpRouted | Config::TcpLocal | Config::TlsRouted => None,
+        }
     }
 
     pub(super) fn https_path(&self) -> Option<&str> {
@@ -133,35 +159,27 @@ pub(super) fn open_managed_dns_tcp_bridge(
     upstream: &DnsProxyUpstream,
     context: &TunRuntimeContext,
 ) -> Result<BoxedTransportStream, crate::CoreError> {
-    debug_assert!(matches!(
-        upstream.transport(),
-        xray_config::DnsServerTransport::HttpsRouted
-            | xray_config::DnsServerTransport::HttpsLocal
-            | xray_config::DnsServerTransport::QuicLocal
-    ));
-    let query_transport = context.dns_query_transport.clone().ok_or_else(|| {
-        std::io::Error::other("managed DNS query transport is unavailable for DNS-over-HTTPS")
-    })?;
-    let (query_kind, https_path) = match upstream.transport() {
-        xray_config::DnsServerTransport::HttpsRouted
-        | xray_config::DnsServerTransport::HttpsLocal => (
-            xray_transport::DnsQueryTransportKind::Https,
-            Some(
-                upstream
-                    .https_path()
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "DNS-over-HTTPS upstream is missing its request path",
-                        )
-                    })?
-                    .to_owned(),
-            ),
+    let query_transport = context
+        .dns_query_transport
+        .clone()
+        .ok_or_else(|| std::io::Error::other("managed DNS query transport is unavailable"))?;
+    let query_kind = upstream
+        .managed_query_kind()
+        .ok_or_else(|| std::io::Error::other("DNS upstream does not use a managed TCP bridge"))?;
+    let https_path = match query_kind {
+        xray_transport::DnsQueryTransportKind::Https
+        | xray_transport::DnsQueryTransportKind::H2c => Some(
+            upstream
+                .https_path()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "HTTP/2 DNS upstream is missing its request path",
+                    )
+                })?
+                .to_owned(),
         ),
-        xray_config::DnsServerTransport::QuicLocal => {
-            (xray_transport::DnsQueryTransportKind::Quic, None)
-        }
-        _ => unreachable!("managed DNS bridge only handles DoH and DoQ"),
+        _ => None,
     };
     let name_server = upstream.name_server();
     let inbound_tag = upstream.inbound_tag().to_owned();
@@ -341,23 +359,36 @@ impl DnsTcpConnectionPoolLimits {
     }
 }
 
+/// Idle DNS-over-TCP and DoT connections kept for the next query.
+///
+/// A connection belongs to the network it was opened on. Once the host
+/// reports a network change, one opened before it is not reused: it is
+/// dropped at the next query to its upstream or the next prune, at the
+/// latest when its idle time ends, and a query that was using it does not
+/// put it back.
 pub(super) struct DnsTcpConnectionPool {
     entries: Mutex<HashMap<DnsProxyUpstream, Arc<DnsTcpConnectionPoolEntry>>>,
     per_upstream_limit: usize,
     idle_ttl: Duration,
     active_query_permits: Arc<Semaphore>,
     connection_permits: Arc<Semaphore>,
+    /// The core's network changes; `None` keeps every connection in
+    /// generation 0.
+    network: Option<xray_transport::NetworkChanges>,
 }
 
 struct DnsTcpConnectionPoolEntry {
     idle: Mutex<Vec<DnsTcpPooledConnection>>,
     idle_limit: usize,
     active_query_permits: Arc<Semaphore>,
+    network: Option<xray_transport::NetworkChanges>,
 }
 
 struct DnsTcpPooledConnection {
     stream: BoxedTransportStream,
     last_used: TokioInstant,
+    /// The network generation read before the connection was opened.
+    generation: u64,
     _global_connection_permit: OwnedSemaphorePermit,
 }
 
@@ -388,7 +419,23 @@ impl DnsTcpConnectionPool {
             idle_ttl,
             active_query_permits: Arc::new(Semaphore::new(limits.global)),
             connection_permits: Arc::new(Semaphore::new(limits.global)),
+            network: None,
         }
+    }
+
+    /// Stops reusing connections opened before a network change `changes`
+    /// reports. Set before the first query.
+    pub(super) fn following_network_changes(
+        mut self,
+        changes: &xray_transport::NetworkChanges,
+    ) -> Self {
+        self.network = Some(changes.clone());
+        self
+    }
+
+    /// The network generation a connection opened now belongs to.
+    fn generation(&self) -> u64 {
+        pooled_generation(&self.network)
     }
 
     async fn lease(&self, upstream: &DnsProxyUpstream) -> std::io::Result<DnsTcpConnectionLease> {
@@ -432,6 +479,7 @@ impl DnsTcpConnectionPool {
             idle: Mutex::new(Vec::with_capacity(self.per_upstream_limit)),
             idle_limit: self.per_upstream_limit,
             active_query_permits: Arc::new(Semaphore::new(self.per_upstream_limit)),
+            network: self.network.clone(),
         });
         entries.insert(upstream.clone(), Arc::clone(&entry));
         Ok(entry)
@@ -480,6 +528,31 @@ impl DnsTcpConnectionPool {
             .map(|entry| entry.prune_expired(now, self.idle_ttl))
             .sum()
     }
+
+    /// When the first idle connection expires, if one is idle: the TUN loop
+    /// prunes it then.
+    pub(super) fn next_expiry(&self) -> Option<TokioInstant> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                entry
+                    .idle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .map(|connection| connection.last_used)
+                    .min()
+            })
+            .min()
+            .map(|last_used| last_used + self.idle_ttl)
+    }
 }
 
 impl DnsTcpConnectionPoolEntry {
@@ -493,7 +566,8 @@ impl DnsTcpConnectionPoolEntry {
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let expired = remove_expired_idle_connections(&mut idle, now, idle_ttl);
+            let generation = pooled_generation(&self.network);
+            let expired = remove_expired_idle_connections(&mut idle, now, idle_ttl, generation);
             (idle.pop(), expired)
         };
         drop(expired);
@@ -506,7 +580,8 @@ impl DnsTcpConnectionPoolEntry {
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            remove_expired_idle_connections(&mut idle, now, idle_ttl)
+            let generation = pooled_generation(&self.network);
+            remove_expired_idle_connections(&mut idle, now, idle_ttl, generation)
         };
         let count = expired.len();
         drop(expired);
@@ -514,15 +589,26 @@ impl DnsTcpConnectionPoolEntry {
     }
 }
 
+fn pooled_generation(network: &Option<xray_transport::NetworkChanges>) -> u64 {
+    network
+        .as_ref()
+        .map_or(0, xray_transport::NetworkChanges::pooled_generation)
+}
+
+/// Takes out the connections idle for `idle_ttl` and those opened in another
+/// network generation than `generation`.
 fn remove_expired_idle_connections(
     idle: &mut Vec<DnsTcpPooledConnection>,
     now: TokioInstant,
     idle_ttl: Duration,
+    generation: u64,
 ) -> Vec<DnsTcpPooledConnection> {
     let mut expired = Vec::new();
     let mut index = 0;
     while index < idle.len() {
-        if now.saturating_duration_since(idle[index].last_used) >= idle_ttl {
+        if idle[index].generation != generation
+            || now.saturating_duration_since(idle[index].last_used) >= idle_ttl
+        {
             expired.push(idle.swap_remove(index));
         } else {
             index += 1;
@@ -552,7 +638,11 @@ impl DnsTcpConnectionLease {
             .idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if idle.len() < self.entry.idle_limit {
+        // Read under the lock a lease takes too, so none finds a connection
+        // of the network that went away.
+        if connection.generation == pooled_generation(&self.entry.network)
+            && idle.len() < self.entry.idle_limit
+        {
             idle.push(connection);
         }
     }
@@ -926,6 +1016,7 @@ pub(super) async fn bridge_dns_outbound_udp_query(
     outbound: DnsOutbound,
     _decision: crate::DnsOutboundDecision,
     client_target: Target,
+    traffic: Arc<crate::connection::ConnectionTraffic>,
     packet: UdpTunPacket,
     context: TunRuntimeContext,
     mut shutdown: watch::Receiver<bool>,
@@ -949,6 +1040,7 @@ pub(super) async fn bridge_dns_outbound_udp_query(
     let Some(reply) = build_udp_packet(packet.target, packet.client, &response) else {
         return;
     };
+    traffic.record_downlink(response.len() as u64);
     let _ = context.tun.push_outbound(reply).await;
 }
 
@@ -972,7 +1064,7 @@ pub(super) async fn bridge_udp_query(
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return,
             response = resolve_dns_hijack_response(
-                Arc::clone(&context.dns_resolver),
+                context.dns_outbound_runtime.hijack_resolver(),
                 packet.payload.clone(),
                 question,
                 max_payload,
@@ -1020,6 +1112,10 @@ pub(super) async fn bridge_udp_query(
     let _ = context.tun.push_outbound(reply).await;
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fake DNS can inherit a flow already opened and read for sniffing"
+)]
 pub(super) async fn bridge_fake_ip_tcp_flow(
     handle: SocketHandle,
     generation: u64,
@@ -1028,15 +1124,18 @@ pub(super) async fn bridge_fake_ip_tcp_flow(
     mut from_stack: mpsc::Receiver<StackToRemoteData>,
     mut shutdown: watch::Receiver<bool>,
     _flow_permit: OwnedSemaphorePermit,
+    client_already_opened: bool,
+    mut initial_upload: VecDeque<StackToRemoteData>,
 ) {
     let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
-    let opened = tokio::select! {
-        biased;
-        () = wait_for_tun_shutdown(&mut shutdown) => false,
-        result = context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }) => {
-            result.is_ok()
-        }
-    };
+    let opened = client_already_opened
+        || tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => false,
+            result = context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }) => {
+                result.is_ok()
+            }
+        };
     if !opened {
         return;
     }
@@ -1057,7 +1156,12 @@ pub(super) async fn bridge_fake_ip_tcp_flow(
                 close_guard.abort().await;
                 return;
             }
-            data = from_stack.recv() => data,
+            data = async {
+                match initial_upload.pop_front() {
+                    Some(data) => Some(data),
+                    None => from_stack.recv().await,
+                }
+            } => data,
         };
         let Some(data) = data else {
             close_guard.close().await;
@@ -2143,6 +2247,8 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
     mut shutdown: watch::Receiver<bool>,
     pending_open: OwnedSemaphorePermit,
     dns_flow_permit: Option<OwnedSemaphorePermit>,
+    client_already_opened: bool,
+    mut initial_upload: VecDeque<StackToRemoteData>,
 ) {
     drop(pending_open);
     let (hijack_cancel_tx, hijack_cancel) = watch::channel(false);
@@ -2150,14 +2256,15 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
         TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone()),
         hijack_cancel_tx,
     );
-    let opened = tokio::select! {
-        biased;
-        () = wait_for_tun_shutdown(&mut shutdown) => false,
-        result = timeout(
-            DNS_TCP_PROXY_ATTEMPT_TIMEOUT,
-            context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }),
-        ) => matches!(result, Ok(Ok(()))),
-    };
+    let opened = client_already_opened
+        || tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => false,
+            result = timeout(
+                DNS_TCP_PROXY_ATTEMPT_TIMEOUT,
+                context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }),
+            ) => matches!(result, Ok(Ok(()))),
+        };
     if !opened {
         return;
     }
@@ -2166,8 +2273,26 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
     let mut client_decoder = DnsTcpFrameDecoder::default();
-    let mut initial_upload = VecDeque::new();
+    for data in &initial_upload {
+        if client_decoder
+            .buffered_len()
+            .saturating_add(data.data.len())
+            > MAX_RAW_DNS_TCP_PENDING_BYTES
+        {
+            bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+            return;
+        }
+        client_decoder.push(&data.data);
+    }
     let first_frame = loop {
+        match client_decoder.next_frame() {
+            Ok(Some(frame)) => break frame,
+            Ok(None) => {}
+            Err(_) => {
+                bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+                return;
+            }
+        }
         let event = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => RawDnsTcpLoopEvent::Shutdown,
@@ -2194,14 +2319,6 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
         idle_sleep
             .as_mut()
             .reset(TokioInstant::now() + idle_timeout);
-        match client_decoder.next_frame() {
-            Ok(Some(frame)) => break frame,
-            Ok(None) => {}
-            Err(_) => {
-                bounded_raw_dns_tcp_close(&mut close_guard, true).await;
-                return;
-            }
-        }
     };
 
     if raw_dns_tcp_client_frame_kind(&first_frame[2..]) == RawDnsTcpClientFrameKind::Transparent {
@@ -2244,7 +2361,7 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
             first_frame,
             question,
             first_upload_frame_id,
-            Arc::clone(&context.dns_resolver),
+            context.dns_outbound_runtime.hijack_resolver(),
             hijack_delivery_target.clone(),
         )
     } else {
@@ -2929,7 +3046,7 @@ async fn drain_raw_dns_client_frames(
                         frame,
                         question,
                         upload_frame_id,
-                        Arc::clone(&context.dns_resolver),
+                        context.dns_outbound_runtime.hijack_resolver(),
                         hijack_delivery_target.clone(),
                     )
                 } else {
@@ -3233,7 +3350,7 @@ async fn open_raw_dns_tcp_candidate(
     let routing_inbound_tag = upstream.inbound_tag();
     let collect_tcp_timings = context.tun_runtime_options.collect_tcp_timings;
     let open_started = collect_tcp_timings.then(StdInstant::now);
-    let selection = if upstream.is_local() {
+    let selection = if upstream.skip_bridge_routing() {
         Ok((TcpOutbound::Freedom(FreedomOutbound::default()), None))
     } else {
         context
@@ -3263,35 +3380,12 @@ async fn open_raw_dns_tcp_candidate(
         );
         return RawDnsTcpOpenResult::TimedOut;
     }
-    let policy_timeout = match outbound.primary() {
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
-            effective_policy_for_level(&context.config, Some(0)).handshake
-        }
-        TcpOutbound::Masque(_) => crate::outbound::masque::open_timeout(
-            effective_policy_for_level(&context.config, Some(0)).handshake,
-        ),
-        TcpOutbound::Freedom(_) => context.inbound_policy.handshake,
-        TcpOutbound::Trojan(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.level())).handshake
-        }
-        TcpOutbound::Socks(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.level())).handshake
-        }
-        TcpOutbound::Http(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.level())).handshake
-        }
-        TcpOutbound::Vmess(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.level())).handshake
-        }
-        TcpOutbound::Shadowsocks2022(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.level())).handshake
-        }
-        TcpOutbound::Vless(outbound) => {
-            effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake
-        }
-        TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
-    };
-    let policy_deadline = TokioInstant::now() + DNS_TCP_PROXY_ATTEMPT_TIMEOUT.min(policy_timeout);
+    let (policy_timeout, _) =
+        tcp_outbound_policy(&context.config, context.inbound_policy, &outbound);
+    let attempt_timeout = policy_timeout.map_or(DNS_TCP_PROXY_ATTEMPT_TIMEOUT, |timeout| {
+        timeout.min(DNS_TCP_PROXY_ATTEMPT_TIMEOUT)
+    });
+    let policy_deadline = TokioInstant::now() + attempt_timeout;
     let open_deadline = candidate_deadline.min(policy_deadline);
     let result = tokio::select! {
         biased;
@@ -3532,7 +3626,8 @@ async fn proxy_udp_payload(
                     | UdpOutbound::Vless(_)
                     | UdpOutbound::Hysteria(_)
                     | UdpOutbound::Wireguard(_)
-                    | UdpOutbound::Masque(_) => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
+                    | UdpOutbound::Masque(_)
+                    | UdpOutbound::Chained { .. } => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,
                 };
                 let outbound_label = crate::debug_log::udp_outbound_label(&outbound);
                 let attempt = timeout(
@@ -3592,7 +3687,12 @@ async fn proxy_udp_payload(
                 (target, outbound_label, attempt)
             }
             xray_config::DnsServerTransport::HttpsRouted
-            | xray_config::DnsServerTransport::HttpsLocal => {
+            | xray_config::DnsServerTransport::HttpsLocal
+            | xray_config::DnsServerTransport::H2cRouted
+            | xray_config::DnsServerTransport::H2cLocal => {
+                let kind = upstream
+                    .managed_query_kind()
+                    .expect("HTTP/2 DNS uses a managed transport");
                 let target = upstream.target(RoutingNetwork::Tcp);
                 let Some(query_transport) = context.dns_query_transport.as_ref() else {
                     record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
@@ -3613,12 +3713,7 @@ async fn proxy_udp_payload(
                     candidate_deadline.saturating_duration_since(TokioInstant::now()),
                     async {
                         let response = query_transport
-                            .exchange(
-                                &name_server,
-                                xray_transport::DnsQueryTransportKind::Https,
-                                metadata,
-                                &packet.payload,
-                            )
+                            .exchange(&name_server, kind, metadata, &packet.payload)
                             .await?;
                         context.tun.record_udp_remote_open(false);
                         context.tun.record_udp_remote_written(packet.payload.len());
@@ -3627,7 +3722,12 @@ async fn proxy_udp_payload(
                     },
                 )
                 .await;
-                (target, "managed-doh", attempt)
+                let label = if kind == xray_transport::DnsQueryTransportKind::H2c {
+                    "managed-h2c"
+                } else {
+                    "managed-doh"
+                };
+                (target, label, attempt)
             }
             xray_config::DnsServerTransport::QuicLocal => {
                 let target = upstream.target(RoutingNetwork::Udp);
@@ -3657,6 +3757,32 @@ async fn proxy_udp_payload(
                 )
                 .await;
                 (target, "managed-doq", attempt)
+            }
+            xray_config::DnsServerTransport::System => {
+                let target = upstream.target(RoutingNetwork::Udp);
+                let Some(query_transport) = context.dns_query_transport.as_ref() else {
+                    record_dns_udp_failure(context, DnsUdpFailurePhase::Open);
+                    continue;
+                };
+                let name_server = upstream.name_server();
+                let metadata =
+                    xray_transport::DnsQueryMetadata::local(Some(upstream.inbound_tag()));
+                let attempt = timeout(
+                    candidate_deadline.saturating_duration_since(TokioInstant::now()),
+                    async {
+                        let response = query_transport
+                            .exchange(
+                                &name_server,
+                                xray_transport::DnsQueryTransportKind::System,
+                                metadata,
+                                &packet.payload,
+                            )
+                            .await?;
+                        Ok(DnsUpstreamResponse::Payload(Bytes::from(response)))
+                    },
+                )
+                .await;
+                (target, "system", attempt)
             }
         };
         let response = match attempt {
@@ -3823,6 +3949,7 @@ async fn open_dns_tcp_pooled_connection(
     context: &TunRuntimeContext,
 ) -> Result<DnsTcpPooledConnection, crate::CoreError> {
     let global_connection_permit = context.dns_tcp_connection_pool.reserve_connection_slot()?;
+    let generation = context.dns_tcp_connection_pool.generation();
     let stream = match outbound {
         Some(outbound) => {
             open_tcp_bridge_stream(outbound, target, Some(upstream), context, None).await?
@@ -3858,6 +3985,7 @@ async fn open_dns_tcp_pooled_connection(
     Ok(DnsTcpPooledConnection {
         stream,
         last_used: TokioInstant::now(),
+        generation,
         _global_connection_permit: global_connection_permit,
     })
 }
@@ -3951,6 +4079,16 @@ async fn exchange_udp_candidate(
     context: &TunRuntimeContext,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
+    // A chain's outbound opens through its hops.
+    let (outbound, chained) = outbound
+        .into_flow(
+            target,
+            context.bootstrap_dns_resolver(),
+            &context.transport_dialer,
+            None,
+        )
+        .await?;
+    let dialer = chained.as_ref().unwrap_or(&context.transport_dialer);
     let response = match outbound {
         UdpOutbound::Freedom(ref freedom) => {
             let upstream = resolve_freedom_dns_upstream(upstream, context).await?;
@@ -3983,6 +4121,7 @@ async fn exchange_udp_candidate(
                 query,
                 max_payload,
                 context,
+                dialer,
                 failure_phase,
             )
             .await?
@@ -4004,13 +4143,17 @@ async fn exchange_udp_candidate(
                 target,
                 context.bootstrap_dns_resolver(),
                 context.bootstrap_dns_resolver(),
-                &context.transport_dialer,
+                dialer,
                 [0; 8],
             )
             .await?;
             context.tun.record_udp_remote_open(false);
             *failure_phase = DnsUdpFailurePhase::Write;
-            session.send(target, query).await?;
+            if session.send(target, query).await? == xray_wireguard::UdpSendOutcome::DroppedFull {
+                // A one-shot DNS attempt cannot receive a reply to a dropped
+                // query. Leave it in the write phase for the caller's counter.
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            }
             context.tun.record_udp_remote_written(query.len());
             *failure_phase = DnsUdpFailurePhase::Read;
             let reply = loop {
@@ -4222,13 +4365,14 @@ async fn exchange_udp_vless(
     query: &[u8],
     max_payload: usize,
     context: &TunRuntimeContext,
+    dialer: &TransportDialer,
     failure_phase: &mut DnsUdpFailurePhase,
 ) -> Result<DnsUpstreamResponse, crate::CoreError> {
     let (stream, framing) = open_vless_udp_stream_with_resolver_dialer_and_options(
         outbound,
         target,
         context.bootstrap_dns_resolver(),
-        &context.transport_dialer,
+        dialer,
         VlessUdpOpenOptions::default(),
     )
     .await?;
@@ -4774,6 +4918,7 @@ mod tests {
         DnsTcpPooledConnection {
             stream: Box::new(PendingTestTransportStream),
             last_used: TokioInstant::now(),
+            generation: pool.generation(),
             _global_connection_permit: pool.reserve_connection_slot().unwrap(),
         }
     }
@@ -5336,7 +5481,7 @@ mod tests {
             data.len() - 2
         );
         assert_eq!(&data[2..4], &0x400a_u16.to_be_bytes());
-        delivery.complete();
+        delivery.complete(TCP_DOWNLOAD_CHUNK_SIZE);
         assert_eq!(upload_state.pending_bytes(), frame.len());
 
         let completion = lookups.tasks.join_next().await.unwrap().unwrap();
@@ -5963,6 +6108,56 @@ mod tests {
         assert!(!pool.lease(&upstream).await.unwrap().reused());
     }
 
+    /// A network change: an idle connection opened before it is neither
+    /// reused nor kept, one a query was using is not put back, and their
+    /// socket permits return.
+    #[tokio::test]
+    async fn dns_tcp_pool_drops_connections_of_the_network_that_went_away() {
+        let changes = xray_transport::NetworkChanges::default();
+        let pool = DnsTcpConnectionPool::with_limits_and_idle_ttl(
+            DnsTcpConnectionPoolLimits {
+                per_upstream: 2,
+                global: 4,
+            },
+            Duration::from_secs(60),
+        )
+        .following_network_changes(&changes);
+        let upstream = tcp_local_pool_upstream(1);
+        // Two queries at once leave two idle connections behind.
+        let (first, second) = (
+            pool.lease(&upstream).await.unwrap(),
+            pool.lease(&upstream).await.unwrap(),
+        );
+        first.recycle(pending_pool_connection(&pool));
+        second.recycle(pending_pool_connection(&pool));
+        assert_eq!(pool.connection_permits.available_permits(), 2);
+        let mut in_use = pool.lease(&upstream).await.unwrap();
+        let connection = in_use.take_connection().unwrap();
+
+        changes.retire_pooled();
+        in_use.recycle(connection);
+        assert_eq!(pool.connection_permits.available_permits(), 3);
+        let lease = pool.lease(&upstream).await.unwrap();
+        assert!(
+            !lease.reused(),
+            "a connection of the old network was reused"
+        );
+        assert_eq!(pool.connection_permits.available_permits(), 4);
+
+        // One opened on the new network is kept and reused as before.
+        lease.recycle(pending_pool_connection(&pool));
+        let mut lease = pool.lease(&upstream).await.unwrap();
+        assert!(lease.reused());
+        let connection = lease.take_connection().unwrap();
+        lease.recycle(connection);
+
+        // The prune that runs on the TUN loop lets go of stale ones too.
+        changes.retire_pooled();
+        assert_eq!(pool.prune_expired(TokioInstant::now()), 1);
+        assert_eq!(pool.connection_permits.available_permits(), 4);
+        assert_eq!(pool.next_expiry(), None);
+    }
+
     #[tokio::test]
     async fn dns_tcp_pool_prunes_expired_idle_connection_and_recovers_permit() {
         let idle_ttl = Duration::from_secs(5);
@@ -5976,9 +6171,13 @@ mod tests {
         let upstream = tcp_local_pool_upstream(1);
         let last_used = TokioInstant::now();
         let lease = pool.lease(&upstream).await.unwrap();
+        assert_eq!(pool.next_expiry(), None);
         lease.recycle_at(pending_pool_connection(&pool), last_used);
         assert_eq!(pool.connection_permits.available_permits(), 0);
+        // The TUN loop's only reason to wake for the pool.
+        assert_eq!(pool.next_expiry(), Some(last_used + idle_ttl));
         assert_eq!(pool.prune_expired(last_used + idle_ttl), 1);
+        assert_eq!(pool.next_expiry(), None);
         assert_eq!(pool.connection_permits.available_permits(), 1);
         assert!(!pool.lease(&upstream).await.unwrap().reused());
     }
@@ -6572,6 +6771,8 @@ mod tests {
               "https://192.0.2.53/dns-query",
               "https+local://192.0.2.53:8443/custom?profile=mobile",
               "quic+local://192.0.2.53:8853",
+              "h2c://192.0.2.53/dns-query",
+              "h2c+local://192.0.2.53:8443/custom?profile=mobile",
               "tcp://192.0.2.53"
             ]
           },
@@ -6582,7 +6783,7 @@ mod tests {
             .config;
         let plan = DnsProxyPlan::from_config(&config).unwrap();
 
-        assert_eq!(plan.upstreams().len(), 6);
+        assert_eq!(plan.upstreams().len(), 8);
         assert_eq!(
             plan.upstreams()
                 .iter()
@@ -6595,6 +6796,8 @@ mod tests {
                 xray_config::DnsServerTransport::HttpsRouted,
                 xray_config::DnsServerTransport::HttpsLocal,
                 xray_config::DnsServerTransport::QuicLocal,
+                xray_config::DnsServerTransport::H2cRouted,
+                xray_config::DnsServerTransport::H2cLocal,
             ]
         );
         assert_eq!(plan.upstreams()[3].https_path(), Some("/dns-query"));
@@ -6603,6 +6806,94 @@ mod tests {
             Some("/custom?profile=mobile")
         );
         assert_eq!(plan.upstreams()[5].https_path(), None);
+        for (index, local) in [(6, false), (7, true)] {
+            let upstream = &plan.upstreams()[index];
+            assert_eq!(upstream.is_local(), local);
+            assert!(upstream.skip_bridge_routing());
+            assert_eq!(
+                upstream.managed_query_kind(),
+                Some(xray_transport::DnsQueryTransportKind::H2c)
+            );
+            assert_eq!(
+                upstream.https_path(),
+                plan.upstreams()[index - 3].https_path()
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_plan_asks_a_localhost_server_locally() {
+        let raw = r#"{
+          "dns": { "tag": "dns-route", "servers": ["localhost", "192.0.2.53"] },
+          "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
+        }"#;
+        let config = xray_config::parse_xray_json(raw)
+            .expect("localhost DNS server should parse")
+            .config;
+        let plan = DnsProxyPlan::from_config(&config).unwrap();
+
+        assert_eq!(plan.upstreams().len(), 2);
+        let system = &plan.upstreams()[0];
+        assert_eq!(system.transport(), xray_config::DnsServerTransport::System);
+        assert!(system.is_local(), "localhost bypasses routing");
+        assert_eq!(system.inbound_tag(), "dns-route");
+    }
+
+    #[tokio::test]
+    async fn system_dns_tcp_bridge_answers_framed_queries_from_the_resolver() {
+        struct SystemTransport;
+
+        #[async_trait::async_trait]
+        impl DnsQueryTransport for SystemTransport {
+            async fn exchange(
+                &self,
+                _server: &xray_transport::NameServer,
+                transport: xray_transport::DnsQueryTransportKind,
+                _metadata: xray_transport::DnsQueryMetadata<'_>,
+                query: &[u8],
+            ) -> std::io::Result<Vec<u8>> {
+                assert_eq!(transport, xray_transport::DnsQueryTransportKind::System);
+                xray_transport::exchange_system_dns_query(&LanResolver, query).await
+            }
+        }
+
+        struct LanResolver;
+
+        #[async_trait::async_trait]
+        impl DnsResolver for LanResolver {
+            async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+                match domain {
+                    "nas.lan" => Ok(SocketAddr::from(([192, 0, 2, 44], port))),
+                    _ => Err(TransportError::NoResolvedAddress(domain.to_owned(), port)),
+                }
+            }
+        }
+
+        let mut bridge = spawn_managed_dns_tcp_bridge(
+            Arc::new(SystemTransport),
+            xray_transport::NameServer::Domain {
+                domain: "localhost".to_owned(),
+                port: 53,
+            },
+            "dns-local".to_owned(),
+            true,
+            xray_transport::DnsQueryTransportKind::System,
+            None,
+        );
+        let query = dns_a_query(0xD050, "nas.lan");
+        bridge
+            .write_u16(u16::try_from(query.len()).unwrap())
+            .await
+            .unwrap();
+        bridge.write_all(&query).await.unwrap();
+        bridge.flush().await.unwrap();
+        let response_len = usize::from(bridge.read_u16().await.unwrap());
+        let mut response = vec![0; response_len];
+        bridge.read_exact(&mut response).await.unwrap();
+
+        assert!(dns_response_matches_query(&query, &response));
+        assert_eq!(&response[6..8], &1_u16.to_be_bytes());
+        assert_eq!(&response[response.len() - 4..], &[192, 0, 2, 44]);
     }
 
     #[test]

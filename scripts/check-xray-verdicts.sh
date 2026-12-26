@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Rechecks the config-verdict corpora that have no interop script of their
-# own -- freedom's finalRules, the Mux settings and the FinalMask filter --
-# with `xray run -test` of the pinned Xray-core, then runs the tests that hold
-# xray-rust's parser to the same verdicts.
+# own -- freedom's firewall and PROXY protocol mask, the Mux settings, the
+# FinalMask filter and the balancer strategies -- with `xray run -test` of the
+# pinned Xray-core, then runs the tests that hold xray-rust's parser to the
+# same verdicts.
 
 readonly WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly CHECKOUT="$(cd "${XRAY_CORE_CHECKOUT:-"$WORKSPACE_ROOT/Xray-core"}" && pwd -P)"
@@ -29,7 +30,7 @@ env -u GOFLAGS -u GOEXPERIMENT GOENV=off GOWORK=off CGO_ENABLED=0 \
   go -C "$CHECKOUT" build -mod=readonly -o "$TEST_ROOT/xray" ./main
 
 cd "$WORKSPACE_ROOT"
-for corpus in freedom mux filter; do
+for corpus in freedom mux filter balancer; do
   python3 scripts/check-config-verdicts.py \
     "$TEST_ROOT/xray" "tests/fixtures/$corpus/config-verdicts.json"
 done

@@ -9,17 +9,22 @@ The contract is the schema-5 `v010` profile in
 and recorded with its open proposals in
 [0.10.0 release preparation](v0100-release.md):
 
-- `mkcp` and `masque` take all twelve transitions on Apple and both TUN
-  backends on Android, where `wifi-cellular-wifi` is tested this time and
-  `lock-wake` is not.
+- `mkcp` and `masque` take all twelve transitions on Apple. On Android they
+  run on both TUN backends without `wifi-cellular-wifi` and `lock-wake`,
+  which are not tested there.
 - `xdns`, `xicmp`, `realm`, `sudoku`, `xmc`, `header-custom`, `xdrive` and
   `vless-reverse` take seven smoke transitions on a LAN, on both platforms.
-- `legacy-regression` needs the twelve protocols 0.9.0 shipped and
-  `xhttp-h3-network-change`; `profile-import` needs `vless-link`,
+- `legacy-regression` needs the twelve protocols 0.9.0 shipped and, on
+  Apple, `xhttp-h3-network-change`; `profile-import` needs `vless-link`,
   `trojan-link`, `vmess-link`, `hysteria2-link`, `remnawave-json` and
   `invalid-input-redaction`.
 - `mkcp-` and `masque-` `throughput`, `latency` and `memory`, and the
   `release-comparison` artifact against 0.9.0.
+
+The Android network change left the contract on 2026-11-15, on the owner's
+decision: the Android test device has no cellular data. As in 0.7 to 0.9,
+`wifi-cellular-wifi` and `xhttp-h3-network-change` are not tested on Android,
+and release known limitations must say so.
 
 The shared scenarios (`vless-encryption`, `ip-on-demand`,
 `xhttp-download-session`, `cancellation`, `host-adapter-projection`) are
@@ -98,6 +103,7 @@ Xray-core's stack fragments them.
 | `--protocol mkcp` or `masque` | one case; accepts `--port` for a WAN host |
 | `--protocol smoke-v010` | the seven smoke cases other than xicmp |
 | `--protocol xicmp` | `xicmp:mkcp`; refuses to start without raw ICMP sockets |
+| any v0.10 selection above with `--vless-encryption` | the same cases, VLESS with a fresh VLESS Encryption pair; for a public `--bind` |
 | `--protocol import-v010` | `remnawave-json`, four `imports`, four `invalidImports` |
 | `run-v08-apple-acceptance-fixture.py --suite legacy-v010` | the twelve legacy protocols, labelled by transition id |
 | `--suite xhttp-h3-v010` | `xhttp-h3` alone; accepts `--port` |
@@ -114,10 +120,28 @@ refusal ids.
 Xray-core's xicmp server opens `ip4:icmp` and `ip6:ipv6-icmp` sockets. They
 need root on macOS and `CAP_NET_RAW` on Linux, so the case runs in a fixture
 of its own. Docker on a Mac cannot serve a phone: ICMP sent to the Mac's
-address is answered by the Mac's kernel and never reaches a container. For
-the device run the fixture host is either the Mac under `sudo` or a Linux
-host on the same LAN; which one is the owner's choice. The client has never
-run on a device ([#236](https://github.com/aimalygin/xray-rust/issues/236)).
+address is answered by the Mac's kernel and never reaches a container. The
+Mac under `sudo` cannot serve one either: macOS answers echo requests in the
+kernel and does not hand them to a raw socket, so the server starts and
+receives nothing. The second candidate's campaign found this. For the device
+run the fixture host is a Linux host the phones can reach, with inbound ICMP
+echo allowed on the way to it.
+[#236](https://github.com/aimalygin/xray-rust/issues/236) stays open until
+the device evidence is published.
+
+### A public fixture host needs `--vless-encryption`
+
+The mKCP case and the mask cases carry VLESS with `"encryption": "none"` and
+no TLS. The core refuses that toward a public address, as Xray-core v26.11.9
+does: "vless without TLS or other encryption is prohibited unless the server
+address is a private IP or domain". Against the Mac's LAN address such a case
+starts; against a public host it cannot.
+
+`--vless-encryption` gives the v0.10 VLESS cases a fresh VLESS Encryption
+pair from the reference binary's `vlessenc`, on the server and in the client
+config. MASQUE is not VLESS, and XDRIVE keeps its own pair. The Android
+fixture takes the same option. Use it wherever `--bind` is public: the WAN
+mKCP run, and xicmp when its Linux host is not on the LAN.
 
 ## Host loopback check
 
@@ -151,6 +175,11 @@ against Xray-core built for Linux from the same pinned checkout and named by
 `--reference-sha256`, with the CLI built in the container. That checks the
 fixture case and the client's datagram sockets on Linux; it says nothing
 about Xray-core's server on macOS.
+
+`--vless-encryption` goes on to the fixture. On 2026-11-14, against the same
+Xray-core and a release build of `main` at `46c38c19`, `v010` passed 2 of 2
+and `smoke-v010` 7 of 7 with it on macOS arm64. `xicmp` was not run with it
+in a container.
 
 The four import links and the four malformed ones were also given to the
 core's importer on the host: all four import with the fixture address, and
@@ -186,9 +215,11 @@ Runs:
 2. **Full set, WAN**: on a public host, `--protocol mkcp` and `--protocol
    masque`, each with `--bind <public IPv4> --port <open UDP port> --mode
    transitions`. Both carriers are UDP only. mKCP does not move to the new
-   network; it recovers when new flows dial.
-3. **Smoke, LAN**: `--protocol smoke-v010 --mode smoke`, and `--protocol xicmp
-   --mode smoke` from a fixture with raw ICMP sockets.
+   network; it recovers when new flows dial. mKCP needs `--vless-encryption`
+   there.
+3. **Smoke**: `--protocol smoke-v010 --mode smoke` on the LAN, and `--protocol
+   xicmp --mode smoke` on a Linux host with raw ICMP sockets, with
+   `--vless-encryption` if its address is public.
 4. **Legacy, LAN**: `run-v08-apple-acceptance-fixture.py --suite legacy-v010`,
    smoke. REALITY's decoy handshake reaches `www.google.com:443`.
 5. **`xhttp-h3-network-change`, WAN**: `--suite xhttp-h3-v010 --bind <public
@@ -229,11 +260,16 @@ controls.
 | `routed-dns` | the `domain` target, resolved through the VPN's DNS |
 | `start-stop`, `reconnect` | `running`, `cancel-start-recovery` after `rapid-stop` |
 | `cancel-active-flow`, `resource-recovery` | separate runs, as in 0.9.0 |
-| `wifi-cellular-wifi` | `--network-change`: `transition-recovered` for `cellular` and `wifi`, then `network-change` |
-| `xhttp-h3-network-change` | the same step on the `xhttp-h3` case |
+| `wifi-cellular-wifi`, `xhttp-h3-network-change` | not tested: the owner's decision of 2026-11-15, the test device has no cellular data |
 | `lock-wake` | not tested, pending the owner's decision |
 
 ### Wi-Fi/cellular over adb
+
+The profile does not ask for this step since 2026-11-15, and the 0.10.0
+campaign does not run it. The driver keeps it for a device with mobile data:
+it yields `wifi-cellular-wifi` for every case and `xhttp-h3-network-change`
+for the `xhttp-h3` case, as `transition-recovered` for `cellular` and `wifi`
+and then `network-change`.
 
 `--network-change` adds a step to every case, after its traffic. With the VPN
 running the driver runs `svc wifi disable`, waits until `settings get global
@@ -250,6 +286,7 @@ It needs:
 - A SIM with mobile data.
 - A fixture the phone reaches from both networks: a public host with
   `--protocol mkcp` or `masque`, or `--suite xhttp-h3-v010`, and `--port`.
+  mKCP needs `--vless-encryption` there, as on Apple.
 - This change's Device Gate, which opts in to the network-change coordinator.
   An older build reports no rebind request and fails the step.
 
@@ -281,9 +318,10 @@ must return to the app after unlocking.
 
 ## Performance
 
-Two collectors, both run from the candidate's checkout on one quiet machine.
-Neither starts while a compiler runs, and both stop at the first failed run,
-keeping what they measured.
+Three collectors, all run from the candidate's checkout on one quiet machine.
+The two below do not start while a compiler runs, and stop at the first
+failed run, keeping what they measured. The third is the common one every
+profile since v0.6 has needed; see "The four common measurements".
 
 ### Builds
 
@@ -350,6 +388,27 @@ paired Xray-core, at least), `-latency` (% of paired Xray-core p95, at most)
 and `-memory` (MiB, at most) the way the 0.9.0 campaign's
 `summarize_protocols_v09.py` computed them.
 `run-v08-comparison-blocks.py` still collects the `v08` profiles only.
+
+### The four common measurements
+
+The gate takes exactly ten measurements: the six `mkcp-` and `masque-` rows
+above and four that every profile shares, `process-throughput`,
+`vless-encryption-throughput`, `ip-on-demand-latency` and `xhttp-memory`
+(`MEASUREMENT_COMPARISONS` in `check-v06-release-evidence.py`). An archive
+without them is refused. They come from the feature collector, as in 0.9.0:
+
+```sh
+python3 scripts/run-v06-feature-benchmarks.py "$C/features"
+```
+
+Run it from a clean checkout of the candidate that has the pinned Xray-core
+cloned into its git-ignored `Xray-core/` directory. It builds its own CLI and
+reference there, so their hashes differ from the isolated builds'; its
+`build-manifest.json` records both. It takes five samples of each metric and
+writes the thresholds it applied: at least 10 MiB/s, at least half of plain
+VLESS's median, at most the direct median plus 1 ms, and at most 64 MiB. The
+0.10.0 campaign ran it after the other two, when the archive's assembler
+found the four missing.
 
 ### The comparison against 0.9.0
 
@@ -423,7 +482,9 @@ to 20% above it on eleven.
   `:devicehost:compileDebugKotlin` and its unit tests, and the iOS Debug build
   of `XrayAppleClient` against a stub framework. The adb Wi-Fi step was run
   only against the tests' fake adb.
-- The xicmp client on iOS and Android, and Xray-core's xicmp server on macOS.
+- The xicmp client on iOS and Android. The second candidate's runs do not
+  count, and the candidate's own are still to be made.
+- Xray-core's xicmp server on macOS, which cannot serve a device run.
 
 ## Remaining for the owner
 

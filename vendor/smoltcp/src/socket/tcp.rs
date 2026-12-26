@@ -6,6 +6,7 @@ use core::fmt::Display;
 #[cfg(feature = "async")]
 use core::task::Waker;
 use core::{fmt, mem};
+use managed::ManagedSlice;
 
 use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
@@ -557,6 +558,16 @@ pub struct Socket<'a> {
     /// Delayed ack timer. If set, packets containing exclusively
     /// ACK or window updates (ie, no data) won't be sent until expiry.
     ack_delay_timer: AckDelayTimer,
+    /// Whether an ACK is sent without delay while the peer is known to have
+    /// sent past what was received in order (`set_quick_ack`). While it is
+    /// off `rx_high` stays `None` and ACKs are delayed as upstream delays
+    /// them.
+    quick_ack: bool,
+    /// With `quick_ack`: the end of the highest data the peer was seen to
+    /// send inside the window, whether the assembler kept it or not. What
+    /// lies between the data received in order and this is a gap, also when
+    /// the assembler had no room to record it.
+    rx_high: Option<TcpSeqNumber>,
 
     /// Used for rate-limiting: No more challenge ACKs will be sent until this instant.
     challenge_ack_timer: Instant,
@@ -650,6 +661,8 @@ impl<'a> Socket<'a> {
             timeout_recover: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
+            quick_ack: false,
+            rx_high: None,
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
@@ -890,6 +903,65 @@ impl<'a> Socket<'a> {
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
 
+    /// Replace the receive buffer with `storage`, keeping what the buffer holds,
+    /// the out-of-order data waiting for reassembly included. Returns `false`,
+    /// changing nothing, when `storage` is smaller than the current buffer or
+    /// larger than 1 GiB.
+    ///
+    /// A socket that has not taken a SYN yet derives its window scale from the
+    /// new capacity, as [`Socket::new`] does. Later the scale is fixed, and a
+    /// window too large for it is advertised as the largest one it expresses.
+    /// A grown window is announced like any window update.
+    pub fn grow_recv_buffer<S>(&mut self, storage: S) -> bool
+    where
+        S: Into<ManagedSlice<'a, u8>>,
+    {
+        let storage = storage.into();
+        #[cfg(not(target_pointer_width = "16"))]
+        if storage.len() > (1 << 30) {
+            return false;
+        }
+        if !self.rx_buffer.grow(storage) {
+            return false;
+        }
+        if matches!(self.state, State::Closed | State::Listen) {
+            let rx_cap_log2 =
+                mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        }
+        true
+    }
+
+    /// Replace the transmit buffer with `storage`, keeping what the buffer
+    /// holds, sent or not. Returns `false`, changing nothing, when `storage`
+    /// is smaller than the current buffer.
+    pub fn grow_send_buffer<S>(&mut self, storage: S) -> bool
+    where
+        S: Into<ManagedSlice<'a, u8>>,
+    {
+        self.tx_buffer.grow(storage)
+    }
+
+    /// Replace an empty transmit buffer with `storage`, which may be smaller
+    /// or empty. Returns `false`, changing nothing, while the buffer holds a
+    /// byte, sent or not, since its sequence number is kept by its offset in
+    /// the buffer, or when `storage` is larger than the current buffer. A FIN
+    /// takes no room in the buffer, so one still in flight is unaffected.
+    ///
+    /// A socket left without room cannot send until `grow_send_buffer` gives
+    /// it some, as one created with an empty transmit buffer.
+    pub fn shrink_send_buffer<S>(&mut self, storage: S) -> bool
+    where
+        S: Into<ManagedSlice<'a, u8>>,
+    {
+        let storage = storage.into();
+        if !self.tx_buffer.is_empty() || storage.len() > self.tx_buffer.capacity() {
+            return false;
+        }
+        self.tx_buffer = SocketBuffer::new(storage);
+        true
+    }
+
     /// Set the timeout duration.
     ///
     /// A socket with a timeout duration set will abort the connection if either of the following
@@ -910,6 +982,42 @@ impl<'a> Socket<'a> {
     /// By default, the ACK delay is set to 10ms.
     pub fn set_ack_delay(&mut self, duration: Option<Duration>) {
         self.ack_delay = duration
+    }
+
+    /// Acknowledge without delay while the peer is known to be ahead of what was
+    /// received in order.
+    ///
+    /// Off by default, and then an ACK is delayed as upstream delays it: a segment
+    /// that arrives in order is acknowledged at once only when the assembler holds
+    /// data beyond it, or when more than one segment's worth is unacknowledged.
+    ///
+    /// The assembler records a bounded number of gaps. A segment that would need
+    /// one more is dropped and answered with a duplicate ACK, and the gap in front
+    /// of it is forgotten. The peer then resends into that gap, and where it resends
+    /// one segment for each ACK that moves forward, each of those segments arrives
+    /// in order and alone, so its ACK would wait for the [ack delay](#method.set_ack_delay):
+    /// the gap is refilled at one segment per delay.
+    ///
+    /// When enabled, the socket remembers the end of the highest data the peer was
+    /// seen to send inside the window, kept or dropped. While the data received in
+    /// order ends short of it, a segment that fills part of the gap is acknowledged
+    /// at once (RFC 5681 section 4.2), and the ACK is delayed again once the gap
+    /// is closed.
+    ///
+    /// The setting outlives the connection. Disabling it forgets a gap in progress.
+    pub fn set_quick_ack(&mut self, enabled: bool) {
+        self.quick_ack = enabled;
+        if !enabled {
+            self.rx_high = None;
+        }
+    }
+
+    /// Return whether an ACK is sent without delay while the peer is known to be
+    /// ahead of what was received in order.
+    ///
+    /// See also the [set_quick_ack](#method.set_quick_ack) method.
+    pub fn quick_ack(&self) -> bool {
+        self.quick_ack
     }
 
     /// Enable or disable Nagle's Algorithm.
@@ -1080,6 +1188,7 @@ impl<'a> Socket<'a> {
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
+        self.rx_high = None;
         self.challenge_ack_timer = Instant::from_secs(0);
         self.pending_fast_retransmit = false;
         self.recover = None;
@@ -2323,7 +2432,12 @@ impl<'a> Socket<'a> {
                     // ACKs below resend what else is missing. Those that
                     // follow a retransmission timeout answer segments the
                     // peer already had.
-                    if self.local_rx_dup_acks == 3 && self.fast_retransmit_allowed(ack_number) {
+                    // A socket without loss recovery retries a lone FIN only
+                    // on timeout. Keep that deadline when duplicates arrive.
+                    if self.local_rx_dup_acks == 3
+                        && (self.loss_recovery || !self.tx_buffer.is_empty())
+                        && self.fast_retransmit_allowed(ack_number)
+                    {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2482,6 +2596,20 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        // Whether the peer was already known to have sent past the data in
+        // order when this segment arrived: there is a gap, and the segment
+        // either fills part of it or lies beyond it.
+        let in_gap = self.rx_high.is_some_and(|high| window_start < high);
+        // The peer has sent at least as far as this segment ends. Should the
+        // assembler have no room for the segment below, the gap in front of
+        // it is forgotten with it: this is what remembers that there is one.
+        if self.quick_ack {
+            let segment_end = window_start + payload_offset + payload_len;
+            if self.rx_high.is_none_or(|high| segment_end > high) {
+                self.rx_high = Some(segment_end);
+            }
+        }
+
         let assembler_was_empty = self.assembler.is_empty();
         if assembler_was_empty && self.rx_buffer.is_empty() {
             // Reuse the beginning of drained storage, so small exchanges do
@@ -2561,7 +2689,11 @@ impl<'a> Socket<'a> {
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty {
+        // The assembler shows the gaps it records. `in_gap` stands for one it
+        // had no room to record: the peer is resending into it, and where it
+        // resends one segment for each ACK that moves forward, a delayed ACK
+        // would hold every one of those segments back by the delay.
+        if !self.assembler.is_empty() || !assembler_was_empty || in_gap {
             // Note that we change the transmitter state here.
             // This is fine because smoltcp assumes that it can always transmit zero or one
             // packets for every packet it receives.
@@ -4893,6 +5025,198 @@ mod test {
                 assert_eq!(reply.window_len, 64);
             });
         }
+    }
+
+    #[test]
+    fn test_grow_recv_buffer_keeps_reassembly_and_opens_the_window() {
+        let mut s = socket_established_with_buffer_sizes(64, 16);
+        let put = |s: &mut TestSocket, offset, payload| {
+            send(
+                s,
+                Instant::ZERO,
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + offset,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload,
+                    ..SEND_TEMPL
+                },
+            );
+        };
+        put(&mut s, 0, b"abcdef");
+        put(&mut s, 12, b"mno");
+        assert!(!s.assembler.is_empty());
+        s.remote_last_win = s.scaled_window();
+        assert_eq!(s.remote_last_win, 10);
+
+        assert!(!s.grow_recv_buffer(vec![0; 8]));
+        assert_eq!(s.recv_capacity(), 16);
+        assert!(s.grow_recv_buffer(vec![0; 64]));
+        assert_eq!(s.recv_capacity(), 64);
+        assert_eq!(s.remote_win_shift, 0);
+        assert_eq!(s.scaled_window(), 58);
+        assert!(s.window_to_update(), "a grown window is announced");
+
+        put(&mut s, 6, b"ghijkl");
+        let mut reassembled = [0; 15];
+        assert_eq!(s.recv_slice(&mut reassembled).unwrap(), 15);
+        assert_eq!(&reassembled, b"abcdefghijklmno");
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.scaled_window(), 64);
+    }
+
+    #[test]
+    fn test_grow_recv_buffer_window_scale() {
+        // Before a SYN the scale follows the new capacity, as in `new`.
+        let mut s = socket_with_buffer_sizes(64, 64);
+        assert!(s.grow_recv_buffer(vec![0; 1 << 18]));
+        let fresh = Socket::new(
+            SocketBuffer::new(vec![0; 1 << 18]),
+            SocketBuffer::new(vec![0; 64]),
+        );
+        assert_eq!(s.remote_win_shift, fresh.remote_win_shift);
+        assert!(s.remote_win_shift > 0);
+
+        // After it the scale stays, and the window is clamped to what it
+        // expresses.
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        assert!(s.grow_recv_buffer(vec![0; 1 << 18]));
+        assert_eq!(s.remote_win_shift, 0);
+        assert_eq!(s.scaled_window(), u16::MAX);
+    }
+
+    #[test]
+    fn test_grow_send_buffer_keeps_unacknowledged_data() {
+        let mut s = socket_established_with_buffer_sizes(0, 64);
+        assert!(!s.can_send());
+        assert_eq!(s.send_slice(b"abcdef"), Ok(0));
+        assert!(s.grow_send_buffer(vec![0; 8]));
+        assert_eq!(s.send_slice(b"abcdef"), Ok(6));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(!s.grow_send_buffer(vec![0; 4]));
+        // The unacknowledged bytes move with the buffer and are sent again
+        // from it.
+        assert!(s.grow_send_buffer(vec![0; 64]));
+        assert_eq!(s.send_capacity(), 64);
+        assert_eq!(s.send_queue(), 6);
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_shrink_send_buffer_waits_for_acknowledgement() {
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        assert!(!s.shrink_send_buffer(vec![0; 128]));
+        assert_eq!(s.send_slice(b"abcdef"), Ok(6));
+        // Queued and then in flight: both keep the buffer.
+        assert!(!s.shrink_send_buffer(Vec::new()));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        assert!(!s.shrink_send_buffer(Vec::new()));
+        assert_eq!(s.send_capacity(), 64);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.shrink_send_buffer(Vec::new()));
+        assert_eq!(s.send_capacity(), 0);
+        assert!(!s.can_send());
+        assert_eq!(s.send_slice(b"ghi"), Ok(0));
+
+        // Grown again, it sends from where the stream left off.
+        assert!(s.grow_send_buffer(vec![0; 8]));
+        assert_eq!(s.send_slice(b"ghi"), Ok(3));
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"ghi"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 9),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.send_queue(), 0);
+    }
+
+    #[test]
+    fn test_shrink_send_buffer_with_fin_in_flight() {
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        assert_eq!(s.send_slice(b"abcdef"), Ok(6));
+        s.close();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait1);
+        assert!(s.shrink_send_buffer(Vec::new()));
+        // The FIN is sent again from the empty buffer and its ACK ends FIN-WAIT-1.
+        recv!(
+            s,
+            time 1000,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6 + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait2);
     }
 
     #[test]
@@ -8357,7 +8681,7 @@ mod test {
     }
 
     #[test]
-    fn test_without_loss_recovery_duplicate_acks_resend_no_fin() {
+    fn test_without_loss_recovery_duplicate_acks_preserve_fin_timeout() {
         let mut s = socket_established();
         s.send_slice(b"abc").unwrap();
         recv!(s, time 1000, Ok(TcpRepr {
@@ -8372,12 +8696,14 @@ mod test {
             ..SEND_TEMPL
         });
         s.close();
-        recv!(s, time 1006, Ok(TcpRepr {
-            control:    TcpControl::Fin,
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
             seq_number: LOCAL_SEQ + 1 + 3,
             ack_number: Some(REMOTE_SEQ + 1),
             ..RECV_TEMPL
-        }));
+        };
+        recv!(s, time 1006, Ok(fin));
+        let timeout_at = 1006 + s.rtte.retransmission_timeout().total_millis() as i64;
         for time in [1010, 1011, 1012] {
             send!(s, time time, TcpRepr {
                 seq_number: REMOTE_SEQ + 1,
@@ -8385,9 +8711,11 @@ mod test {
                 ..SEND_TEMPL
             });
         }
-        // Only the FIN is in flight: nothing is resent for the duplicates.
+        // Only the FIN is in flight. It is resent at its original deadline.
         recv_nothing!(s, time 1012);
         assert_eq!(s.recover, None);
+        recv_nothing!(s, time timeout_at - 1);
+        recv!(s, time timeout_at, Ok(fin));
     }
 
     #[test]
@@ -10720,6 +11048,173 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    /// One octet of data at `offset` from `start`.
+    fn octet_at(start: TcpSeqNumber, offset: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: start + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &b"a"[..],
+            ..SEND_TEMPL
+        }
+    }
+
+    /// A socket that delays its ACKs, whose peer sent every second octet from
+    /// `start` on until the assembler had no room for one more, which the
+    /// socket therefore dropped, and then the octets in between up to the
+    /// last one the assembler held. The data in order now ends at the
+    /// returned offset from `start`, the assembler is empty, and the peer has
+    /// sent two octets more: the one at that offset has not arrived, and the
+    /// one behind it is the one that was dropped.
+    fn socket_with_forgotten_gap(start: TcpSeqNumber, quick_ack: bool) -> (TestSocket, usize) {
+        let count = crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
+        let mut s = socket_established_with_buffer_sizes(64, count * 4 + 64);
+        s.remote_seq_no = start;
+        s.remote_last_ack = Some(start);
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        s.set_quick_ack(quick_ack);
+        for n in 0..=count {
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, 2 * n + 1))
+                .expect("a segment beyond a hole is answered with a duplicate ACK");
+            assert_eq!(reply.ack_number, Some(start));
+        }
+        assert_eq!(s.assembler.iter_data().count(), count);
+        for n in 0..count {
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, 2 * n))
+                .expect("a segment that fills a recorded hole is acknowledged at once");
+            assert_eq!(reply.ack_number, Some(start + 2 * n + 2));
+        }
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.remote_seq_no + s.rx_buffer.len(), start + 2 * count);
+        // The replies above did not go through `dispatch`, which is what
+        // stops the delayed ACK timer.
+        s.ack_delay_timer = AckDelayTimer::Idle;
+        (s, 2 * count)
+    }
+
+    #[track_caller]
+    fn recv_ack(s: &mut TestSocket, millis: i64, ack_number: TcpSeqNumber) {
+        recv(s, Instant::from_millis(millis), |result| {
+            let repr = result.expect("an ACK is sent");
+            assert!(repr.payload.is_empty());
+            assert_eq!(repr.ack_number, Some(ack_number));
+        });
+    }
+
+    #[test]
+    fn test_quick_ack_acknowledges_at_once_in_a_gap_the_assembler_forgot() {
+        // The last two start points take the sequence numbers across a wrap.
+        for start in [
+            REMOTE_SEQ + 1,
+            TcpSeqNumber(-4),
+            TcpSeqNumber(i32::MAX - 3),
+        ] {
+            let (mut s, gap) = socket_with_forgotten_gap(start, true);
+            assert_eq!(s.rx_high, Some(start + gap + 2));
+
+            // The peer resends into the gap. The segment arrives in order
+            // and alone, and the assembler knows of no hole: it is the
+            // octet remembered beyond it that makes the ACK immediate.
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, gap))
+                .expect("a segment that fills part of a forgotten gap is acknowledged at once");
+            assert_eq!(reply.ack_number, Some(start + gap + 1));
+            assert!(reply.payload.is_empty());
+            recv_nothing!(s);
+
+            // So is the ACK of the segment that fills the rest of the gap.
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, gap + 1))
+                .expect("the segment that closes a forgotten gap is acknowledged at once");
+            assert_eq!(reply.ack_number, Some(start + gap + 2));
+            recv_nothing!(s);
+
+            // Nothing is missing any more: the ACK of what follows waits
+            // for the timer, here and on the next segment.
+            for (n, millis) in [(2, 0), (3, 20)] {
+                send!(s, time millis, octet_at(start, gap + n));
+                assert_eq!(s.rx_high, Some(start + gap + n + 1));
+                recv_nothing!(s, time millis);
+                recv_nothing!(s, time millis + 9);
+                recv_ack(&mut s, millis + 10, start + gap + n + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_quick_ack_delays_the_ack_of_data_in_order() {
+        let mut s = socket_established();
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        s.set_quick_ack(true);
+        for (n, millis) in [(0, 0), (1, 20)] {
+            send!(s, time millis, octet_at(REMOTE_SEQ + 1, n));
+            assert_eq!(s.rx_high, Some(REMOTE_SEQ + 1 + n + 1));
+            recv_nothing!(s, time millis);
+            recv_nothing!(s, time millis + 9);
+            recv_ack(&mut s, millis + 10, REMOTE_SEQ + 1 + n + 1);
+        }
+    }
+
+    #[test]
+    fn test_quick_ack_changes_nothing_for_a_gap_the_assembler_records() {
+        for quick_ack in [false, true] {
+            let mut s = socket_established();
+            s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+            s.set_quick_ack(quick_ack);
+            let start = REMOTE_SEQ + 1;
+
+            // Out of order: a duplicate ACK in reply.
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, 1)).unwrap();
+            assert_eq!(reply.ack_number, Some(start));
+            recv_nothing!(s);
+
+            // The hole is filled: the ACK is the reply to that segment, and
+            // no second one follows it.
+            let reply = send(&mut s, Instant::ZERO, &octet_at(start, 0)).unwrap();
+            assert_eq!(reply.ack_number, Some(start + 2));
+            recv_nothing!(s);
+
+            // What follows in order is delayed.
+            send!(s, octet_at(start, 2));
+            recv_nothing!(s);
+            recv_nothing!(s, time 9);
+            recv_ack(&mut s, 10, start + 3);
+        }
+    }
+
+    #[test]
+    fn test_without_quick_ack_a_forgotten_gap_is_refilled_at_one_segment_per_delay() {
+        let start = REMOTE_SEQ + 1;
+        let (mut s, gap) = socket_with_forgotten_gap(start, false);
+        assert!(!s.quick_ack());
+        assert_eq!(s.rx_high, None);
+
+        // As upstream: each segment the peer resends into the gap arrives in
+        // order with the assembler empty, and its ACK waits for the timer.
+        for (n, millis) in [(0, 0), (1, 20)] {
+            send!(s, time millis, octet_at(start, gap + n));
+            recv_nothing!(s, time millis);
+            recv_nothing!(s, time millis + 9);
+            recv_ack(&mut s, millis + 10, start + gap + n + 1);
+        }
+    }
+
+    #[test]
+    fn test_quick_ack_forgets_the_gap_when_disabled_or_reset() {
+        let start = REMOTE_SEQ + 1;
+        let (mut s, gap) = socket_with_forgotten_gap(start, true);
+        s.set_quick_ack(false);
+        assert_eq!(s.rx_high, None);
+        send!(s, octet_at(start, gap));
+        recv_nothing!(s);
+        recv_nothing!(s, time 9);
+        recv_ack(&mut s, 10, start + gap + 1);
+
+        // The setting outlives the connection; what it knew of the peer does
+        // not.
+        let (mut s, _) = socket_with_forgotten_gap(start, true);
+        s.reset();
+        assert!(s.quick_ack());
+        assert_eq!(s.rx_high, None);
     }
 
     // =========================================================================================//

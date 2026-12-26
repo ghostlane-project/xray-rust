@@ -3008,6 +3008,30 @@ mod stream_grpc_request_headers_tests {
         }
     }
 
+    /// A user agent grpc-go sends verbatim reaches the peer byte for byte,
+    /// a byte above `0x7f` and a tab included (`utf8_multibyte` and
+    /// `htab_interior` in the validity fixture).
+    ///
+    /// Building the config is not the whole claim: `http` 1.6.0 made its
+    /// string constructors ASCII-only, and a value that built but went out
+    /// re-encoded or trimmed would be a user agent nobody configured. This
+    /// reads it back off the wire, through `h2`'s own decoder.
+    #[tokio::test]
+    async fn a_user_agent_that_is_not_ascii_goes_out_byte_for_byte() {
+        for configured in ["Mozilla/5.0 (例え)", "grpc-go/1.81.0\tspaced"] {
+            let config = GrpcConfig {
+                user_agent: resolve_user_agent(Some(configured)).expect("a sendable user agent"),
+                ..config("grpc.example.com")
+            };
+            let head = captured_head(&config).await;
+            assert_eq!(
+                head.headers.get("user-agent").map(HeaderValue::as_bytes),
+                Some(configured.as_bytes()),
+                "{configured:?}"
+            );
+        }
+    }
+
     /// `multiMode` picks a different stream name, so the `:path` is derived per
     /// dial from the config rather than resolved once when it is built
     /// (`Xray-core/transport/internet/grpc/dial.go:59-72`).
@@ -4814,6 +4838,195 @@ mod stream_grpc_pool_tests {
         );
     }
 
+    /// A loopback gRPC peer that counts the connections it accepts and
+    /// reports, by its number, each one the client closed.
+    struct ClosingPeer {
+        addr: SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        closed: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    }
+
+    impl ClosingPeer {
+        async fn spawn() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("a loopback listener");
+            let addr = listener.local_addr().expect("the listener's address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&accepted);
+            let (report, closed) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let number = counter.fetch_add(1, Ordering::SeqCst);
+                    let report = report.clone();
+                    tokio::spawn(async move {
+                        serve_grpc_connection(socket, AfterFirstCall::KeepServing).await;
+                        let _ = report.send(number);
+                    });
+                }
+            });
+            Self {
+                addr,
+                accepted,
+                closed,
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A network change closes the pooled connection no call is using, at
+    /// once and not at the next flow, and that flow dials. A QUIC socket
+    /// move alone is no reason to redial TCP.
+    #[tokio::test]
+    async fn a_network_change_closes_the_idle_connection_and_the_next_flow_dials() {
+        let mut peer = ClosingPeer::spawn().await;
+        let dialer = dialer();
+        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+        let TransportLayer::Grpc(grpc) = &transport else {
+            panic!("the transport under test is gRPC");
+        };
+
+        for payload in [&b"first"[..], b"second"] {
+            within_deadline(async {
+                let mut flow = open_flow(&dialer, &transport, peer.addr).await;
+                round_trip(&mut flow, payload).await;
+                end_flow(flow).await;
+            })
+            .await;
+            assert_eq!(peer.accepted(), 1, "the pool carries both flows");
+            dialer.network_changes().notify();
+        }
+        assert!(grpc.holds_a_live_connection().await);
+
+        dialer.network_changes().retire_pooled();
+        assert_eq!(
+            within_deadline(peer.closed.recv()).await,
+            Some(0),
+            "the idle connection of the old network closes without a flow asking"
+        );
+        until_the_pool_is_empty(grpc).await;
+
+        for payload in [&b"third"[..], b"fourth"] {
+            within_deadline(async {
+                let mut flow = open_flow(&dialer, &transport, peer.addr).await;
+                round_trip(&mut flow, payload).await;
+                end_flow(flow).await;
+            })
+            .await;
+            assert_eq!(peer.accepted(), 2, "the new network pools as the old did");
+        }
+
+        // Repeats with nothing new to retire each cost one redial at most.
+        for _ in 0..4 {
+            dialer.network_changes().retire_pooled();
+        }
+        within_deadline(async {
+            let mut flow = open_flow(&dialer, &transport, peer.addr).await;
+            round_trip(&mut flow, b"fifth").await;
+            end_flow(flow).await;
+        })
+        .await;
+        assert_eq!(peer.accepted(), 3);
+    }
+
+    /// A call running across a network change keeps its connection until it
+    /// ends; no flow that begins after the change joins it.
+    #[tokio::test]
+    async fn a_call_running_across_a_network_change_keeps_its_connection_to_itself() {
+        let mut peer = ClosingPeer::spawn().await;
+        let dialer = dialer();
+        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+
+        within_deadline(async {
+            let mut old = open_flow(&dialer, &transport, peer.addr).await;
+            round_trip(&mut old, b"before the change").await;
+
+            dialer.network_changes().retire_pooled();
+            let mut new = open_flow(&dialer, &transport, peer.addr).await;
+            assert_eq!(peer.accepted(), 2, "a new flow joined the old network");
+            round_trip(&mut new, b"on the new network").await;
+            round_trip(&mut old, b"after the change").await;
+            assert!(
+                peer.closed.try_recv().is_err(),
+                "the change closed a connection under its call"
+            );
+
+            end_flow(old).await;
+            assert_eq!(peer.closed.recv().await, Some(0));
+            let mut next = open_flow(&dialer, &transport, peer.addr).await;
+            round_trip(&mut next, b"pooled again").await;
+            assert_eq!(peer.accepted(), 2);
+            end_flow(next).await;
+            end_flow(new).await;
+        })
+        .await;
+    }
+
+    /// A dial the network changes under is abandoned: the flow that waited
+    /// for it and a flow that begins after the change share one new dial,
+    /// well before the old one's five-second timeout.
+    #[tokio::test]
+    async fn a_dial_in_flight_across_a_network_change_is_abandoned_for_a_new_one() {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("a loopback listener");
+        let addr = listener.local_addr().expect("the listener's address");
+        let connector = ConnectorConfig::Tls(TlsClientConfig {
+            server_name: "localhost".to_owned(),
+            allow_insecure: true,
+            pinned_peer_cert_sha256: Vec::new(),
+            verify_peer_cert_by_name: Vec::new(),
+            alpn: Vec::new(),
+            fingerprint: None,
+        });
+        let target = Target::new(TargetAddr::Ip(addr.ip()), addr.port(), Network::Tcp);
+        let dialer = dialer();
+        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+        let flow = || {
+            let dialer = dialer.clone();
+            let transport = transport.clone();
+            let connector = connector.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                dialer
+                    .connect_stream(&connector, &transport, &target, &[addr], None)
+                    .await
+            })
+        };
+
+        // TCP completes; the TLS handshake is never answered, as on a
+        // network that went away under it.
+        let waiting = flow();
+        let (mut old, _) = within_deadline(listener.accept())
+            .await
+            .expect("the first dial reaches the peer");
+
+        dialer.network_changes().retire_pooled();
+        let (_new, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the waiting flow stayed on the dial of the old network")
+            .expect("the second dial reaches the peer");
+        // The abandoned dial's socket is closed, not left to time out.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), old.read_to_end(&mut rest))
+            .await
+            .expect("the abandoned dial kept its socket")
+            .expect("the abandoned dial closes cleanly");
+
+        let joining = flow();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "a flow after the change did not join the dial that replaced the old one"
+        );
+        waiting.abort();
+        joining.abort();
+    }
+
     /// Xray leaves grpc-go's `ClientConn` idle timeout at its thirty-minute
     /// default. Once the last call closes, the pooled transport is retired at
     /// that deadline and the next flow gets a fresh TCP/h2 connection.
@@ -4852,62 +5065,6 @@ mod stream_grpc_pool_tests {
         .await;
 
         assert_eq!(peer.accepted(), 2, "the idle connection was replaced");
-    }
-
-    /// A network reset lets the pooled connection go at once, with no flow
-    /// arriving to notice, and the next flow dials a fresh one.
-    #[tokio::test]
-    async fn a_network_reset_retires_the_pooled_connection() {
-        let peer = GrpcPeer::spawn(AfterFirstCall::KeepServing).await;
-        let dialer = dialer();
-        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
-        let TransportLayer::Grpc(grpc) = &transport else {
-            panic!("the transport under test is gRPC");
-        };
-
-        within_deadline(async {
-            let mut first = open_flow(&dialer, &transport, peer.addr).await;
-            round_trip(&mut first, b"first").await;
-            end_flow(first).await;
-        })
-        .await;
-        assert!(grpc.holds_a_live_connection().await);
-
-        dialer.network_resets().reset();
-        until_the_pool_is_empty(grpc).await;
-
-        within_deadline(async {
-            let mut second = open_flow(&dialer, &transport, peer.addr).await;
-            round_trip(&mut second, b"second").await;
-            end_flow(second).await;
-        })
-        .await;
-        assert_eq!(peer.accepted(), 2, "the flow after the reset dialed again");
-    }
-
-    /// A flow right after a reset, before the pool's own task has run, is
-    /// not handed the connection of the old network, and a flow still open
-    /// on that connection keeps working until it ends.
-    #[tokio::test]
-    async fn a_flow_after_a_network_reset_never_rides_the_old_connection() {
-        let peer = GrpcPeer::spawn(AfterFirstCall::KeepServing).await;
-        let dialer = dialer();
-        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
-
-        within_deadline(async {
-            let mut open = open_flow(&dialer, &transport, peer.addr).await;
-            round_trip(&mut open, b"before").await;
-
-            dialer.network_resets().reset();
-            let mut after = open_flow(&dialer, &transport, peer.addr).await;
-            round_trip(&mut after, b"after").await;
-            assert_eq!(peer.accepted(), 2, "the flow after the reset dialed again");
-
-            round_trip(&mut open, b"still open").await;
-            end_flow(open).await;
-            end_flow(after).await;
-        })
-        .await;
     }
 
     /// Two calls at once on the pooled connection, neither reading the other's

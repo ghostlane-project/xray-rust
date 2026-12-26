@@ -50,10 +50,12 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_rebind_wireguard",
         "xray_core_rebind_hysteria",
         "xray_core_reset_network",
+        "xray_core_network_changed",
         "xray_core_probe_outbound_url",
         "xray_core_cancel_outbound_probes",
         "xray_core_cancel_inflight_outbound_probes",
         "xray_core_set_tun_mtu",
+        "xray_core_set_runtime_worker_threads",
         "XrayOutboundProbeFailureKind",
         "xray_core_start",
         "xray_core_stop",
@@ -110,6 +112,8 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
     assert!(header.contains("XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL = 1 << 28"));
     assert!(header.contains("XRAY_FFI_CAPABILITY_TUN_MTU = 1 << 29"));
     assert!(header.contains("XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT = 1 << 30"));
+    assert!(header.contains("#define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL"));
+    assert!(header.contains("#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL"));
     assert!(header.contains("uint64_t udp_oversize_datagrams;"));
     // The Rust enum, the JNI result carrier and the Swift mapping all rely on
     // these discriminants staying stable within ABI major 1.
@@ -158,6 +162,10 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
     // must stay in the same order as the Rust declaration.
     assert!(header.contains(
         "  uint64_t tun_fd_write_batch_max_packets;\n  uint64_t tun_fd_read_loop_exits;\n  uint64_t tun_fd_write_loop_exits;\n  uint64_t tun_fd_transient_io_errors;\n"
+    ));
+    assert!(header.contains("  uint64_t udp_oversize_datagrams;\n  /* ABI 1.19: TUN path counters"));
+    assert!(header.contains(
+        "  uint64_t tun_loop_turns;\n  uint64_t tun_stack_polls;\n  uint64_t tun_fd_read_calls;\n  uint64_t tun_fd_read_would_block;\n  uint64_t tun_fd_write_calls;\n} XrayTunStats;"
     ));
 }
 
@@ -225,6 +233,11 @@ fn apple_adapter_declares_packet_tunnel_pump() {
     assert!(!core.contains("xray_core_set_tun_block_quic"));
     assert!(core.contains("xray_core_set_tun_collect_tcp_timings"));
     assert!(core.contains("xray_core_set_tun_runtime_profile"));
+    assert!(core.contains("xray_core_set_runtime_worker_threads"));
+    assert!(core.contains("public static let runtimeWorkerThreads"));
+    assert!(core.contains("xray_core_network_changed"));
+    assert!(core.contains("public static let networkChange"));
+    assert!(core.contains("public func networkChanged() throws -> XrayNetworkChangeResult"));
     assert!(core.contains("xray_core_set_dns_bootstrap_mode"));
     assert!(core.contains("public static let outboundSelection"));
     assert!(core.contains("public static let outboundHealth"));
@@ -501,6 +514,16 @@ fn android_adapter_declares_vpn_service_jni_and_socket_protection() {
     assert!(core.contains("OutboundProbeCancel(1L shl 28)"));
     assert!(core.contains("TunMtu(1L shl 29)"));
     assert!(core.contains("VlessProfileImport(1L shl 30)"));
+    assert!(core.contains("RuntimeWorkerThreads(1L shl 31)"));
+    assert!(core.contains("runtimeWorkerThreads: Int? = null"));
+    assert!(core.contains("requireFeature(18, XrayFfiCapability.RuntimeWorkerThreads)"));
+    assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeSetRuntimeWorkerThreads"));
+    assert!(core.contains("NetworkChange(1L shl 32)"));
+    assert!(core.contains("requireFeature(20, XrayFfiCapability.NetworkChange)"));
+    assert!(core.contains("fun networkChanged(): XrayNetworkChangeResult"));
+    assert!(jni.contains("Java_org_xrayrust_mobile_XrayCore_nativeNetworkChanged"));
+    assert!(jni.contains("xray_core_network_changed("));
+    assert!(jni.contains("xray_core_set_runtime_worker_threads("));
     assert!(core.contains("fun supportedTunMtu(requested: Int): Int"));
     assert!(core.contains("requireFeature(16, XrayFfiCapability.TunMtu)"));
     assert!(jni.contains("xray_core_set_tun_mtu(native->core, static_cast<uint32_t>(mtu), &error)"));
@@ -1171,9 +1194,9 @@ fn android_adapter_build_script_covers_gradle_sdk_and_artifacts() {
     assert!(root
         .join("platform/android/gradle/verification-metadata.xml")
         .is_file());
-    assert!(wrapper.contains("gradle-9.8.1-bin.zip"));
+    assert!(wrapper.contains("gradle-9.9.3-bin.zip"));
     assert!(wrapper.contains(
-        "distributionSha256Sum=dce76f55f8e251a3a1f130eb120f30b3d271de2b76c9b0729d316b5a1b6dc01f"
+        "distributionSha256Sum=4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b"
     ));
 }
 
@@ -1313,6 +1336,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_rebind_wireguard",
     "xray_core_rebind_hysteria",
     "xray_core_reset_network",
+    "xray_core_network_changed",
     "xray_core_probe_outbound_url",
     "xray_core_cancel_outbound_probes",
     "xray_core_cancel_inflight_outbound_probes",
@@ -1327,6 +1351,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_set_tun_fd",
     "xray_core_set_tun_collect_tcp_timings",
     "xray_core_set_tun_runtime_profile",
+    "xray_core_set_runtime_worker_threads",
     "xray_core_set_dns_bootstrap_mode",
     "xray_error_code",
     "xray_error_message",
@@ -1417,10 +1442,13 @@ static void use_xray_ffi_api(void) {
   capabilities &= XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL;
   capabilities &= XRAY_FFI_CAPABILITY_TUN_MTU;
   capabilities &= XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT;
+  capabilities &= XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS;
+  capabilities &= XRAY_FFI_CAPABILITY_NETWORK_CHANGE;
   capabilities &= XRAY_FFI_CAPABILITY_OUTBOUND_PROBE;
   (void)capabilities;
   (void)xray_profile_import_json(packet, sizeof(packet), NULL, 0, &written, &error);
   (void)xray_core_set_tun_mtu(handle, 1500, &error);
+  (void)xray_core_set_runtime_worker_threads(handle, 2, &error);
   (void)xray_core_set_geodata_search_dir(handle, ".", &error);
   (void)xray_core_set_geodata_search_dir_exclusive(handle, ".", &error);
   (void)xray_core_set_socket_protect_callback(handle, NULL, NULL, &error);
@@ -1478,6 +1506,7 @@ static void use_xray_ffi_api(void) {
   (void)xray_core_rebind_wireguard(handle, &stats_probe, &error);
   (void)xray_core_rebind_hysteria(handle, &stats_probe, &error);
   (void)xray_core_reset_network(handle, &stats_probe, &error);
+  (void)xray_core_network_changed(handle, &stats_probe, &stats_probe, &error);
   {
     uint64_t probe_delay_ms = 0;
     int32_t probe_failure_kind = XRAY_OUTBOUND_PROBE_FAILURE_NONE;

@@ -24,6 +24,7 @@ fn freedom(tag: &str) -> OutboundConfig {
         tag: Some(tag.to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -37,6 +38,7 @@ fn freedom(tag: &str) -> OutboundConfig {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -60,6 +62,7 @@ fn config_with_outbounds(outbounds: Vec<OutboundConfig>, default: Option<&str>) 
         default_outbound_tag: default.map(ToOwned::to_owned),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }

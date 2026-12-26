@@ -15,8 +15,31 @@ const DNS_FORWARD_DEFAULT_PORT: u16 = 53;
 /// The servers behind a DNS outbound's `rewriteAddress`, which is the eighth.
 const MAX_DNS_REWRITE_FALLBACKS: usize = 7;
 
-fn is_special_dns_server(address: &str) -> bool {
-    address.eq_ignore_ascii_case("localhost") || address.eq_ignore_ascii_case("fakedns")
+/// Xray-core's `localhost` client, which asks the system resolver.
+fn is_system_dns_server(address: &str) -> bool {
+    address.eq_ignore_ascii_case("localhost")
+}
+
+/// The rules Xray-core's `localTLDsAndDotlessDomainsRules` adds to a
+/// `localhost` client's `domains`, so that dotless names and the local and
+/// reserved suffixes are asked of the system resolver first.
+const LOCAL_DNS_DOMAIN_RULES: [&str; 9] = [
+    "regexp:^[^.]+$",
+    "domain:local",
+    "domain:localdomain",
+    "domain:localhost",
+    "domain:lan",
+    "domain:home.arpa",
+    "domain:example",
+    "domain:invalid",
+    "domain:test",
+];
+
+fn system_dns_endpoint() -> DnsServerEndpoint {
+    DnsServerEndpoint::Domain {
+        domain: "localhost".to_owned(),
+        port: 53,
+    }
 }
 
 pub(super) fn is_tun_reserved_ip(ip: IpAddr) -> bool {
@@ -35,7 +58,7 @@ pub(super) fn dns_query_strategies_overlap(
     global == DnsQueryStrategy::UseIp || server == DnsQueryStrategy::UseIp || global == server
 }
 
-pub(super) fn parse_dns_https_server_uri(
+pub(super) fn parse_dns_http2_server_uri(
     address: &str,
 ) -> Result<Option<(DnsServerTransport, DnsServerEndpoint, String)>, String> {
     let Some((scheme, remainder)) = address.split_once(':') else {
@@ -45,88 +68,98 @@ pub(super) fn parse_dns_https_server_uri(
         DnsServerTransport::HttpsRouted
     } else if scheme.eq_ignore_ascii_case("https+local") {
         DnsServerTransport::HttpsLocal
+    } else if scheme.eq_ignore_ascii_case("h2c") {
+        DnsServerTransport::H2cRouted
+    } else if scheme.eq_ignore_ascii_case("h2c+local") {
+        DnsServerTransport::H2cLocal
     } else {
         return Ok(None);
     };
     let Some(rest) = remainder.strip_prefix("//") else {
-        return Err("dns HTTPS server URL must use `https://` or `https+local://`".to_owned());
+        return Err("dns HTTP/2 server URL requires // after the scheme".to_owned());
     };
     if address
         .chars()
         .any(|character| character.is_whitespace() || character.is_control())
     {
         return Err(
-            "dns HTTPS server URL must not contain whitespace or control characters".to_owned(),
+            "dns HTTP/2 server URL must not contain whitespace or control characters".to_owned(),
         );
     }
     if address.contains('#') {
-        return Err("dns HTTPS server URL must not include a fragment".to_owned());
+        return Err("dns HTTP/2 server URL must not include a fragment".to_owned());
     }
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() {
-        return Err("dns HTTPS server URL must include a host".to_owned());
+        return Err("dns HTTP/2 server URL must include a host".to_owned());
     }
     if authority.contains('@') {
-        return Err("dns HTTPS server URL must not include userinfo".to_owned());
+        return Err("dns HTTP/2 server URL must not include userinfo".to_owned());
     }
     let suffix = &rest[authority_end..];
     if !suffix.is_ascii() || suffix.contains('\\') {
-        return Err("dns HTTPS server URL contains an invalid path or query".to_owned());
+        return Err("dns HTTP/2 server URL contains an invalid path or query".to_owned());
     }
     let https_path = match suffix {
         "" => "/".to_owned(),
         suffix if suffix.starts_with('/') => suffix.to_owned(),
         suffix if suffix.starts_with('?') => format!("/{suffix}"),
-        _ => return Err("dns HTTPS server URL contains an invalid path or query".to_owned()),
+        _ => return Err("dns HTTP/2 server URL contains an invalid path or query".to_owned()),
     };
 
     let endpoint = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, suffix)) = bracketed.split_once(']') else {
-            return Err("dns HTTPS server URL contains a malformed bracketed IPv6 host".to_owned());
+            return Err(
+                "dns HTTP/2 server URL contains a malformed bracketed IPv6 host".to_owned(),
+            );
         };
         if host.is_empty() || host.contains(['[', ']']) {
-            return Err("dns HTTPS server URL contains a malformed bracketed IPv6 host".to_owned());
+            return Err(
+                "dns HTTP/2 server URL contains a malformed bracketed IPv6 host".to_owned(),
+            );
         }
         let port = match suffix {
             "" => 443,
             suffix => {
                 let Some(port) = suffix.strip_prefix(':') else {
                     return Err(
-                        "dns HTTPS server URL authority contains unexpected data".to_owned()
+                        "dns HTTP/2 server URL authority contains unexpected data".to_owned()
                     );
                 };
-                parse_dns_https_server_port(port)?
+                parse_dns_http2_server_port(port)?
             }
         };
         let socket = format!("[{host}]:{port}")
             .parse::<SocketAddr>()
-            .map_err(|_| "dns HTTPS server URL contains an invalid IPv6 host".to_owned())?;
+            .map_err(|_| "dns HTTP/2 server URL contains an invalid IPv6 host".to_owned())?;
         if !socket.is_ipv6() {
-            return Err("dns HTTPS server URL brackets are only valid for IPv6 hosts".to_owned());
+            return Err("dns HTTP/2 server URL brackets are only valid for IPv6 hosts".to_owned());
         }
         DnsServerEndpoint::Ip(socket)
     } else {
         if authority.contains(['[', ']']) {
-            return Err("dns HTTPS server URL contains malformed host brackets".to_owned());
+            return Err("dns HTTP/2 server URL contains malformed host brackets".to_owned());
         }
         if authority.bytes().filter(|byte| *byte == b':').count() > 1 {
-            return Err("dns HTTPS server URL requires brackets around an IPv6 host".to_owned());
+            return Err("dns HTTP/2 server URL requires brackets around an IPv6 host".to_owned());
         }
         let (host, port) = match authority.split_once(':') {
-            Some((host, port)) => (host, parse_dns_https_server_port(port)?),
+            Some((host, port)) => (host, parse_dns_http2_server_port(port)?),
             None => (authority, 443),
         };
         if host.is_empty() {
-            return Err("dns HTTPS server URL must include a host".to_owned());
+            return Err("dns HTTP/2 server URL must include a host".to_owned());
         }
         if host.contains(['\\', '%']) {
-            return Err("dns HTTPS server URL contains an invalid host".to_owned());
+            return Err("dns HTTP/2 server URL contains an invalid host".to_owned());
         }
         match host.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) => DnsServerEndpoint::Ip(SocketAddr::new(ip.into(), port)),
             Ok(IpAddr::V6(_)) => {
-                return Err("dns HTTPS server URL requires brackets around an IPv6 host".to_owned());
+                return Err(
+                    "dns HTTP/2 server URL requires brackets around an IPv6 host".to_owned(),
+                );
             }
             Err(_) => DnsServerEndpoint::Domain {
                 domain: host.to_owned(),
@@ -142,13 +175,13 @@ pub(super) fn parse_dns_https_server_uri(
     Ok(Some((transport, endpoint, https_path)))
 }
 
-pub(super) fn parse_dns_https_server_port(port: &str) -> Result<u16, String> {
+pub(super) fn parse_dns_http2_server_port(port: &str) -> Result<u16, String> {
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("dns HTTPS server URL contains an invalid port".to_owned());
+        return Err("dns HTTP/2 server URL contains an invalid port".to_owned());
     }
     let port = port
         .parse::<u16>()
-        .map_err(|_| "dns HTTPS server URL contains an invalid port".to_owned())?;
+        .map_err(|_| "dns HTTP/2 server URL contains an invalid port".to_owned())?;
     if port == 0 {
         return Err("dns server port must be greater than zero".to_owned());
     }
@@ -170,6 +203,9 @@ pub(super) fn parse_dns_tcp_server_uri(
     } else if scheme.eq_ignore_ascii_case("quic+local") {
         (DnsServerTransport::QuicLocal, 853)
     } else {
+        // Any other scheme, `udp://` included, reads as a classic server
+        // name, as on Xray-core, where such a server fails at run time; a
+        // load error here would refuse the whole profile on mobile.
         return Ok(None);
     };
     let Some(authority) = remainder.strip_prefix("//") else {
@@ -346,9 +382,58 @@ pub(super) fn fake_ip_usable_address_count(pool: IpCidr) -> u64 {
     usable
 }
 
+/// Xray-core's root `fakeDns`: one pool object or an array of them.
+struct RootFakeDns {
+    path: String,
+    pools: Vec<RootFakeDnsPool>,
+}
+
+struct RootFakeDnsPool {
+    path: String,
+    pool: IpCidr,
+    /// `poolSize`, absent, null or zero being none.
+    pool_size: Option<u32>,
+}
+
+/// The `fakedns` entries of `dns.servers`.
+struct FakeDnsServer {
+    /// The first entry's path.
+    path: String,
+    /// A plain first client supplies the default pool. No real server
+    /// takes priority by domain, including the local rules of `localhost`.
+    plain_first: bool,
+    /// All fake clients in configuration order.
+    entries: Vec<DnsFakeServerConfig>,
+    /// How many other servers there are.
+    real_count: usize,
+}
+
+/// A domain match can narrow a plain first client's answers only when
+/// it excludes IPv4 or can reject a proposed address. A soft filter keeps
+/// the sole address.
+fn restricts_fake_ipv4(entry: &DnsFakeServerConfig) -> bool {
+    !entry.domains.is_empty()
+        && (entry.query_strategy == DnsQueryStrategy::UseIpv6
+            || entry.check_system_routes
+            || !entry.expected_ips.is_empty() && !entry.expected_ips.is_soft()
+            || !entry.unexpected_ips.is_empty() && !entry.unexpected_ips.is_soft())
+}
+
+/// Xray-core's automatic pool when `fakedns` is used without `fakeDns`,
+/// `198.18.0.0/15`.
+const XRAY_FAKE_DNS_IPV4_POOL: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 0);
+/// Xray-core's `poolSize` for that pool alone, and beside an IPv6 one.
+const XRAY_FAKE_DNS_IPV4_ONLY_POOL_SIZE: u32 = 65_535;
+const XRAY_FAKE_DNS_DUAL_POOL_SIZE: u32 = 32_768;
+/// The answer TTL of a fake address mapped from Xray-core's FakeDNS, the
+/// default of `dns.fakeIp`.
+const XRAY_FAKE_DNS_TTL: u32 = 60;
+
 impl Parser<'_> {
     pub(super) fn parse_dns(&mut self) -> DnsConfig {
+        let root_fake_dns = self.parse_root_fake_dns();
         let Some(dns) = self.root.get("dns") else {
+            self.warn_unused_root_fake_dns(root_fake_dns);
             return DnsConfig::default();
         };
         let dns_path = "$.dns";
@@ -388,9 +473,24 @@ impl Parser<'_> {
                 ),
             );
         }
+        let explicit_fake_ip = self.parse_dns_fake_ip(dns);
+        let (servers, fake_dns_server) = self.parse_dns_servers(dns, query_strategy);
+        let parallel = dns
+            .get("enableParallelQuery")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (fake_ip, fake_dns_split, fake_dns_overrides) = self.xray_fake_dns(
+            explicit_fake_ip,
+            root_fake_dns,
+            fake_dns_server,
+            query_strategy,
+            parallel,
+        );
         DnsConfig {
-            fake_ip: self.parse_dns_fake_ip(dns),
-            servers: self.parse_dns_servers(dns, query_strategy),
+            fake_ip,
+            fake_dns_split,
+            fake_dns_overrides,
+            servers,
             hosts: self.parse_dns_hosts(dns),
             tag: self
                 .nullable_string_at(dns, "tag", "$.dns.tag".to_owned())
@@ -489,17 +589,356 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_dns_servers(
+    /// Root `fakeDns` (Go's case-insensitive decoding also takes `fakedns`):
+    /// a pool object or an array of them, each an `ipPool` CIDR and a
+    /// `poolSize`, decoded as Xray-core's `FakeDNSConfig` decodes them.
+    fn parse_root_fake_dns(&mut self) -> Option<RootFakeDns> {
+        let (key, value) = match (self.root.get("fakeDns"), self.root.get("fakedns")) {
+            (Some(_), Some(_)) => {
+                self.error(
+                    "$.fakedns",
+                    "`fakeDns` and `fakedns` name the same field; keep one",
+                );
+                return None;
+            }
+            (Some(value), None) => ("fakeDns", value),
+            (None, Some(value)) => ("fakedns", value),
+            (None, None) => return None,
+        };
+        let path = format!("$.{key}");
+        let entries: Vec<(&Value, String)> = match value {
+            Value::Null => return None,
+            Value::Object(_) => vec![(value, path.clone())],
+            Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item, format!("{path}[{index}]")))
+                .collect(),
+            _ => {
+                self.error(
+                    path,
+                    "fakeDns must be a pool object, an array of them, or null",
+                );
+                return None;
+            }
+        };
+        let mut pools = Vec::with_capacity(entries.len());
+        let mut valid = true;
+        for (entry, entry_path) in entries {
+            match self.parse_root_fake_dns_pool(entry, &entry_path) {
+                Some(pool) => pools.push(pool),
+                None => valid = false,
+            }
+        }
+        valid.then_some(RootFakeDns { path, pools })
+    }
+
+    fn parse_root_fake_dns_pool(&mut self, entry: &Value, path: &str) -> Option<RootFakeDnsPool> {
+        if !entry.is_object() {
+            self.error(path, "a fakeDns pool must be an object");
+            return None;
+        }
+        self.reject_unknown_fields(entry, path, &surface::FAKE_DNS_POOL);
+        let pool_path = format!("{path}.ipPool");
+        let raw_pool = match entry.get("ipPool") {
+            Some(Value::String(raw_pool)) => raw_pool,
+            None | Some(Value::Null) => {
+                self.error(pool_path, "missing fakeDns ipPool");
+                return None;
+            }
+            Some(_) => {
+                self.error(pool_path, "fakeDns ipPool must be a string");
+                return None;
+            }
+        };
+        // Go's net.ParseCIDR wants a prefix.
+        if !raw_pool.contains('/') {
+            self.error(
+                pool_path,
+                format!("fakeDns ipPool `{raw_pool}` must be a CIDR"),
+            );
+            return None;
+        }
+        let pool = self.parse_ip_cidr(raw_pool, &pool_path)?;
+        let size_path = format!("{path}.poolSize");
+        let pool_size = match entry.get("poolSize") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(size)) => match size.as_u64().map(u32::try_from) {
+                Some(Ok(0)) => None,
+                Some(Ok(size)) => Some(size),
+                _ => {
+                    self.error(
+                        size_path,
+                        "fakeDns poolSize must be a whole number from 0 to 4294967295",
+                    );
+                    return None;
+                }
+            },
+            Some(_) => {
+                self.error(size_path, "fakeDns poolSize must be a number");
+                return None;
+            }
+        };
+        Some(RootFakeDnsPool {
+            path: path.to_owned(),
+            pool,
+            pool_size,
+        })
+    }
+
+    fn warn_unused_root_fake_dns(&mut self, root: Option<RootFakeDns>) {
+        if let Some(root) = root {
+            self.warning(
+                root.path,
+                "`fakeDns` is ignored: no dns server is `fakedns`, so Xray-core hands out no fake address either",
+            );
+        }
+    }
+
+    /// Xray-core's FakeDNS, `fakedns` entries in `dns.servers` with the
+    /// pools of root `fakeDns`: the first IPv4 pool, or Xray-core's automatic
+    /// `198.18.0.0/15` without `fakeDns`.
+    ///
+    /// A plain first client with no real domain matches maps onto
+    /// `dns.fakeIp`. Later fake domain matches can restrict its answers.
+    /// Otherwise the entries stay in place as a split.
+    fn xray_fake_dns(
+        &mut self,
+        explicit: Option<DnsFakeIpConfig>,
+        root: Option<RootFakeDns>,
+        server: Option<FakeDnsServer>,
+        query_strategy: DnsQueryStrategy,
+        parallel: bool,
+    ) -> (
+        Option<DnsFakeIpConfig>,
+        Option<DnsFakeSplitConfig>,
+        Vec<DnsFakeServerConfig>,
+    ) {
+        let Some(server) = server else {
+            self.warn_unused_root_fake_dns(root);
+            return (explicit, None, Vec::new());
+        };
+        if !server.plain_first {
+            return (
+                None,
+                self.xray_fake_dns_split(explicit, root, server, query_strategy, parallel),
+                Vec::new(),
+            );
+        }
+        if explicit.is_some() {
+            self.warning(
+                server.path,
+                "`fakedns` hands out the addresses of dns.fakeIp, which is set; root fakeDns pools are not used",
+            );
+            return (explicit, None, Vec::new());
+        }
+        let pool = self.fake_dns_pool(root, &server.path, query_strategy, false);
+        let overrides = if pool.is_some() && server.entries.iter().any(restricts_fake_ipv4) {
+            server.entries
+        } else {
+            Vec::new()
+        };
+        (pool, None, overrides)
+    }
+
+    /// `fakedns` entries that fake some names only. Shapes whose outcome
+    /// cannot be reproduced fail by name.
+    fn xray_fake_dns_split(
+        &mut self,
+        explicit: Option<DnsFakeIpConfig>,
+        root: Option<RootFakeDns>,
+        server: FakeDnsServer,
+        query_strategy: DnsQueryStrategy,
+        parallel: bool,
+    ) -> Option<DnsFakeSplitConfig> {
+        let mut supported = true;
+        if explicit.is_some() {
+            self.error(
+                &server.path,
+                "dns.fakeIp fakes every name and cannot be combined with a `fakedns` that Xray-core asks for some names only",
+            );
+            supported = false;
+        }
+        if parallel {
+            self.error(
+                &server.path,
+                "a `fakedns` that Xray-core asks for some names only is not supported with dns.enableParallelQuery: Xray-core races it against the other servers of its group, an outcome that cannot be reproduced",
+            );
+            supported = false;
+        }
+        if server.real_count == 0 {
+            self.error(
+                &server.path,
+                "a `fakedns` that Xray-core asks for some names only needs another server in dns.servers: without one, Xray-core's own lookups fail where this core asks the system resolver",
+            );
+            supported = false;
+        }
+        let fake_ip = self.fake_dns_pool(root, &server.path, query_strategy, true)?;
+        supported.then(|| DnsFakeSplitConfig {
+            fake_ip,
+            servers: server.entries,
+        })
+    }
+
+    /// The fake pool of root `fakeDns`, or Xray-core's automatic one. With
+    /// `split`, a pool that hands out no IPv4 address fails, where the
+    /// every-name `fakedns` is skipped with a warning.
+    fn fake_dns_pool(
+        &mut self,
+        root: Option<RootFakeDns>,
+        server_path: &str,
+        query_strategy: DnsQueryStrategy,
+        split: bool,
+    ) -> Option<DnsFakeIpConfig> {
+        let (pool, pool_size, size_path) = match root {
+            Some(root) => {
+                let mut ipv4 = None;
+                for pool in root.pools {
+                    if matches!(pool.pool.network(), IpAddr::V6(_)) {
+                        self.warning(
+                            &pool.path,
+                            "IPv6 fake pool is ignored: fake addresses are IPv4 only here, and AAAA queries are answered empty",
+                        );
+                    } else if ipv4.is_none() {
+                        ipv4 = Some(pool);
+                    } else {
+                        self.warning(&pool.path, "only the first IPv4 fake pool is used");
+                    }
+                }
+                let Some(pool) = ipv4 else {
+                    if split {
+                        self.error(
+                            server_path,
+                            "`fakedns` needs an IPv4 fake pool: fakeDns has none, and fake addresses are IPv4 only here",
+                        );
+                    } else {
+                        self.warning(
+                            server_path,
+                            "`fakedns` is skipped: fakeDns has no IPv4 pool, and fake addresses are IPv4 only here",
+                        );
+                    }
+                    return None;
+                };
+                (pool.pool, pool.pool_size, format!("{}.poolSize", pool.path))
+            }
+            None => {
+                let size = match query_strategy {
+                    // A split answers AAAA empty for the names it fakes
+                    // and never asks the pool.
+                    DnsQueryStrategy::UseIpv6 if split => XRAY_FAKE_DNS_DUAL_POOL_SIZE,
+                    DnsQueryStrategy::UseIpv6 => {
+                        self.warning(
+                            server_path,
+                            "`fakedns` is skipped: under queryStrategy UseIPv6 Xray-core hands out IPv6 fake addresses, which are not supported here",
+                        );
+                        return None;
+                    }
+                    DnsQueryStrategy::UseIpv4 => XRAY_FAKE_DNS_IPV4_ONLY_POOL_SIZE,
+                    DnsQueryStrategy::UseIp => XRAY_FAKE_DNS_DUAL_POOL_SIZE,
+                };
+                let pool = IpCidr::new(IpAddr::V4(XRAY_FAKE_DNS_IPV4_POOL), 15)
+                    .expect("Xray-core's fake IPv4 pool is a CIDR");
+                (pool, Some(size), server_path.to_owned())
+            }
+        };
+        let usable = fake_ip_usable_address_count(pool);
+        if usable == 0 {
+            self.error(size_path, "fakeDns ipPool has no usable addresses");
+            return None;
+        }
+        let pool_size = match pool_size {
+            Some(size) if u64::from(size) > usable => {
+                self.error(
+                    size_path,
+                    format!("fakeDns poolSize exceeds the {usable} usable addresses in ipPool"),
+                );
+                return None;
+            }
+            Some(size) => size,
+            None => u32::try_from(usable.min(u64::from(XRAY_FAKE_DNS_IPV4_ONLY_POOL_SIZE)))
+                .unwrap_or(XRAY_FAKE_DNS_IPV4_ONLY_POOL_SIZE),
+        };
+        Some(DnsFakeIpConfig {
+            enabled: true,
+            ipv4_pool: pool,
+            pool_size,
+            ttl: XRAY_FAKE_DNS_TTL,
+        })
+    }
+
+    /// A `fakedns` server entry at `position`, with the fields Xray-core's
+    /// client reads (`None` inside when one is malformed), checked as an
+    /// object entry is. `None` for any other entry.
+    fn fake_dns_server_entry(
+        &mut self,
+        server: &Value,
+        path: &str,
+        position: usize,
+        global_query_strategy: DnsQueryStrategy,
+    ) -> Option<Option<DnsFakeServerConfig>> {
+        let mut entry = DnsFakeServerConfig {
+            position,
+            domains: DomainMatcherSet::default(),
+            expected_ips: DnsIpFilter::default(),
+            unexpected_ips: DnsIpFilter::default(),
+            skip_fallback: false,
+            final_query: false,
+            query_strategy: DnsQueryStrategy::UseIp,
+            check_system_routes: false,
+        };
+        match server {
+            Value::String(address) if address.eq_ignore_ascii_case("fakedns") => Some(Some(entry)),
+            Value::Object(_)
+                if server
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .is_some_and(|address| address.eq_ignore_ascii_case("fakedns")) =>
+            {
+                self.reject_unknown_fields(server, path, &surface::DNS_SERVER);
+                let domains = self.parse_dns_server_domains(server, path, false);
+                let filters = self.parse_dns_server_ip_filters(server, path);
+                let strategy_path = format!("{path}.queryStrategy");
+                let (query_strategy, check_system_routes) =
+                    self.parse_dns_query_strategy_at(server.get("queryStrategy"), &strategy_path);
+                if !dns_query_strategies_overlap(global_query_strategy, query_strategy) {
+                    self.error(
+                        strategy_path,
+                        "dns server queryStrategy has no address family in common with global dns.queryStrategy",
+                    );
+                    return Some(None);
+                }
+                entry.skip_fallback = self
+                    .optional_bool_at(server, "skipFallback", format!("{path}.skipFallback"))
+                    .unwrap_or(false);
+                entry.final_query = self
+                    .optional_bool_at(server, "finalQuery", format!("{path}.finalQuery"))
+                    .unwrap_or(false);
+                entry.query_strategy = query_strategy;
+                entry.check_system_routes = check_system_routes;
+                let (Some(domains), Some((expected_ips, unexpected_ips))) = (domains, filters)
+                else {
+                    return Some(None);
+                };
+                entry.domains = domains;
+                entry.expected_ips = expected_ips;
+                entry.unexpected_ips = unexpected_ips;
+                Some(Some(entry))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_dns_servers(
         &mut self,
         dns: &Value,
         global_query_strategy: DnsQueryStrategy,
-    ) -> Vec<DnsServerConfig> {
+    ) -> (Vec<DnsServerConfig>, Option<FakeDnsServer>) {
         let Some(raw_servers) = dns.get("servers") else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(servers) = raw_servers.as_array() else {
             self.error("$.dns.servers", "field `servers` must be an array");
-            return Vec::new();
+            return (Vec::new(), None);
         };
         if servers.len() > MAX_DNS_SERVERS {
             self.error(
@@ -510,26 +949,65 @@ impl Parser<'_> {
                     MAX_DNS_SERVERS
                 ),
             );
-            return Vec::new();
+            return (Vec::new(), None);
         }
 
-        servers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, server)| {
-                let path = format!("$.dns.servers[{index}]");
-                match server {
-                    Value::String(server) => self.parse_dns_server(server, &path),
-                    Value::Object(_) => {
-                        self.parse_dns_name_server(server, &path, global_query_strategy)
-                    }
-                    _ => {
-                        self.error(path, "dns server must be a string or an object");
-                        None
-                    }
+        // Xray-core's `fakedns` client is no wire server: it maps onto
+        // `dns.fakeIp`, and destination lookups never ask it, as Xray-core's
+        // internal lookups skip it.
+        let mut fake_dns: Option<(String, usize, bool)> = None;
+        let mut fake_entries = Vec::new();
+        let mut others_have_domains = false;
+        let mut parsed = Vec::with_capacity(servers.len());
+        for (index, server) in servers.iter().enumerate() {
+            let path = format!("$.dns.servers[{index}]");
+            if let Some(entry) =
+                self.fake_dns_server_entry(server, &path, index, global_query_strategy)
+            {
+                // Whether the entry takes every name that reaches it, as
+                // `dns.fakeIp` does.
+                let plain = entry.as_ref().is_some_and(|entry| {
+                    entry.domains.is_empty()
+                        && entry.expected_ips.is_empty()
+                        && entry.unexpected_ips.is_empty()
+                        && !entry.skip_fallback
+                        && entry.query_strategy == DnsQueryStrategy::UseIp
+                        && !entry.check_system_routes
+                });
+                fake_dns.get_or_insert((path, index, plain));
+                fake_entries.extend(entry);
+                continue;
+            }
+            // A `localhost` server has Xray-core's local rules as domains
+            // even without its own, so local names go to it first.
+            let address = match server {
+                Value::String(address) => Some(address.as_str()),
+                _ => server.get("address").and_then(Value::as_str),
+            };
+            others_have_domains |= address.is_some_and(is_system_dns_server)
+                || server
+                    .get("domains")
+                    .is_some_and(|domains| !go_string_list(Some(domains)).is_empty());
+            let server = match server {
+                Value::String(server) => self.parse_dns_server(server, &path),
+                Value::Object(_) => {
+                    self.parse_dns_name_server(server, &path, global_query_strategy)
                 }
-            })
-            .collect()
+                _ => {
+                    self.error(path, "dns server must be a string or an object");
+                    None
+                }
+            };
+            parsed.extend(server);
+        }
+        let real_count = parsed.len();
+        let fake_dns = fake_dns.map(|(path, index, plain)| FakeDnsServer {
+            path,
+            plain_first: index == 0 && plain && !others_have_domains,
+            entries: fake_entries,
+            real_count,
+        });
+        (parsed, fake_dns)
     }
 
     pub(super) fn parse_dns_name_server(
@@ -554,26 +1032,33 @@ impl Parser<'_> {
             53
         };
         let port = if port == 0 { 53 } else { port };
-        let (transport, endpoint, https_path) = match parse_dns_https_server_uri(address) {
-            Ok(Some((transport, endpoint, https_path))) => (transport, endpoint, Some(https_path)),
-            Ok(None) => match parse_dns_tcp_server_uri(address) {
-                Ok(Some((transport, endpoint))) => (transport, endpoint, None),
-                Ok(None) => (
-                    DnsServerTransport::Classic,
-                    self.parse_dns_server_endpoint(address, port, &address_path)?,
-                    None,
-                ),
+        let system = is_system_dns_server(address);
+        let (transport, endpoint, https_path) = if system {
+            (DnsServerTransport::System, system_dns_endpoint(), None)
+        } else {
+            match parse_dns_http2_server_uri(address) {
+                Ok(Some((transport, endpoint, https_path))) => {
+                    (transport, endpoint, Some(https_path))
+                }
+                Ok(None) => match parse_dns_tcp_server_uri(address) {
+                    Ok(Some((transport, endpoint))) => (transport, endpoint, None),
+                    Ok(None) => (
+                        DnsServerTransport::Classic,
+                        self.parse_dns_server_endpoint(address, port, &address_path)?,
+                        None,
+                    ),
+                    Err(message) => {
+                        self.error(&address_path, message);
+                        return None;
+                    }
+                },
                 Err(message) => {
                     self.error(&address_path, message);
                     return None;
                 }
-            },
-            Err(message) => {
-                self.error(&address_path, message);
-                return None;
             }
         };
-        let domains = self.parse_dns_server_domains(server, path)?;
+        let domains = self.parse_dns_server_domains(server, path, system)?;
         let (expected_ips, unexpected_ips) = self.parse_dns_server_ip_filters(server, path)?;
         let timeout_path = format!("{path}.timeoutMs");
         let timeout_ms = match server.get("timeoutMs") {
@@ -792,13 +1277,6 @@ impl Parser<'_> {
             }
             return Some(DnsServerEndpoint::Ip(SocketAddr::new(ip, port)));
         }
-        if is_special_dns_server(address) {
-            self.error(
-                path,
-                format!("special dns server `{address}` is not supported yet"),
-            );
-            return None;
-        }
         if address.parse::<SocketAddr>().is_ok() || address.contains(':') {
             self.error(
                 path,
@@ -819,10 +1297,16 @@ impl Parser<'_> {
         &mut self,
         server: &Value,
         path: &str,
+        system: bool,
     ) -> Option<DomainMatcherSet> {
         let domains_path = format!("{path}.domains");
-        let domains =
-            self.domain_rule_list(server.get("domains"), &domains_path, DomainNameMode::Dns)?;
+        let local_rules: &[&str] = if system { &LOCAL_DNS_DOMAIN_RULES } else { &[] };
+        let domains = self.domain_rule_list_with(
+            server.get("domains"),
+            &domains_path,
+            DomainNameMode::Dns,
+            local_rules,
+        )?;
         Some(domains.unwrap_or_default())
     }
 
@@ -849,15 +1333,22 @@ impl Parser<'_> {
             self.error(path, "dns server must not contain surrounding whitespace");
             return None;
         }
-        if is_special_dns_server(server) {
-            self.error(
-                path,
-                format!("special dns server `{server}` is not supported yet"),
-            );
-            return None;
+        if is_system_dns_server(server) {
+            let mut policy =
+                dns_stream_server_policy(DnsServerTransport::System, system_dns_endpoint(), None);
+            if let DnsServerConfig::Policy(policy) = &mut policy {
+                policy.domains = self
+                    .domain_rule_list_with(
+                        None,
+                        path,
+                        DomainNameMode::Dns,
+                        &LOCAL_DNS_DOMAIN_RULES,
+                    )?
+                    .unwrap_or_default();
+            }
+            return Some(policy);
         }
-
-        match parse_dns_https_server_uri(server) {
+        match parse_dns_http2_server_uri(server) {
             Ok(Some((transport, endpoint, https_path))) => {
                 return Some(dns_stream_server_policy(
                     transport,
@@ -978,15 +1469,7 @@ impl Parser<'_> {
         path: &str,
         max_matchers: usize,
     ) -> Option<Vec<DomainMatcher>> {
-        let mut matchers = Vec::new();
-        self.domain_rule(
-            value,
-            path,
-            max_matchers,
-            PlainDomain::Full,
-            &mut |matcher| matchers.push(matcher),
-        )?;
-        Some(matchers)
+        self.domain_rule(value, path, max_matchers, PlainDomain::Full)
     }
 
     pub(super) fn parse_dns_host_target(

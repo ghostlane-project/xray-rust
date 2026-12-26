@@ -100,6 +100,14 @@ typedef struct XrayTunStats {
   uint64_t tun_fd_write_loop_exits;
   uint64_t tun_fd_transient_io_errors;
   uint64_t udp_oversize_datagrams;
+  /* ABI 1.19: TUN path counters, always on, wrapping modulo 2^64; subtract
+   * two snapshots. Loop turns and stack polls; the fd pump's read calls,
+   * reads that would block (EAGAIN), and write calls (EAGAIN included). */
+  uint64_t tun_loop_turns;
+  uint64_t tun_stack_polls;
+  uint64_t tun_fd_read_calls;
+  uint64_t tun_fd_read_would_block;
+  uint64_t tun_fd_write_calls;
 } XrayTunStats;
 
 typedef enum XrayTunFdPacketFormat {
@@ -213,7 +221,7 @@ XrayStatus xray_core_set_tun_admission(
     XrayTunAdmissionRelease release, void *user_data, uint32_t timeout_ms,
     int32_t fail_open, XrayError **error);
 
-/* ABI 1.19. Kind of a line handed to the log callback: Xray-core's log
+/* ABI 1.21. Kind of a line handed to the log callback: Xray-core's log
  * severities, numbered as its Severity, and ACCESS for an access-log line. */
 typedef enum XrayLogLevel {
   XRAY_LOG_LEVEL_ERROR = 1,
@@ -263,6 +271,13 @@ typedef enum XrayFfiCapability {
   XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT = 1 << 30
 } XrayFfiCapability;
 
+/* A C enum constant is an int, so capability bits from 31 on are 64-bit
+ * macros instead. */
+/* ABI 1.18: xray_core_set_runtime_worker_threads. */
+#define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL
+/* ABI 1.20: xray_core_network_changed. */
+#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL
+
 /* ABI 1.9. Outcome written by xray_core_probe_outbound_url through an int32_t.
  * Failure kinds mirror the outbound health snapshot's lastFailureKind. */
 typedef enum XrayOutboundProbeFailureKind {
@@ -303,7 +318,8 @@ XrayStatus xray_profile_import_json(
 XrayCoreHandle *xray_core_new(XrayError **error);
 /* ABI 1.10. Host resource policy, independent of Xray JSON and TUN profiles.
  * Set before config load. Per Hysteria outbound: TCP 1..1024, UDP 1..128;
- * defaults 1024/128. All inbounds share these limits. Invalid calls change nothing.
+ * defaults 1024/128. A UDP session past its limit closes the least recently
+ * active one. All inbounds share these limits. Invalid calls change nothing.
  * Lifecycle call: do not race any other handle call. */
 XrayStatus xray_core_set_hysteria_stream_limits(
     XrayCoreHandle *handle, uint32_t max_tcp_streams,
@@ -315,6 +331,14 @@ XrayStatus xray_core_set_hysteria_stream_limits(
  * Lifecycle call: do not race any other handle call. */
 XrayStatus xray_core_set_tun_mtu(
     XrayCoreHandle *handle, uint32_t mtu, XrayError **error);
+/* ABI 1.18, RUNTIME_WORKER_THREADS. Worker threads of the handle's Tokio
+ * runtime, 1..=64, or 0 for the default, whatever the TUN runtime profile:
+ * one on iOS, the available parallelism within 1..=6 elsewhere. Set before
+ * config load. Invalid calls change nothing. A library whose cores share the
+ * process's one runtime leaves the bit out and refuses the call.
+ * Lifecycle call: do not race any other handle call. */
+XrayStatus xray_core_set_runtime_worker_threads(
+    XrayCoreHandle *handle, uint32_t worker_threads, XrayError **error);
 /* Searches dir first, then the process default geodata directories. */
 XrayStatus xray_core_set_geodata_search_dir(
     XrayCoreHandle *handle,
@@ -420,7 +444,7 @@ XrayStatus xray_core_rebind_hysteria(
     XrayCoreHandle *handle,
     uint64_t *accepted,
     XrayError **error);
-/* ABI 1.18, CONNECTION_MANAGEMENT. Reset the network after the device moved to
+/* ABI 1.21, CONNECTION_MANAGEMENT. Reset the network after the device moved to
  * another one: let go of the connections kept for later flows (HTTP/2 of gRPC
  * and XHTTP, an HTTP proxy's shared HTTP/2, Mux.Cool parents, VLESS testpre),
  * so no later flow rides one dialed before the call; forget the core's DNS
@@ -435,6 +459,31 @@ XrayStatus xray_core_rebind_hysteria(
 XrayStatus xray_core_reset_network(
     XrayCoreHandle *handle,
     uint64_t *closed,
+    XrayError **error);
+/* ABI 1.20, NETWORK_CHANGE. The OS network changed, Wi-Fi to cellular or back:
+ * the one call a host makes for the event. Nothing the core keeps of the old
+ * network serves a new flow.
+ * - Connections kept between flows are retired: Mux.Cool and XUDP, gRPC, XHTTP
+ *   over HTTP/1.1 and HTTP/2, an HTTP outbound's shared HTTP/2 connection,
+ *   MASQUE tunnels over HTTP/2, an XDRIVE storage's HTTP/1.1 and HTTP/2
+ *   connections, DNS over TCP and TLS. One carrying no flow is closed, as are
+ *   the VLESS testpre connections opened ahead; one carrying flows keeps them
+ *   until they end or fail and then closes. No flow is closed by the call.
+ * - Cached DNS answers are dropped, failures and serveStale answers included,
+ *   and the kept DNS-over-HTTPS and DNS-over-QUIC connections with them.
+ *   FakeDNS mappings stay.
+ * - What can move is moved, as by xray_core_rebind_wireguard and
+ *   xray_core_rebind_hysteria: wireguard_accepted and quic_accepted, both
+ *   required, receive the counts those calls return. Calling them as well is
+ *   not needed.
+ * Nonblocking and safe to repeat for every path update. XRAY_STATUS_OK with
+ * zero counts when no config is loaded, when nothing is live, and after stop.
+ * The call does not wait for the new network or start a connection.
+ * Concurrent with data-path calls, but not lifecycle/free. */
+XrayStatus xray_core_network_changed(
+    XrayCoreHandle *handle,
+    uint64_t *wireguard_accepted,
+    uint64_t *quic_accepted,
     XrayError **error);
 /* ABI 1.9, OUTBOUND_PROBE. Nonblocking, shared teardown preparation. Cancels
  * current AND future probes on a running core. ABI 1.12 also cancels preflight
@@ -476,7 +525,7 @@ XrayStatus xray_core_set_socket_protect_callback(
     XraySocketProtectCallback callback,
     void *user_data,
     XrayError **error);
-/* Set before config load. Since ABI 1.19 the files hold what the config's
+/* Set before config load. Since ABI 1.21 the files hold what the config's
  * `log` object asks for: error-log lines from its loglevel (default warning)
  * up, and access lines only when its access names a log, whose path is not
  * opened; a file that would get no line is not created. Each file is capped
@@ -486,7 +535,7 @@ XrayStatus xray_core_set_file_logging(
     const char *log_dir,
     int32_t enabled,
     XrayError **error);
-/* ABI 1.19, no capability bit: check the minor. Register before config load;
+/* ABI 1.21, no capability bit: check the minor. Register before config load;
  * lines then go to callback and no log file is opened. The config's `log`
  * object filters them as it filters the files. callback runs on the core's
  * log thread, one line at a time and in order, never on a data-path thread;

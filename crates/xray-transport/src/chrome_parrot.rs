@@ -21,7 +21,7 @@ use rustls::client::{
     ClientHelloApplicationProtocol, ClientHelloCertificateCompressionAlgorithms,
     ClientHelloCipherSuites, ClientHelloContext, ClientHelloCustomizer, ClientHelloExactExtension,
     ClientHelloExactExtensions, ClientHelloExtensionOrder, ClientHelloExtensionPlan,
-    ClientHelloKeySharePlan, ClientHelloPlan, ClientHelloSupportedGroups,
+    ClientHelloKeySharePlan, ClientHelloPlan, ClientHelloRawExtensions, ClientHelloSupportedGroups,
     ClientHelloSupportedVersions,
 };
 use rustls::{CertificateCompressionAlgorithm, CipherSuite, Error as RustlsError, NamedGroup};
@@ -29,7 +29,8 @@ use rustls::{CertificateCompressionAlgorithm, CipherSuite, Error as RustlsError,
 use crate::sudoku::gorand::{crypto_rand_int63, GoRand};
 use crate::utls_profiles::ECH_GREASE_BORING;
 use crate::utls_shaping::{
-    application_settings_for, encrypted_client_hello_payload, signature_algorithms_payload,
+    application_settings_for, encrypted_client_hello_payload, push_exact_or_raw_extension,
+    signature_algorithms_payload,
 };
 
 /// quic-go's `chromeMaxIdleTimeout`
@@ -65,9 +66,10 @@ const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 const EXT_APPLICATION_SETTINGS: u16 = 0x44cd;
 const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
+const EXT_TRUST_ANCHORS: u16 = 0xca34;
 
 /// The spec's extensions in its own order, before the shuffle
-const EXTENSIONS: [u16; 11] = [
+const EXTENSIONS: [u16; 12] = [
     EXT_SERVER_NAME,
     EXT_SUPPORTED_GROUPS,
     EXT_SIGNATURE_ALGORITHMS,
@@ -79,6 +81,23 @@ const EXTENSIONS: [u16; 11] = [
     EXT_QUIC_TRANSPORT_PARAMETERS,
     EXT_APPLICATION_SETTINGS,
     EXT_ENCRYPTED_CLIENT_HELLO,
+    EXT_TRUST_ANCHORS,
+];
+
+/// Chrome's trust anchor IDs, in the extension's 16-bit length-prefixed list.
+const TRUST_ANCHORS: [u8; 186] = [
+    0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06, 0x05, 0x82,
+    0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f,
+    0x05, 0x82, 0xdf, 0x13, 0x02, 0x12, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x13, 0x05, 0x82, 0xdf, 0x13,
+    0x02, 0x14, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07, 0x08, 0x83, 0x9a, 0x64, 0x8c,
+    0x9b, 0x2d, 0x01, 0x08, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x08, 0x83, 0x9a,
+    0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08,
+    0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01,
+    0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
+    0x2d, 0x01, 0x13, 0x04, 0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09, 0x04, 0x04, 0xd6, 0x79,
+    0x09, 0x05, 0x04, 0xd6, 0x79, 0x09, 0x06, 0x04, 0xd6, 0x79, 0x09, 0x07, 0x04, 0xd6, 0x79, 0x09,
+    0x08, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6, 0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c,
+    0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04, 0xd6, 0x79, 0x09, 0x0f,
 ];
 
 /// What rustls would add on its own and the spec does not carry
@@ -133,7 +152,7 @@ struct HelloDraws {
 /// `ShuffleChromeTLSExtensions` for a spec without GREASE, padding or
 /// pre-shared key extensions: a plain shuffle with
 /// `rand.New(rand.NewSource(seed))`
-fn shuffled_extensions(seed: i64) -> [u16; 11] {
+fn shuffled_extensions(seed: i64) -> [u16; 12] {
     let mut order = EXTENSIONS;
     GoRand::new(seed).shuffle(&mut order);
     order
@@ -192,7 +211,7 @@ impl ClientHelloCustomizer for ChromeQuicHello {
             NamedGroup::secp256r1,
             NamedGroup::secp384r1,
         ];
-        let exact = vec![
+        let mut exact = vec![
             ClientHelloExactExtension::new(
                 EXT_SIGNATURE_ALGORITHMS,
                 signature_algorithms_payload(&SIGNATURE_ALGORITHMS)?,
@@ -210,8 +229,15 @@ impl ClientHelloCustomizer for ChromeQuicHello {
                 .map(|protocol| ClientHelloApplicationProtocol::new(protocol.to_vec(), Vec::new()))
                 .collect::<Result<Vec<_>, _>>()?,
         )?;
+        let mut raw = Vec::new();
+        push_exact_or_raw_extension(
+            &mut exact,
+            &mut raw,
+            EXT_TRUST_ANCHORS,
+            TRUST_ANCHORS.to_vec(),
+        )?;
 
-        let plan = ClientHelloPlan::new()
+        let mut plan = ClientHelloPlan::new()
             .with_cipher_suites(ClientHelloCipherSuites::try_from(vec![
                 CipherSuite::TLS13_AES_128_GCM_SHA256,
                 CipherSuite::TLS13_AES_256_GCM_SHA384,
@@ -244,11 +270,13 @@ impl ClientHelloCustomizer for ChromeQuicHello {
             )?)
             .with_exact_extensions(ClientHelloExactExtensions::try_from(exact)?)
             .with_application_settings(application_settings);
+        if !raw.is_empty() {
+            plan = plan.with_raw_extensions(ClientHelloRawExtensions::try_from(raw)?);
+        }
         #[cfg(test)]
-        let plan = match &self.draws {
-            Some(draws) => plan.with_random(draws.random),
-            None => plan,
-        };
+        if let Some(draws) = &self.draws {
+            plan = plan.with_random(draws.random);
+        }
         Ok(Some(plan))
     }
 }
@@ -379,7 +407,7 @@ mod tests {
     /// extension takes every place.
     #[test]
     fn the_extension_order_is_drawn_per_connection() {
-        let mut seen = [[false; 11]; 11];
+        let mut seen = [[false; 12]; 12];
         let mut orders = std::collections::HashSet::new();
         for _ in 0..400 {
             let order = shuffled_extensions(ChromeQuicHello::default().shuffle_seed().unwrap());
