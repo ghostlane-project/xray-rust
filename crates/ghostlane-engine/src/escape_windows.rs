@@ -65,6 +65,8 @@ mod tests {
     use serde_json::{json, Map};
 
     use super::*;
+    use crate::escape::Escape;
+    use crate::moves::leaving_from;
 
     fn bind_of(interface: &str) -> Bind {
         Bind {
@@ -138,6 +140,23 @@ mod tests {
         let raw = i64::try_from(socket.as_raw_socket()).unwrap();
         binder.bind(raw).unwrap();
         assert_eq!(windows_interface::unicast_if_of(raw, false).unwrap(), index);
+    }
+
+    /// What `moves.rs` asks: by the interface of the default route, a socket
+    /// would leave from the address an unbound one is given.
+    #[test]
+    fn a_bound_socket_is_given_its_interfaces_address() {
+        let address = leaving_from(None);
+        assert!(address.is_some(), "the machine has a network");
+        let by_interface = |index: u32| {
+            let name = index.to_string();
+            let binder = open(&bind_of(&name), &Events::to(Box::new(std::io::sink()))).ok()?;
+            leaving_from(Some(&Escape::with_binder(name, binder)))
+        };
+        assert!(
+            (1..=2000).any(|index| by_interface(index) == address),
+            "no interface gives a socket bound to it {address:?}"
+        );
     }
 
     #[test]

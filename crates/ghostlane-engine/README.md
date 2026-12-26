@@ -103,6 +103,25 @@ The process is gone within two seconds of being told to stop: it closes what
 it holds, prints `ended`, and exits; if a half does not stop in time the
 process ends anyway.
 
+## Another network
+
+A computer changes networks under a running line: another Wi-Fi, a cable, a
+wake from sleep. Once a second the engine asks the system which address the
+line's sockets would leave from, by the interface of `bind` when the session
+names one; nothing is sent for it.
+
+- The address is no longer the computer's, or the computer slept: every flow
+  is closed, so that the programs behind them dial again at once, and the next
+  ones are dialed anew.
+- The line would leave from another address while the old one is still there, or
+  the network went away and came back as it was: the flows are left alone, and
+  only the connections kept between flows and the cached DNS answers are let
+  go.
+
+Each of the two is one `log` line whose `source` is `engine`. The parent keeps
+one part: `bind` names an interface, so for another interface the session is
+started anew. A room is not watched: it finds a dead path by itself.
+
 ## Events
 
 One JSON object per line on stdout. The `event` field names the kind, and

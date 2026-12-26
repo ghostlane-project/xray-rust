@@ -42,7 +42,12 @@
 #   5. the one-shots: `probe` through the line, `olc-check` of the `none`
 #      room, each one line;
 #   6. a session that names an interface that is not there ends with a
-#      `bind` failure.
+#      `bind` failure;
+#   7. the computer moves to another network: out0 loses its address and is
+#      given another while a flow is open. The engine closes the flow, which
+#      nothing else would end, and the next one leaves from the new address;
+#   8. the network goes away for a few seconds and comes back as it was: the
+#      flow that was open is left alone and still carries.
 #
 # And the control, without which the cases prove nothing: the line without
 # `bind` cannot fetch, and tun0's counter grows.
@@ -634,6 +639,93 @@ last = engine.events[-1] if engine.events else {}
 if not check(status == 1 and last.get("event") == "ended" and last.get("code") == "bind"
              and last.get("message") == "interface `eth9` does not exist",
              "a missing interface: `ended` failed with code bind"):
+    engine.show()
+
+def ip(*words):
+    subprocess.run(["ip", *words], check=True)
+
+
+def leave(address):
+    """out0 without `address`, and without the way out that went by it."""
+    ip("addr", "del", address + "/24", "dev", "out0")
+
+
+def join(address):
+    ip("addr", "add", address + "/24", "dev", "out0")
+    ip("route", "replace", "default", "via", "10.231.0.1", "dev", "out0")
+
+
+def opened(port):
+    """A flow through the line to the origin that has asked for nothing yet."""
+    conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+    conn.sendall(b"\x05\x01\x00")
+    conn.recv(2)
+    conn.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("10.232.0.30") + struct.pack(">H", 80))
+    return conn if conn.recv(10)[1:2] == b"\x00" else None
+
+
+def said_of_the_network(engine):
+    return engine.until(lambda event: event.get("event") == "log" and event.get("source") == "engine"
+                        and event["line"].startswith("the network changed"), 10)
+
+
+# The tunnel's device holds an address, as a real one does: Linux lends it to
+# a socket bound to an interface that has none.
+ip("addr", "add", "10.233.0.2/32", "dev", "tun0")
+
+# 7. Another network under the same interface: the flow of the old address is
+# closed and the next one leaves from the new address.
+before = sent()
+engine = Engine("run", "--session", session("moves", line(21084, True)))
+ready = engine.until(lambda event: event.get("event") == "ready", 20)
+flow = opened(21084) if ready else None
+check(flow is not None, "a move: a flow is open")
+leave("10.231.0.2")
+join("10.231.0.77")
+closed = False
+if flow is not None:
+    flow.settimeout(10)
+    try:
+        closed = flow.recv(1) == b""
+    except ConnectionError:
+        closed = True
+    except OSError:
+        pass
+moved = check(closed, "a move: the flow of the old address is closed")
+moved = check(said_of_the_network(engine) is not None, "a move: the engine says so") and moved
+got = socks_fetch(21084, "10.232.0.30", 80, 10) if ready else None
+check(bool(got) and got.startswith(b"HTTP/1.1 200"), "a move: a fetch through the line passes")
+check(any(entry[:2] == ["carried", "10.231.0.77"] for entry in world("vless")), "a move: it left from the new address")
+status = engine.stop()
+quiet_tun(before, "a move")
+if not ended_well(engine, status, "a move") or not moved:
+    engine.show()
+leave("10.231.0.77")
+join("10.231.0.2")
+
+# 8. The network goes away and comes back as it was: the flow lives on.
+before = sent()
+engine = Engine("run", "--session", session("blinks", line(21085, True)))
+ready = engine.until(lambda event: event.get("event") == "ready", 20)
+flow = opened(21085) if ready else None
+check(flow is not None, "a network that blinks: a flow is open")
+leave("10.231.0.2")
+time.sleep(3)
+join("10.231.0.2")
+stayed = check(said_of_the_network(engine) is not None, "a network that blinks: the engine says so")
+got = b""
+if flow is not None:
+    flow.settimeout(15)
+    try:
+        flow.sendall(b"GET / HTTP/1.1\r\nHost: 10.232.0.30\r\nConnection: close\r\n\r\n")
+        while more := flow.recv(65536):
+            got += more
+    except OSError:
+        pass
+stayed = check(got.endswith(b"the world says hello\n"), "a network that blinks: the flow lives on") and stayed
+status = engine.stop()
+quiet_tun(before, "a network that blinks")
+if not ended_well(engine, status, "a network that blinks") or not stayed:
     engine.show()
 
 # Every name was asked from out0.

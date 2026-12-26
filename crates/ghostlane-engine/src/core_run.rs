@@ -3,6 +3,7 @@
 //! its log lines and the parser's remarks become events, and its sockets go
 //! through the session's way out when there is one.
 
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,12 +16,13 @@ use xray_core_rs::{Core, RuntimeLogKind, RuntimeLogger, TunRuntimeOptions};
 use xray_transport::TransportDialer;
 
 use crate::events::{Diagnostic, Event, FailureCode, Inbound, Level, Severity, Source};
-use crate::{Ctx, Failure};
+use crate::{moves, Ctx, Failure};
 
 /// A running core line.
 pub struct CoreLine {
     core: Core,
     inbounds: Vec<Inbound>,
+    ctx: Ctx,
 }
 
 fn parse(config: &Value, geodata_dir: Option<&Path>) -> Result<ParsedConfig, ConfigParseError> {
@@ -150,7 +152,11 @@ impl CoreLine {
                 Some(Inbound { tag, address })
             })
             .collect();
-        Ok(Self { core, inbounds })
+        Ok(Self {
+            core,
+            inbounds,
+            ctx: ctx.clone(),
+        })
     }
 
     /// The listeners, each where it was bound.
@@ -163,6 +169,12 @@ impl CoreLine {
     #[must_use]
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    /// Tells the core when the computer moves to another network
+    /// (`moves.rs`), for as long as this is polled.
+    pub async fn follow_network(&self) -> Infallible {
+        moves::follow(&self.core, &self.ctx).await
     }
 
     /// Stops the core: its listeners close and its flows end.

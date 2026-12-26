@@ -120,6 +120,8 @@ mod tests {
     use serde_json::{json, Map};
 
     use super::*;
+    use crate::escape::Escape;
+    use crate::moves::leaving_from;
 
     fn bind(interface: &str, more: Map<String, serde_json::Value>) -> Bind {
         Bind {
@@ -320,5 +322,17 @@ mod tests {
             connects(&fd, peer, Duration::from_secs(8))
         });
         assert!(reached, "no address answered through {interface}");
+    }
+
+    /// What `moves.rs` asks: by the interface of the default route, a socket
+    /// would leave from the address an unbound one is given.
+    #[test]
+    fn a_bound_socket_is_given_its_interfaces_address() {
+        let interface = default_interface();
+        let binder = open(&bind(&interface, Map::new()), &quiet()).expect("the default interface");
+        let bound = Escape::with_binder(interface, binder);
+        let address = leaving_from(None);
+        assert!(address.is_some(), "the machine has a network");
+        assert_eq!(leaving_from(Some(&bound)), address);
     }
 }
