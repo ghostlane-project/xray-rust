@@ -4529,6 +4529,29 @@ selection with no domains, which then matches no name. Rules are ordered,
 selectors inside a rule are ANDed, and a miss Hijacks A/AAAA and Returns an
 empty NOERROR response for other types.
 
+`rewriteFallbacks`, which Xray-core does not have, names who else is asked
+when the server at `rewriteAddress` does not do its work:
+
+```json
+{
+  "rewriteAddress": "192.168.1.1",
+  "rewritePort": 53,
+  "rewriteFallbacks": ["77.88.8.8", "9.9.9.9", "2620:fe::fe"]
+}
+```
+
+It is an array of up to 7 IP addresses, asked at `rewritePort`, and needs a
+`rewriteAddress` that is an IP address and a nonzero `rewritePort`; repeats are
+dropped. It is no rotation: a Direct query over UDP, a client's or the core's
+own, goes to one server while that one answers. When it refuses (REFUSED) or
+fails (SERVFAIL) to look an address up, cannot be reached, or has said nothing
+for 400 ms, the same query goes to the others 50 ms apart, and the first that
+looks the name up answers it. That server is asked first from then on, unless
+the one before it was only slow or answered SERVFAIL. NXDOMAIN is an answer. A
+query ends after two seconds. Direct queries over TCP go to the server asked
+first at that moment. Each socket takes one permit of the core's DNS socket
+budget; with none left the others are not asked.
+
 Lower-case `qtype` remains an input-only compatibility alias and emits a
 warning; supplying non-null `qType` and `qtype` together is rejected as
 ambiguous. The former `Reject` action is also accepted with a warning and maps

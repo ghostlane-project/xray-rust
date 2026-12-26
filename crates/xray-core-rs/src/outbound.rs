@@ -90,6 +90,7 @@ use xray_transport::{
 };
 use zeroize::Zeroizing;
 
+use crate::dns_servers::DnsServers;
 use crate::policy::effective_policy_for_level;
 use crate::{CompiledDnsOutboundPolicy, CoreError};
 pub(crate) use proxy_protocol::InboundSource;
@@ -356,6 +357,8 @@ struct DnsOutboundPayload {
     runtime_identity: u64,
     settings: DnsOutboundSettings,
     policy: CompiledDnsOutboundPolicy,
+    /// Set when `rewriteFallbacks` gives the outbound more than one server.
+    servers: Option<Arc<DnsServers>>,
     stream_network: Network,
     tcp_connector: DnsTcpConnector,
     happy_eyeballs: DnsHappyEyeballsMode,
@@ -517,6 +520,21 @@ pub(crate) struct SelectedUdpSessionOutbound {
     pub(crate) tag: Option<String>,
 }
 
+/// The servers of an outbound with `rewriteFallbacks`: they need an address
+/// and a port of the first one, which the config parser asks for.
+fn dns_outbound_servers(settings: &DnsOutboundSettings) -> Option<DnsServers> {
+    let (Some(TargetAddr::Ip(first)), port @ 1..) =
+        (settings.rewrite_address.as_ref(), settings.rewrite_port)
+    else {
+        return None;
+    };
+    let others = settings.rewrite_fallbacks.iter();
+    DnsServers::new(
+        SocketAddr::new(*first, port),
+        others.map(|address| SocketAddr::new(*address, port)),
+    )
+}
+
 impl DnsOutbound {
     #[cfg(test)]
     pub(crate) fn new(settings: DnsOutboundSettings) -> Self {
@@ -564,6 +582,7 @@ impl DnsOutbound {
         conn_idle_timeout: Duration,
     ) -> Self {
         let policy = CompiledDnsOutboundPolicy::new(&settings);
+        let servers = dns_outbound_servers(&settings).map(Arc::new);
         let operation_timeout = conn_idle_timeout.min(DNS_OUTBOUND_HARD_OPERATION_TIMEOUT);
         Self {
             payload: Arc::new(DnsOutboundPayload {
@@ -571,6 +590,7 @@ impl DnsOutbound {
                     .fetch_add(1, Ordering::Relaxed),
                 settings,
                 policy,
+                servers,
                 stream_network,
                 tcp_connector,
                 happy_eyeballs,
@@ -586,6 +606,11 @@ impl DnsOutbound {
 
     pub fn policy(&self) -> &CompiledDnsOutboundPolicy {
         &self.payload.policy
+    }
+
+    /// The servers Direct queries choose from, when there is a choice.
+    pub(crate) fn servers(&self) -> Option<&Arc<DnsServers>> {
+        self.payload.servers.as_ref()
     }
 
     pub(crate) fn conn_idle_timeout(&self) -> Duration {
@@ -647,10 +672,15 @@ impl DnsOutbound {
     }
 
     /// Applies Xray's component-wise DNS rewrite while retaining the original
-    /// destination for every omitted field.
+    /// destination for every omitted field. With `rewriteFallbacks` the
+    /// address is the server that answers now.
     pub fn rewrite_target(&self, original: &Target) -> Target {
         let settings = self.settings();
-        let addr = settings.rewrite_address.as_ref().map_or_else(
+        let chosen = self
+            .servers()
+            .map(|servers| TargetAddr::Ip(servers.preferred().ip()));
+        let address = chosen.as_ref().or(settings.rewrite_address.as_ref());
+        let addr = address.map_or_else(
             || original.addr.clone(),
             |address| match address {
                 TargetAddr::Ip(ip) => RoutingTargetAddr::Ip(*ip),
