@@ -241,7 +241,7 @@ impl SocketOptions {
 /// buffer. The socket goes on, and the next datagram can be read at once.
 ///
 /// Windows turns the first kind off for the sockets that carry a connection
-/// ([`windows::ignore_refusals`]) and has no such setting for the second.
+/// (`windows::ignore_refusals`) and has no such setting for the second.
 #[must_use]
 pub fn concerns_one_datagram(error: &io::Error) -> bool {
     #[cfg(windows)]

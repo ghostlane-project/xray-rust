@@ -224,7 +224,9 @@ async fn authentication_headers_fail_closed_and_do_not_expose_auth() {
 async fn auth_deadline_and_caller_cancellation_close_pending_connection() {
     let (mut server, tls) = Mock::start(Mode::AuthStall);
     let mut config = server.config();
-    config.limits.operation_timeout = Duration::from_millis(100);
+    // The handshake comes first, and with 100 ms a busy machine did not get
+    // past it: the server had no connection to see closed.
+    config.limits.operation_timeout = Duration::from_secs(1);
     assert_eq!(
         HysteriaClient::connect(config, &tls).await.err(),
         Some(HysteriaError::Timeout)
