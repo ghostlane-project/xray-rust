@@ -2184,6 +2184,7 @@ dependencies = [
 name = "olc-client"
 version = "0.10.0"
 dependencies = [
+ "futures-util",
  "ghostlane-atomic64",
  "ghostlane-runtime",
  "libc",

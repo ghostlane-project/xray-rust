@@ -14,9 +14,9 @@
 //!   configured server is a public operator, the other operators follow at
 //!   its port ([`expand_dns_servers`]): an IPv6-only network still reaches
 //!   one;
-//! - it is not a rotation: every query goes to the preferred server, which
-//!   moves on only when a query to it goes unanswered; any answer, NXDOMAIN
-//!   included, is an answer;
+//! - it is not a rotation: every query goes to the preferred server, at
+//!   first the network's own; any answer, NXDOMAIN included, is an answer,
+//!   but for a refusal to look an address up;
 //! - after [`RING_DARK_AFTER`] unanswered queries with no answer between
 //!   them the ring is dark for [`RING_DARK_WINDOW`]: a lookup asks the host
 //!   first then, and the ring after it; an exchange (the direct DNS path)
@@ -24,10 +24,19 @@
 //! - each attempt is bounded: [`QUERY_TIMEOUT`] a query,
 //!   [`CONFIGURED_LOOKUP_BUDGET`] the configured servers,
 //!   [`SYSTEM_LOOKUP_BUDGET`] the host's resolver.
+//!
+//! Unlike Go, which waits a preferred server out and asks the next one with
+//! the next query: when the preferred server refuses, fails, or has said
+//! nothing for [`SLOW_ANSWER`], the same query goes to all the others too,
+//! [`HEAD_START`] apart in their order, and the first that looks the name up
+//! answers it. That one is preferred from then on, unless the first was
+//! merely slow (`Ring::ask`). Not all of them from the start: a query
+//! that leaves for eight operators at once is seen by the network and tells
+//! this client from others.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -43,6 +52,11 @@ pub const RING_DARK_AFTER: u32 = 3;
 pub const RING_DARK_WINDOW: Duration = Duration::from_secs(30);
 /// One query's wait (`dnsQueryTimeout`).
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the preferred server is waited for before the others are asked
+/// beside it.
+pub const SLOW_ANSWER: Duration = Duration::from_millis(400);
+/// How much later than the one before it in the list each other is asked.
+pub const HEAD_START: Duration = Duration::from_millis(50);
 /// The configured servers' whole attempt (`configuredLookupBudget`).
 pub const CONFIGURED_LOOKUP_BUDGET: Duration = Duration::from_secs(4);
 /// The host resolver's attempt (`systemLookupBudget`).
@@ -166,6 +180,8 @@ pub fn expand_dns_servers(servers: &[&str]) -> Vec<String> {
 pub(crate) struct Ring {
     servers: Vec<String>,
     preferred: AtomicUsize,
+    /// Whether the preferred server has ever answered.
+    proven: AtomicBool,
     /// Unanswered queries since the last answer.
     silences: AtomicU32,
     /// When `silences` reached [`RING_DARK_AFTER`].
@@ -177,6 +193,7 @@ impl Ring {
         (!servers.is_empty()).then(|| Self {
             servers,
             preferred: AtomicUsize::new(0),
+            proven: AtomicBool::new(false),
             silences: AtomicU32::new(0),
             dark_at: Mutex::new(None),
         })
@@ -206,17 +223,24 @@ impl Ring {
         *self.dark_at() = None;
     }
 
-    pub(crate) fn note_silence(&self, idx: usize) {
-        // Past a silent server once: two queries timing out on it together
-        // must not skip the one after it.
-        let _ = self.preferred.compare_exchange(
-            idx,
-            (idx + 1) % self.servers.len(),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+    /// A query nobody answered. The preferred server stays: all of them
+    /// were asked, so none is known to be better.
+    pub(crate) fn note_silence(&self) {
         if self.silences.fetch_add(1, Ordering::Relaxed) + 1 >= RING_DARK_AFTER {
             self.dark_at().get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Prefers the server at `to`, which has answered, if the one at `from`
+    /// still is the preferred one.
+    fn prefer(&self, from: usize, to: usize) {
+        let order = Ordering::Relaxed;
+        if self
+            .preferred
+            .compare_exchange(from, to, order, order)
+            .is_ok()
+        {
+            self.proven.store(true, order);
         }
     }
 
@@ -238,46 +262,161 @@ impl Ring {
         Err(unreachable(first))
     }
 
-    /// Sends `query` and reads one answer into `buf`, telling the ring how
-    /// it went: any answer is one; silence moves the ring on.
-    async fn ask(&self, query: &[u8], buf: &mut [u8]) -> io::Result<usize> {
+    /// One query's answer, from the preferred server or, when that one is no
+    /// use, from the first of the others that has one; telling the ring how
+    /// it went. A refusal stands when nobody does better.
+    async fn ask(self: &Arc<Self>, query: &[u8]) -> io::Result<Vec<u8>> {
         let (sock, idx) = self.dial().await?;
-        sock.send(query).await?;
+        let end = Instant::now() + QUERY_TIMEOUT;
         // A query still waiting when its lookup's budget ends it went
         // unanswered too.
         let mut waiting = Waiting {
             ring: self,
-            idx,
             done: false,
         };
-        let got = tokio::time::timeout(QUERY_TIMEOUT, sock.recv(buf)).await;
-        waiting.done = true;
-        match got {
-            Ok(Ok(n)) => {
-                if n > 0 {
-                    self.note_answer();
+        let query: Arc<[u8]> = query.into();
+        let mut own = tokio::task::JoinSet::new();
+        own.spawn(tokio::time::timeout_at(
+            end,
+            exchange_on(sock, query.clone()),
+        ));
+        let mut others = tokio::task::JoinSet::new();
+        let mut kept = Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
+        let slow = tokio::time::sleep(SLOW_ANSWER);
+        tokio::pin!(slow);
+        let mut asked_others = false;
+        let answer = loop {
+            let ask_others = tokio::select! {
+                Some(done) = own.join_next() => match done {
+                    Ok(Ok(Ok(answer))) if !refuses(&query, &answer) => break Some((idx, answer)),
+                    Ok(Ok(said)) => {
+                        kept = said;
+                        true
+                    }
+                    _ => true,
+                },
+                Some(done) = others.join_next() => {
+                    if let Ok(Some(answer)) = done {
+                        break Some(answer);
+                    }
+                    false
                 }
-                Ok(n)
+                () = &mut slow, if !asked_others => true,
+                else => break None,
+            };
+            if ask_others && !asked_others {
+                asked_others = true;
+                self.ask_others(idx, &query, end, &mut others);
             }
-            Ok(Err(e)) => Err(e),
-            Err(_) => {
-                self.note_silence(idx);
-                Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"))
+        };
+        waiting.done = true;
+        match answer {
+            Some((from, answer)) => {
+                self.note_answer();
+                if from == idx {
+                    self.prefer(idx, idx);
+                } else {
+                    self.judge(idx, from, own);
+                }
+                Ok(answer)
+            }
+            None => {
+                match &kept {
+                    Ok(_) => self.note_answer(),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => self.note_silence(),
+                    Err(_) => {}
+                }
+                kept
             }
         }
     }
+
+    /// Asks every server but the one at `idx`, [`HEAD_START`] apart in the
+    /// list's order from it on. A task ends with an answer about the name,
+    /// or with nothing.
+    fn ask_others(
+        &self,
+        idx: usize,
+        query: &Arc<[u8]>,
+        end: Instant,
+        others: &mut tokio::task::JoinSet<Option<(usize, Vec<u8>)>>,
+    ) {
+        let count = self.servers.len();
+        let mut wait = Duration::ZERO;
+        for i in 1..count {
+            let at = (idx + i) % count;
+            let (server, query, after) = (self.servers[at].clone(), query.clone(), wait);
+            others.spawn(async move {
+                tokio::time::sleep(after).await;
+                let sock = connect_udp(&server).await.ok()?;
+                let exchange = exchange_on(sock, query.clone());
+                let answer = tokio::time::timeout_at(end, exchange).await.ok()?.ok()?;
+                let told = !matches!(rcode(&answer), None | Some(RCODE_SERVFAIL | RCODE_REFUSED));
+                (told && answer.get(..2) == query.get(..2)).then_some((at, answer))
+            });
+            wait += HEAD_START;
+        }
+    }
+
+    /// The server at `from` answered in place of the one at `idx`. It is
+    /// preferred now if that one has already refused or failed (`own` is
+    /// over) or never answered anything, and when that one says nothing to
+    /// the end of its time; a server that was only slow with this name
+    /// stays.
+    fn judge(
+        self: &Arc<Self>,
+        idx: usize,
+        from: usize,
+        mut own: tokio::task::JoinSet<Result<io::Result<Vec<u8>>, tokio::time::error::Elapsed>>,
+    ) {
+        if own.is_empty() || !self.proven.load(Ordering::Relaxed) {
+            return self.prefer(idx, from);
+        }
+        let ring = self.clone();
+        tokio::spawn(async move {
+            if !matches!(own.join_next().await, Some(Ok(Ok(Ok(_))))) {
+                ring.prefer(idx, from);
+            }
+        });
+    }
+}
+
+/// Sends `query` on `sock` and reads one answer.
+async fn exchange_on(sock: UdpSocket, query: Arc<[u8]>) -> io::Result<Vec<u8>> {
+    sock.send(&query).await?;
+    let mut buf = vec![0u8; ANSWER_BUFFER];
+    let n = sock.recv(&mut buf).await?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// Whether `answer` refuses to look an address up.
+fn refuses(query: &[u8], answer: &[u8]) -> bool {
+    asks_address(query) && rcode(answer) == Some(RCODE_REFUSED)
+}
+
+/// An answer's response code.
+fn rcode(answer: &[u8]) -> Option<u8> {
+    answer.get(3).map(|b| b & 0x0f)
+}
+
+/// Whether a query's question is for an address (A or AAAA). A server that
+/// refuses another type (HTTPS, ANY) has still looked names up.
+fn asks_address(query: &[u8]) -> bool {
+    skip_name(query, 12)
+        .and_then(|at| query.get(at..at + 2))
+        .is_some_and(|t| matches!(u16::from_be_bytes([t[0], t[1]]), TYPE_A | TYPE_AAAA))
 }
 
 struct Waiting<'a> {
     ring: &'a Ring,
-    idx: usize,
     done: bool,
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.ring.note_silence(self.idx);
+            self.ring.note_silence();
         }
     }
 }
@@ -390,22 +529,17 @@ impl Resolver {
         self.ring().is_some()
     }
 
-    /// Sends `query` as it is to the preferred server and returns the
-    /// answer as sent (`Exchange`). A dark ring is asked all the same;
-    /// silence moves it on, and the query is not retried here, since the
-    /// resolver that sent it will.
+    /// Sends `query` as it is and returns the answer as sent (`Exchange`,
+    /// `Ring::ask`). A dark ring is asked all the same, and the query is
+    /// not retried here, since the resolver that sent it will.
     ///
     /// # Errors
     /// No servers, none reachable, the socket's error, or silence.
     pub async fn exchange(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         let ring = self.ring().ok_or_else(|| unreachable(None))?;
-        let mut buf = vec![0u8; ANSWER_BUFFER];
-        let n = ring
-            .ask(query, &mut buf)
+        ring.ask(query)
             .await
-            .map_err(|e| io::Error::new(e.kind(), format!("read answer: {e}")))?;
-        buf.truncate(n);
-        Ok(buf)
+            .map_err(|e| io::Error::new(e.kind(), format!("read answer: {e}")))
     }
 
     /// The addresses of `host`, IPv4 first (`LookupFamilies`): a literal is
@@ -479,7 +613,7 @@ fn no_addresses() -> io::Error {
 
 /// Both families on the servers, concurrently, within
 /// [`CONFIGURED_LOOKUP_BUDGET`]; an error unless some address came.
-async fn configured_lookup(ring: &Ring, host: &str) -> io::Result<Vec<IpAddr>> {
+async fn configured_lookup(ring: &Arc<Ring>, host: &str) -> io::Result<Vec<IpAddr>> {
     let both = async {
         let (v4, v6) = tokio::join!(
             lookup_family(ring, host, TYPE_A),
@@ -504,55 +638,35 @@ async fn configured_lookup(ring: &Ring, host: &str) -> io::Result<Vec<IpAddr>> {
 }
 
 /// One family, up to [`ATTEMPTS`] queries: an answer ends it, an empty or
-/// NXDOMAIN one too; a server failure or refusal tries again.
-///
-/// A silence costs no attempt while the ring still holds a server this
-/// lookup has not asked: the silence moved the ring on, so the query after
-/// it is that server's first, not a retry. The network's own servers stand
-/// at the head of the ring, and a cellular network usually names two; with
-/// both silent, two attempts used to end on them and never reach the public
-/// operator behind them, though the budget had a second left. The walk is
-/// still bounded by [`CONFIGURED_LOOKUP_BUDGET`], and a ring of one server
-/// is asked [`ATTEMPTS`] times as before.
-async fn lookup_family(ring: &Ring, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
-    // On the heap for the lookup's life, not in the future: both families
-    // run at once, and an array here put 8 KiB into every future that may
-    // look a name up, every SOCKS connection's task among them (gap 18).
-    let mut buf = vec![0u8; ANSWER_BUFFER];
+/// NXDOMAIN one too, and so does a refusal; a server failure or a silence
+/// tries again. A query has asked every server before it ends in silence
+/// ([`Ring::ask`]), so there is no list left to walk here.
+async fn lookup_family(ring: &Arc<Ring>, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
     let mut last = no_addresses();
-    let mut attempts = 0;
-    let mut passed = 0;
-    while attempts < ATTEMPTS {
-        attempts += 1;
+    for _ in 0..ATTEMPTS {
         let id: u16 = rand::random();
         let q = build_query(id, host, qtype)?;
-        match ring.ask(&q, &mut buf).await {
-            Ok(n) => {
-                let msg = &buf[..n];
-                match msg.get(3).map(|b| b & 0x0f) {
-                    Some(RCODE_SERVFAIL | RCODE_REFUSED) => {
-                        last = io::Error::other("server misbehaving");
-                        continue;
-                    }
-                    Some(RCODE_NXDOMAIN) if parse_answer(msg, id, qtype).is_some() => {
-                        return Err(no_addresses());
-                    }
-                    _ => {}
-                }
-                match parse_answer(msg, id, qtype) {
-                    Some(ips) => return Ok(ips),
-                    None => {
-                        last = io::Error::new(io::ErrorKind::InvalidData, "dns: malformed answer")
-                    }
-                }
-            }
+        let msg = match ring.ask(&q).await {
+            Ok(msg) => msg,
             Err(e) => {
-                if e.kind() == io::ErrorKind::TimedOut && passed + 1 < ring.servers.len() {
-                    passed += 1;
-                    attempts -= 1;
-                }
                 last = e;
+                continue;
             }
+        };
+        match rcode(&msg) {
+            Some(RCODE_REFUSED) => return Err(io::Error::other("server misbehaving")),
+            Some(RCODE_SERVFAIL) => {
+                last = io::Error::other("server misbehaving");
+                continue;
+            }
+            Some(RCODE_NXDOMAIN) if parse_answer(&msg, id, qtype).is_some() => {
+                return Err(no_addresses());
+            }
+            _ => {}
+        }
+        match parse_answer(&msg, id, qtype) {
+            Some(ips) => return Ok(ips),
+            None => last = io::Error::new(io::ErrorKind::InvalidData, "dns: malformed answer"),
         }
     }
     Err(last)
@@ -766,6 +880,20 @@ mod tests {
                     "[2620:fe::fe]:53",
                 ],
             ),
+            // The order the app asks for behind the network's own servers.
+            (
+                &["10.0.0.1:53,77.88.8.8:53,9.9.9.9:53"],
+                &[
+                    "10.0.0.1:53",
+                    "77.88.8.8:53",
+                    "9.9.9.9:53",
+                    "[2620:fe::fe]:53",
+                    "1.1.1.1:53",
+                    "[2606:4700:4700::1111]:53",
+                    "8.8.8.8:53",
+                    "[2001:4860:4860::8888]:53",
+                ],
+            ),
         ];
         for (input, want) in cases {
             let got = expand_dns_servers(input);
@@ -782,12 +910,15 @@ mod tests {
     }
 
     /// A DNS server on loopback: it answers A queries with `Answer`, says
-    /// NXDOMAIN, or keeps quiet, and counts what it was asked.
+    /// NXDOMAIN, refuses, keeps quiet, or says after a while that there is
+    /// no address, and counts what it was asked.
     #[derive(Clone, Copy)]
     enum Fake {
         Answer([u8; 4]),
         NxDomain,
+        Refused,
         Silent,
+        Slow(Duration),
     }
 
     struct FakeDns {
@@ -812,6 +943,8 @@ mod tests {
                     match mode {
                         Fake::Silent => continue,
                         Fake::NxDomain => r[3] = (r[3] & 0xf0) | RCODE_NXDOMAIN,
+                        Fake::Refused => r[3] = (r[3] & 0xf0) | RCODE_REFUSED,
+                        Fake::Slow(by) => tokio::time::sleep(by).await,
                         Fake::Answer(ip) => {
                             if u16::from_be_bytes([q[n - 4], q[n - 3]]) == TYPE_A {
                                 r[7] = 1;
@@ -865,7 +998,7 @@ mod tests {
             let r = Resolver::without_system(&srv.addr);
             let ring = r.ring().unwrap();
             for _ in 0..RING_DARK_AFTER {
-                ring.note_silence(0);
+                ring.note_silence();
             }
             assert!(ring.dark(Instant::now()));
             let q = build_query(0x1234, "a.ru", TYPE_A).unwrap();
@@ -880,27 +1013,126 @@ mod tests {
         .await;
     }
 
+    /// A silent server costs the first query a moment and the next none.
     #[tokio::test]
-    async fn a_silent_server_hands_the_next_query_to_the_one_after_it() {
+    async fn a_silent_server_gives_way_within_the_same_query() {
         crate::testing::bounded(async {
             let silent = FakeDns::start(Fake::Silent).await;
             let answering = FakeDns::start(Fake::Answer([10, 0, 0, 1])).await;
             let r = Resolver::without_system(&format!("{},{}", silent.addr, answering.addr));
             let q = build_query(0x1234, "a.ru", TYPE_A).unwrap();
-            let e = r.exchange(&q).await.unwrap_err();
-            assert!(e.to_string().starts_with("read answer: "), "{e}");
-            assert_eq!((silent.asked(), answering.asked()), (1, 0));
+            let start = Instant::now();
             r.exchange(&q).await.unwrap();
+            assert!(start.elapsed() < QUERY_TIMEOUT, "{:?}", start.elapsed());
             assert_eq!((silent.asked(), answering.asked()), (1, 1));
+            let start = Instant::now();
+            r.exchange(&q).await.unwrap();
+            assert!(start.elapsed() < SLOW_ANSWER, "{:?}", start.elapsed());
+            assert_eq!((silent.asked(), answering.asked()), (1, 2));
+        })
+        .await;
+    }
+
+    /// The network's own server that takes long over one name keeps its
+    /// place: names go on being asked of it alone. One that has stopped
+    /// answering loses it.
+    #[tokio::test]
+    async fn a_server_that_was_only_slow_stays_preferred() {
+        crate::testing::bounded(async {
+            let own = FakeDns::start(Fake::Slow(SLOW_ANSWER + Duration::from_millis(300))).await;
+            let other = FakeDns::start(Fake::Answer([10, 0, 0, 2])).await;
+            let r = Resolver::without_system(&format!("{},{}", own.addr, other.addr));
+            let ring = r.ring().unwrap();
+            let q = build_query(0x1234, "a.ru", TYPE_A).unwrap();
+            ring.prefer(0, 0);
+            r.exchange(&q).await.unwrap();
+            assert_eq!((own.asked(), other.asked()), (1, 1), "the other's answer");
+            tokio::time::sleep(QUERY_TIMEOUT).await;
+            assert_eq!(ring.preferred.load(Ordering::Relaxed), 0);
+
+            let silent = FakeDns::start(Fake::Silent).await;
+            let r = Resolver::without_system(&format!("{},{}", silent.addr, other.addr));
+            let ring = r.ring().unwrap();
+            ring.prefer(0, 0);
+            r.exchange(&q).await.unwrap();
+            assert_eq!(ring.preferred.load(Ordering::Relaxed), 0);
+            tokio::time::sleep(QUERY_TIMEOUT).await;
+            assert_eq!(ring.preferred.load(Ordering::Relaxed), 1);
+        })
+        .await;
+    }
+
+    /// The network's own server is the only one asked while it answers.
+    #[tokio::test]
+    async fn a_working_server_is_asked_alone() {
+        crate::testing::bounded(async {
+            let own = FakeDns::start(Fake::Answer([10, 0, 0, 1])).await;
+            let other = FakeDns::start(Fake::Answer([10, 0, 0, 2])).await;
+            let r = Resolver::without_system(&format!("{},{}", own.addr, other.addr));
+            r.lookup("space.example").await.unwrap();
+            assert_eq!((own.asked(), other.asked()), (2, 0));
+        })
+        .await;
+    }
+
+    /// A refusal is no answer about the name: the servers behind the one
+    /// that refused are asked, silent ones among them, and the one that
+    /// answered is preferred after it.
+    #[tokio::test]
+    async fn a_refusing_server_gives_way_to_one_that_answers() {
+        crate::testing::bounded(async {
+            let refusing = FakeDns::start(Fake::Refused).await;
+            let silent = FakeDns::start(Fake::Silent).await;
+            let answering = FakeDns::start(Fake::Answer([10, 0, 0, 1])).await;
+            let list = format!("{},{},{}", refusing.addr, silent.addr, answering.addr);
+            let r = Resolver::without_system(&list);
+            let q = build_query(0x1234, "a.ru", TYPE_A).unwrap();
+            for _ in 0..2 {
+                let resp = r.exchange(&q).await.unwrap();
+                assert_eq!(
+                    parse_answer(&resp, 0x1234, TYPE_A).unwrap(),
+                    vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
+                );
+            }
+            assert_eq!(
+                (refusing.asked(), silent.asked(), answering.asked()),
+                (1, 1, 2)
+            );
+            let r = Resolver::without_system(&list);
+            assert_eq!(
+                r.lookup("space.example").await.unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
+            );
+        })
+        .await;
+    }
+
+    /// With nobody to do better the refusal is the answer, and a refusal of
+    /// another type than an address asks nobody else.
+    #[tokio::test]
+    async fn a_refusal_stands_when_nobody_answers_better() {
+        crate::testing::bounded(async {
+            let first = FakeDns::start(Fake::Refused).await;
+            let second = FakeDns::start(Fake::Refused).await;
+            let r = Resolver::without_system(&format!("{},{}", first.addr, second.addr));
+            let https = build_query(7, "a.ru", 65).unwrap();
+            let resp = r.exchange(&https).await.unwrap();
+            assert_eq!(rcode(&resp), Some(RCODE_REFUSED));
+            assert_eq!((first.asked(), second.asked()), (1, 0));
+            let a = build_query(7, "a.ru", TYPE_A).unwrap();
+            let resp = r.exchange(&a).await.unwrap();
+            assert_eq!(rcode(&resp), Some(RCODE_REFUSED));
+            assert_eq!((first.asked(), second.asked()), (2, 1));
+            let e = r.lookup("space.example").await.unwrap_err();
+            assert!(e.to_string().ends_with("server misbehaving"), "{e}");
+            assert_eq!((first.asked(), second.asked()), (4, 3));
         })
         .await;
     }
 
     /// The network's two servers at the head of the ring, both silent, and
-    /// an operator behind them that answers: the lookup reaches it inside
-    /// the budget. Before, both attempts of each family ended on the two
-    /// silent servers and the lookup failed with "i/o timeout" at three
-    /// seconds, a second before the budget, without asking the third.
+    /// an operator behind them that answers: the lookup gets its answer in
+    /// the first query's time, and no server's silence is waited out.
     #[tokio::test]
     async fn two_silent_servers_do_not_hide_the_one_behind_them() {
         crate::testing::bounded(async {
@@ -911,11 +1143,13 @@ mod tests {
                 "{},{},{}",
                 first.addr, second.addr, answering.addr
             ));
+            let start = Instant::now();
             assert_eq!(
                 r.lookup("space.example").await.unwrap(),
                 vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
             );
-            // The families walk the ring together, one query each a server.
+            assert!(start.elapsed() < QUERY_TIMEOUT, "{:?}", start.elapsed());
+            // One query a family for each server.
             assert_eq!(
                 (first.asked(), second.asked(), answering.asked()),
                 (2, 2, 2)
