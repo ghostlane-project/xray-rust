@@ -1,5 +1,5 @@
 use ghostlane_atomic64::AtomicU64;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -147,6 +147,26 @@ impl ConnectionRegistry {
                 .map(|entry| entry.info.clone())
                 .collect(),
         }
+    }
+
+    /// Whether `flows` or more running TCP flows have one and the same target.
+    pub fn one_target_has(&self, flows: usize) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active.len() < flows {
+            return false;
+        }
+        let mut counts = HashMap::new();
+        let targets = state.active.values().map(|entry| &entry.info.target);
+        targets
+            .filter(|target| target.network == Network::Tcp)
+            .any(|target| {
+                let count = counts.entry(target).or_insert(0);
+                *count += 1;
+                *count >= flows
+            })
     }
 
     pub fn accounting_snapshot(&self) -> OutboundAccountingSnapshot {
@@ -451,6 +471,32 @@ mod tests {
             registry.close(id),
             Err(ConnectionCloseError::NotFound(id.get()))
         );
+    }
+
+    #[test]
+    fn the_flows_of_one_target_are_counted_together() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let udp = Target {
+            network: Network::Udp,
+            ..target()
+        };
+        let elsewhere = Target {
+            port: 8443,
+            ..target()
+        };
+        let open = |target| registry.register(None, None, target);
+        let _others = [open(udp.clone()), open(udp), open(elsewhere)];
+        let one = open(target());
+        assert!(registry.one_target_has(1));
+        assert!(!registry.one_target_has(2));
+
+        let two = open(target());
+        assert!(registry.one_target_has(2));
+        assert!(!registry.one_target_has(3));
+
+        two.finish();
+        assert!(!registry.one_target_has(2));
+        one.finish();
     }
 
     #[test]

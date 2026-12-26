@@ -17,12 +17,16 @@
 //! through a proxy). They turn each back to themselves on loopback, where a
 //! bound socket cannot go. [`Escape::refused`] finds it out, lets the dial be
 //! made once more unbound where that is safe, and says it in words where not.
+//! Not safe is what would come back here and be dialled again without end:
+//! through the tunnel this engine carries, or straight to its own port, where
+//! the other program sends whatever it takes over to that.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use xray_core_rs::ConnectionRegistry;
 use xray_transport::{SocketHandle, SocketProtector};
 
 use crate::events::{Event, Events, Level};
@@ -38,6 +42,11 @@ pub const TAKEN_OVER: &str =
 
 /// `WSAEADDRNOTAVAIL`, Windows' word for an address a socket cannot use.
 const NOT_AVAILABLE: i32 = 10049;
+
+/// So many flows to one target at once are one connection that comes back here
+/// each time it is let through. Its target is the peer's address, or the name
+/// sniffed in what this engine sends there.
+const LED_BACK: usize = 256;
 
 /// A socket as the system names it: a file descriptor on Unix, a `SOCKET`
 /// on Windows.
@@ -58,14 +67,17 @@ pub struct Escape {
     interface: String,
     binder: Arc<dyn Binder>,
     events: Option<Events>,
-    told: Arc<Told>,
+    shared: Arc<Shared>,
 }
 
-/// What the log was told of connections taken over: each once a session.
+/// What the clones of a way out have in common.
 #[derive(Default)]
-struct Told {
-    let_through: AtomicBool,
-    stuck: AtomicBool,
+struct Shared {
+    /// The flows of the session's core.
+    flows: OnceLock<Arc<ConnectionRegistry>>,
+    /// What the log was told of connections taken over: each once a session.
+    told_let_through: AtomicBool,
+    told_stuck: AtomicBool,
 }
 
 impl Escape {
@@ -94,8 +106,14 @@ impl Escape {
             interface: interface.into(),
             binder,
             events: None,
-            told: Arc::default(),
+            shared: Arc::default(),
         }
+    }
+
+    /// The session's core runs, and these are its flows.
+    pub fn carries(&self, flows: Arc<ConnectionRegistry>) {
+        // A session has one core.
+        let _ = self.shared.flows.set(flows);
     }
 
     /// The interface's name.
@@ -129,24 +147,35 @@ impl Escape {
     /// The other program dials the peer itself, by the machine's routes.
     /// Where they lead out as a bound socket does, that is as good as one.
     /// Where they lead into the tunnel this engine carries, its connection
-    /// would come back here and be dialled again, without end.
+    /// would come back here and be dialled again, without end. So it is where
+    /// that program sends what it takes over to this engine's own port, which
+    /// shows only once it came back.
     ///
     /// # Errors
-    /// [`TAKEN_OVER`] in that last case, else `refusal` as it is.
+    /// [`TAKEN_OVER`] in the last two cases, else `refusal` as it is.
     pub fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
-        let way = |bound: bool| address_towards(peer, bound.then_some(self)).ok();
-        self.answer(judge(&refusal, way), refusal)
+        let way = |bound: bool| address_towards(peer.ip(), bound.then_some(self)).ok();
+        let found = match judge(peer, &refusal, way) {
+            Found::LetThrough if self.is_led_back() => Found::Stuck,
+            found => found,
+        };
+        self.answer(found, refusal)
+    }
+
+    fn is_led_back(&self) -> bool {
+        let flows = self.shared.flows.get();
+        flows.is_some_and(|flows| flows.one_target_has(LED_BACK))
     }
 
     fn answer(&self, found: Found, refusal: io::Error) -> io::Result<()> {
         match found {
             Found::Refusal => Err(refusal),
             Found::LetThrough => {
-                self.say_once(&self.told.let_through, Level::Info, let_through);
+                self.say_once(&self.shared.told_let_through, Level::Info, let_through);
                 Ok(())
             }
             Found::Stuck => {
-                self.say_once(&self.told.stuck, Level::Warning, advice);
+                self.say_once(&self.shared.told_stuck, Level::Warning, advice);
                 // Not the refusal's kind, which says that there is no way.
                 Err(io::Error::other(format!("{TAKEN_OVER}: {refusal}")))
             }
@@ -199,8 +228,9 @@ enum Found {
 
 /// `way` is the address a datagram to the peer leaves from, bound or not, and
 /// `None` where there is no way.
-fn judge(refusal: &io::Error, way: impl Fn(bool) -> Option<IpAddr>) -> Found {
-    if refusal.raw_os_error() != Some(NOT_AVAILABLE) {
+fn judge(peer: SocketAddr, refusal: &io::Error, way: impl Fn(bool) -> Option<IpAddr>) -> Found {
+    // The system has the same word for port 0, which is nobody's.
+    if refusal.raw_os_error() != Some(NOT_AVAILABLE) || peer.port() == 0 {
         return Found::Refusal;
     }
     match way(true) {
@@ -283,6 +313,7 @@ mod tests {
     fn a_refusal_where_there_is_a_way_is_a_connection_taken_over() {
         let card = Some(IpAddr::from([192, 0, 2, 7]));
         let tunnel = Some(IpAddr::from([198, 18, 0, 1]));
+        let peer = SocketAddr::from(([203, 0, 113, 5], 443));
         for (bound, free, found) in [
             (card, card, Found::LetThrough),
             (card, tunnel, Found::Stuck),
@@ -291,14 +322,18 @@ mod tests {
             (None, None, Found::Refusal),
         ] {
             let way = |held: bool| if held { bound } else { free };
-            assert_eq!(judge(&not_available(), way), found, "{bound:?} {free:?}");
+            let said = judge(peer, &not_available(), way);
+            assert_eq!(said, found, "{bound:?} {free:?}");
         }
         // No network, timed out, refused by the peer, refused by a firewall.
         for other in [10051, 10060, 10061, 10013] {
             let refusal = io::Error::from_raw_os_error(other);
             let way = |_: bool| panic!("{other} says enough");
-            assert_eq!(judge(&refusal, way), Found::Refusal);
+            assert_eq!(judge(peer, &refusal, way), Found::Refusal);
         }
+        let nobody = SocketAddr::new(peer.ip(), 0);
+        let way = |_: bool| card;
+        assert_eq!(judge(nobody, &not_available(), way), Found::Refusal);
     }
 
     /// A dial that may go out through the other program is made once more;

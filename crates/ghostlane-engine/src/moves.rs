@@ -235,8 +235,8 @@ impl Behind {
 pub(crate) fn leaving_from(escape: Option<&Escape>) -> Option<IpAddr> {
     // Addresses kept for documentation: far away, and nobody's.
     let far = [
-        SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9)),
-        SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 9)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
     ];
     far.into_iter()
         .find_map(|peer| address_towards(peer, escape).ok())
@@ -245,11 +245,15 @@ pub(crate) fn leaving_from(escape: Option<&Escape>) -> Option<IpAddr> {
 /// The address a datagram to `peer` would leave from, by the way out when the
 /// session names one. A datagram socket that is given its peer is routed and
 /// sends nothing.
-pub(crate) fn address_towards(peer: SocketAddr, escape: Option<&Escape>) -> io::Result<IpAddr> {
+///
+/// It is asked at a port nobody uses: some programs refuse a datagram socket
+/// one that is used, 443 to keep browsers from QUIC.
+pub(crate) fn address_towards(peer: IpAddr, escape: Option<&Escape>) -> io::Result<IpAddr> {
     let any = match peer {
-        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
+    let peer = SocketAddr::new(peer, 9);
     let socket = UdpSocket::bind((any, 0))?;
     if let Some(escape) = escape {
         escape.bind(raw(&socket)?, Some(peer))?;

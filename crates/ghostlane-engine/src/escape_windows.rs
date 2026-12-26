@@ -194,7 +194,7 @@ mod tests {
 
         let mut nowhere = vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443))];
         let far = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
-        if address_towards(far, None).is_err() {
+        if address_towards(far.ip(), None).is_err() {
             nowhere.push(far);
         }
         for peer in nowhere {

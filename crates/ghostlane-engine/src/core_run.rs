@@ -122,6 +122,9 @@ impl CoreLine {
             TunRuntimeOptions::default(),
         )
         .map_err(|error| Failure::new(FailureCode::Config, error.to_string()))?;
+        if let Some(escape) = &ctx.escape {
+            escape.carries(core.connection_registry());
+        }
 
         let events = ctx.events.clone();
         let logger = RuntimeLogger::with_callback(parsed.log, move |kind, line| {

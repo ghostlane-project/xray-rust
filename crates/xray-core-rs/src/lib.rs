@@ -1148,6 +1148,11 @@ impl Core {
         self.connection_registry.snapshot()
     }
 
+    /// The running flows, for one that asks of them without the core at hand.
+    pub fn connection_registry(&self) -> Arc<ConnectionRegistry> {
+        Arc::clone(&self.connection_registry)
+    }
+
     pub fn outbound_accounting_snapshot(&self) -> OutboundAccountingSnapshot {
         self.connection_registry.accounting_snapshot()
     }
