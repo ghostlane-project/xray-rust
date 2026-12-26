@@ -41,7 +41,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             windows: false
-          - os: macos-15
+          - os: macos-26
             windows: false
           - os: windows-2025
             windows: true
