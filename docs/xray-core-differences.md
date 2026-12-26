@@ -1473,6 +1473,9 @@ differences:
   `dialerProxy` outbound.
 - A WireGuard peer endpoint that is a domain dials the first address its
   `domainStrategy` keeps. Xray-core picks one of them at random.
+- A WireGuard carrier whose receive fails is read again every 333 ms until the
+  tunnel ends. wireguard-go stops after ten failures in a row, and at once
+  after an error it takes for a lasting one.
 - Xray-core's outbound UDP sockets are IPv6 sockets that also carry IPv4, so
   its `customSockopt` entries for `udp4` never apply to them. Here a UDP
   socket has its destination's address family, and such entries apply to the

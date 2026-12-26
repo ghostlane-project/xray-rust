@@ -94,8 +94,8 @@ pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
 #[cfg(windows)]
 pub use socket_options::windows as windows_interface;
 pub use socket_options::{
-    CustomSocketOption, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
-    DEFAULT_TCP_KEEPALIVE_SECS,
+    concerns_one_datagram, CustomSocketOption, SocketOptions, SocketOptionsProtector,
+    SocketOptionsReport, DEFAULT_TCP_KEEPALIVE_SECS,
 };
 pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
 pub use tls::{
@@ -695,11 +695,28 @@ pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Windows alone reports to an unconnected socket what became of a datagram it
+/// sent. One that cannot be told not to is left to its reader
+/// ([`concerns_one_datagram`]).
+fn ignore_refusals(socket: &StdUdpSocket) {
+    #[cfg(windows)]
+    let _ =
+        socket_options::windows::ignore_refusals(SocketHandle::from_std_udp_socket(socket).raw());
+    #[cfg(not(windows))]
+    let _ = socket;
+}
+
 /// Protect a bound UDP socket before async registration or any network I/O.
+///
+/// Every carrier's socket comes through here (or
+/// [`protect_std_udp_socket_to`]) and outlives the network's answer to one of
+/// its datagrams: Windows is told to keep those to itself. The sockets of one
+/// DNS question go through [`protect_udp_socket`] and hear them, as a quick no.
 pub fn protect_std_udp_socket(
     socket: &StdUdpSocket,
     socket_protector: Option<&dyn SocketProtector>,
 ) -> Result<(), TransportError> {
+    ignore_refusals(socket);
     if let Some(protector) = socket_protector {
         protector
             .protect(SocketHandle::from_std_udp_socket(socket))
@@ -728,6 +745,7 @@ pub fn protect_std_udp_socket_to(
     peer: SocketAddr,
     socket_protector: Option<&dyn SocketProtector>,
 ) -> Result<(), TransportError> {
+    ignore_refusals(socket);
     if let Some(protector) = socket_protector {
         protector
             .protect_to(SocketHandle::from_std_udp_socket(socket), peer)

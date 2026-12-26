@@ -34,8 +34,8 @@ use crate::quic_congestion::{
     SwitchedFactory, STANDARD_RUNS_XRAY_BBR,
 };
 use crate::{
-    canonicalize_socket_addr, memory_class, HappyEyeballsConfig, MemoryClass, SocketHandle,
-    SocketProtector, TransportError,
+    canonicalize_socket_addr, memory_class, HappyEyeballsConfig, MemoryClass, SocketProtector,
+    TransportError,
 };
 
 const QUIC_V1: u32 = 0x0000_0001;
@@ -1891,12 +1891,7 @@ fn protect_quic_socket(
     socket: &StdUdpSocket,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<(), H3Error> {
-    if let Some(protector) = protector {
-        protector
-            .protect(SocketHandle::from_std_udp_socket(socket))
-            .map_err(TransportError::SocketProtection)?;
-    }
-    Ok(())
+    Ok(crate::protect_std_udp_socket(socket, protector)?)
 }
 
 struct ExchangeShared {

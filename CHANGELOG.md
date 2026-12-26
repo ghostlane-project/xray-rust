@@ -17,6 +17,14 @@ long-term supported release series.
   gone costs one slow lookup. Its own word about a name always stands. Without
   the field nothing changes. The rooms' resolver now also has another server look a name up when
   the first one fails to (SERVFAIL), as it already had for a refusal.
+- A UDP carrier on Windows outlives its server's restart. The network's answer
+  to a datagram sent earlier (its port is closed, its time to live ran out) is
+  there the error of the socket's next receive, and WireGuard's carrier and
+  mKCP's took it for their socket's end: a WireGuard tunnel heard nothing more
+  until it was started again. Carriers' sockets are now told to keep such
+  answers to themselves, as Go's are, and a datagram larger than the buffer is
+  passed over. On every system a WireGuard carrier whose receive fails is read
+  again, three times a second, until the tunnel ends.
 - A geosite list takes about a third of the memory it did. The names of a rule
   lie one after another in one buffer behind a table of five bytes a slot,
   where each used to be an allocation of its own in a hash set, and a list is
