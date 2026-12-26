@@ -9,26 +9,26 @@
 //! keepalive gives it up, a minute later or never.
 //!
 //! So once a second the system is asked which address a socket of the line
-//! would leave from ([`leaving_from`]), and [`Place`] makes of the answers
-//! one of two things the core is told:
+//! would leave from ([`leaving_from`]):
 //!
-//! - An address flows left from is gone, or the computer slept: what runs is
-//!   dead. The flows are closed, so that the programs behind them dial again
-//!   at once, and nothing the core kept serves a new one
-//!   (`Core::reset_network`).
-//! - The way out is another one while the old address is still here, or the
-//!   network went away and came back as it was: what runs may live on and is
-//!   left alone; only what is kept between flows is let go
-//!   (`Core::network_changed`).
+//! - The way out is another one, or the network went away and came back
+//!   ([`Place`]): what is kept between flows is let go, so that none of it
+//!   serves a new one (`Core::network_changed`).
+//! - An address is no longer the computer's: the flows that left from it are
+//!   dead ([`Behind`]). They are closed, so that the programs behind them dial
+//!   again at once. The others are left alone: a Wi-Fi that goes off beside a
+//!   cable ends nothing that runs over the cable.
+//! - The computer slept: whatever ran is dead (`Core::reset_network`).
 //!
 //! A line only. A room finds a dead path by itself and joins anew.
 
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::ops::Range;
 use std::time::Duration;
 
-use xray_core_rs::Core;
+use xray_core_rs::{ConnectionId, Core};
 
 use crate::escape::{Escape, RawSocket};
 use crate::events::Level;
@@ -48,28 +48,62 @@ const IPV6_ALONE: u32 = 10;
 pub async fn follow(core: &Core, ctx: &Ctx) -> Infallible {
     let escape = ctx.escape.as_ref();
     let mut place = Place::default();
-    place.look(leaving_from(escape), false, held);
+    let mut behind = Behind::default();
+    place.look(leaving_from(escape), false);
     loop {
         let due = uptime() + EVERY;
         tokio::time::sleep(EVERY).await;
         let slept = uptime().saturating_sub(due) > SLEPT;
-        let line = match place.look(leaving_from(escape), slept, held) {
-            Found::Same => continue,
-            Found::Another => {
-                core.network_changed();
-                "the network changed: new connections leave by it".to_owned()
+        let found = place.look(leaving_from(escape), slept);
+        if place.away {
+            // Nothing that is closed now could dial again.
+            continue;
+        }
+        if found == Found::Slept {
+            behind.stays.clear();
+            let closed = core.reset_network().closed_connections;
+            let line = format!("the computer slept: closed the connections it had ({closed})");
+            ctx.events.log(Level::Info, line);
+            continue;
+        }
+        if let Found::Another(before) = found {
+            core.network_changed();
+            // Once the core is told: a flow that came in between may be on
+            // what was kept, and is counted with the old ones.
+            if let Some(before) = before {
+                behind.leave(before, &flows(core));
             }
-            Found::Gone => format!(
-                "the network changed: closed the connections of the old one ({})",
-                core.reset_network().closed_connections
-            ),
-            Found::Slept => format!(
-                "the computer slept: closed the connections it had ({})",
-                core.reset_network().closed_connections
-            ),
-        };
-        ctx.events.log(Level::Info, line);
+        }
+        let closed = close(core, &behind.lost(held));
+        if closed > 0 {
+            let line =
+                format!("the network changed: closed the connections of the old one ({closed})");
+            ctx.events.log(Level::Info, line);
+        } else if found != Found::Same {
+            let line = "the network changed: new connections leave by it".to_owned();
+            ctx.events.log(Level::Info, line);
+        }
     }
+}
+
+/// The flows of `core`, in the order they came.
+fn flows(core: &Core) -> Vec<ConnectionId> {
+    let running = core.connection_snapshot().connections;
+    running.into_iter().map(|flow| flow.id).collect()
+}
+
+/// Closes the flows of `core` whose numbers are in one of `lost`, and says
+/// how many there were.
+fn close(core: &Core, lost: &[Range<u64>]) -> usize {
+    if lost.is_empty() {
+        return 0;
+    }
+    let is_lost = |flow: &ConnectionId| lost.iter().any(|flows| flows.contains(&flow.get()));
+    flows(core)
+        .into_iter()
+        .filter(is_lost)
+        .filter(|flow| core.close_connection(*flow).is_ok())
+        .count()
 }
 
 /// The time since the computer started, its sleeps among it. Nobody sets this
@@ -104,12 +138,9 @@ fn uptime() -> Duration {
 enum Found {
     /// The line leaves as it did, or there is no network to leave by.
     Same,
-    /// It leaves by another way while the old one is still here, or the
-    /// network was away: what runs may live on, what is kept is not to serve
-    /// a new flow.
-    Another,
-    /// An address the line left from is the computer's no more.
-    Gone,
+    /// It leaves by another way than it did, from the address named here, or
+    /// the network was away.
+    Another(Option<IpAddr>),
     /// The computer slept.
     Slept,
 }
@@ -120,10 +151,6 @@ struct Place {
     /// The last address found. While there is no network it stays: what comes
     /// after is held to it.
     address: Option<IpAddr>,
-    /// The IPv4 addresses before it that were still here when the way out
-    /// moved on: flows may live on them. An IPv6 one goes by itself within
-    /// days of a computer that stays where it is, so none is kept.
-    older: Vec<IpAddr>,
     /// There was no network at the last look.
     away: bool,
     /// The looks since the last IPv4 address that found IPv6 alone.
@@ -134,9 +161,8 @@ struct Place {
 
 impl Place {
     /// One look: `now` is the address a socket of the line would leave from,
-    /// `slept` whether the computer slept since the look before, and `held`
-    /// whether an address is the computer's.
-    fn look(&mut self, now: Option<IpAddr>, slept: bool, held: impl Fn(IpAddr) -> bool) -> Found {
+    /// and `slept` whether the computer slept since the look before.
+    fn look(&mut self, now: Option<IpAddr>, slept: bool) -> Found {
         self.slept |= slept;
         let Some(now) = now.filter(|now| !self.waits_for_ipv4(*now)) else {
             self.away = true;
@@ -145,29 +171,58 @@ impl Place {
         let away = std::mem::take(&mut self.away);
         let slept = std::mem::take(&mut self.slept);
         let before = self.address.replace(now).filter(|before| *before != now);
-        self.older.extend(before);
-        self.older.retain(|old| *old != now);
-        let found = if slept {
+        if slept {
             Found::Slept
-        } else if !self.older.iter().all(|old| held(*old)) {
-            Found::Gone
         } else if before.is_some() || away {
-            Found::Another
+            Found::Another(before)
         } else {
             Found::Same
-        };
-        match found {
-            Found::Gone | Found::Slept => self.older.clear(),
-            Found::Another | Found::Same => self.older.retain(IpAddr::is_ipv4),
         }
-        found
     }
 
-    /// Whether `now` is only half of a network that is coming back.
+    /// Whether `now` is only half of a network that is coming back. After a
+    /// sleep nothing runs that an early answer could end.
     fn waits_for_ipv4(&mut self, now: IpAddr) -> bool {
         let half = now.is_ipv6() && self.address.is_some_and(|before| before.is_ipv4());
         self.ipv6_alone = if half { self.ipv6_alone + 1 } else { 0 };
-        half && self.ipv6_alone <= IPV6_ALONE
+        half && !self.slept && self.ipv6_alone <= IPV6_ALONE
+    }
+}
+
+/// The flows that left from an address before the present one. They may live
+/// on for as long as the computer has it.
+#[derive(Default)]
+struct Behind {
+    /// Each such address with the numbers of the flows opened while the line
+    /// left from it. The core counts its flows up.
+    stays: Vec<(IpAddr, Range<u64>)>,
+    /// The number the flows of the present address begin with.
+    first: u64,
+}
+
+impl Behind {
+    /// The line leaves from `address` no more. `running` are its flows, in the
+    /// order they came.
+    fn leave(&mut self, address: IpAddr, running: &[ConnectionId]) {
+        let next = running.last().map_or(0, |last| last.get() + 1);
+        let flows = self.first..next.max(self.first);
+        self.first = flows.end;
+        self.stays.push((address, flows));
+        self.stays
+            .retain(|(_, flows)| running.iter().any(|flow| flows.contains(&flow.get())));
+    }
+
+    /// The flows whose address is no longer `held`. They are said once.
+    fn lost(&mut self, held: impl Fn(IpAddr) -> bool) -> Vec<Range<u64>> {
+        let mut lost = Vec::new();
+        self.stays.retain(|(address, flows)| {
+            let held = held(*address);
+            if !held {
+                lost.push(flows.clone());
+            }
+            held
+        });
+        lost
     }
 }
 
@@ -273,108 +328,61 @@ mod tests {
 
     fn at(address: IpAddr) -> Place {
         let mut place = Place::default();
-        assert_eq!(place.look(Some(address), false, unasked), Found::Same);
+        assert_eq!(place.look(Some(address), false), Found::Same);
         place
     }
 
-    fn unasked(address: IpAddr) -> bool {
-        panic!("nobody needs to know whether {address} is held");
-    }
-
-    fn here(_: IpAddr) -> bool {
-        true
-    }
-
-    fn not_here(_: IpAddr) -> bool {
-        false
+    fn numbered(flows: impl IntoIterator<Item = u64>) -> Vec<ConnectionId> {
+        flows
+            .into_iter()
+            .filter_map(ConnectionId::from_raw)
+            .collect()
     }
 
     #[test]
     fn a_network_that_stays_is_left_alone() {
         let mut place = at(HOME);
         for _ in 0..3 {
-            assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
+            assert_eq!(place.look(Some(HOME), false), Found::Same);
         }
     }
 
     #[test]
-    fn an_address_that_is_gone_ends_its_flows_once() {
+    fn a_move_names_the_address_left_and_is_said_once() {
         let mut place = at(HOME);
-        assert_eq!(place.look(Some(OFFICE), false, not_here), Found::Gone);
-        assert_eq!(place.look(Some(OFFICE), false, unasked), Found::Same);
+        assert_eq!(place.look(Some(OFFICE), false), Found::Another(Some(HOME)));
+        assert_eq!(place.look(Some(OFFICE), false), Found::Same);
 
         // The same with no network between the two.
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(place.look(Some(HOME), false, not_here), Found::Gone);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
-    }
-
-    /// The question is of the address the flows left from, not of the new one.
-    #[test]
-    fn it_is_the_old_address_that_is_asked_for() {
-        let mut place = at(HOME);
-        let asked = std::cell::Cell::new(None);
-        place.look(Some(OFFICE), false, |address| {
-            asked.set(Some(address));
-            true
-        });
-        assert_eq!(asked.get(), Some(HOME));
-    }
-
-    /// A cable beside the Wi-Fi: flows over the Wi-Fi may live on.
-    #[test]
-    fn another_way_out_beside_the_old_one_leaves_the_flows() {
-        let mut place = at(HOME);
-        assert_eq!(place.look(Some(OFFICE), false, here), Found::Another);
-        assert_eq!(place.look(Some(OFFICE), false, here), Found::Same);
-    }
-
-    /// The Wi-Fi goes off later, and the way out stays the cable.
-    #[test]
-    fn flows_that_stayed_on_the_address_before_end_with_it() {
-        let mut place = at(HOME);
-        assert_eq!(place.look(Some(OFFICE), false, here), Found::Another);
-        assert_eq!(place.look(Some(OFFICE), false, not_here), Found::Gone);
-        assert_eq!(place.look(Some(OFFICE), false, unasked), Found::Same);
-
-        // Or the line goes back to it: then it is the other one that counts.
-        assert_eq!(place.look(Some(HOME), false, here), Found::Another);
-        assert_eq!(
-            place.look(Some(OFFICE), false, |old| old == HOME),
-            Found::Another
-        );
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(
-            place.look(Some(OFFICE), false, |old| old != HOME),
-            Found::Gone
-        );
+        assert_eq!(place.look(None, false), Found::Same);
+        assert_eq!(place.look(Some(HOME), false), Found::Another(Some(OFFICE)));
+        assert_eq!(place.look(Some(HOME), false), Found::Same);
     }
 
     /// The IPv6 half of a network can be back before its IPv4 one.
     #[test]
-    fn ipv6_that_is_back_first_ends_nothing() {
+    fn ipv6_that_is_back_first_is_no_move() {
         let mut place = at(HOME);
-        assert_eq!(place.look(None, false, unasked), Found::Same);
+        assert_eq!(place.look(None, false), Found::Same);
         for _ in 0..IPV6_ALONE {
-            assert_eq!(place.look(Some(HOME6), false, unasked), Found::Same);
+            assert_eq!(place.look(Some(HOME6), false), Found::Same);
         }
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Another);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
+        assert_eq!(place.look(Some(HOME), false), Found::Another(None));
+        assert_eq!(place.look(Some(HOME), false), Found::Same);
     }
 
-    /// A network with IPv6 alone is another one all the same. There a new
-    /// address of the computer's own ends nothing, nor does the end of the
-    /// one before it.
+    /// A network with IPv6 alone is another one all the same, and so is a new
+    /// address of the computer's own there.
     #[test]
     fn a_network_with_ipv6_alone_is_followed_too() {
         let mut place = at(HOME);
         for _ in 0..IPV6_ALONE {
-            assert_eq!(place.look(Some(HOME6), false, unasked), Found::Same);
+            assert_eq!(place.look(Some(HOME6), false), Found::Same);
         }
-        assert_eq!(place.look(Some(HOME6), false, not_here), Found::Gone);
+        assert_eq!(place.look(Some(HOME6), false), Found::Another(Some(HOME)));
         let next = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x21));
-        assert_eq!(place.look(Some(next), false, here), Found::Another);
-        assert_eq!(place.look(Some(next), false, unasked), Found::Same);
+        assert_eq!(place.look(Some(next), false), Found::Another(Some(HOME6)));
+        assert_eq!(place.look(Some(next), false), Found::Same);
     }
 
     /// A Wi-Fi that drops for a moment: its flows live on, as they do without
@@ -382,10 +390,10 @@ mod tests {
     #[test]
     fn a_network_that_comes_back_as_it_was_leaves_the_flows() {
         let mut place = at(HOME);
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Another);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
+        assert_eq!(place.look(None, false), Found::Same);
+        assert_eq!(place.look(None, false), Found::Same);
+        assert_eq!(place.look(Some(HOME), false), Found::Another(None));
+        assert_eq!(place.look(Some(HOME), false), Found::Same);
     }
 
     /// The flows are closed when there is a network to dial again by, not
@@ -393,13 +401,23 @@ mod tests {
     #[test]
     fn a_sleep_ends_the_flows_once_there_is_a_network() {
         let mut place = at(HOME);
-        assert_eq!(place.look(Some(HOME), true, unasked), Found::Slept);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
+        assert_eq!(place.look(Some(HOME), true), Found::Slept);
+        assert_eq!(place.look(Some(HOME), false), Found::Same);
 
-        assert_eq!(place.look(None, true, unasked), Found::Same);
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(place.look(Some(OFFICE), false, unasked), Found::Slept);
-        assert_eq!(place.look(Some(OFFICE), false, unasked), Found::Same);
+        assert_eq!(place.look(None, true), Found::Same);
+        assert_eq!(place.look(None, false), Found::Same);
+        assert_eq!(place.look(Some(OFFICE), false), Found::Slept);
+        assert_eq!(place.look(Some(OFFICE), false), Found::Same);
+    }
+
+    /// Nothing that runs outlived the sleep, so nothing is spared by a wait
+    /// for the other half of the network.
+    #[test]
+    fn after_a_sleep_ipv6_alone_is_network_enough() {
+        let mut place = at(HOME);
+        assert_eq!(place.look(None, true), Found::Same);
+        assert_eq!(place.look(Some(HOME6), false), Found::Slept);
+        assert_eq!(place.look(Some(HOME), false), Found::Another(Some(HOME6)));
     }
 
     /// A line started with no network has kept failures at most: they are
@@ -407,8 +425,59 @@ mod tests {
     #[test]
     fn the_first_network_of_a_line_is_told_too() {
         let mut place = Place::default();
-        assert_eq!(place.look(None, false, unasked), Found::Same);
-        assert_eq!(place.look(Some(HOME), false, unasked), Found::Another);
+        assert_eq!(place.look(None, false), Found::Same);
+        assert_eq!(place.look(Some(HOME), false), Found::Another(None));
+    }
+
+    /// The numbers of the flows that are lost, each range by its two ends.
+    fn lost(behind: &mut Behind, held: impl Fn(IpAddr) -> bool) -> Vec<(u64, u64)> {
+        let lost = behind.lost(held);
+        lost.into_iter()
+            .map(|flows| (flows.start, flows.end))
+            .collect()
+    }
+
+    /// Another Wi-Fi: the flows of the old one are said once, all of them.
+    #[test]
+    fn the_flows_of_an_address_that_is_gone_are_lost_once() {
+        let mut behind = Behind::default();
+        behind.leave(HOME, &numbered([3, 7, 9]));
+        assert_eq!(lost(&mut behind, |_| false), [(0, 10)]);
+        assert_eq!(lost(&mut behind, |_| panic!("nobody is left")), []);
+    }
+
+    /// A cable beside the Wi-Fi, and the Wi-Fi goes off later: what runs over
+    /// the cable is left alone. So is what runs over the Wi-Fi when it is the
+    /// cable that is pulled.
+    #[test]
+    fn the_flows_of_another_address_are_left_alone() {
+        let wifi_goes = || {
+            let mut behind = Behind::default();
+            behind.leave(HOME, &numbered([3, 7]));
+            assert_eq!(lost(&mut behind, |_| true), []);
+            behind
+        };
+        assert_eq!(lost(&mut wifi_goes(), |old| old != HOME), [(0, 8)]);
+
+        let mut cable_goes = wifi_goes();
+        cable_goes.leave(OFFICE, &numbered([7, 8, 12]));
+        assert_eq!(lost(&mut cable_goes, |old| old != OFFICE), [(8, 13)]);
+        // The Wi-Fi is the way out again, and goes in its turn.
+        cable_goes.leave(HOME, &numbered([7, 20]));
+        assert_eq!(lost(&mut cable_goes, |old| old != HOME), [(0, 8), (13, 21)]);
+    }
+
+    /// An address none of whose flows is left is not asked for.
+    #[test]
+    fn an_address_without_flows_is_forgotten() {
+        let mut behind = Behind::default();
+        behind.leave(HOME, &[]);
+        assert_eq!(lost(&mut behind, |_| panic!("it had no flows")), []);
+
+        behind.leave(HOME, &numbered([4]));
+        behind.leave(OFFICE, &numbered([6]));
+        assert_eq!(lost(&mut behind, |old| old == OFFICE), []);
+        assert_eq!(lost(&mut behind, |_| false), [(5, 7)]);
     }
 
     #[test]
