@@ -35,7 +35,7 @@ pub const MAX_READERS: usize = 9;
 pub const MAX_PACKET_PAYLOAD: usize = MAX_RETAINED_PAYLOAD;
 /// The most one track reader holds, in bytes: olc-vp8channel's own bound,
 /// on its buffers' capacities (the reorder buffer at the packet that makes
-/// it give a gap up, the two lists it keeps, and the one frame buffer).
+/// it give a gap up, the two lists it keeps, and its two frame buffers).
 /// It is a bound here because [`MAX_PACKET_PAYLOAD`] is the reader's
 /// retained payload.
 pub use olc_vp8channel::rtp_reader::READER_HELD;

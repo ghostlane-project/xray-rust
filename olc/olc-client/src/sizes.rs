@@ -13,6 +13,11 @@
 //! takes bytes of `B`, which the copies, UDP and xray's relays share, so each
 //! of those rows is at most `B` plus its floors, and all of them together
 //! too: `B` counts once in the process, not once per row.
+//!
+//! What the media stack keeps for itself is in no row. Of that, the register
+//! of a video stream's packets grows with the longest gap it has seen, from
+//! 2.4 to 24 KB (`vendor/str0m-0.25.0/XRAY-PATCH.md`, the answer to a NACK),
+//! and stays so while the stream lives.
 
 use ghostlane_runtime::ByteBudgetSettings;
 
@@ -182,7 +187,7 @@ fn jitsi_rows() -> [Row; 9] {
             layer: "Jitsi send queue",
             cap: SEND_QUEUE * MAX_MESSAGE,
             burst: SEND_QUEUE * MAX_MESSAGE / 4,
-            formula: "SEND_QUEUE (32) x MAX_MESSAGE (16 KiB); a send waits when it is full",
+            formula: "SEND_QUEUE (4) x MAX_MESSAGE (16 KiB); a send waits when it is full",
         },
         Row {
             layer: "Jitsi one outbound message as JSON text",
@@ -337,7 +342,7 @@ fn mtslink_rows() -> [Row; 6] {
             layer: "MTS Link published stream's resend cache",
             cap: RESEND_HELD,
             burst: RESEND_HELD,
-            formula: "RESEND_PACKETS (257: the far reader's reorder window and one) x \
+            formula: "RESEND_PACKETS (257: the far reader's places and one) x \
                       RTP_OUTBOUND_MTU (1200), each kept RESEND_AGE (300 ms) at most",
         },
         Row {
@@ -350,9 +355,10 @@ fn mtslink_rows() -> [Row; 6] {
                       replaced) x olc_vp8channel's READER_HELD, in capacities: \
                       (REORDER_WINDOW + 1) (257) packet buffers of MAX_RETAINED_PAYLOAD \
                       (2 KiB each, whatever the packet; a longer packet is dropped before \
-                      the reader) behind a gap, the two lists they are in (16 KiB), and \
-                      the one frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most. Between \
-                      frames with no gap a reader keeps READER_IDLE (80 KiB)",
+                      the reader) behind a gap, the two lists they are in (22 KiB), the \
+                      frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, and the one of \
+                      the frames handed on behind a gap, MAX_PASSED_ON (64 KiB). Between \
+                      frames with no gap a reader keeps READER_IDLE (81 KiB)",
         },
         Row {
             layer: "MTS Link join (only while a join runs)",
@@ -477,9 +483,10 @@ fn vkcalls_rows() -> [Row; 8] {
             formula: "READERS_MAX (9, one per SSRC, the least recently fed replaced) x \
                       olc_vp8channel's READER_HELD, in capacities: 257 packet buffers of \
                       MAX_RETAINED_PAYLOAD (2 KiB each; a longer packet is dropped before \
-                      the reader) behind a gap, the two lists they are in (16 KiB), and \
-                      the one frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most; a frame \
-                      buffer over FRAME_KEPT (64 KiB) is released once its frame was read",
+                      the reader) behind a gap, the two lists they are in (22 KiB), the \
+                      frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, released over \
+                      FRAME_KEPT (64 KiB) once its frame was read, and the one of the \
+                      frames handed on behind a gap, MAX_PASSED_ON (64 KiB)",
         },
         Row {
             layer: "VK Calls resend cache",
@@ -567,9 +574,10 @@ fn myteam_rows() -> [Row; 8] {
             formula: "READERS_MAX (9, one per SSRC, the least recently fed replaced) x \
                       olc_vp8channel's READER_HELD, in capacities: 257 packet buffers of \
                       MAX_RETAINED_PAYLOAD (2 KiB each; a longer packet is dropped before \
-                      the reader) behind a gap, the two lists they are in (16 KiB), and \
-                      the one frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most; a frame \
-                      buffer over FRAME_KEPT (64 KiB) is released once its frame was read",
+                      the reader) behind a gap, the two lists they are in (22 KiB), the \
+                      frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, released over \
+                      FRAME_KEPT (64 KiB) once its frame was read, and the one of the \
+                      frames handed on behind a gap, MAX_PASSED_ON (64 KiB)",
         },
         Row {
             layer: "VK Teams resend cache",
@@ -739,7 +747,7 @@ mod tests {
         assert_eq!(readers.cap, READERS_HELD);
         assert_eq!(MAX_READERS, 9);
         const { assert!(READER_HELD <= 1 << 20) };
-        assert!(readers.cap <= 7 << 20, "{}", readers.cap);
+        assert!(readers.cap <= 8 << 20, "{}", readers.cap);
         assert_eq!(
             readers.burst,
             reader::REORDER_IDLE + reader::MAX_ASSEMBLED_FRAME
@@ -964,7 +972,7 @@ mod tests {
         assert_eq!(READER_HELD, reader::READER_HELD);
         assert_eq!(READER_HELD, olc_mtslink::readers::READER_HELD);
         assert_eq!(readers.cap, 9 * reader::READER_HELD);
-        assert!(readers.cap <= 7 << 20, "{}", readers.cap);
+        assert!(readers.cap <= 8 << 20, "{}", readers.cap);
         assert_eq!(readers.burst, reader::READER_HELD);
 
         let socket = row("VK Calls signalling socket");
@@ -982,17 +990,17 @@ mod tests {
         assert_eq!(row("VK Calls guests").cap, 2 * 4 * READ_LIMIT + (256 << 10));
 
         // Every bound of the session together, the guests' row apart (it
-        // is a join's): 14,441,320 bytes (13.77 MiB) in a call with every
+        // is a join's): 15,086,656 bytes (14.39 MiB) in a call with every
         // queue full at once, above the engine's 12 MiB. Not claimed to
-        // fit: what is held to 12 MiB is the burst. The readers are 6.77
-        // MiB of it; READERS_MAX at 6 would bring the call to 11.5 MiB
+        // fit: what is held to 12 MiB is the burst. The readers are 7.38
+        // MiB of it; READERS_MAX at 6 would bring the call to 11.9 MiB
         // (T3 says how many cameras a call forwards), the offer's 4 x
         // READ_LIMIT (2 MiB, while one is answered) is the next largest.
         let cap: usize = vk.iter().map(|r| r.cap).sum();
         assert!(cap <= 20 << 20, "{cap}");
         let in_a_call = cap - row("VK Calls guests").cap;
-        assert_eq!(in_a_call, 14_441_320);
-        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_075_688);
+        assert_eq!(in_a_call, 15_086_656);
+        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_505_912);
         let burst: usize = vk.iter().map(|r| r.burst).sum();
         assert!(burst <= 9 << 18, "{burst}");
 

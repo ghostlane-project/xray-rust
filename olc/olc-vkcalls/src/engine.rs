@@ -136,13 +136,13 @@ pub const READERS_MAX: usize = 9;
 pub const MAX_PACKET_PAYLOAD: usize = MAX_RETAINED_PAYLOAD;
 /// The most one reader holds: olc-vp8channel's own bound, on its buffers'
 /// capacities (the reorder buffer at the packet that makes it give a gap
-/// up, the two lists it keeps, and the one frame buffer). The same bound
+/// up, the two lists it keeps, and its two frame buffers). The same bound
 /// as MTS Link's reader.
 pub use olc_vp8channel::rtp_reader::READER_HELD;
 
-/// The newest packets of what we publish kept for a resend: what the far
-/// reader can still take back behind a gap (its `reorderWindow`), and one.
-/// The Go engine's phone profile keeps 256.
+/// The newest packets of what we publish kept for a resend: the far reader's
+/// places behind a gap (its `reorderWindow`), and one. On a full lane that is
+/// the last 100 ms. The Go engine's phone profile keeps 256.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;
 /// How long a sent packet is kept for a resend: the far reader's
 /// `reorderHold`. Go's history has no age.

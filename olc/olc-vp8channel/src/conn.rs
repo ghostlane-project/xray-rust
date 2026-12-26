@@ -29,10 +29,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use olc_kcp::kcp::IKCP_WND_RCV;
 use olc_kcp::{link, message, Config as KcpConfig, Session};
 
 use crate::frames::{stamps_of, DeliveryTrack};
-use crate::segment::{answers, pushes};
+use crate::segment::{answers, pushes, window};
 use crate::wire::{EpochHeader, EPOCH_HDR_LEN, WIRE_CRC_LEN};
 
 /// `outboundQueueSize`: data packets waiting for the writer (server profile).
@@ -75,7 +76,8 @@ pub enum SendError {
     Closed,
     /// Over 8 MiB (`ErrKCPMessageTooLarge`).
     TooLarge,
-    /// The send window is full; Go's `Write` blocks here.
+    /// The send window is full, or the writer has [`Conn::max_unsent`]
+    /// packets to write first; Go's `Write` blocks here.
     WouldBlock,
 }
 
@@ -103,7 +105,24 @@ pub struct Conn {
     pub corrupt: u64,
     /// When the session's timer next flushes.
     pub next_update: Instant,
+    /// `maxUnsent`: how many packets may wait in [`Plane::out`] before a
+    /// sender waits for the writer; 0, as on the control plane, is no bound.
+    /// The data lane sets it every tick.
+    ///
+    /// KCP's send window bounds what is unacknowledged, and it has to be wide
+    /// enough for the longest path; whatever of it the path does not hold
+    /// stands in the queue, in one line, and a new stream's first bytes join
+    /// the end of that line. What waits above KCP waits in smux instead,
+    /// where the streams take turns.
+    pub max_unsent: usize,
+    /// `peerWindow`: the widest receive window the peer has named, in
+    /// segments; 0 until it has said anything. A narrower one says how much
+    /// of it is taken just then.
+    pub peer_window: usize,
 }
+
+/// `IKCP_WND_RCV`: what KCP takes the peer's window for until it names it.
+pub const UNNAMED_WINDOW: usize = IKCP_WND_RCV as usize;
 
 impl Conn {
     /// `hold`: drop pushes but one per `every` (ns); 0 lets them through.
@@ -193,9 +212,18 @@ impl Plane {
     fn new_conn(&mut self, hdr: EpochHeader, now: Instant) -> Conn {
         let id = self.next_id;
         self.next_id += 1;
+        let mut kcp = self.kcp;
+        if self.acks.is_some() {
+            // A data lane widens its window once the peer has named its own,
+            // and says at its every tick how much may wait for it. Until then
+            // this is what KCP puts in flight and one message what may wait:
+            // with the whole window open from the start, whoever sent first
+            // had all of it in line before the lane had looked.
+            kcp.snd_wnd = kcp.snd_wnd.min(IKCP_WND_RCV as i32);
+        }
         Conn {
             id,
-            sess: Session::new(self.kcp, self.origin),
+            sess: Session::new(kcp, self.origin),
             hdr,
             reader: message::Reader::with_limit(MAX_INBOUND_MESSAGE),
             read_dead: false,
@@ -207,6 +235,8 @@ impl Plane {
             delivery: DeliveryTrack::default(),
             corrupt: 0,
             next_update: now,
+            max_unsent: usize::from(self.acks.is_some()),
+            peer_window: 0,
         }
     }
 
@@ -332,6 +362,7 @@ impl Plane {
         if answers(body) {
             rt.last_ack = now_ns;
         }
+        rt.peer_window = rt.peer_window.max(window(body).unwrap_or(0));
         let st = stamps_of(body);
         if st.acked {
             rt.delivery.count(st.ack, 0, 1, 0);
@@ -357,6 +388,9 @@ impl Plane {
     /// # Errors
     /// [`SendError`].
     pub fn send(&mut self, msg: &[u8], now: Instant, now_ns: i64) -> Result<(), SendError> {
+        if self.waits_for_writer() {
+            return Err(SendError::WouldBlock);
+        }
         let rt = self.rt.as_mut().ok_or(SendError::Closed)?;
         match message::send(&mut rt.sess, msg, now) {
             Ok(()) => {}
@@ -370,7 +404,15 @@ impl Plane {
     /// Whether a send would be taken now.
     #[must_use]
     pub fn writable(&self) -> bool {
-        self.rt.as_ref().is_some_and(|rt| rt.sess.writable())
+        self.rt.as_ref().is_some_and(|rt| rt.sess.writable()) && !self.waits_for_writer()
+    }
+
+    /// `awaitWriter`: whether the writer has [`Conn::max_unsent`] packets or
+    /// more to write before it takes a new message.
+    fn waits_for_writer(&self) -> bool {
+        self.rt
+            .as_ref()
+            .is_some_and(|rt| rt.max_unsent != 0 && self.out.len() >= rt.max_unsent)
     }
 
     /// The next whole message, as `readLoop` reads it.

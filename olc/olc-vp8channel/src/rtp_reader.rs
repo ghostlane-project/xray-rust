@@ -9,9 +9,17 @@
 //! The WebRTC stack hands each RTP packet's sequence number, marker, payload
 //! type and payload to [`TrackReader::push`]; RED is unwrapped first, a
 //! reorder buffer restores sequence order (a gap is given up after 256
-//! packets behind it or 300 ms), and the carrier's assembler turns the
+//! places behind it or 300 ms), and the carrier's assembler turns the
 //! ordered packets into frames in the transport's layout for
 //! [`crate::Channel::handle_incoming_frame`].
+//!
+//! Order is owed to the packets of one frame and not to the frames: each one
+//! carries whole KCP packets, and KCP puts them in order itself. So a frame
+//! that is whole behind a gap is handed on at once ([`Place::Ahead`]), and
+//! the gap stays open for the packet it is missing. With every frame waiting
+//! for the lost one's repair, whatever was in flight came a repair late: more
+//! than the far end's KCP waits for an answer, so it sent the whole flight
+//! again.
 //!
 //! Memory, where Go has a collector: every buffer here is allocated at a
 //! size that is its bound, never by a vector's doubling, so what a reader
@@ -30,7 +38,12 @@ use crate::channel::Carrier;
 use crate::vp9;
 use crate::wire::{EPOCH_HDR_LEN, MAX_PAYLOAD_SIZE};
 
-/// `reorderWindow`: packets held behind a gap before it is given up.
+/// `reorderWindow`: places held behind a gap before it is given up: a packet
+/// has one, and so has a run of them whose frames were handed on. The packets
+/// that wait are those of the frames other gaps broke, so on a full lane (43
+/// packets a frame, sixty a second) the places last some 210 ms where a
+/// packet in a hundred is lost and some 110 ms where three are; below that
+/// [`REORDER_HOLD`] is what ends a gap.
 pub const REORDER_WINDOW: usize = 256;
 /// `reorderHold`: how long a gap may hold packets back.
 pub const REORDER_HOLD: Duration = Duration::from_millis(300);
@@ -48,6 +61,10 @@ pub const FREE_KEPT: usize = 8;
 /// one (another publisher's video) is released once the frame is handed
 /// out or dropped.
 pub const FRAME_KEPT: usize = MAX_PAYLOAD_SIZE + 4 * 1024;
+/// `maxPassedOnFrame`: the longest frame handed on behind a gap: the
+/// transport's own with all that is around it. A longer one is another
+/// publisher's video, which nothing here waits for.
+pub const MAX_PASSED_ON: usize = FRAME_KEPT;
 /// An assembler's first allocation for a frame; it doubles from there, up
 /// to [`MAX_ASSEMBLED_FRAME`] and no further.
 const FRAME_FIRST: usize = 4 * 1024;
@@ -56,14 +73,16 @@ const FRAME_FIRST: usize = 4 * 1024;
 /// (the carriers drop a longer one before their readers): the buffer of
 /// every packet of a full window and of the one that gives its gap up,
 /// held or free, and the two lists (held, free) at that many slots each.
-pub const REORDER_HELD: usize =
-    (REORDER_WINDOW + 1) * (MAX_RETAINED_PAYLOAD + 2 * size_of::<Received>());
+pub const REORDER_HELD: usize = (REORDER_WINDOW + 1) * (MAX_RETAINED_PAYLOAD + SLOTS);
 /// What a reorder buffer keeps once nothing waits behind a gap:
 /// [`FREE_KEPT`] buffers, and the lists at that many slots.
-pub const REORDER_IDLE: usize = FREE_KEPT * (MAX_RETAINED_PAYLOAD + 2 * size_of::<Received>());
+pub const REORDER_IDLE: usize = FREE_KEPT * (MAX_RETAINED_PAYLOAD + SLOTS);
+/// A slot in each of a reorder buffer's two lists.
+const SLOTS: usize = size_of::<Held>() + size_of::<Received>();
 /// What one [`TrackReader`] holds at most, in capacities, under the same
-/// condition: its reorder buffer full and a frame at the bound being built.
-pub const READER_HELD: usize = REORDER_HELD + MAX_ASSEMBLED_FRAME;
+/// condition: its reorder buffer full, a frame at the bound half built and
+/// the longest that is handed on behind a gap.
+pub const READER_HELD: usize = REORDER_HELD + MAX_ASSEMBLED_FRAME + MAX_PASSED_ON;
 /// What a [`TrackReader`] keeps between frames with nothing behind a gap.
 pub const READER_IDLE: usize = REORDER_IDLE + FRAME_KEPT;
 /// `rtpBufSize`: pion's receive MTU, the largest packet the reader reads.
@@ -142,21 +161,57 @@ pub struct Received {
     pub payload: Vec<u8>,
 }
 
+/// Where a packet the reorder buffer delivers stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// At the position: the one after the last.
+    Next,
+    /// Behind a gap, in a frame that is whole. The frame with the gap may be
+    /// half built, so these go to an assembler of their own.
+    Ahead,
+}
+
+/// Whether a packet opens a frame and whether it ends one (`edges`).
+type Edges = fn(&Received) -> (bool, bool);
+
+/// `heldPacket`: a packet behind a gap or, with a `run`, the place of that
+/// many of them that were handed on: what comes for it again is dropped, and
+/// the position steps over it once it gets there.
+#[derive(Debug, Default)]
+struct Held {
+    pkt: Received,
+    run: u16,
+    /// When the gap in front of it was noticed.
+    since: Option<Instant>,
+}
+
+impl Held {
+    /// How many sequence numbers it stands for.
+    fn count(&self) -> u16 {
+        self.run.max(1)
+    }
+
+    /// The number behind its last.
+    fn end(&self) -> u16 {
+        self.pkt.seq.wrapping_add(self.count())
+    }
+}
+
 /// `reorderBuffer`: restores sequence order before assembly, so an SFU's
-/// reordering is not taken for loss (olcrtc#95).
+/// reordering is not taken for loss (olcrtc#95), and hands on what is whole
+/// behind a gap.
 #[derive(Debug, Default)]
 pub struct ReorderBuffer {
-    /// The packets behind a gap, in sequence order. Go keeps a map by
-    /// sequence number; a hash table's size follows its history of removals
-    /// (it may double with half its slots free), so here they are a list:
-    /// each is ahead of `next_seq` by less than half the number space (an
-    /// older one is dropped on arrival), so their order is their distance
-    /// from it, and stays when it moves up to the oldest of them.
-    pkts: VecDeque<Received>,
+    /// What waits behind a gap, in sequence order: each is ahead of
+    /// `next_seq` by less than half the number space (an older one is
+    /// dropped on arrival), so their order is their distance from it, and
+    /// stays when it moves up to the oldest of them.
+    held: VecDeque<Held>,
     free: Vec<Received>,
     next_seq: u16,
     started: bool,
-    gap_since: Option<Instant>,
+    /// Without it nothing is handed on behind a gap.
+    edges: Option<Edges>,
 }
 
 impl ReorderBuffer {
@@ -172,10 +227,10 @@ impl ReorderBuffer {
         self.next_seq
     }
 
-    /// Packets held behind a gap.
+    /// Places held behind a gap.
     #[must_use]
     pub fn held(&self) -> usize {
-        self.pkts.len()
+        self.held.len()
     }
 
     /// The bytes its allocations hold, in capacities: the payload buffers
@@ -183,17 +238,22 @@ impl ReorderBuffer {
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         let payloads: usize = self
-            .pkts
+            .held
             .iter()
+            .map(|h| &h.pkt)
             .chain(&self.free)
             .map(|p| p.payload.capacity())
             .sum();
-        payloads + (self.pkts.capacity() + self.free.capacity()) * size_of::<Received>()
+        payloads
+            + self.held.capacity() * size_of::<Held>()
+            + self.free.capacity() * size_of::<Received>()
     }
 
     /// `push`: holds the packet (a copy) and delivers, in order, every packet
-    /// that is now next. One older than the position is dropped; a full
-    /// window or a gap older than [`REORDER_HOLD`] skips to the oldest held.
+    /// that is now next, and before them those of the frame it made whole
+    /// behind a gap. One older than the position, or handed on before, is
+    /// dropped; a full window or a gap older than [`REORDER_HOLD`] goes on
+    /// from the oldest held.
     pub fn push(
         &mut self,
         seq: u16,
@@ -201,7 +261,7 @@ impl ReorderBuffer {
         payload_type: u8,
         payload: &[u8],
         now: Instant,
-        deliver: &mut dyn FnMut(&Received),
+        deliver: &mut dyn FnMut(&Received, Place),
     ) {
         if !self.started {
             self.started = true;
@@ -210,6 +270,51 @@ impl ReorderBuffer {
         if seq_less(seq, self.next_seq) {
             return;
         }
+        let next = self.next_seq;
+        let ahead = |s: u16| s.wrapping_sub(next);
+        let mut at = self
+            .held
+            .partition_point(|h| ahead(h.pkt.seq) <= ahead(seq));
+        let same =
+            at > 0 && ahead(seq) - ahead(self.held[at - 1].pkt.seq) < self.held[at - 1].count();
+        if same && self.held[at - 1].run != 0 {
+            return;
+        }
+        let pkt = self.copy(seq, marker, payload_type, payload);
+        if same {
+            // The same number again: the later copy takes its place.
+            at -= 1;
+            let old = std::mem::replace(&mut self.held[at].pkt, pkt);
+            self.recycle(old);
+        } else {
+            // A repair is in front of others: its gap is as old as it was.
+            let since = self.held.get(at).map_or(Some(now), |h| h.since);
+            if self.held.len() == self.held.capacity() {
+                self.held.reserve_exact(more_slots(self.held.len()));
+            }
+            self.held.insert(at, Held { pkt, run: 0, since });
+        }
+        if let (Some(edges), true) = (self.edges, seq != self.next_seq) {
+            self.pass_on(at, edges, deliver);
+        }
+        self.drain(deliver);
+        while let Some(h) = self.held.front() {
+            let aged = h
+                .since
+                .is_some_and(|since| now.saturating_duration_since(since) > REORDER_HOLD);
+            if self.held.len() <= REORDER_WINDOW && !aged {
+                break;
+            }
+            self.next_seq = h.pkt.seq;
+            self.drain(deliver);
+        }
+        if self.held.is_empty() {
+            self.trim();
+        }
+    }
+
+    /// A copy of the packet in a buffer of the free list.
+    fn copy(&mut self, seq: u16, marker: bool, payload_type: u8, payload: &[u8]) -> Received {
         let mut pkt = self.free.pop().unwrap_or_default();
         pkt.seq = seq;
         pkt.marker = marker;
@@ -223,48 +328,87 @@ impl ReorderBuffer {
             pkt.payload = Vec::with_capacity(payload.len().max(MAX_RETAINED_PAYLOAD));
         }
         pkt.payload.extend_from_slice(payload);
-        let next = self.next_seq;
-        let ahead = |s: u16| s.wrapping_sub(next);
-        let place = self
-            .pkts
-            .binary_search_by_key(&ahead(seq), |p| ahead(p.seq));
-        match place {
-            // The same number again: the later copy takes its place.
-            Ok(i) => {
-                let old = std::mem::replace(&mut self.pkts[i], pkt);
-                self.recycle(old);
-            }
-            Err(i) => {
-                if self.pkts.len() == self.pkts.capacity() {
-                    self.pkts.reserve_exact(more_slots(self.pkts.len()));
-                }
-                self.pkts.insert(i, pkt);
-            }
-        }
-        let aged = self
-            .gap_since
-            .is_some_and(|since| now.saturating_duration_since(since) > REORDER_HOLD);
-        if self.pkts.len() > REORDER_WINDOW || aged {
-            self.skip_to_oldest();
-            self.gap_since = None;
-        }
-        self.drain(deliver);
-        if self.pkts.is_empty() {
-            self.gap_since = None;
-            self.trim();
-        } else if self.gap_since.is_none() {
-            self.gap_since = Some(now);
-        }
+        pkt
     }
 
-    fn drain(&mut self, deliver: &mut dyn FnMut(&Received)) {
-        while self.pkts.front().is_some_and(|p| p.seq == self.next_seq) {
-            let Some(pkt) = self.pkts.pop_front() else {
+    /// `passOn`: hands on the frame that the packet at `at` made whole,
+    /// whatever is missing in front of it.
+    fn pass_on(&mut self, at: usize, edges: Edges, deliver: &mut dyn FnMut(&Received, Place)) {
+        let Some((first, last)) = self.whole_frame(at, edges) else {
+            return;
+        };
+        // Runs side by side are one.
+        let before = first > 0 && self.held[first - 1].run != 0 && self.adjoins(first);
+        let after = self.held.get(last + 1).is_some_and(|h| h.run != 0) && self.adjoins(last + 1);
+        let mut run = 0;
+        for i in first..=last {
+            let seq = self.held[i].pkt.seq;
+            let pkt = std::mem::take(&mut self.held[i].pkt);
+            deliver(&pkt, Place::Ahead);
+            self.recycle(pkt);
+            self.held[i].pkt.seq = seq;
+            run += 1;
+        }
+        let (first, last) = (first - usize::from(before), last + usize::from(after));
+        if before {
+            run += self.held[first].run;
+        }
+        if after {
+            run += self.held[last].run;
+        }
+        self.held[first].run = run;
+        self.held.drain(first + 1..=last);
+    }
+
+    /// `wholeFrame`: from where to where the frame is held that the packet
+    /// at `at` is of; none while a part of it is missing.
+    fn whole_frame(&self, at: usize, edges: Edges) -> Option<(usize, usize)> {
+        let (mut first, mut last) = (at, at);
+        while !edges(&self.held[last].pkt).1 {
+            last += 1;
+            if last == self.held.len() || !self.follows(last) {
+                return None;
+            }
+        }
+        while !edges(&self.held[first].pkt).0 {
+            if first == 0 || !self.follows(first) {
+                return None;
+            }
+            first -= 1;
+        }
+        let size: usize = self
+            .held
+            .range(first..=last)
+            .map(|h| h.pkt.payload.len())
+            .sum();
+        (size <= MAX_PASSED_ON).then_some((first, last))
+    }
+
+    /// `adjoins`: nothing is missing between the one at `i` and the one
+    /// before it.
+    fn adjoins(&self, i: usize) -> bool {
+        self.held[i - 1].end() == self.held[i].pkt.seq
+    }
+
+    /// `follows`: both are packets, one after the other.
+    fn follows(&self, i: usize) -> bool {
+        self.held[i].run == 0 && self.held[i - 1].run == 0 && self.adjoins(i)
+    }
+
+    fn drain(&mut self, deliver: &mut dyn FnMut(&Received, Place)) {
+        while self
+            .held
+            .front()
+            .is_some_and(|h| h.pkt.seq == self.next_seq)
+        {
+            let Some(h) = self.held.pop_front() else {
                 break;
             };
-            self.next_seq = self.next_seq.wrapping_add(1);
-            deliver(&pkt);
-            self.recycle(pkt);
+            self.next_seq = h.end();
+            if h.run == 0 {
+                deliver(&h.pkt, Place::Next);
+                self.recycle(h.pkt);
+            }
         }
     }
 
@@ -293,18 +437,8 @@ impl ReorderBuffer {
         if self.free.capacity() > FREE_KEPT {
             self.free.shrink_to(FREE_KEPT);
         }
-        if self.pkts.capacity() > FREE_KEPT {
-            self.pkts.shrink_to(FREE_KEPT);
-        }
-    }
-
-    /// `skipToOldest`. Every held packet is within 32,767 ahead of the
-    /// position (an older one is dropped on arrival), so the serial order
-    /// among them is the forward distance from it, whatever order Go's map
-    /// gives them in: the list's first.
-    fn skip_to_oldest(&mut self) {
-        if let Some(oldest) = self.pkts.front() {
-            self.next_seq = oldest.seq;
+        if self.held.capacity() > FREE_KEPT {
+            self.held.shrink_to(FREE_KEPT);
         }
     }
 }
@@ -658,6 +792,34 @@ impl Assembler {
             Self::Vp9(a) => a.release(),
         }
     }
+
+    /// Its buffer goes, whatever its size.
+    fn give_back(&mut self) {
+        let buf = match self {
+            Self::Vp8(a) => &mut a.buf,
+            Self::Vp9(a) => &mut a.buf,
+        };
+        if buf.0.capacity() != 0 {
+            buf.0 = Vec::new();
+        }
+    }
+
+    /// `edges`: what tells the carrier's packets that open and end a frame:
+    /// S and the marker, B and E or the marker.
+    fn edges(&self) -> Edges {
+        match self {
+            Self::Vp8(_) => |pkt| {
+                (
+                    pkt.payload.first().is_some_and(|b| b & 0x10 != 0),
+                    pkt.marker,
+                )
+            },
+            Self::Vp9(_) => |pkt| {
+                let first = pkt.payload.first().copied().unwrap_or_default();
+                (first & 0x08 != 0, first & 0x04 != 0 || pkt.marker)
+            },
+        }
+    }
 }
 
 /// `carrier.accepts`: whether a remote track of this MIME type carries
@@ -676,7 +838,11 @@ pub fn accepts(carrier: Carrier, mime: &str) -> bool {
 pub struct TrackReader {
     red: bool,
     reorder: ReorderBuffer,
+    /// Builds the frame at the position.
     assembler: Assembler,
+    /// Builds the ones that are whole behind a gap in it; holds nothing
+    /// while there is none.
+    ahead: Assembler,
     /// RTP packets read (`rtpCount`).
     pub packets: u64,
     /// Frames assembled (`frameCount`).
@@ -688,12 +854,19 @@ impl TrackReader {
     /// the carrier drains such a track (`handleRemoteTrack`).
     #[must_use]
     pub fn new(carrier: Carrier, mime: &str) -> Option<Self> {
-        accepts(carrier, mime).then(|| Self {
-            red: mime.eq_ignore_ascii_case(MIME_RED),
-            reorder: ReorderBuffer::new(),
-            assembler: Assembler::for_carrier(carrier),
-            packets: 0,
-            frames: 0,
+        accepts(carrier, mime).then(|| {
+            let assembler = Assembler::for_carrier(carrier);
+            Self {
+                red: mime.eq_ignore_ascii_case(MIME_RED),
+                reorder: ReorderBuffer {
+                    edges: Some(assembler.edges()),
+                    ..ReorderBuffer::default()
+                },
+                assembler,
+                ahead: Assembler::for_carrier(carrier),
+                packets: 0,
+                frames: 0,
+            }
         })
     }
 
@@ -707,7 +880,7 @@ impl TrackReader {
     /// ([`READER_HELD`] at most, [`READER_IDLE`] between frames).
     #[must_use]
     pub fn held_bytes(&self) -> usize {
-        self.reorder.held_bytes() + self.assembler.held_bytes()
+        self.reorder.held_bytes() + self.assembler.held_bytes() + self.ahead.held_bytes()
     }
 
     /// One RTP packet off the track; `on_frame` takes each frame it
@@ -732,15 +905,23 @@ impl TrackReader {
         } else {
             (payload_type, payload)
         };
-        let (assembler, frames) = (&mut self.assembler, &mut self.frames);
-        self.reorder.push(seq, marker, pt, data, now, &mut |pkt| {
-            if let Some(frame) = assembler.process(pkt) {
-                *frames += 1;
-                on_frame(frame);
-            }
-            // Read, or none: a reader left idle keeps no large frame.
-            assembler.release();
-        });
+        let (next, ahead, frames) = (&mut self.assembler, &mut self.ahead, &mut self.frames);
+        self.reorder
+            .push(seq, marker, pt, data, now, &mut |pkt, place| {
+                let assembler = match place {
+                    Place::Next => &mut *next,
+                    Place::Ahead => &mut *ahead,
+                };
+                if let Some(frame) = assembler.process(pkt) {
+                    *frames += 1;
+                    on_frame(frame);
+                }
+                // Read, or none: a reader left idle keeps no large frame.
+                assembler.release();
+            });
+        if self.reorder.held() == 0 {
+            self.ahead.give_back();
+        }
     }
 }
 
@@ -830,7 +1011,7 @@ mod tests {
         let mut got = Vec::new();
         let push = |b: &mut ReorderBuffer, seq: u16, at: Instant| {
             let mut out = Vec::new();
-            b.push(seq, false, 96, &[], at, &mut |p| out.push(p.seq));
+            b.push(seq, false, 96, &[], at, &mut |p, _| out.push(p.seq));
             out
         };
         got.extend(push(&mut b, 65534, t0));
@@ -875,8 +1056,8 @@ mod tests {
             let p = &a[i];
             r.push(p.seq, p.marker, 96, &p.payload, t0, &mut on);
         }
-        // b's only packet is lost: c waits behind the gap until a packet
-        // comes after the hold.
+        // b's only packet is lost: c does not wait for it, its place does
+        // until a packet comes after the hold.
         r.push(
             c[0].seq,
             c[0].marker,
@@ -885,7 +1066,7 @@ mod tests {
             t0 + Duration::from_secs(1),
             &mut on,
         );
-        assert_eq!(r.reorder().held(), 1);
+        assert_eq!((r.reorder().held(), r.frames), (1, 2));
         r.push(
             d[0].seq,
             d[0].marker,
@@ -933,7 +1114,7 @@ mod tests {
         let mut b = ReorderBuffer::new();
         let mut peak = 0;
         let mut push = |b: &mut ReorderBuffer, seq: u16, len: usize| {
-            b.push(seq, false, 96, &vec![7u8; len], t0, &mut |_| {});
+            b.push(seq, false, 96, &vec![7u8; len], t0, &mut |_, _| {});
             peak = peak.max(b.held_bytes());
         };
         push(&mut b, 0, 100);
@@ -951,8 +1132,9 @@ mod tests {
         }
         assert_eq!(b.held(), REORDER_WINDOW);
         let largest = b
-            .pkts
+            .held
             .iter()
+            .map(|h| &h.pkt)
             .chain(&b.free)
             .map(|p| p.payload.capacity())
             .max();
@@ -962,7 +1144,7 @@ mod tests {
             "held {peak}, the bound {REORDER_HELD}"
         );
         assert!(peak >= REORDER_WINDOW * MAX_RETAINED_PAYLOAD, "{peak}");
-        assert!(b.pkts.capacity() <= REORDER_WINDOW + 1, "the held list");
+        assert!(b.held.capacity() <= REORDER_WINDOW + 1, "the held list");
         assert!(b.free.capacity() <= REORDER_WINDOW + 1, "the free list");
     }
 
@@ -975,33 +1157,229 @@ mod tests {
         let mut b = ReorderBuffer::new();
         let push = |b: &mut ReorderBuffer, seq: u16, marker: bool, at: Instant| {
             let mut out = Vec::new();
-            b.push(seq, marker, 96, &[1], at, &mut |p| {
+            b.push(seq, marker, 96, &[1], at, &mut |p, _| {
                 out.push((p.seq, p.marker));
             });
             out
         };
         assert_eq!(push(&mut b, 65530, false, t0), [(65530, false)]);
-        for seq in [700, 65533, 2, 30_000, 65535, 2] {
-            assert!(push(&mut b, seq, false, t0).is_empty(), "{seq}");
+        // One gap is noticed later than the rest: a packet in front of a held
+        // one is in a gap as old as that one's.
+        let after = t0 + Duration::from_millis(200);
+        for (seq, at) in [
+            (700, t0),
+            (65533, after),
+            (2, after),
+            (30_000, after),
+            (65535, after),
+            (2, after),
+        ] {
+            assert!(push(&mut b, seq, false, at).is_empty(), "{seq}");
         }
-        assert!(push(&mut b, 65533, true, t0).is_empty(), "the later copy");
-        let order: Vec<u16> = b.pkts.iter().map(|p| p.seq).collect();
+        assert!(
+            push(&mut b, 65533, true, after).is_empty(),
+            "the later copy"
+        );
+        let order: Vec<u16> = b.held.iter().map(|h| h.pkt.seq).collect();
         assert_eq!(order, [65533, 65535, 2, 700, 30_000]);
-        // 65531 comes: it alone is next. Then the gap at 65532 ages, and
-        // the oldest held is the place to go on from.
-        assert_eq!(push(&mut b, 65531, false, t0), [(65531, false)]);
+        // 65531 comes: it alone is next. Then the old gaps age, and each is
+        // given up for the oldest held, across the wrap first.
+        assert_eq!(push(&mut b, 65531, false, after), [(65531, false)]);
         let late = t0 + REORDER_HOLD + Duration::from_millis(1);
         assert_eq!(
             push(&mut b, 65534, false, late),
-            [(65533, true), (65534, false), (65535, false)]
+            [
+                (65533, true),
+                (65534, false),
+                (65535, false),
+                (2, false),
+                (700, false)
+            ]
         );
-        assert_eq!((b.next_seq(), b.held()), (0, 3));
-        // Each skip goes to the oldest left, across the wrap first.
-        let later = late + REORDER_HOLD + Duration::from_millis(1);
-        assert_eq!(push(&mut b, 3, false, later), [(2, false), (3, false)]);
-        assert_eq!((b.next_seq(), b.held()), (4, 2));
-        assert!(push(&mut b, 1, false, later).is_empty(), "behind it");
-        assert_eq!(b.held(), 2);
+        assert_eq!((b.next_seq(), b.held()), (701, 1));
+        assert!(push(&mut b, 1, false, late).is_empty(), "behind it");
+        assert_eq!(b.held(), 1);
+        let later = after + REORDER_HOLD + Duration::from_millis(1);
+        assert_eq!(
+            push(&mut b, 703, false, later),
+            [(703, false), (30_000, false)]
+        );
+        assert_eq!((b.next_seq(), b.held()), (30_001, 0));
+    }
+
+    /// The packets of `frames` on one track, `parts` each, as a carrier's
+    /// packetizer describes them: a VP9 one ends with its dress.
+    fn packets_of(carrier: Carrier, seq: u16, parts: usize, frames: &[Vec<u8>]) -> Vec<Received> {
+        let mut seqs = (0..).map(|i: u16| seq.wrapping_add(i));
+        let mut out = Vec::new();
+        for frame in frames {
+            let mut body = frame.clone();
+            if carrier == Carrier::Vp9 {
+                vp9::dress(&mut body, frame, false);
+            }
+            let chunks: Vec<&[u8]> = body.chunks(body.len().div_ceil(parts)).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let (first, last) = (i == 0, i + 1 == chunks.len());
+                let mut pkt = part(carrier, seqs.next().unwrap(), first, last, 0);
+                pkt.payload.extend_from_slice(chunk);
+                out.push(pkt);
+            }
+        }
+        out
+    }
+
+    /// A frame of the transport whose body is `n`.
+    fn numbered(n: u8, body: usize) -> Vec<u8> {
+        let mut f = epoch_header(1, 2, 3).to_vec();
+        f.resize(EPOCH_HDR_LEN + body, n);
+        f
+    }
+
+    /// Gives `r` a packet: the last byte of each frame it completes.
+    fn numbers(r: &mut TrackReader, pkt: &Received, now: Instant) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.push(pkt.seq, pkt.marker, 96, &pkt.payload, now, &mut |f| {
+            out.push(*f.last().unwrap());
+        });
+        out
+    }
+
+    /// A packet lost in the middle of a frame comes late, as a repair does.
+    /// What is whole behind the gap is handed on the moment it is, once; the
+    /// frame with the gap when its packet comes; and the position ends
+    /// behind it all, so that the next packet is in order again.
+    #[test]
+    fn a_whole_frame_does_not_wait_for_the_one_before_it() {
+        const PARTS: usize = 4;
+        const LOST: usize = 6; // the third packet of frame 2
+        for (carrier, mime) in [(Carrier::Vp8, MIME_VP8), (Carrier::Vp9, MIME_VP9)] {
+            let t0 = Instant::now();
+            let mut r = TrackReader::new(carrier, mime).unwrap();
+            let frames: Vec<_> = (1..=6).map(|n| numbered(n, 400)).collect();
+            // Across the wrap of the sequence numbers.
+            let packets = packets_of(carrier, 65530, PARTS, &frames);
+            assert_eq!(packets.len(), 6 * PARTS);
+            for (i, pkt) in packets[..4 * PARTS].iter().enumerate() {
+                if i == LOST {
+                    continue;
+                }
+                let whole = i % PARTS == PARTS - 1 && i / PARTS != LOST / PARTS;
+                let want: Vec<u8> = whole.then_some(i as u8 / 4 + 1).into_iter().collect();
+                assert_eq!(numbers(&mut r, pkt, t0), want, "{carrier:?}: packet {i}");
+            }
+            // The rest of one frame, and what was handed on behind it.
+            assert_eq!(r.reorder().held(), 2, "{carrier:?}");
+            for pkt in &packets[2 * PARTS..4 * PARTS] {
+                assert!(numbers(&mut r, pkt, t0).is_empty(), "handed on before");
+            }
+            assert_eq!(numbers(&mut r, &packets[LOST], t0), [2], "{carrier:?}");
+            assert_eq!(r.reorder().held(), 0, "nothing is missing");
+            assert_eq!(r.ahead.held_bytes(), 0, "a gap's buffer goes with it");
+            for (i, pkt) in packets[4 * PARTS..].iter().enumerate() {
+                let whole = i % PARTS == PARTS - 1;
+                assert_eq!(numbers(&mut r, pkt, t0).len(), usize::from(whole));
+            }
+            assert_eq!(r.frames, 6);
+        }
+    }
+
+    /// The packets behind a gap in every order there is: each frame comes
+    /// out once, when the last of its packets is in, and in the end nothing
+    /// is held.
+    #[test]
+    fn frames_are_made_whole_in_any_order() {
+        let frames: Vec<_> = (1..=4).map(|n| numbered(n, 40)).collect();
+        let packets = packets_of(Carrier::Vp8, 100, 2, &frames);
+        let mut orders = vec![vec![]];
+        for i in 3..=6 {
+            // The end of frame 2, frame 3 and the start of 4.
+            orders = orders
+                .iter()
+                .flat_map(|o: &Vec<usize>| {
+                    (0..=o.len()).map(|at| {
+                        let mut o = o.clone();
+                        o.insert(at, i);
+                        o
+                    })
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let t0 = Instant::now();
+            let mut r = TrackReader::new(Carrier::Vp8, MIME_VP8).unwrap();
+            let mut got = Vec::new();
+            for &i in [0, 1].iter().chain(&order) {
+                got.extend(numbers(&mut r, &packets[i], t0));
+            }
+            assert_eq!(got, [1, 3], "{order:?}: before the repair");
+            for i in [2, 7] {
+                got.extend(numbers(&mut r, &packets[i], t0));
+            }
+            assert_eq!(got, [1, 3, 2, 4], "{order:?}");
+            assert_eq!(r.reorder().held(), 0, "{order:?}");
+        }
+    }
+
+    /// More gaps than one are open at a time now that frames pass them. Each
+    /// is given up at its own age, so a frame repaired within the hold comes
+    /// through whatever was lost before it, and a window of gaps gives up
+    /// the oldest.
+    #[test]
+    fn the_gaps_of_other_frames_are_given_up_in_their_order() {
+        let t0 = Instant::now();
+        let all: Vec<_> = (0..4 * REORDER_WINDOW)
+            .map(|n| numbered(n as u8, 40))
+            .collect();
+        let packets = packets_of(Carrier::Vp8, 0, 2, &all);
+        let mut r = TrackReader::new(Carrier::Vp8, MIME_VP8).unwrap();
+        let mut count = 0;
+        // Every other frame loses its first packet: a held one and a run for
+        // each, so the window is full after half as many frames.
+        for (i, pkt) in packets.iter().enumerate() {
+            if i % 4 != 2 {
+                count += numbers(&mut r, pkt, t0).len();
+                assert!(r.reorder().held() <= REORDER_WINDOW, "packet {i}");
+                assert!(r.held_bytes() <= READER_HELD);
+            }
+        }
+        assert_eq!(count, all.len() / 2, "the frames that lost nothing");
+        assert!(r.reorder().held() >= REORDER_WINDOW - 1, "room to spare");
+        // The newest gap is open for its repair, the oldest is not.
+        assert_eq!(
+            numbers(&mut r, &packets[packets.len() - 2], t0),
+            [(all.len() - 1) as u8]
+        );
+        assert!(numbers(&mut r, &packets[2], t0).is_empty());
+
+        // Two gaps, one older: the repair of the younger one still counts
+        // when the older is given up.
+        let mut r = TrackReader::new(Carrier::Vp8, MIME_VP8).unwrap();
+        let ms = |n| t0 + Duration::from_millis(n);
+        for (i, at) in [(0, 0), (1, 0), (3, 0), (4, 0), (5, 0), (7, 200), (8, 200)] {
+            numbers(&mut r, &packets[i], ms(at));
+        }
+        assert_eq!(numbers(&mut r, &packets[9], ms(301)), [4]);
+        assert_eq!(r.reorder().next_seq(), 6, "the gap at 2 is given up");
+        assert_eq!(numbers(&mut r, &packets[6], ms(302)), [3]);
+        assert_eq!(r.reorder().held(), 0);
+    }
+
+    /// Only the transport's own frames are handed on behind a gap, the
+    /// longest it writes included; another publisher's come in their order.
+    #[test]
+    fn a_frame_longer_than_the_transports_waits_its_turn() {
+        let t0 = Instant::now();
+        let own = numbered(2, MAX_PAYLOAD_SIZE - EPOCH_HDR_LEN);
+        let video = numbered(3, MAX_PASSED_ON - EPOCH_HDR_LEN);
+        let packets = packets_of(Carrier::Vp8, 0, 60, &[numbered(1, 400), own, video]);
+        let mut r = TrackReader::new(Carrier::Vp8, MIME_VP8).unwrap();
+        let mut got = numbers(&mut r, &packets[0], t0);
+        for pkt in &packets[2..] {
+            got.extend(numbers(&mut r, pkt, t0));
+        }
+        assert_eq!(got, [2]);
+        assert_eq!(numbers(&mut r, &packets[1], t0), [1, 3]);
     }
 
     /// The free list is the gap's, not the reader's: once nothing waits it
@@ -1011,7 +1389,7 @@ mod tests {
         let t0 = Instant::now();
         let mut b = ReorderBuffer::new();
         let push = |b: &mut ReorderBuffer, seq: u16| {
-            b.push(seq, false, 96, &[7u8; 1200], t0, &mut |_| {});
+            b.push(seq, false, 96, &[7u8; 1200], t0, &mut |_, _| {});
         };
         push(&mut b, 0);
         for seq in 2..=257 {
@@ -1088,7 +1466,7 @@ mod tests {
     /// the frame handed out.
     #[test]
     fn a_reader_holds_its_bound_in_capacities_and_little_between_frames() {
-        const { assert!(READER_HELD < 772 << 10) };
+        const { assert!(READER_HELD < 841 << 10) };
         const { assert!(READER_IDLE < 81 << 10) };
         for (carrier, mime) in [(Carrier::Vp8, MIME_VP8), (Carrier::Vp9, MIME_VP9)] {
             let t0 = Instant::now();

@@ -81,7 +81,9 @@ pub mod reader;
 /// How long the published stream keeps a sent packet for a resend: as long
 /// as the far reader can still take it back (its `reorderHold`).
 pub const RESEND_AGE: Duration = REORDER_HOLD;
-/// The newest packets the published stream keeps for a resend, at most.
+/// The newest packets the published stream keeps for a resend, at most: the
+/// far reader's places behind a gap, and one. On a full lane that is the last
+/// 100 ms.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;
 /// The share of resends in what is sent past which str0m drops the queued
 /// ones: its default.

@@ -77,6 +77,12 @@ struct DeliveryBucket {
 
 /// `deliveryTrack`: pushes sent and acknowledgements back, both under the
 /// timestamp of the packet's last push (an acknowledgement echoes it).
+///
+/// Pushes go out in timestamp order and acknowledgements come back nearly so:
+/// a frame that waits for the repair of a packet is answered after the ones
+/// that passed it ([`crate::rtp_reader`]), by as much as a gap is held open.
+/// So once an acknowledgement is back for the bucket after the next, a bucket
+/// has all it is going to get, whatever the round trip.
 #[derive(Debug, Clone, Default)]
 pub struct DeliveryTrack {
     clock: StampClock,
@@ -111,13 +117,14 @@ impl DeliveryTrack {
         id
     }
 
-    /// `take`: clears the buckets before the newest acknowledged one and
-    /// returns the counts of those from `from` on.
+    /// `take`: clears the buckets that have all they are going to get, those
+    /// from before the one in front of the newest acknowledged, and returns
+    /// the counts of those from `from` on.
     pub fn take(&mut self, from: i64) -> (i64, i64, i64) {
-        let before = self.newest_ack;
-        if before == 0 {
+        if self.newest_ack == 0 {
             return (0, 0, 0);
         }
+        let before = self.newest_ack - 1;
         let (mut pushes, mut acks, mut frames) = (0, 0, 0);
         for b in &mut self.buckets {
             if b.id == 0 || b.id >= before {
@@ -383,23 +390,29 @@ mod tests {
     use super::*;
     use crate::segment::tests::seg;
 
+    /// A frame that waits for the repair of a packet is answered after the
+    /// ones that passed it, so an answer for the next bucket does not close
+    /// this one.
     #[test]
-    fn delivery_track_judges_a_bucket_once_a_later_one_is_answered() {
-        // frames_test.go:136
+    fn delivery_track_judges_a_bucket_once_one_after_the_next_is_answered() {
+        // frames_test.go:148
         let mut track = DeliveryTrack::default();
         let at: u32 = 10_000;
         let bucket = i64::from(at) / DELIVERY_BUCKET_MS + 1;
         for i in 0..8u32 {
             assert_eq!(track.count(at + i, 1, 0, 0), bucket);
         }
-        track.count(at, 0, 3, 0);
+        track.count(at, 0, 2, 0);
+        track.count(at + 250, 1, 0, 0);
+        track.count(at + 250, 0, 1, 0);
         assert_eq!(
             track.take(0),
             (0, 0, 0),
-            "judged before a later bucket answered"
+            "judged with only the next bucket answered"
         );
-        track.count(at + 300, 1, 0, 0);
-        track.count(at + 300, 0, 1, 0);
+        // The repaired frame's.
+        track.count(at, 0, 1, 0);
+        track.count(at + 500, 0, 1, 0);
         assert_eq!(track.take(0), (8, 3, 0));
         assert_eq!(track.take(0), (0, 0, 0), "a bucket is judged once");
     }
@@ -442,13 +455,13 @@ mod tests {
                     ts += 20;
                 }
             };
-        feed(&mut f, &mut track, 30, 43, 4);
+        feed(&mut f, &mut track, 45, 43, 4);
         assert_eq!(
             f.judge(&mut track, full).1,
             Verdict::None,
             "one lossy reading is luck"
         );
-        feed(&mut f, &mut track, 30, 43, 4);
+        feed(&mut f, &mut track, 45, 43, 4);
         let (share, v) = f.judge(&mut track, full);
         assert_eq!(v, Verdict::Frames, "share {share}");
         assert_eq!(f.limit, shrunk(full, share));

@@ -175,10 +175,10 @@ pub const AUDIO_PAYLOAD_TYPE: u8 = 111;
 /// How long the published stream keeps a sent packet for a resend: as long
 /// as the far reader can still take it back (its `reorderHold`).
 pub const RESEND_AGE: Duration = REORDER_HOLD;
-/// The newest packets the published stream keeps for a resend, at most:
-/// what the far reader holds behind a gap, and the one that fills it. pion's
-/// responder under the Go engine keeps 1024, 256 on the phone profile
-/// (`internal/engine/interceptors.go:19`), for no set time.
+/// The newest packets the published stream keeps for a resend, at most: the
+/// far reader's places behind a gap, and one. On a full lane that is the last
+/// 100 ms. pion's responder under the Go engine keeps 1024, 256 on the phone
+/// profile (`internal/engine/interceptors.go`), for no set time.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;
 /// The share of resends in what is sent past which str0m drops the queued
 /// ones: its default.
@@ -3857,9 +3857,8 @@ mod tests {
             GENERATION_HELD,
             RESEND_HELD + 9 * crate::readers::READER_HELD
         );
-        // 7.06 MiB: the readers at olc-vp8channel's bound (was 9.06 MiB
-        // with two frame buffers counted per reader).
-        const { assert!(GENERATION_HELD <= 7300 << 10) };
+        // 7.68 MiB: the readers at olc-vp8channel's bound.
+        const { assert!(GENERATION_HELD <= 7900 << 10) };
         assert_eq!(TRACK_LINES, 18);
         assert!(std::mem::size_of::<Life>() <= 16);
     }

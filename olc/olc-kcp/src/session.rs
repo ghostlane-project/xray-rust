@@ -103,8 +103,27 @@ impl Config {
     /// vp8channel's `kcpMTU` (`vp8channel/kcp.go:66`): mss 1376.
     pub const VP8CHANNEL_MTU: i32 = 1400;
 
-    /// What `startKCPAcks` sets (`vp8channel/kcp.go:155-179`):
-    /// `SetNoDelay(1, 5, 2, 1)` (the 5 ms becomes 10), the windows given,
+    /// vp8channel's `kcpInterval` (`vp8channel/kcp.go`), ms: the least KCP adds
+    /// to the smoothed round trip before it takes a segment for lost.
+    ///
+    /// A lane writes and answers once a frame, 17 to 33 ms apart, so on a path
+    /// that loses nothing an answer is routinely two frames later than the one
+    /// before it, while the variance of a full lane's round trips goes to zero
+    /// and leaves the interval alone to cover that. At kcp-go's least, 10 ms,
+    /// the timer fired on segments that were on their way, and 28% of what a
+    /// full lane carried went out a second time. What pays for it is what only
+    /// the timer brings back, the last segments of a burst and one whose
+    /// repeat was lost too: they come up to 90 ms later.
+    ///
+    /// The interval is also the longest KCP goes without looking at its
+    /// queues. A write and an acknowledgement flush at once, and a timeout due
+    /// sooner is looked at when it is due, so what is left to that is a window
+    /// that opens: the sender's own, once, when the peer has named its first,
+    /// and the peer's after it was full.
+    pub const VP8CHANNEL_INTERVAL: i32 = 100;
+
+    /// What `startKCPAcks` sets (`vp8channel/kcp.go`):
+    /// `SetNoDelay(1, kcpInterval, 2, 1)`, the windows given,
     /// MTU 1400, stream mode, ACK no-delay, no write delay.
     ///
     /// The windows are the host profile's (`vp8channel/kcp.go:17-36,76-106`):
@@ -115,7 +134,7 @@ impl Config {
         Self {
             conv: Self::VP8CHANNEL_CONV,
             nodelay: 1,
-            interval: 5,
+            interval: Self::VP8CHANNEL_INTERVAL,
             resend: 2,
             nc: 1,
             snd_wnd,

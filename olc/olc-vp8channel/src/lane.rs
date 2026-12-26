@@ -12,7 +12,7 @@
 //! writing ([`Pace`]) and grows back. On a lossy path it shrinks its frames
 //! ([`FrameCap`]).
 
-use crate::conn::{Packet, Plane};
+use crate::conn::{Packet, Plane, UNNAMED_WINDOW};
 use crate::frames::{stamps_of, FrameCap, Verdict};
 use crate::log::info;
 use crate::pace::{Pace, DEFAULT_GROW_EVERY};
@@ -30,6 +30,11 @@ pub const DEFAULT_PROBE_EVERY: i64 = 250_000_000;
 pub const CAP_QUEUE: i64 = 300_000_000;
 /// `minCapWindow`: the fewest segments a capped lane keeps in flight.
 pub const MIN_CAP_WINDOW: usize = 32;
+/// `unsentTicks`: how many of its own ticks of data a lane keeps queued: the
+/// one it writes next and one more, so a sender woken after a tick has a whole
+/// interval to refill the queue before the writer could miss it. Anything
+/// beyond that is only delay in front of what comes after it.
+pub const UNSENT_TICKS: usize = 2;
 
 /// What the lane reads off its transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +135,8 @@ pub struct DataLane {
     pub frames: FrameCap,
     /// The last flush had a frame and held it (`heldBack`).
     pub held_back: bool,
+    /// The peer's receive window as [`Self::resize`] last heard of it.
+    peer_window: usize,
     name: &'static str,
 }
 
@@ -210,8 +217,36 @@ impl DataLane {
                     }
                 }
             }
+            let named = plane.rt.as_ref().map_or(0, |rt| rt.peer_window);
+            if named != self.peer_window {
+                self.peer_window = named;
+                self.resize(plane, p);
+            }
+            if let Some(rt) = plane.rt.as_mut() {
+                rt.max_unsent = UNSENT_TICKS * self.tick_packets(p);
+            }
         }
         sent || acked
+    }
+
+    /// `tickPackets`: how many packets the lane writes a tick at the lower of
+    /// its caps, at least one.
+    fn tick_packets(&self, p: &LaneParams) -> usize {
+        let mut packets = if self.frames.limit == 0 {
+            p.full_packets()
+        } else {
+            self.frames.limit
+        };
+        if self.pace.rate > 0.0 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let paced = (self.pace.rate * p.frame_interval as f64 / 1e9) as usize / KCP_MTU;
+            packets = packets.min(paced);
+        }
+        packets.max(1)
     }
 
     fn frame_note(&self) -> String {
@@ -263,6 +298,8 @@ impl DataLane {
             self.dark_since = 0;
             self.pace = Pace::default();
             self.frames = FrameCap::default();
+            // A session starts at KCP's own until its peer has named one.
+            self.peer_window = 0;
         }
         let Some(rt) = plane.rt.as_mut() else {
             return false;
@@ -314,9 +351,14 @@ impl DataLane {
     }
 
     /// `resize`: the send window to what the lane writes in [`CAP_QUEUE`] at
-    /// the lower of its caps, never over the transport's own.
+    /// the lower of its caps, never over the transport's own nor over the
+    /// peer's: KCP puts no more in flight than the peer has room for, and what
+    /// it takes beyond that stands in it in one line.
     fn resize(&self, plane: &mut Plane, p: &LaneParams) {
-        let mut segments = p.send_window;
+        let mut segments = p.send_window.min(match self.peer_window {
+            0 => UNNAMED_WINDOW,
+            named => named,
+        });
         let mut rate = self.pace.rate;
         if self.frames.limit > 0 {
             #[allow(clippy::cast_precision_loss)]
@@ -722,6 +764,121 @@ mod tests {
         assert!(lane.take_fresh(&mut pl, t).is_none());
     }
 
+    /// Sends 16 KiB messages until the plane takes no more; how many it took.
+    fn fill(pl: &mut Plane, now: Instant, ns: i64) -> usize {
+        let msg = [7u8; 16 << 10];
+        (0..1000)
+            .take_while(|_| pl.send(&msg, now, ns).is_ok())
+            .count()
+    }
+
+    /// A tick of `lane` over a path that loses nothing and takes no time:
+    /// what it writes reaches `peer`, whose answers come back. The bytes it
+    /// wrote.
+    fn tick(
+        lane: &mut DataLane,
+        (pl, peer): (&mut Plane, &mut Plane),
+        p: &LaneParams,
+        (now, ns): (Instant, i64),
+    ) -> usize {
+        let mut samples = Vec::new();
+        lane.flush(pl, p, ns, &mut |s| {
+            samples.push(s.to_vec());
+            true
+        });
+        for s in &samples {
+            split_kcp_payload(&s[EPOCH_HDR_LEN..], |pkt| peer.deliver(pkt, now, ns));
+        }
+        while peer.read().is_some() {}
+        while let Some(answer) = peer.acks.as_mut().and_then(VecDeque::pop_front) {
+            pl.deliver(&answer.data[EPOCH_HDR_LEN..], now, ns);
+        }
+        samples.iter().map(Vec::len).sum()
+    }
+
+    #[test]
+    fn a_full_lane_keeps_two_ticks_in_front_of_what_is_sent_next() {
+        let start = Instant::now();
+        let plane = |snd_wnd| {
+            let mut pl = Plane::new(1536, true, Config::vp8channel(snd_wnd, 4096), start);
+            pl.start(epoch_header(1, 2, 3), start);
+            pl
+        };
+        let (mut pl, mut peer) = (plane(512), plane(4096));
+        let p = params();
+        let mut lane = DataLane::new("data");
+        let at = |i: i64| {
+            let ns = i * p.frame_interval;
+            (start + std::time::Duration::from_nanos(ns as u64), ns)
+        };
+        let message = (16 << 10) / KCP_MTU + 1;
+        // One message until the lane has said how much may wait for it, and
+        // no more than KCP puts in flight until the peer has named its
+        // window.
+        assert_eq!(fill(&mut pl, start, 1), 1);
+        let window = |pl: &Plane| pl.rt.as_ref().unwrap().sess.kcp().snd_wnd() as usize;
+        assert_eq!(window(&pl), UNNAMED_WINDOW);
+        tick(&mut lane, (&mut pl, &mut peer), &p, at(1));
+        tick(&mut lane, (&mut pl, &mut peer), &p, at(2));
+        assert_eq!(window(&pl), 512, "the peer has room for the transport's");
+        // Two ticks of a second's sixty, and the message that crossed the line.
+        assert!(fill(&mut pl, at(2).0, at(2).1) > 0);
+        assert!(!pl.writable(), "the lane is full and says it is not");
+        let bound = UNSENT_TICKS * p.full_packets() + message;
+        assert!(
+            pl.out.len() <= bound,
+            "{} packets in front of the next message, want {bound} at most",
+            pl.out.len()
+        );
+        // A tick takes a sample, and a sender refills what it took: the lane
+        // writes full samples for as long as it is asked to.
+        let mut written = 0;
+        for i in 3..31 {
+            written += tick(&mut lane, (&mut pl, &mut peer), &p, at(i));
+            assert!(pl.writable(), "tick {i}: the lane took a sample");
+            assert!(fill(&mut pl, at(i).0, at(i).1) > 0);
+            assert!(pl.out.len() <= bound);
+        }
+        // Each message's last segment is a short one.
+        assert!(
+            written >= 28 * p.full_packets() * KCP_MTU * 19 / 20,
+            "{written} bytes in 28 ticks: the lane ran short of data"
+        );
+        // A cap makes the line shorter with it.
+        lane.pace.rate = p.full_rate() / 8.0;
+        tick(&mut lane, (&mut pl, &mut peer), &p, at(31));
+        assert_eq!(
+            pl.rt.as_ref().unwrap().max_unsent,
+            UNSENT_TICKS * lane.tick_packets(&p)
+        );
+        assert!(lane.tick_packets(&p) <= p.full_packets() / 8 + 1);
+        // A session in place of this one starts as this one did.
+        pl.restart(epoch_header(1, 2, 3), at(31).0);
+        assert_eq!(window(&pl), UNNAMED_WINDOW);
+        assert_eq!(pl.rt.as_ref().unwrap().max_unsent, 1);
+        lane.flush(&mut pl, &p, at(32).1, &mut |_| true);
+        assert_eq!(window(&pl), UNNAMED_WINDOW, "the last one's peer's is not");
+        // It asks for the transport's again once its peer names a window, the
+        // one the last peer had too, and before its first tick too.
+        for i in 33..35 {
+            pl.restart(epoch_header(1, 2, 3), at(i).0);
+            pl.rt.as_mut().unwrap().peer_window = 4096;
+            lane.flush(&mut pl, &p, at(i).1, &mut |_| true);
+            assert_eq!(window(&pl), 512, "session {i}");
+        }
+    }
+
+    /// The control plane has no lane to say how much may wait: its window
+    /// alone bounds it, from the start.
+    #[test]
+    fn a_plane_without_a_lane_is_bound_by_its_window_alone() {
+        let start = Instant::now();
+        let mut pl = Plane::new(2048, false, Config::vp8channel(512, 512), start);
+        pl.start(epoch_header(1, 2, 3), start);
+        fill(&mut pl, start, 1);
+        assert!(pl.rt.as_ref().unwrap().sess.kcp().wait_snd() >= 512);
+    }
+
     #[test]
     fn the_lane_never_asks_for_more_window_than_the_transport_runs_with() {
         // lane_test.go:414
@@ -729,6 +886,7 @@ mod tests {
         let mut pl = data_plane(now);
         let p = params();
         let mut lane = DataLane::new("data");
+        lane.peer_window = 4096;
         lane.pace.rate = 1e12;
         lane.resize(&mut pl, &p);
         assert_eq!(pl.rt.as_ref().unwrap().sess.kcp().snd_wnd(), 512);
