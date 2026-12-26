@@ -10,11 +10,12 @@ long-term supported release series.
 
 ## Unreleased
 
-- A DNS outbound asks a server that works. `rewriteFallbacks` names up to
+- A DNS outbound finds a server that works. `rewriteFallbacks` names up to
   seven addresses behind `rewriteAddress`: when the server there refuses,
-  fails, or has said nothing for 400 ms, the same query goes to the others, and
-  the one that answers is asked first from then on. Without the field nothing
-  changes. The rooms' resolver now also has another server look a name up when
+  fails, or has said nothing for 400 ms, the others look the name up, and until
+  it answers again the one that did is asked along with it, so a server that is
+  gone costs one slow lookup. Its own word about a name always stands. Without
+  the field nothing changes. The rooms' resolver now also has another server look a name up when
   the first one fails to (SERVFAIL), as it already had for a refusal.
 - A geosite list takes about a third of the memory it did. The names of a rule
   lie one after another in one buffer behind a table of five bytes a slot,

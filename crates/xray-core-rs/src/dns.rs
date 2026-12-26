@@ -29,7 +29,7 @@ use crate::outbound::{
 use crate::OutboundRouter;
 
 const MAX_STATIC_ALIAS_DEPTH: usize = 8;
-const MAX_DNS_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
+pub(crate) const MAX_DNS_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_DIRECT_DNS_CANDIDATES: usize = 8;
 const MAX_DNS_UNRELATED_UDP_RESPONSES: usize = 8;
 const MAX_DIRECT_DNS_UNRELATED_TCP_RESPONSES: usize = 8;
@@ -1659,34 +1659,34 @@ mod tests {
             .expect("join direct DNS UDP server");
     }
 
-    /// `rewriteAddress` refuses, a fallback answers: both the core's own
-    /// lookup routed to the outbound and a client's Direct query get the
-    /// answer, and the second of them asks the working server alone. Linux,
-    /// where all of 127.0.0.0/8 is one's own.
+    /// The server at `rewriteAddress` says nothing, a fallback answers: both
+    /// the core's own lookup routed to the outbound and a client's Direct
+    /// query get the answer. Linux, where all of 127.0.0.0/8 is one's own.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_fallback_answers_managed_and_client_queries_when_the_first_server_refuses() {
-        async fn serve(socket: UdpSocket, code: u8, asked: Arc<AtomicUsize>) {
-            let mut buffer = [0_u8; 512];
-            while let Ok((read, peer)) = socket.recv_from(&mut buffer).await {
-                asked.fetch_add(1, Ordering::SeqCst);
-                let mut response = dns_response(&buffer[..read]);
-                response[3] |= code;
-                let _ = socket.send_to(&response, peer).await;
-            }
+    async fn a_fallback_answers_managed_and_client_queries_when_the_first_server_is_silent() {
+        /// The answer to `query` with one address in it.
+        fn address_of(query: &[u8]) -> Vec<u8> {
+            let mut response = dns_response(query);
+            response[7] = 1;
+            response.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            response
         }
-        let refusing = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
-            .expect("bind the refusing server");
-        let port = refusing.local_addr().expect("its address").port();
+            .expect("bind the silent server");
+        let port = silent.local_addr().expect("its address").port();
         let fallback = Ipv4Addr::new(127, 0, 0, 2);
         let answering = UdpSocket::bind((fallback, port))
             .await
             .expect("bind the answering server");
-        let asked = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(serve(refusing, 5, Arc::clone(&asked[0])));
-        tasks.spawn(serve(answering, 0, Arc::clone(&asked[1])));
+        tasks.spawn(async move {
+            let mut buffer = [0_u8; 512];
+            while let Ok((read, peer)) = answering.recv_from(&mut buffer).await {
+                let _ = answering.send_to(&address_of(&buffer[..read]), peer).await;
+            }
+        });
 
         let settings = DnsOutboundSettings {
             rewrite_address: Some(ConfigTargetAddr::Ip(Ipv4Addr::LOCALHOST.into())),
@@ -1726,7 +1726,7 @@ mod tests {
             )
             .await
             .expect("the fallback answers the managed query");
-        assert_eq!(response, dns_response(&query));
+        assert_eq!(response, address_of(&query));
 
         let target = Target::new(
             TargetAddr::Ip(server.ip()),
@@ -1740,7 +1740,7 @@ mod tests {
         assert_eq!(
             outbound.rewrite_target(&target).addr,
             TargetAddr::Ip(fallback.into()),
-            "TCP goes to the server that answers too"
+            "while the first is silent, TCP goes to the one that answered for it"
         );
         let runtime = DnsOutboundRuntime::new(
             Arc::new(xray_transport::SystemDnsResolver),
@@ -1762,13 +1762,13 @@ mod tests {
             .await;
         assert_eq!(
             outcome,
-            DnsMessageOutcome::Reply(Bytes::from(dns_response(&query)))
+            DnsMessageOutcome::Reply(Bytes::from(address_of(&query)))
         );
-        assert_eq!(
-            asked.map(|count| count.load(Ordering::SeqCst)),
-            [1, 2],
-            "the refusing server is asked once"
-        );
+        let mut buffer = [0_u8; 512];
+        let (read, _) = silent
+            .try_recv_from(&mut buffer)
+            .expect("the first server is asked first");
+        assert_eq!(buffer[..2], [0x23, 0x45], "{read} bytes");
     }
 
     #[tokio::test]

@@ -4542,15 +4542,24 @@ when the server at `rewriteAddress` does not do its work:
 
 It is an array of up to 7 IP addresses, asked at `rewritePort`, and needs a
 `rewriteAddress` that is an IP address and a nonzero `rewritePort`; repeats are
-dropped. It is no rotation: a Direct query over UDP, a client's or the core's
-own, goes to one server while that one answers. When it refuses (REFUSED) or
-fails (SERVFAIL) to look an address up, cannot be reached, or has said nothing
-for 400 ms, the same query goes to the others 50 ms apart, and the first that
-looks the name up answers it. That server is asked first from then on, unless
-the one before it was only slow or answered SERVFAIL. NXDOMAIN is an answer. A
-query ends after two seconds. Direct queries over TCP go to the server asked
-first at that moment. Each socket takes one permit of the core's DNS socket
-budget; with none left the others are not asked.
+dropped. It is no rotation: every Direct query over UDP, a client's or the
+core's own, goes to `rewriteAddress`, usually the network's own server and the
+only one that knows a local name, and what that server says of a name stands.
+The others are asked at once when it refuses (REFUSED) or fails (SERVFAIL) to
+look an address up or cannot be reached, and otherwise when it has said nothing
+for 400 ms (twice its usual time, up to 800 ms, on a slow link), the one that
+answered last first and the rest 50 ms apart. The first records to come, from
+whomever, are the answer. That there is no such name, or no address, is taken
+from another server only once the first has failed or has had a second to know
+better. A query ends after two seconds.
+
+A server somebody else had to answer for is asked together with the one that
+did, so a server that is gone costs one slow lookup, and it is asked alone
+again as soon as it answers in time. Direct queries over TCP go to
+`rewriteAddress`, or during such a time to the server that answered in its
+place. A query opens one socket for each address family it has a server in, and
+each takes one permit of the core's DNS socket budget; with none left for the
+second family its servers are not asked.
 
 Lower-case `qtype` remains an input-only compatibility alias and emits a
 warning; supplying non-null `qType` and `qtype` together is rejected as

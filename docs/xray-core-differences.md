@@ -1378,8 +1378,8 @@ Deliberate differences, source-derived:
 
 ## DNS outbound `rewriteFallbacks`
 
-A DNS outbound may name, beside `rewriteAddress`, the servers asked in its
-place when it refuses, fails or keeps silent
+A DNS outbound may name, beside `rewriteAddress`, the servers that look a name
+up when it refuses, fails or keeps silent
 ([details](config-compatibility.md#dns-outbound)). Xray-core v26.10.31 has no
 such field: its DNS outbound sends a Direct query to one server, and when that
 one does not work, neither do the names it is asked for. On a phone that server

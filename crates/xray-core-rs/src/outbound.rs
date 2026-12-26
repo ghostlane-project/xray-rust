@@ -673,7 +673,8 @@ impl DnsOutbound {
 
     /// Applies Xray's component-wise DNS rewrite while retaining the original
     /// destination for every omitted field. With `rewriteFallbacks` the
-    /// address is the server that answers now.
+    /// address is `rewriteAddress`, or while that server is silent the one
+    /// that answered last in its place.
     pub fn rewrite_target(&self, original: &Target) -> Target {
         let settings = self.settings();
         let chosen = self
