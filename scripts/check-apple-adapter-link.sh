@@ -62,7 +62,15 @@ verify_macos_universal_library() {
     echo "macOS static library not found in $XCFRAMEWORK_PATH" >&2
     exit 1
   fi
-  lipo "$binary" -verify_arch arm64 x86_64
+  # -archs, not -verify_arch: Xcode 27's lipo refuses the latter's old word order.
+  local held arch
+  held="$(lipo -archs "$binary")"
+  for arch in arm64 x86_64; do
+    if [[ " $held " != *" $arch "* ]]; then
+      echo "macOS static library holds no $arch, only: $held ($binary)" >&2
+      exit 1
+    fi
+  done
 }
 
 main() {
