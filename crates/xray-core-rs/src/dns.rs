@@ -29,7 +29,7 @@ use crate::outbound::{
 use crate::OutboundRouter;
 
 const MAX_STATIC_ALIAS_DEPTH: usize = 8;
-const MAX_DNS_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
+pub(crate) const MAX_DNS_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_DIRECT_DNS_CANDIDATES: usize = 8;
 const MAX_DNS_UNRELATED_UDP_RESPONSES: usize = 8;
 const MAX_DIRECT_DNS_UNRELATED_TCP_RESPONSES: usize = 8;
@@ -562,8 +562,8 @@ pub(crate) async fn exchange_direct_dns_query_with_udp_admission<G, F>(
     acquire_udp_guard: F,
 ) -> io::Result<Vec<u8>>
 where
-    G: Send,
-    F: FnOnce() -> io::Result<G> + Send,
+    G: Send + 'static,
+    F: Fn() -> io::Result<G> + Send + Sync,
 {
     let target = outbound.rewrite_target(original);
     if target.port == 0 {
@@ -585,6 +585,13 @@ where
                 io::ErrorKind::InvalidInput,
                 "DNS outbound stream security requires a TCP rewrite target",
             ));
+        }
+        if let (RoutingNetwork::Udp, Some(servers)) = (target.network, outbound.servers()) {
+            // Boxed: this future lives inside every DNS flow's future, and
+            // most outbounds have one server.
+            let protector = dialer.socket_protector_arc();
+            return Box::pin(servers.exchange(query, forbidden, protector, acquire_udp_guard))
+                .await;
         }
         let candidates = resolve_direct_dns_candidates(&target, bootstrap, forbidden).await?;
         match target.network {
@@ -1534,6 +1541,7 @@ mod tests {
                 "rewritten.resolver.test".to_owned(),
             )),
             rewrite_port: 5353,
+            rewrite_fallbacks: Vec::new(),
             user_level: 0,
             rules: vec![DnsOutboundRule {
                 action: DnsOutboundRuleAction::Drop,
@@ -1600,6 +1608,7 @@ mod tests {
             rewrite_network: Some(Network::Udp),
             rewrite_address: Some(ConfigTargetAddr::Ip(server_addr.ip())),
             rewrite_port: server_addr.port(),
+            rewrite_fallbacks: Vec::new(),
             user_level: 0,
             rules: vec![DnsOutboundRule {
                 action: DnsOutboundRuleAction::Drop,
@@ -1648,6 +1657,118 @@ mod tests {
         joined
             .expect("direct DNS UDP server should finish")
             .expect("join direct DNS UDP server");
+    }
+
+    /// The server at `rewriteAddress` says nothing, a fallback answers: both
+    /// the core's own lookup routed to the outbound and a client's Direct
+    /// query get the answer. Linux, where all of 127.0.0.0/8 is one's own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fallback_answers_managed_and_client_queries_when_the_first_server_is_silent() {
+        /// The answer to `query` with one address in it.
+        fn address_of(query: &[u8]) -> Vec<u8> {
+            let mut response = dns_response(query);
+            response[7] = 1;
+            response.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            response
+        }
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the silent server");
+        let port = silent.local_addr().expect("its address").port();
+        let fallback = Ipv4Addr::new(127, 0, 0, 2);
+        let answering = UdpSocket::bind((fallback, port))
+            .await
+            .expect("bind the answering server");
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut buffer = [0_u8; 512];
+            while let Ok((read, peer)) = answering.recv_from(&mut buffer).await {
+                let _ = answering.send_to(&address_of(&buffer[..read]), peer).await;
+            }
+        });
+
+        let settings = DnsOutboundSettings {
+            rewrite_address: Some(ConfigTargetAddr::Ip(Ipv4Addr::LOCALHOST.into())),
+            rewrite_port: port,
+            rewrite_fallbacks: vec![fallback.into()],
+            rules: vec![DnsOutboundRule {
+                action: DnsOutboundRuleAction::Direct,
+                r_code: 0,
+                qtype_ranges: Vec::new(),
+                domain_matchers: None,
+            }],
+            ..DnsOutboundSettings::default()
+        };
+        let server = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 53), 53));
+        let router = Arc::new(OutboundRouter::new(dns_outbound_config(
+            settings,
+            DnsConfig {
+                servers: vec![DnsServerConfig::Ip(server)],
+                tag: "managed-dns".to_owned(),
+                ..DnsConfig::default()
+            },
+        )));
+        let dialer = Arc::new(TransportDialer::system().expect("build transport dialer"));
+        let transport = RoutedDnsQueryTransport::new(
+            Arc::clone(&router),
+            Arc::new(xray_transport::SystemDnsResolver),
+            Arc::clone(&dialer),
+            Vec::new(),
+        );
+        let query = dns_query(0x2345, "bank.test");
+        let response = transport
+            .exchange(
+                &NameServer::Socket(server),
+                DnsQueryTransportKind::Udp,
+                DnsQueryMetadata::new(Some("managed-dns")),
+                &query,
+            )
+            .await
+            .expect("the fallback answers the managed query");
+        assert_eq!(response, address_of(&query));
+
+        let target = Target::new(
+            TargetAddr::Ip(server.ip()),
+            server.port(),
+            RoutingNetwork::Udp,
+        );
+        let outbound = router
+            .select_dns_outbound_for_session(Some("managed-dns"), &target)
+            .expect("route the client's query")
+            .expect("to the DNS outbound");
+        assert_eq!(
+            outbound.rewrite_target(&target).addr,
+            TargetAddr::Ip(fallback.into()),
+            "while the first is silent, TCP goes to the one that answered for it"
+        );
+        let runtime = DnsOutboundRuntime::new(
+            Arc::new(xray_transport::SystemDnsResolver),
+            Arc::new(xray_transport::SystemDnsResolver),
+            dialer,
+            Vec::new(),
+            4,
+        );
+        let query = Bytes::from(dns_query(0x2346, "shop.test"));
+        let outcome = runtime
+            .execute_message(
+                &outbound,
+                &target,
+                query.clone(),
+                DnsClientTransport::Udp {
+                    path_payload_cap: 1232,
+                },
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            DnsMessageOutcome::Reply(Bytes::from(address_of(&query)))
+        );
+        let mut buffer = [0_u8; 512];
+        let (read, _) = silent
+            .try_recv_from(&mut buffer)
+            .expect("the first server is asked first");
+        assert_eq!(buffer[..2], [0x23, 0x45], "{read} bytes");
     }
 
     #[tokio::test]
@@ -2083,6 +2204,7 @@ mod tests {
             rewrite_network: Some(Network::Tcp),
             rewrite_address: Some(ConfigTargetAddr::Ip(server_addr.ip())),
             rewrite_port: server_addr.port(),
+            rewrite_fallbacks: Vec::new(),
             user_level: 0,
             rules: vec![DnsOutboundRule {
                 action: DnsOutboundRuleAction::Direct,

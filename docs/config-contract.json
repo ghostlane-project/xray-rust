@@ -590,6 +590,7 @@
         "rewriteNetwork",
         "rewriteAddress",
         "rewritePort",
+        "rewriteFallbacks",
         "network",
         "address",
         "port",
@@ -599,7 +600,7 @@
         "blockTypes"
       ],
       "id": "DNS_OUTBOUND",
-      "notes": "network/address/port aliases override rewrite* values. Deprecated nonIPQuery/blockTypes cannot be combined with rules."
+      "notes": "network/address/port aliases override rewrite* values. rewriteFallbacks, which Xray-core does not have, is an array of up to 7 IP addresses beside an IP rewriteAddress and a nonzero rewritePort: Direct queries over UDP are asked of them when the rewriteAddress refuses, fails or keeps silent; its own answer about a name stands. Deprecated nonIPQuery/blockTypes cannot be combined with rules."
     },
     {
       "context": "$.outbounds[].settings.rules[] (dns)",

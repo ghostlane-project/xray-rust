@@ -1709,6 +1709,11 @@ pub struct DnsOutboundSettings {
     pub rewrite_address: Option<TargetAddr>,
     /// Optional port override; zero preserves the original DNS target port.
     pub rewrite_port: u16,
+    /// Who else is asked, at the same port, when the server at
+    /// `rewrite_address` refuses, fails or keeps silent. Xray-core has no
+    /// such field. The parser takes it only beside an IP `rewrite_address`
+    /// and a `rewrite_port`.
+    pub rewrite_fallbacks: Vec<IpAddr>,
     pub user_level: u32,
     pub rules: Vec<DnsOutboundRule>,
 }
