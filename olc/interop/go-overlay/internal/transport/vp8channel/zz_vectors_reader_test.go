@@ -104,14 +104,12 @@ func zzListDigest(pkts []*rtp.Packet) map[string]any {
 	return map[string]any{"packets": len(pkts), "sha256": zzvectors.Sum(all)}
 }
 
-// zzRunReader is readVP8Track's loop body (rtp_reader.go:264-302, copied:
-// it reads a live TrackRemote) over the script, past the RTP parse the
-// WebRTC stack does: RED unwrapped when red, then the reorder buffer and
-// the carrier's assembler.
+// zzRunReader is readVP8Track's loop body (rtp_reader.go, copied: it reads a
+// live TrackRemote) over the script, past the RTP parse the WebRTC stack does:
+// RED unwrapped when red, then the track reader.
 func zzRunReader(t *testing.T, c *carrier, red bool, gen []*rtp.Packet, steps []zzStep) []map[string]any {
 	t.Helper()
-	state := c.assembler()
-	reorder := newReorderBuffer()
+	reader := newTrackReader(c)
 	out := make([]map[string]any, 0, len(steps))
 	for n, s := range steps {
 		var pkt *rtp.Packet
@@ -149,24 +147,20 @@ func zzRunReader(t *testing.T, c *carrier, red bool, gen []*rtp.Packet, steps []
 			pkt.PayloadType = payloadType
 			pkt.Payload = data
 		}
-		// The hold, made deterministic: a gap counts as older than
+		// The hold, made deterministic: the gaps count as older than
 		// reorderHold only on an aged step.
-		if !reorder.gapSince.IsZero() {
-			if s.Aged {
-				reorder.gapSince = time.Now().Add(-time.Second)
-			} else {
-				reorder.gapSince = time.Now()
-			}
+		since := time.Now()
+		if s.Aged {
+			since = since.Add(-time.Second)
+		}
+		for i := range reader.reorder.held {
+			reader.reorder.held[i].since = since
 		}
 		frames := []map[string]any{}
-		reorder.push(pkt, func(ordered *rtp.Packet) {
-			if f := state.processRTPPacket(ordered); f != nil {
-				frames = append(frames, zzBytes(f))
-			}
-		})
+		reader.push(pkt, func(f []byte) { frames = append(frames, zzBytes(f)) })
 		e["frames"] = frames
-		e["next_seq"] = reorder.nextSeq
-		e["held"] = len(reorder.pkts)
+		e["next_seq"] = reader.reorder.nextSeq
+		e["held"] = len(reader.reorder.held)
 		out = append(out, e)
 	}
 	return out
@@ -304,7 +298,7 @@ func zzReaderVectors(t *testing.T) {
 	}
 	vp9Out := zzRunReader(t, vp9c, false, vp9Gen, vp9Steps)
 
-	zzvectors.Write(t, "vp8/rtp-reader.json", zzWireGen,
+	zzvectors.WriteEngine(t, "vp8/rtp-reader.json", zzWireGen,
 		[]string{
 			"internal/transport/vp8channel/rtp_reader.go", "internal/transport/vp8channel/carrier.go:28-100,255-305",
 			"internal/transport/common/red.go", "pion/rtp@v1.10.2/codecs/vp8_packet.go:121-219",

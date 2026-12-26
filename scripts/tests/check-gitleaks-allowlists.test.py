@@ -719,9 +719,12 @@ class EvidenceAllowlists(unittest.TestCase):
     def test_ktalk_made_up_token_exception_is_narrow(self):
         # The Kontur Talk client's made-up session tokens (tok-0123456789abcdef,
         # tok+/=0123456789abcdef) in the tests, the fake room and the vectors.
+        # The vectors' directory is named after the engine they were made with.
+        lib = ROOT / "olc/interop/lib.sh"
+        pin = re.search(r"^OLC_PIN=([0-9a-f]{8})", lib.read_text(), re.M).group(1) if lib.exists() else ""
         reviewed = [
             "olc/interop/go-overlay/internal/gate/zz_rust_ktalkfake_test.go",
-            "olc/interop/vectors/41e5de09/ktalk/credentials.json",
+            f"olc/interop/vectors/{pin}/ktalk/credentials.json",
             "olc/olc-jitsi/src/join.rs",
             "olc/olc-jitsi/src/reissue.rs",
             "olc/olc-jitsi/src/signal.rs",

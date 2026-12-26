@@ -1,5 +1,5 @@
 {
- "pin": "41e5de0913b99c1a9cdda5cf482e974104e131a7",
+ "pin": "30331e38fe17f5bef0430538f8c0d36df1437b5a",
  "generator": "internal/auth/ktalk/zz_vectors_test.go",
  "sources": [
   "internal/auth/ktalk/api.go (classify, do)",

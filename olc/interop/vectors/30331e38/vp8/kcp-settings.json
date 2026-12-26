@@ -1,5 +1,5 @@
 {
- "pin": "2d4266af3947f4d9940efafb0d5aabb6207f6659",
+ "pin": "30331e38fe17f5bef0430538f8c0d36df1437b5a",
  "generator": "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
  "sources": [
   "internal/transport/vp8channel/kcp.go:17-36,76-106,138-190",
@@ -15,7 +15,7 @@
    "fastresend": 2,
    "headerSize": 0,
    "incr": 0,
-   "interval": 10,
+   "interval": 100,
    "mss": 1376,
    "mtu": 1400,
    "nocwnd": 1,
@@ -45,7 +45,7 @@
    "fastresend": 2,
    "headerSize": 0,
    "incr": 0,
-   "interval": 10,
+   "interval": 100,
    "mss": 1376,
    "mtu": 1400,
    "nocwnd": 1,
@@ -75,7 +75,7 @@
    "fastresend": 2,
    "headerSize": 0,
    "incr": 0,
-   "interval": 10,
+   "interval": 100,
    "mss": 1376,
    "mtu": 1400,
    "nocwnd": 1,

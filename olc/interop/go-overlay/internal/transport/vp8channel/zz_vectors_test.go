@@ -72,7 +72,7 @@ func zzKCPSettingsVectors(t *testing.T) {
 		"server_paced": profile(false, kcpSendWindow(true)),
 		"phone":        profile(true, 0),
 	}
-	zzvectors.Write(t, "vp8/kcp-settings.json", "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
+	zzvectors.WriteEngine(t, "vp8/kcp-settings.json", "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
 		[]string{
 			"internal/transport/vp8channel/kcp.go:17-36,76-106,138-190",
 			"kcp-go/v5@v5.6.72/kcp.go:166-200,1097-1121", "kcp-go/v5@v5.6.72/sess.go:192-240,520-640",
@@ -80,7 +80,7 @@ func zzKCPSettingsVectors(t *testing.T) {
 }
 
 // zzBareKCP is startKCPAcks without its read loop: the same conn and the
-// same settings (kcp.go:149-179, copied), so nothing drains its receive
+// same settings (kcp.go, copied), so nothing drains its receive
 // queue and the windows it advertises do not depend on a goroutine's timing.
 // zzKCPSegmentVectors checks its settings equal startKCP's.
 func zzBareKCP(t *testing.T, out chan<- *packetBuffer, hdr [epochHdrLen]byte, snd, rcv int) (*kcpConn, *kcp.UDPSession) {
@@ -90,7 +90,7 @@ func zzBareKCP(t *testing.T, out chan<- *packetBuffer, hdr [epochHdrLen]byte, sn
 	if err != nil {
 		t.Fatalf("kcp new conn: %v", err)
 	}
-	sess.SetNoDelay(1, 5, 2, 1)
+	sess.SetNoDelay(1, kcpInterval, 2, 1)
 	sess.SetWindowSize(snd, rcv)
 	sess.SetMtu(kcpMTU)
 	sess.SetStreamMode(true) //nolint:staticcheck // SA1019: as startKCP

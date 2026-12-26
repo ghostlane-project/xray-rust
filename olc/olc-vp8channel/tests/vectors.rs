@@ -12,14 +12,15 @@
 //! - `vp9/carrier.json` (W34, W35): the VP9 dress and payloader;
 //! - `vp8/rtp.json` (W36): pion's VP8 payloader and packetizer;
 //! - `vp8/rtp-reader.json` (W36, W37): RED, the reorder buffer and the
-//!   assemblers, over scripts of packets.
+//!   assemblers, over scripts of packets. At the engine's pin (`OLC_PIN`):
+//!   its reader hands a whole frame on behind a gap, the port's pin waited.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use olc_interop::{bytes, hex, load, pattern, sha256_hex};
+use olc_interop::{bytes, hex, load, load_engine, pattern, sha256_hex};
 use olc_kcp::link;
 use olc_vp8channel::conn::Packet;
 use olc_vp8channel::lane::{batch_sample_up_to, LaneParams};
@@ -638,7 +639,7 @@ fn run_reader(v: &Value, carrier: Carrier, mime: &str, gen: &[RtpPacket]) {
 
 #[test]
 fn w36_w37_the_track_reader() {
-    let v = load("vp8/rtp-reader.json");
+    let v = load_engine("vp8/rtp-reader.json");
     for c in arr(&v["red"]) {
         let input = bytes(c, "hex");
         let got = red_primary(&input);

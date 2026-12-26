@@ -845,8 +845,4 @@ fn talk_frames_are_the_engines() {
     ] {
         assert_eq!(v[k].as_array().unwrap().len(), n, "{k}");
     }
-    assert_eq!(
-        olc_interop::engine_pin(),
-        "41e5de0913b99c1a9cdda5cf482e974104e131a7"
-    );
 }

@@ -4,13 +4,14 @@
 //! The Go engine's KCP at the pin, as golden vectors (olc/interop/vectors):
 //!
 //! - `vp8/kcp-settings.json` (W32): what `startKCP` leaves in kcp-go for the
-//!   server, paced-server and phone profiles;
+//!   server, paced-server and phone profiles, at the engine's pin (`OLC_PIN`):
+//!   the interval grew after the port's;
 //! - `vp8/kcp.json` (W31, W33): the packets the engine's KCP writes for a
 //!   fixed script and what a phone-profile receiver answers, ts masked.
 
 use std::time::{Duration, Instant};
 
-use olc_interop::{load, pattern, sha256_hex};
+use olc_interop::{load, load_engine, pattern, sha256_hex};
 use olc_kcp::{message, Config, Session};
 use serde_json::Value;
 
@@ -36,7 +37,7 @@ fn assert_settings(name: &str, want: &Value, s: &Session) {
 
 #[test]
 fn settings_are_start_kcps_for_each_profile() {
-    let v = load("vp8/kcp-settings.json");
+    let v = load_engine("vp8/kcp-settings.json");
     let now = Instant::now();
     for (name, cfg) in [
         ("server", Config::vp8channel(4096, 4096)),
