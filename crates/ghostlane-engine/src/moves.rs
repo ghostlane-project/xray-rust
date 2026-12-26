@@ -12,9 +12,10 @@
 //! would leave from ([`leaving_from`]), and [`Place`] makes of the answers
 //! one of two things the core is told:
 //!
-//! - The old address is gone, or the computer slept: what runs is dead. The
-//!   flows are closed, so that the programs behind them dial again at once,
-//!   and nothing the core kept serves a new one (`Core::reset_network`).
+//! - An address flows left from is gone, or the computer slept: what runs is
+//!   dead. The flows are closed, so that the programs behind them dial again
+//!   at once, and nothing the core kept serves a new one
+//!   (`Core::reset_network`).
 //! - The way out is another one while the old address is still here, or the
 //!   network went away and came back as it was: what runs may live on and is
 //!   left alone; only what is kept between flows is let go
@@ -25,7 +26,7 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use xray_core_rs::Core;
 
@@ -35,9 +36,12 @@ use crate::Ctx;
 
 /// How often the system is asked.
 const EVERY: Duration = Duration::from_secs(1);
-/// A look that comes this much later than it was due follows a sleep. By the
-/// wall clock: the timers of Linux and macOS stand still in one.
+/// A look that comes this much later than it was due follows a sleep.
 const SLEPT: Duration = Duration::from_secs(30);
+/// How many looks a network that had IPv4 may show IPv6 alone and count as
+/// not back yet: its IPv6 address can be there seconds before DHCP gives the
+/// other one again.
+const IPV6_ALONE: u32 = 10;
 
 /// Watches the network under the running `core` and tells it of every move,
 /// one log line each. It ends only by being dropped.
@@ -46,11 +50,9 @@ pub async fn follow(core: &Core, ctx: &Ctx) -> Infallible {
     let mut place = Place::default();
     place.look(leaving_from(escape), false, held);
     loop {
-        let due = SystemTime::now() + EVERY;
+        let due = uptime() + EVERY;
         tokio::time::sleep(EVERY).await;
-        let slept = SystemTime::now()
-            .duration_since(due)
-            .is_ok_and(|late| late > SLEPT);
+        let slept = uptime().saturating_sub(due) > SLEPT;
         let line = match place.look(leaving_from(escape), slept, held) {
             Found::Same => continue,
             Found::Another => {
@@ -70,6 +72,33 @@ pub async fn follow(core: &Core, ctx: &Ctx) -> Infallible {
     }
 }
 
+/// The time since the computer started, its sleeps among it. Nobody sets this
+/// clock. The timers of Linux and macOS stand still in a sleep.
+#[cfg(unix)]
+fn uptime() -> Duration {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    // SAFETY: an all-zero timespec is a valid value.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` is valid for a write of a timespec.
+    unsafe { libc::clock_gettime(CLOCK, &mut now) };
+    let part = |value| u64::try_from(value).unwrap_or(0);
+    Duration::from_secs(part(now.tv_sec)) + Duration::from_nanos(part(now.tv_nsec))
+}
+
+/// The time since the computer started, its sleeps among it.
+#[cfg(windows)]
+fn uptime() -> Duration {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: the call takes nothing and only reads a counter.
+    Duration::from_millis(unsafe { GetTickCount64() })
+}
+
 /// What a look at the network found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Found {
@@ -79,7 +108,7 @@ enum Found {
     /// network was away: what runs may live on, what is kept is not to serve
     /// a new flow.
     Another,
-    /// The address the line left from is the computer's no more.
+    /// An address the line left from is the computer's no more.
     Gone,
     /// The computer slept.
     Slept,
@@ -91,8 +120,14 @@ struct Place {
     /// The last address found. While there is no network it stays: what comes
     /// after is held to it.
     address: Option<IpAddr>,
+    /// The IPv4 addresses before it that were still here when the way out
+    /// moved on: flows may live on them. An IPv6 one goes by itself within
+    /// days of a computer that stays where it is, so none is kept.
+    older: Vec<IpAddr>,
     /// There was no network at the last look.
     away: bool,
+    /// The looks since the last IPv4 address that found IPv6 alone.
+    ipv6_alone: u32,
     /// The computer slept since there was a network last.
     slept: bool,
 }
@@ -101,26 +136,38 @@ impl Place {
     /// One look: `now` is the address a socket of the line would leave from,
     /// `slept` whether the computer slept since the look before, and `held`
     /// whether an address is the computer's.
-    fn look(
-        &mut self,
-        now: Option<IpAddr>,
-        slept: bool,
-        held: impl FnOnce(IpAddr) -> bool,
-    ) -> Found {
+    fn look(&mut self, now: Option<IpAddr>, slept: bool, held: impl Fn(IpAddr) -> bool) -> Found {
         self.slept |= slept;
-        let Some(now) = now else {
+        let Some(now) = now.filter(|now| !self.waits_for_ipv4(*now)) else {
             self.away = true;
             return Found::Same;
         };
         let away = std::mem::take(&mut self.away);
         let slept = std::mem::take(&mut self.slept);
-        match self.address.replace(now) {
-            _ if slept => Found::Slept,
-            Some(before) if before != now && !held(before) => Found::Gone,
-            Some(before) if before != now => Found::Another,
-            _ if away => Found::Another,
-            _ => Found::Same,
+        let before = self.address.replace(now).filter(|before| *before != now);
+        self.older.extend(before);
+        self.older.retain(|old| *old != now);
+        let found = if slept {
+            Found::Slept
+        } else if !self.older.iter().all(|old| held(*old)) {
+            Found::Gone
+        } else if before.is_some() || away {
+            Found::Another
+        } else {
+            Found::Same
+        };
+        match found {
+            Found::Gone | Found::Slept => self.older.clear(),
+            Found::Another | Found::Same => self.older.retain(IpAddr::is_ipv4),
         }
+        found
+    }
+
+    /// Whether `now` is only half of a network that is coming back.
+    fn waits_for_ipv4(&mut self, now: IpAddr) -> bool {
+        let half = now.is_ipv6() && self.address.is_some_and(|before| before.is_ipv4());
+        self.ipv6_alone = if half { self.ipv6_alone + 1 } else { 0 };
+        half && self.ipv6_alone <= IPV6_ALONE
     }
 }
 
@@ -221,6 +268,7 @@ mod tests {
     use crate::escape::Binder;
 
     const HOME: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+    const HOME6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x20));
     const OFFICE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 20, 0, 7));
 
     fn at(address: IpAddr) -> Place {
@@ -278,7 +326,55 @@ mod tests {
     fn another_way_out_beside_the_old_one_leaves_the_flows() {
         let mut place = at(HOME);
         assert_eq!(place.look(Some(OFFICE), false, here), Found::Another);
+        assert_eq!(place.look(Some(OFFICE), false, here), Found::Same);
+    }
+
+    /// The Wi-Fi goes off later, and the way out stays the cable.
+    #[test]
+    fn flows_that_stayed_on_the_address_before_end_with_it() {
+        let mut place = at(HOME);
+        assert_eq!(place.look(Some(OFFICE), false, here), Found::Another);
+        assert_eq!(place.look(Some(OFFICE), false, not_here), Found::Gone);
         assert_eq!(place.look(Some(OFFICE), false, unasked), Found::Same);
+
+        // Or the line goes back to it: then it is the other one that counts.
+        assert_eq!(place.look(Some(HOME), false, here), Found::Another);
+        assert_eq!(
+            place.look(Some(OFFICE), false, |old| old == HOME),
+            Found::Another
+        );
+        assert_eq!(place.look(None, false, unasked), Found::Same);
+        assert_eq!(
+            place.look(Some(OFFICE), false, |old| old != HOME),
+            Found::Gone
+        );
+    }
+
+    /// The IPv6 half of a network can be back before its IPv4 one.
+    #[test]
+    fn ipv6_that_is_back_first_ends_nothing() {
+        let mut place = at(HOME);
+        assert_eq!(place.look(None, false, unasked), Found::Same);
+        for _ in 0..IPV6_ALONE {
+            assert_eq!(place.look(Some(HOME6), false, unasked), Found::Same);
+        }
+        assert_eq!(place.look(Some(HOME), false, unasked), Found::Another);
+        assert_eq!(place.look(Some(HOME), false, unasked), Found::Same);
+    }
+
+    /// A network with IPv6 alone is another one all the same. There a new
+    /// address of the computer's own ends nothing, nor does the end of the
+    /// one before it.
+    #[test]
+    fn a_network_with_ipv6_alone_is_followed_too() {
+        let mut place = at(HOME);
+        for _ in 0..IPV6_ALONE {
+            assert_eq!(place.look(Some(HOME6), false, unasked), Found::Same);
+        }
+        assert_eq!(place.look(Some(HOME6), false, not_here), Found::Gone);
+        let next = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x21));
+        assert_eq!(place.look(Some(next), false, here), Found::Another);
+        assert_eq!(place.look(Some(next), false, unasked), Found::Same);
     }
 
     /// A Wi-Fi that drops for a moment: its flows live on, as they do without
@@ -313,6 +409,15 @@ mod tests {
         let mut place = Place::default();
         assert_eq!(place.look(None, false, unasked), Found::Same);
         assert_eq!(place.look(Some(HOME), false, unasked), Found::Another);
+    }
+
+    #[test]
+    fn the_clock_of_the_looks_runs() {
+        let before = uptime();
+        std::thread::sleep(Duration::from_millis(60));
+        let passed = uptime().saturating_sub(before);
+        assert!(passed >= Duration::from_millis(40), "{passed:?}");
+        assert!(passed < SLEPT, "{passed:?}");
     }
 
     /// A machine with no network has no answer; any other gives an address of
