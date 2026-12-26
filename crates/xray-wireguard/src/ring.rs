@@ -14,6 +14,7 @@
 use std::ptr::NonNull;
 
 /// The smallest memory that is a mapping: a page where pages are largest.
+#[cfg(any(unix, test))]
 const MAPPED_FROM: usize = 16 * 1024;
 
 /// `len` bytes, zero when new.

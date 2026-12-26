@@ -21,6 +21,7 @@ pub(super) async fn read_remote_batch<R: AsyncRead + Unpin>(
 ) -> (Bytes, Option<RemoteReadEnd>) {
     debug_assert!(limit > 0 && limit <= TCP_DOWNLOAD_CHUNK_SIZE);
     std::future::poll_fn(|cx| {
+        #[allow(clippy::large_stack_arrays)]
         let mut storage = [std::mem::MaybeUninit::<u8>::uninit(); TCP_DOWNLOAD_CHUNK_SIZE];
         let mut buffer =
             tokio::io::ReadBuf::uninit(&mut storage[..limit.min(TCP_DOWNLOAD_CHUNK_SIZE)]);

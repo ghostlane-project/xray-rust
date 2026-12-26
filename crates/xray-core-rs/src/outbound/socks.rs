@@ -385,6 +385,9 @@ impl UdpSession {
         match &self.path {
             DatagramPath::Socket(socket) => {
                 std::future::poll_fn(|cx| {
+                    // On the stack of this poll alone, so an association that
+                    // waits for its next datagram keeps no buffer.
+                    #[allow(clippy::large_stack_arrays)]
                     let mut storage =
                         [std::mem::MaybeUninit::<u8>::uninit(); UDP_RECEIVE_BUFFER_LENGTH];
                     let mut buffer = tokio::io::ReadBuf::uninit(&mut storage);

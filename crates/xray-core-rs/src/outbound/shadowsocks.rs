@@ -302,6 +302,7 @@ impl NativeUdpSession {
         // left uninitialized as `FreedomUdpSocket::recv_datagram` leaves it,
         // and is decoded before the poll returns: no buffer outlives a poll.
         std::future::poll_fn(|cx| {
+            #[allow(clippy::large_stack_arrays)]
             let mut storage =
                 [std::mem::MaybeUninit::<u8>::uninit(); wire::MAX_UDP_WIRE_LENGTH + 1];
             let mut buffer = tokio::io::ReadBuf::uninit(&mut storage);

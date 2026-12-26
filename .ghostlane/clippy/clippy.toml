@@ -9,6 +9,8 @@
 future-size-threshold = 16384
 # array-size-threshold: a stack array this big in an async fn is part of the
 # task's heap block, in a sync fn it is touched worker stack (32-64 KiB each).
+# Allowed where one poll reads a datagram or a batch into it and copies out
+# what came: 64 KiB once a worker, not once a flow that waits.
 array-size-threshold = 16384
 # pass-by-value-size-limit: 512 B, eight cache lines, for a value moved by copy.
 pass-by-value-size-limit = 512
