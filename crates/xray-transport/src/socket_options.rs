@@ -113,11 +113,17 @@ impl SocketProtector for SocketOptionsProtector {
         self.options.apply(socket, self.report.as_deref())
     }
 
-    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+    fn protect_again(
+        &self,
+        socket: SocketHandle,
+        peer: SocketAddr,
+        refusal: io::Error,
+    ) -> io::Result<()> {
         match &self.inner {
-            Some(inner) => inner.refused(peer, error),
-            None => error,
+            Some(inner) => inner.protect_again(socket, peer, refusal)?,
+            None => return Err(refusal),
         }
+        self.options.apply(socket, self.report.as_deref())
     }
 
     fn multipath_tcp(&self) -> bool {

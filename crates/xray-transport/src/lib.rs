@@ -483,13 +483,18 @@ pub trait SocketProtector: Send + Sync {
         self.protect(socket)
     }
 
-    /// The error a dial to `peer` ends with when the system refused to
-    /// connect a TCP socket this protector was handed: by default `error`,
-    /// the system's. A protector that knows why its hold on the socket was
-    /// in the way says so here.
-    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-        let _ = peer;
-        error
+    /// Asked when the system refused to connect a TCP socket this protector
+    /// was handed for `peer`: it may make `socket`, a fresh one, ready for one
+    /// more dial, in another way. An error ends the dial: by default it is
+    /// `refusal`, the system's own.
+    fn protect_again(
+        &self,
+        socket: SocketHandle,
+        peer: SocketAddr,
+        refusal: io::Error,
+    ) -> io::Result<()> {
+        let _ = (socket, peer);
+        Err(refusal)
     }
 
     /// Whether TCP sockets ask for Multipath TCP, as Go's
@@ -678,21 +683,31 @@ pub async fn connect_tcp_stream(
             .await
             .map_err(TransportError::Tcp)?,
         Some(socket_protector) => {
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            }
-            .map_err(TransportError::Tcp)?;
+            let fresh = || {
+                if addr.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(TransportError::Tcp)
+            };
 
+            let socket = fresh()?;
             socket_protector
                 .protect_to(SocketHandle::from_tcp_socket(&socket), addr)
                 .map_err(TransportError::SocketProtection)?;
-
-            socket
-                .connect(addr)
-                .await
-                .map_err(|error| TransportError::Tcp(socket_protector.refused(addr, error)))?
+            match socket.connect(addr).await {
+                Ok(stream) => stream,
+                Err(refusal) => {
+                    let Ok(socket) = fresh() else {
+                        return Err(TransportError::Tcp(refusal));
+                    };
+                    socket_protector
+                        .protect_again(SocketHandle::from_tcp_socket(&socket), addr, refusal)
+                        .map_err(TransportError::Tcp)?;
+                    socket.connect(addr).await.map_err(TransportError::Tcp)?
+                }
+            }
         }
     };
 

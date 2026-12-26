@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use xray_transport::{
     connect_tcp_stream, protect_std_udp_socket, protect_std_udp_socket_to, protect_udp_socket,
     protect_udp_socket_to, SocketHandle, SocketOptions, SocketOptionsProtector, SocketProtector,
@@ -280,51 +280,125 @@ async fn a_multipath_dial_tells_the_protector_the_address_too() {
     );
 }
 
-/// A protector that knows why its hold on a socket was in the way.
-struct Knows;
+/// What an [`Asked`] protector does with the second socket of a dial.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    /// Refuses it, in words of its own.
+    Words,
+    /// Lets it dial.
+    Dials,
+    /// Lets it dial and has it answered.
+    Answered,
+}
 
-impl SocketProtector for Knows {
+struct Asked {
+    second: Second,
+    handed: Mutex<Vec<&'static str>>,
+    refusals: Mutex<Vec<(SocketAddr, io::ErrorKind)>>,
+    listener: Mutex<Option<std::net::TcpListener>>,
+}
+
+impl Asked {
+    fn that(second: Second) -> Arc<Self> {
+        Arc::new(Self {
+            second,
+            handed: Mutex::default(),
+            refusals: Mutex::default(),
+            listener: Mutex::default(),
+        })
+    }
+}
+
+impl SocketProtector for Asked {
     fn protect(&self, _: SocketHandle) -> io::Result<()> {
+        self.handed.lock().unwrap().push("first");
         Ok(())
     }
 
-    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-        io::Error::new(error.kind(), format!("held on the way to {peer}"))
+    fn protect_again(
+        &self,
+        _: SocketHandle,
+        peer: SocketAddr,
+        refusal: io::Error,
+    ) -> io::Result<()> {
+        self.handed.lock().unwrap().push("second");
+        self.refusals.lock().unwrap().push((peer, refusal.kind()));
+        match self.second {
+            Second::Words => return Err(io::Error::new(refusal.kind(), "held on the way")),
+            Second::Dials => {}
+            Second::Answered => {
+                *self.listener.lock().unwrap() = Some(std::net::TcpListener::bind(peer)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An address nobody listens at: the listener is gone once it is read.
+fn nobody_there() -> SocketAddr {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn under(inner: Option<Arc<dyn SocketProtector>>) -> SocketOptionsProtector {
+    let options = SocketOptions {
+        tcp_keep_alive_interval: 7,
+        ..SocketOptions::default()
+    };
+    SocketOptionsProtector::new(inner, Arc::new(options), None)
+}
+
+fn refusal(dial: Result<TcpStream, TransportError>) -> io::Error {
+    match dial {
+        Err(TransportError::Tcp(error)) => error,
+        other => panic!("the dial must be refused: {other:?}"),
     }
 }
 
 /// The system refused to connect: the protector has the last word on why,
-/// through the socket options laid over it too.
+/// under the socket options too, and any other leaves the system's.
 #[tokio::test]
 async fn a_refused_dial_ends_with_the_protectors_word() {
-    // Nobody listens there: the listener is gone once its address is read.
     let nobody = nobody_there();
-    let refused = |protector: Arc<dyn SocketProtector>| async move {
-        match connect_tcp_stream(nobody, Some(&*protector)).await {
-            Err(TransportError::Tcp(error)) => error,
-            other => panic!("the dial must be refused: {other:?}"),
-        }
-    };
-    let over = |inner| SocketOptionsProtector::new(inner, Arc::new(SocketOptions::default()), None);
+    let asked = Asked::that(Second::Words);
+    let under_options = under(Some(asked.clone()));
+    for protector in [&*asked as &dyn SocketProtector, &under_options] {
+        let said = refusal(connect_tcp_stream(nobody, Some(protector)).await);
+        assert_eq!(said.to_string(), "held on the way");
+        assert_eq!(said.kind(), io::ErrorKind::ConnectionRefused);
+    }
+    assert_eq!(
+        *asked.refusals.lock().unwrap(),
+        [(nobody, io::ErrorKind::ConnectionRefused); 2]
+    );
 
-    let word = format!("held on the way to {nobody}");
-    let said = refused(Arc::new(Knows)).await;
-    assert_eq!(said.to_string(), word);
-    assert_eq!(said.kind(), io::ErrorKind::ConnectionRefused);
-    let said = refused(Arc::new(over(Some(Arc::new(Knows))))).await;
-    assert_eq!(said.to_string(), word);
-
-    // Any other protector leaves the system's.
     for silent in [
-        Arc::new(ProtectOnly::default()) as Arc<dyn SocketProtector>,
-        Arc::new(over(None)),
+        &ProtectOnly::default() as &dyn SocketProtector,
+        &under(None),
     ] {
-        let said = refused(silent).await;
-        assert_eq!(said.raw_os_error(), Some(libc::ECONNREFUSED), "{said}");
+        let said = refusal(connect_tcp_stream(nobody, Some(silent)).await);
+        assert_eq!(said.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(said.raw_os_error().is_some(), "the system's own: {said}");
     }
 }
 
-fn nobody_there() -> SocketAddr {
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap()
+/// A protector that makes a second socket ready gets one more dial and no
+/// third, and the socket options are on that socket too.
+#[tokio::test]
+async fn a_refused_dial_is_made_once_more_when_the_protector_lets_it() {
+    let nobody = nobody_there();
+    for second in [Second::Dials, Second::Answered] {
+        let asked = Asked::that(second);
+        let dial = connect_tcp_stream(nobody, Some(&under(Some(asked.clone())))).await;
+        assert_eq!(*asked.handed.lock().unwrap(), ["first", "second"]);
+        if second == Second::Dials {
+            let said = refusal(dial);
+            assert_eq!(said.kind(), io::ErrorKind::ConnectionRefused);
+            continue;
+        }
+        let stream = dial.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), nobody);
+        let keeps = get(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE);
+        assert_ne!(keeps, 0, "the options are on the second socket");
+    }
 }

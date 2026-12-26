@@ -732,8 +732,8 @@ mod carried {
             }
         }
 
-        fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-            self.0.refused(peer, error)
+        fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+            self.0.refused(peer, refusal)
         }
     }
 

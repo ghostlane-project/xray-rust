@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The protector that is told the peer: a TCP dial names the address it
-//! dials, a dial the system refused ends with the protector's word, and a
-//! protector of the old form is handed the same sockets as before. The
-//! protector is process-wide, so this is one test in a process of its own.
+//! dials, a dial the system refused ends with the protector's word or is made
+//! once more, and a protector of the old form is handed the same sockets as
+//! before. The protector is process-wide, so this is one test in a process of
+//! its own.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -27,8 +28,45 @@ impl PeerProtector for Told {
         self.allows
     }
 
-    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-        io::Error::new(error.kind(), format!("held on the way to {peer}"))
+    fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+        Err(io::Error::new(
+            refusal.kind(),
+            format!("held on the way to {peer}"),
+        ))
+    }
+}
+
+/// Lets a refused dial be made once more, and answers it when it is told to.
+struct Lets {
+    answers: bool,
+    listener: Mutex<Option<TcpListener>>,
+    peers: Mutex<Vec<Option<SocketAddr>>>,
+    refusals: Mutex<Vec<io::ErrorKind>>,
+}
+
+impl Lets {
+    fn that(answers: bool) -> Arc<Self> {
+        Arc::new(Self {
+            answers,
+            listener: Mutex::default(),
+            peers: Mutex::default(),
+            refusals: Mutex::default(),
+        })
+    }
+}
+
+impl PeerProtector for Lets {
+    fn allows(&self, _: RawFd, peer: Option<SocketAddr>) -> bool {
+        self.peers.lock().unwrap().push(peer);
+        true
+    }
+
+    fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+        self.refusals.lock().unwrap().push(refusal.kind());
+        if self.answers {
+            *self.listener.lock().unwrap() = Some(TcpListener::bind(peer)?);
+        }
+        Ok(())
     }
 }
 
@@ -58,6 +96,20 @@ async fn a_dial_tells_the_protector_its_address_and_the_old_form_keeps_working()
     let refused = dial_tcp(nobody).await.unwrap_err();
     assert_eq!(refused.to_string(), format!("held on the way to {nobody}"));
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+
+    // Let through, the dial is made once more and no third time, with a socket
+    // the protector is not handed.
+    for answers in [false, true] {
+        let lets = Lets::that(answers);
+        set_peer_protector(Some(lets.clone()));
+        let dial = dial_tcp(nobody).await;
+        assert_eq!(dial.is_ok(), answers, "{dial:?}");
+        assert_eq!(*lets.peers.lock().unwrap(), [Some(nobody)]);
+        assert_eq!(
+            *lets.refusals.lock().unwrap(),
+            [io::ErrorKind::ConnectionRefused]
+        );
+    }
 
     set_peer_protector(Some(Arc::new(Told {
         allows: false,

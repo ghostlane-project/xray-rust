@@ -127,10 +127,19 @@ started anew. A room is not watched: it finds a dead path by itself.
 On Windows an antivirus, a filter or a program that sends others through a
 proxy can take over the connections of this one: it turns each back to itself
 on loopback. A socket bound by `bind` cannot go there, and the system refuses
-it with error 10049. The engine tells this from a peer it has no way to, ends
-the dial with "another program on this computer takes over the connections of
-ghostlane-engine" and says once in a `log` line, `source` `engine`, `level`
-`warning`, which file to add to that program's exceptions.
+it with error 10049. The engine tells this from a peer it has no way to and
+dials once more with a socket that is not bound, which goes out through that
+program.
+
+The program then dials the peer itself, by the machine's routes. Where they
+lead another way than `bind` names, into the tunnel that ends in this engine,
+its connection would come back here without end. The engine does not dial then:
+the connection ends with "another program on this computer takes over the
+connections of ghostlane-engine".
+
+Either is said once in a `log` line, `source` `engine`: `level` `info` when
+the connections go through, `warning` when they do not, with the file to add to
+that program's exceptions.
 
 ## Events
 

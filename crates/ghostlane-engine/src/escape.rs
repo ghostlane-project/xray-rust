@@ -12,12 +12,14 @@
 //! the system's [`Binder`] (bound to an interface, it could not reach the
 //! room's port on loopback). A socket whose peer is not said is bound.
 //!
-//! A bound socket cannot be turned back to this machine either, and there
-//! are programs on Windows that do that to the connections of others.
-//! [`Escape::refused`] finds it out and says it in words.
+//! There are programs on Windows that take over the connections of others (the
+//! web protection of an antivirus, a filter, a program that sends others
+//! through a proxy). They turn each back to themselves on loopback, where a
+//! bound socket cannot go. [`Escape::refused`] finds it out, lets the dial be
+//! made once more unbound where that is safe, and says it in words where not.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -56,8 +58,14 @@ pub struct Escape {
     interface: String,
     binder: Arc<dyn Binder>,
     events: Option<Events>,
-    /// Whether the log was told of a connection taken over: once a session.
-    told: Arc<AtomicBool>,
+    told: Arc<Told>,
+}
+
+/// What the log was told of connections taken over: each once a session.
+#[derive(Default)]
+struct Told {
+    let_through: AtomicBool,
+    stuck: AtomicBool,
 }
 
 impl Escape {
@@ -109,29 +117,48 @@ impl Escape {
         self.binder.bind(socket)
     }
 
-    /// The error a dial to `peer` ends with when the system refused to
-    /// connect a bound TCP socket with `error`: [`TAKEN_OVER`] when that is
-    /// why, else `error` as it is.
+    /// Asked when the system refused to connect a bound TCP socket to `peer`
+    /// with `refusal`. `Ok`: another program takes the connection over, and a
+    /// socket that is not bound goes out through it.
     ///
-    /// The web protection of an antivirus, a filter or a program that sends
-    /// others through a proxy takes a connection over by turning it back to
-    /// itself on loopback. A socket bound to an interface cannot go there,
-    /// and Windows refuses it with `WSAEADDRNOTAVAIL`. It says the same of a
-    /// peer the interface has no way to (an IPv6 address without IPv6), so
-    /// the way is asked of a datagram socket, which these programs leave
-    /// alone.
-    #[must_use]
-    pub fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-        let taken_over = taken_over(&error, || address_towards(peer, Some(self)).is_ok());
-        if !taken_over {
-            return error;
-        }
-        if let Some(events) = &self.events {
-            if !self.told.swap(true, Ordering::Relaxed) {
-                events.log(Level::Warning, advice());
+    /// Windows refuses a bound socket on the way to loopback with
+    /// `WSAEADDRNOTAVAIL`. It says the same of a peer the interface has no way
+    /// to (an IPv6 address without IPv6), so the way is asked of a datagram
+    /// socket, which these programs leave alone.
+    ///
+    /// The other program dials the peer itself, by the machine's routes.
+    /// Where they lead out as a bound socket does, that is as good as one.
+    /// Where they lead into the tunnel this engine carries, its connection
+    /// would come back here and be dialled again, without end.
+    ///
+    /// # Errors
+    /// [`TAKEN_OVER`] in that last case, else `refusal` as it is.
+    pub fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+        let way = |bound: bool| address_towards(peer, bound.then_some(self)).ok();
+        self.answer(judge(&refusal, way), refusal)
+    }
+
+    fn answer(&self, found: Found, refusal: io::Error) -> io::Result<()> {
+        match found {
+            Found::Refusal => Err(refusal),
+            Found::LetThrough => {
+                self.say_once(&self.told.let_through, Level::Info, let_through);
+                Ok(())
+            }
+            Found::Stuck => {
+                self.say_once(&self.told.stuck, Level::Warning, advice);
+                // Not the refusal's kind, which says that there is no way.
+                Err(io::Error::other(format!("{TAKEN_OVER}: {refusal}")))
             }
         }
-        io::Error::new(error.kind(), format!("{TAKEN_OVER}: {error}"))
+    }
+
+    fn say_once(&self, told: &AtomicBool, level: Level, line: impl FnOnce() -> String) {
+        if let Some(events) = &self.events {
+            if !told.swap(true, Ordering::Relaxed) {
+                events.log(level, line());
+            }
+        }
     }
 
     /// The same binding as the core's socket protector: told the peer by
@@ -158,11 +185,34 @@ fn system(bind: &Bind, events: &Events) -> Result<Arc<dyn Binder>, Failure> {
     ))
 }
 
-/// Whether `error`, the system's of a bound TCP socket, says that another
-/// program took the connection over: there is a way to the peer, and the
-/// socket was refused all the same.
-fn taken_over(error: &io::Error, there_is_a_way: impl FnOnce() -> bool) -> bool {
-    error.raw_os_error() == Some(NOT_AVAILABLE) && there_is_a_way()
+/// What the system's refusal to connect a bound TCP socket is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// What it says.
+    Refusal,
+    /// Another program takes the connection over, and may.
+    LetThrough,
+    /// Another program takes the connection over, and its own would come back
+    /// to this engine.
+    Stuck,
+}
+
+/// `way` is the address a datagram to the peer leaves from, bound or not, and
+/// `None` where there is no way.
+fn judge(refusal: &io::Error, way: impl Fn(bool) -> Option<IpAddr>) -> Found {
+    if refusal.raw_os_error() != Some(NOT_AVAILABLE) {
+        return Found::Refusal;
+    }
+    match way(true) {
+        None => Found::Refusal,
+        bound if bound == way(false) => Found::LetThrough,
+        Some(_) => Found::Stuck,
+    }
+}
+
+/// [`TAKEN_OVER`] where that is no obstacle, for the log.
+fn let_through() -> String {
+    format!("{TAKEN_OVER}: they go out through it")
 }
 
 /// [`TAKEN_OVER`] with what to do about it, for the log.
@@ -185,8 +235,14 @@ impl SocketProtector for CoreProtector {
         self.0.bind(socket.raw(), Some(peer))
     }
 
-    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
-        self.0.refused(peer, error)
+    /// Leaves `socket` as it is, so that it is not bound.
+    fn protect_again(
+        &self,
+        _: SocketHandle,
+        peer: SocketAddr,
+        refusal: io::Error,
+    ) -> io::Result<()> {
+        self.0.refused(peer, refusal)
     }
 }
 
@@ -224,30 +280,45 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_where_there_is_a_way_is_a_connection_taken_over() {
-        assert!(taken_over(&not_available(), || true));
-        assert!(!taken_over(&not_available(), || false));
+    fn a_refusal_where_there_is_a_way_is_a_connection_taken_over() {
+        let card = Some(IpAddr::from([192, 0, 2, 7]));
+        let tunnel = Some(IpAddr::from([198, 18, 0, 1]));
+        for (bound, free, found) in [
+            (card, card, Found::LetThrough),
+            (card, tunnel, Found::Stuck),
+            (card, None, Found::Stuck),
+            (None, tunnel, Found::Refusal),
+            (None, None, Found::Refusal),
+        ] {
+            let way = |held: bool| if held { bound } else { free };
+            assert_eq!(judge(&not_available(), way), found, "{bound:?} {free:?}");
+        }
         // No network, timed out, refused by the peer, refused by a firewall.
         for other in [10051, 10060, 10061, 10013] {
-            let error = io::Error::from_raw_os_error(other);
-            assert!(!taken_over(&error, || panic!("{other} says enough")));
+            let refusal = io::Error::from_raw_os_error(other);
+            let way = |_: bool| panic!("{other} says enough");
+            assert_eq!(judge(&refusal, way), Found::Refusal);
         }
     }
 
-    /// Every such dial ends with the words the app looks for; the log is told
-    /// once a session what to do, by whichever half met it first.
+    /// A dial that may go out through the other program is made once more;
+    /// one that may not ends with the words the app looks for. The log is
+    /// told of each once a session, by whichever half met it first.
     #[test]
-    fn a_connection_taken_over_is_said_in_words() {
+    fn a_connection_taken_over_goes_through_or_is_said_in_words() {
         let page = Page::default();
         let escape = Escape {
             events: Some(Events::to(Box::new(page.clone()))),
             ..Escape::with_binder("lo", Arc::new(Leaves))
         };
-        // Loopback, because there is a way there on any machine.
+        // Loopback, because a socket there leaves by the same address, bound
+        // or not, on any machine.
         let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
         for _ in 0..3 {
-            let said = escape.clone().refused(peer, not_available());
-            assert_eq!(said.kind(), not_available().kind());
+            let half = escape.clone();
+            half.refused(peer, not_available()).unwrap();
+            let said = half.answer(Found::Stuck, not_available()).unwrap_err();
+            assert_eq!(said.kind(), io::ErrorKind::Other);
             assert_eq!(
                 said.to_string(),
                 format!("{TAKEN_OVER}: {}", not_available())
@@ -255,21 +326,26 @@ mod tests {
         }
         let said = escape.refused(peer, io::ErrorKind::ConnectionRefused.into());
         assert_eq!(
-            said.to_string(),
+            said.unwrap_err().to_string(),
             io::Error::from(io::ErrorKind::ConnectionRefused).to_string()
         );
 
         let page = String::from_utf8(page.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<_> = page.lines().collect();
-        assert_eq!(lines.len(), 1, "{page}");
-        let line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(
-            (&line["source"], &line["level"]),
-            (&"engine".into(), &"warning".into())
-        );
-        let line = line["line"].as_str().unwrap();
-        assert!(line.starts_with(TAKEN_OVER), "{line}");
         let program = std::env::current_exe().unwrap();
-        assert!(line.contains(program.to_str().unwrap()), "{line}");
+        let lines: Vec<serde_json::Value> = page
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{page}");
+        for (line, level, end) in [
+            (&lines[0], "info", "they go out through it"),
+            (&lines[1], "warning", program.to_str().unwrap()),
+        ] {
+            assert_eq!(line["source"], "engine");
+            assert_eq!(line["level"], level);
+            let line = line["line"].as_str().unwrap();
+            assert!(line.starts_with(TAKEN_OVER), "{line}");
+            assert!(line.contains(end), "{line}");
+        }
     }
 }

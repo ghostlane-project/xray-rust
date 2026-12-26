@@ -161,8 +161,8 @@ mod tests {
 
     /// What a program that takes connections over does to one, done by hand:
     /// the socket is bound to the way out and sent back to this machine. The
-    /// system's refusal of it is known for that, and that of a peer the
-    /// interface has no way to is left as it is.
+    /// system's refusal of it is known for that and the dial may be made once
+    /// more; the same refusal of a peer there is no way to stands.
     #[tokio::test]
     async fn a_connection_turned_back_to_this_machine_is_known() {
         let address = leaving_from(None);
@@ -188,14 +188,19 @@ mod tests {
         let code = turned_back.raw_os_error();
 
         let far = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
-        let said = escape.refused(far, turned_back).to_string();
-        assert!(said.starts_with(TAKEN_OVER), "{said} ({code:?})");
+        escape
+            .refused(far, turned_back)
+            .unwrap_or_else(|said| panic!("{said} ({code:?})"));
 
+        let mut nowhere = vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443))];
         let far = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
         if address_towards(far, None).is_err() {
-            let error = std::io::Error::from_raw_os_error(code.unwrap());
-            let said = escape.refused(far, error);
-            assert_eq!(said.raw_os_error(), code, "no IPv6 here: {said}");
+            nowhere.push(far);
+        }
+        for peer in nowhere {
+            let refusal = std::io::Error::from_raw_os_error(code.unwrap());
+            let said = escape.refused(peer, refusal).expect_err("there is no way");
+            assert_eq!(said.raw_os_error(), code, "{peer}: {said}");
         }
     }
 
