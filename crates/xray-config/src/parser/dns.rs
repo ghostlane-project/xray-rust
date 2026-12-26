@@ -12,6 +12,9 @@ const DNS_FORWARD_FIELDS: [&str; 3] = ["address", "port", "outboundTag"];
 /// Where a `forward` rule asks when it names no port, as a DNS server does.
 const DNS_FORWARD_DEFAULT_PORT: u16 = 53;
 
+/// The servers behind a DNS outbound's `rewriteAddress`, which is the eighth.
+const MAX_DNS_REWRITE_FALLBACKS: usize = 7;
+
 fn is_special_dns_server(address: &str) -> bool {
     address.eq_ignore_ascii_case("localhost") || address.eq_ignore_ascii_case("fakedns")
 }
@@ -1187,6 +1190,12 @@ impl Parser<'_> {
             rewrite_port = alias_port;
         }
 
+        let rewrite_fallbacks = self.parse_dns_rewrite_fallbacks(
+            settings.get("rewriteFallbacks"),
+            matches!(rewrite_address, Some(TargetAddr::Ip(_))) && rewrite_port != 0,
+            &format!("{settings_path}.rewriteFallbacks"),
+        )?;
+
         let user_level =
             self.nullable_u32_at(settings, "userLevel", format!("{settings_path}.userLevel"))?;
 
@@ -1217,6 +1226,7 @@ impl Parser<'_> {
             rewrite_network,
             rewrite_address,
             rewrite_port,
+            rewrite_fallbacks,
             user_level,
             rules,
         })
@@ -1278,6 +1288,57 @@ impl Parser<'_> {
                 .parse::<IpAddr>()
                 .map_or_else(|_| TargetAddr::Domain(address.to_owned()), TargetAddr::Ip),
         )
+    }
+
+    /// The servers behind `rewriteAddress`; `beside_a_server` says that it is
+    /// an IP address and has a port, which they share.
+    fn parse_dns_rewrite_fallbacks(
+        &mut self,
+        raw: Option<&Value>,
+        beside_a_server: bool,
+        path: &str,
+    ) -> Option<Vec<IpAddr>> {
+        let entries = match raw {
+            None | Some(Value::Null) => return Some(Vec::new()),
+            Some(Value::Array(entries)) => entries,
+            Some(_) => {
+                self.error(path, "dns rewriteFallbacks must be an array or null");
+                return None;
+            }
+        };
+        if entries.is_empty() {
+            return Some(Vec::new());
+        }
+        if !beside_a_server {
+            self.error(
+                path,
+                "dns rewriteFallbacks need a rewriteAddress that is an IP address and a rewritePort",
+            );
+            return None;
+        }
+        if entries.len() > MAX_DNS_REWRITE_FALLBACKS {
+            self.error(
+                path,
+                format!("dns rewriteFallbacks take at most {MAX_DNS_REWRITE_FALLBACKS} addresses"),
+            );
+            return None;
+        }
+        let mut addresses = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let address = entry
+                .as_str()
+                .and_then(|address| address.parse::<IpAddr>().ok())
+                .filter(|address| !is_tun_reserved_ip(*address));
+            let Some(address) = address else {
+                self.error(
+                    format!("{path}[{index}]"),
+                    "a dns rewrite fallback must be an IP address outside the tunnel",
+                );
+                return None;
+            };
+            addresses.push(address);
+        }
+        Some(addresses)
     }
 
     pub(super) fn parse_dns_outbound_rules(
