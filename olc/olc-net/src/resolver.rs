@@ -16,7 +16,7 @@
 //!   one;
 //! - it is not a rotation: every query goes to the preferred server, at
 //!   first the network's own; any answer, NXDOMAIN included, is an answer,
-//!   but for a refusal to look an address up;
+//!   but for a refusal or a failure (SERVFAIL) to look an address up;
 //! - after [`RING_DARK_AFTER`] unanswered queries with no answer between
 //!   them the ring is dark for [`RING_DARK_WINDOW`]: a lookup asks the host
 //!   first then, and the ring after it; an exchange (the direct DNS path)
@@ -30,9 +30,9 @@
 //! nothing for [`SLOW_ANSWER`], the same query goes to all the others too,
 //! [`HEAD_START`] apart in their order, and the first that looks the name up
 //! answers it. That one is preferred from then on, unless the first was
-//! merely slow (`Ring::ask`). Not all of them from the start: a query
-//! that leaves for eight operators at once is seen by the network and tells
-//! this client from others.
+//! merely slow or could not look up just this name (`Ring::ask`). Not all of
+//! them from the start: a query that leaves for eight operators at once is
+//! seen by the network and tells this client from others.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -288,7 +288,7 @@ impl Ring {
         let answer = loop {
             let ask_others = tokio::select! {
                 Some(done) = own.join_next() => match done {
-                    Ok(Ok(Ok(answer))) if !refuses(&query, &answer) => break Some((idx, answer)),
+                    Ok(Ok(Ok(answer))) if looked_up(&query, &answer) => break Some((idx, answer)),
                     Ok(Ok(said)) => {
                         kept = said;
                         true
@@ -313,9 +313,10 @@ impl Ring {
         match answer {
             Some((from, answer)) => {
                 self.note_answer();
+                let failed = matches!(&kept, Ok(said) if rcode(said) == Some(RCODE_SERVFAIL));
                 if from == idx {
                     self.prefer(idx, idx);
-                } else {
+                } else if !failed {
                     self.judge(idx, from, own);
                 }
                 Ok(answer)
@@ -390,9 +391,10 @@ async fn exchange_on(sock: UdpSocket, query: Arc<[u8]>) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Whether `answer` refuses to look an address up.
-fn refuses(query: &[u8], answer: &[u8]) -> bool {
-    asks_address(query) && rcode(answer) == Some(RCODE_REFUSED)
+/// Whether `answer` is one about the name: not a refusal, nor a failure, to
+/// look an address up.
+fn looked_up(query: &[u8], answer: &[u8]) -> bool {
+    !matches!(rcode(answer), Some(RCODE_SERVFAIL | RCODE_REFUSED)) || !asks_address(query)
 }
 
 /// An answer's response code.
@@ -910,13 +912,14 @@ mod tests {
     }
 
     /// A DNS server on loopback: it answers A queries with `Answer`, says
-    /// NXDOMAIN, refuses, keeps quiet, or says after a while that there is
-    /// no address, and counts what it was asked.
+    /// NXDOMAIN, refuses, fails, keeps quiet, or says after a while that
+    /// there is no address, and counts what it was asked.
     #[derive(Clone, Copy)]
     enum Fake {
         Answer([u8; 4]),
         NxDomain,
         Refused,
+        Failed,
         Silent,
         Slow(Duration),
     }
@@ -944,6 +947,7 @@ mod tests {
                         Fake::Silent => continue,
                         Fake::NxDomain => r[3] = (r[3] & 0xf0) | RCODE_NXDOMAIN,
                         Fake::Refused => r[3] = (r[3] & 0xf0) | RCODE_REFUSED,
+                        Fake::Failed => r[3] = (r[3] & 0xf0) | RCODE_SERVFAIL,
                         Fake::Slow(by) => tokio::time::sleep(by).await,
                         Fake::Answer(ip) => {
                             if u16::from_be_bytes([q[n - 4], q[n - 3]]) == TYPE_A {
@@ -1103,6 +1107,27 @@ mod tests {
                 r.lookup("space.example").await.unwrap(),
                 vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
             );
+        })
+        .await;
+    }
+
+    /// A server that cannot look the name up (its own upstream is gone, or
+    /// this one name is broken) has another do it, and stays the preferred
+    /// one: it may know the next name.
+    #[tokio::test]
+    async fn a_failed_lookup_is_done_by_another_and_moves_nothing() {
+        crate::testing::bounded(async {
+            let failing = FakeDns::start(Fake::Failed).await;
+            let answering = FakeDns::start(Fake::Answer([10, 0, 0, 1])).await;
+            let r = Resolver::without_system(&format!("{},{}", failing.addr, answering.addr));
+            for _ in 0..2 {
+                assert_eq!(
+                    r.lookup("space.example").await.unwrap(),
+                    vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
+                );
+            }
+            assert_eq!(r.ring().unwrap().preferred.load(Ordering::Relaxed), 0);
+            assert_eq!((failing.asked(), answering.asked()), (4, 4));
         })
         .await;
     }

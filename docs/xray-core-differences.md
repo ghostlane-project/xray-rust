@@ -1376,6 +1376,16 @@ Deliberate differences, source-derived:
 - The fixed TUN FakeDNS mode (`dns.fakeIp` without a DNS outbound) does not
   read `dns.hosts`, for IP values as for `"#N"`.
 
+## DNS outbound `rewriteFallbacks`
+
+A DNS outbound may name, beside `rewriteAddress`, the servers that look a name
+up when it refuses, fails or keeps silent
+([details](config-compatibility.md#dns-outbound)). Xray-core v26.10.31 has no
+such field: its DNS outbound sends a Direct query to one server, and when that
+one does not work, neither do the names it is asked for. On a phone that server
+is whatever the network handed out, and the network may change under a running
+tunnel.
+
 ## DNS outbound `forward` rule
 
 A DNS outbound rule may take `"action": "forward"` with an `address`, a
@@ -1463,6 +1473,9 @@ differences:
   `dialerProxy` outbound.
 - A WireGuard peer endpoint that is a domain dials the first address its
   `domainStrategy` keeps. Xray-core picks one of them at random.
+- A WireGuard carrier whose receive fails is read again every 333 ms until the
+  tunnel ends. wireguard-go stops after ten failures in a row, and at once
+  after an error it takes for a lasting one.
 - Xray-core's outbound UDP sockets are IPv6 sockets that also carry IPv4, so
   its `customSockopt` entries for `udp4` never apply to them. Here a UDP
   socket has its destination's address family, and such entries apply to the

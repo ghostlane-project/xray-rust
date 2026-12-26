@@ -1,5 +1,5 @@
 use super::*;
-use std::{future::poll_fn, net::Ipv4Addr};
+use std::future::poll_fn;
 
 /// An inner socket that records what is sent and hands out what is queued,
 /// each entry one read: its bytes and their GRO stride.
@@ -236,7 +236,10 @@ async fn the_carrier_clears_the_dont_fragment_bit_quinn_sets() {
     use std::os::fd::AsRawFd;
     let [v4, v6] = FRAGMENTATION;
     for (bind, (level, name, allowed)) in [
-        (std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), v4),
+        (
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            v4,
+        ),
         ("[::1]:0".parse().unwrap(), v6),
     ] {
         let Ok(socket) = std::net::UdpSocket::bind(bind) else {

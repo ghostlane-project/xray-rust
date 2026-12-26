@@ -235,10 +235,29 @@ impl SocketOptions {
     }
 }
 
+/// Whether `error`, from a UDP socket's receive, is about one datagram alone:
+/// the network's answer to one sent earlier (its port is closed, its time to
+/// live ran out), or, on Windows, one that came and was larger than the
+/// buffer. The socket goes on, and the next datagram can be read at once.
+///
+/// Windows turns the first kind off for the sockets that carry a connection
+/// ([`windows::ignore_refusals`]) and has no such setting for the second.
+#[must_use]
+pub fn concerns_one_datagram(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        windows::concerns_one_datagram(error)
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == io::ErrorKind::ConnectionRefused
+    }
+}
+
 /// The way out of a socket on Windows: the interface's index, and
 /// `IP_UNICAST_IF` / `IPV6_UNICAST_IF` set from it. Shared with the engine's
 /// escape (`ghostlane-engine`), which binds every socket it opens the same
-/// way.
+/// way. And what a UDP socket is told not to report there.
 #[cfg(windows)]
 pub mod windows {
     use std::io;
@@ -248,6 +267,12 @@ pub mod windows {
     /// `IP_UNICAST_IF` and `IPV6_UNICAST_IF` (ws2ipdef.h) are both 31.
     const UNICAST_IF: i32 = 31;
     const NO_ERROR: u32 = 0;
+    /// `SIO_UDP_CONNRESET` and `SIO_UDP_NETRESET` (mstcpip.h).
+    const UDP_CONNRESET: u32 = 0x9800_000C;
+    const UDP_NETRESET: u32 = 0x9800_000F;
+    const WSAEMSGSIZE: i32 = 10040;
+    const WSAENETRESET: i32 = 10052;
+    const WSAECONNRESET: i32 = 10054;
 
     #[link(name = "ws2_32")]
     extern "system" {
@@ -258,6 +283,17 @@ pub mod windows {
             name: i32,
             value: *mut u8,
             length: *mut i32,
+        ) -> i32;
+        fn WSAIoctl(
+            socket: usize,
+            code: u32,
+            input: *const u8,
+            input_length: u32,
+            output: *mut u8,
+            output_length: u32,
+            returned: *mut u32,
+            overlapped: *mut u8,
+            completion: *const u8,
         ) -> i32;
         fn WSAGetLastError() -> i32;
     }
@@ -339,6 +375,50 @@ pub mod windows {
             (Err(error), Err(_)) => Err(error),
             _ => Ok(()),
         }
+    }
+
+    /// Has `socket`, a UDP one, keep the network's answers to datagrams it sent
+    /// earlier to itself. Windows otherwise hands them over as the error of its
+    /// next receive, connected or not: after a server's restart every reader
+    /// that takes such an error for the end of its socket is gone. Go turns
+    /// both kinds off on every UDP socket it opens.
+    ///
+    /// # Errors
+    /// The system's refusal, which leaves the socket as it was: its reader goes
+    /// past what [`concerns_one_datagram`] names.
+    pub fn ignore_refusals(socket: i64) -> io::Result<()> {
+        let socket = usize::try_from(socket)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "not a socket"))?;
+        for code in [UDP_CONNRESET, UDP_NETRESET] {
+            let report = 0_u32;
+            let mut returned = 0_u32;
+            // SAFETY: `report` (a BOOL, false) and `returned` are live for the
+            // call, which is not an overlapped one and writes no output.
+            let status = unsafe {
+                WSAIoctl(
+                    socket,
+                    code,
+                    std::ptr::from_ref(&report).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            if status != 0 {
+                return Err(last_socket_error());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn concerns_one_datagram(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET)
+        )
     }
 
     /// The interface index `socket` is set to leave by, as `getsockopt` reads
@@ -1218,6 +1298,36 @@ mod tests {
         assert_eq!(go_atoi("99999999999999999999"), i64::MAX);
         assert_eq!(go_atoi("-99999999999999999999"), i64::MIN);
         assert_eq!(go_atoi("-9223372036854775808"), i64::MIN);
+    }
+
+    /// What the setting is for, and that it holds.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_datagram_is_the_next_receives_error_until_the_socket_is_told_not_to() {
+        use std::net::UdpSocket;
+        let closed = {
+            let socket = UdpSocket::bind("127.0.0.2:0").unwrap();
+            socket.local_addr().unwrap()
+        };
+        let receive = |socket: &UdpSocket| {
+            let wait = std::time::Duration::from_secs(1);
+            socket.set_read_timeout(Some(wait)).unwrap();
+            socket.send_to(b"request", closed).unwrap();
+            socket.recv_from(&mut [0; 8]).unwrap_err()
+        };
+        let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let refused = receive(&plain);
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionReset, "{refused}");
+        assert!(concerns_one_datagram(&refused));
+        let ready = UdpSocket::bind("127.0.0.1:0").unwrap();
+        crate::protect_std_udp_socket(&ready, None).unwrap();
+        let silence = receive(&ready);
+        assert_eq!(silence.kind(), io::ErrorKind::TimedOut, "{silence}");
+        assert!(!concerns_one_datagram(&silence));
+        // A socket that is none of UDP's says so, and is left as it was.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let raw = std::os::windows::io::AsRawSocket::as_raw_socket(&listener);
+        assert!(windows::ignore_refusals(raw as i64).is_err());
     }
 
     #[test]

@@ -214,6 +214,26 @@ impl UdpSend for Udp {
         }
     }
 }
+/// How long a carrier that failed to receive is left alone before it is read
+/// again: as long as wireguard-go waits.
+const RECEIVE_RETRY: std::time::Duration = std::time::Duration::from_millis(333);
+
+impl Udp {
+    /// Waits until a carrier whose receive failed can be read again; fails when
+    /// the tunnel has ended, and for no other reason. The engine takes an error
+    /// for the tunnel's end and never reads a carrier after it, not even the
+    /// one a change of network opens.
+    async fn read_again(&self, error: &io::Error) -> io::Result<()> {
+        if xray_transport::concerns_one_datagram(error) {
+            return Ok(());
+        }
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(closed()),
+            _ = tokio::time::sleep(RECEIVE_RETRY) => Ok(()),
+        }
+    }
+}
+
 impl UdpRecv for Udp {
     type RecvManyBuf = ();
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
@@ -278,7 +298,10 @@ impl UdpRecv for Udp {
                         }
                     }
                     std::task::Poll::Pending
-                }) => break result?,
+                }) => match result {
+                    Ok(received) => break received,
+                    Err(error) => self.read_again(&error).await?,
+                },
             }
         };
         packet.truncate(n);
@@ -494,5 +517,125 @@ mod udp_ready_send_tests {
             "ready UDP sends must honor the cooperative budget"
         );
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod udp_receive_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A carrier as the engine reads it, its IPv4 socket, and where that is reached.
+    async fn bound() -> (Factory, Udp, Arc<UdpSocket>, SocketAddr) {
+        let mut factory = Factory {
+            ipv4: true,
+            ipv6: false,
+            protector: None,
+            protection_failed: Arc::new(AtomicBool::new(false)),
+            stop: Stop::new(),
+            carrier: watch::channel(None).0,
+            masks: None,
+        };
+        let (_, receive) = factory
+            .bind(&UdpTransportFactoryParams {
+                addr: None,
+                port: 0,
+                #[cfg(target_os = "linux")]
+                fwmark: None,
+            })
+            .await
+            .unwrap();
+        let socket = match &**factory.carrier.borrow().as_ref().unwrap() {
+            Sockets::Plain([Some(socket), None]) => Arc::clone(socket),
+            _ => panic!("one IPv4 socket"),
+        };
+        let reached = (Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()).into();
+        (factory, receive, socket, reached)
+    }
+
+    /// An address of this machine whose port is closed: its system refuses what comes.
+    /// Not of the loopback address the other tests take ports of, where there is another.
+    async fn closed_port() -> SocketAddr {
+        let host = if cfg!(target_vendor = "apple") {
+            "127.0.0.1"
+        } else {
+            "127.0.0.2"
+        };
+        let socket = UdpSocket::bind((host, 0)).await.unwrap();
+        socket.local_addr().unwrap()
+    }
+
+    /// Reads until `wanted` comes, past no more than one other datagram.
+    async fn until(receive: &mut Udp, wanted: &[u8]) {
+        let mut pool = PacketBufPool::new(1);
+        for _ in 0..2 {
+            let (packet, _) =
+                tokio::time::timeout(Duration::from_secs(5), receive.recv_from(&mut pool))
+                    .await
+                    .expect("nothing was received")
+                    .expect("the carrier ended");
+            if packet[..] == *wanted {
+                return;
+            }
+        }
+        panic!("the datagram did not come");
+    }
+
+    /// A server that restarts: its system refuses what comes meanwhile.
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_end_the_carrier() {
+        let (_factory, mut receive, socket, reached) = bound().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .send_to(b"request", closed_port().await)
+            .await
+            .unwrap();
+        server.send_to(b"reply", reached).await.unwrap();
+        until(&mut receive, b"reply").await;
+        // Every system reports it to a socket that has a peer; Windows also to one that has none.
+        #[cfg(unix)]
+        {
+            socket.connect(closed_port().await).await.unwrap();
+            socket.send(b"request").await.unwrap();
+            let mut pool = PacketBufPool::new(1);
+            let waited =
+                tokio::time::timeout(Duration::from_millis(100), receive.recv_from(&mut pool));
+            assert!(waited.await.is_err(), "the refusal was said to the engine");
+            socket.connect(server.local_addr().unwrap()).await.unwrap();
+            server
+                .send_to(b"another", socket.local_addr().unwrap())
+                .await
+                .unwrap();
+            until(&mut receive, b"another").await;
+        }
+    }
+
+    /// Windows reports it, other systems cut it to the buffer.
+    #[tokio::test]
+    async fn a_datagram_larger_than_the_buffer_does_not_end_the_carrier() {
+        let (_factory, mut receive, _socket, reached) = bound().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server.send_to(&[1; 6000], reached).await.unwrap();
+        server.send_to(b"reply", reached).await.unwrap();
+        until(&mut receive, b"reply").await;
+    }
+
+    #[tokio::test]
+    async fn a_carrier_that_fails_is_read_again_until_the_tunnel_ends() {
+        let (factory, receive, _socket, _reached) = bound().await;
+        let started = Instant::now();
+        receive
+            .read_again(&io::ErrorKind::NetworkDown.into())
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= RECEIVE_RETRY,
+            "a socket that fails for good would spin"
+        );
+        factory.stop.close();
+        let started = Instant::now();
+        let ended = receive.read_again(&io::ErrorKind::NetworkDown.into()).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < RECEIVE_RETRY);
     }
 }
