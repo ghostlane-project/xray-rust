@@ -2,7 +2,7 @@
 //! ([`SocketProtector::protect_to`]), and the contract that does not move for
 //! a protector that implements only `protect` (Android's, the iPhone's, every
 //! older test's): it is handed every socket as before, once each and in the
-//! same order.
+//! same order, and what the system says of a dial stays as it is.
 #![cfg(unix)]
 
 use std::{
@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use xray_transport::{
     connect_tcp_stream, protect_std_udp_socket, protect_std_udp_socket_to, protect_udp_socket,
     protect_udp_socket_to, SocketHandle, SocketOptions, SocketOptionsProtector, SocketProtector,
+    TransportError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,4 +278,53 @@ async fn a_multipath_dial_tells_the_protector_the_address_too() {
             .all(|call| *call == Call::ProtectTo(Kind::Tcp, v4)),
         "{calls:?}"
     );
+}
+
+/// A protector that knows why its hold on a socket was in the way.
+struct Knows;
+
+impl SocketProtector for Knows {
+    fn protect(&self, _: SocketHandle) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), format!("held on the way to {peer}"))
+    }
+}
+
+/// The system refused to connect: the protector has the last word on why,
+/// through the socket options laid over it too.
+#[tokio::test]
+async fn a_refused_dial_ends_with_the_protectors_word() {
+    // Nobody listens there: the listener is gone once its address is read.
+    let nobody = nobody_there();
+    let refused = |protector: Arc<dyn SocketProtector>| async move {
+        match connect_tcp_stream(nobody, Some(&*protector)).await {
+            Err(TransportError::Tcp(error)) => error,
+            other => panic!("the dial must be refused: {other:?}"),
+        }
+    };
+    let over = |inner| SocketOptionsProtector::new(inner, Arc::new(SocketOptions::default()), None);
+
+    let word = format!("held on the way to {nobody}");
+    let said = refused(Arc::new(Knows)).await;
+    assert_eq!(said.to_string(), word);
+    assert_eq!(said.kind(), io::ErrorKind::ConnectionRefused);
+    let said = refused(Arc::new(over(Some(Arc::new(Knows))))).await;
+    assert_eq!(said.to_string(), word);
+
+    // Any other protector leaves the system's.
+    for silent in [
+        Arc::new(ProtectOnly::default()) as Arc<dyn SocketProtector>,
+        Arc::new(over(None)),
+    ] {
+        let said = refused(silent).await;
+        assert_eq!(said.raw_os_error(), Some(libc::ECONNREFUSED), "{said}");
+    }
+}
+
+fn nobody_there() -> SocketAddr {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.local_addr().unwrap()
 }

@@ -7,7 +7,8 @@
 //! own traffic never loops into the tunnel it carries. A protector that
 //! refuses a socket fails the dial with Go's words. A protector installed
 //! with [`set_peer_protector`] is told, beside the socket, the address a TCP
-//! socket dials ([`protect_to`]); one installed with [`set_protector`] is
+//! socket dials ([`protect_to`]), and may say why the system refused such a
+//! dial ([`PeerProtector::refused`]); one installed with [`set_protector`] is
 //! handed every socket as before.
 //!
 //! Names are looked up by the [`crate::resolver`] ring when one is set, else
@@ -48,33 +49,58 @@ fn handle(socket: &impl std::os::windows::io::AsRawSocket) -> RawFd {
 /// (`protect.SetProtector`).
 pub type Protector = Arc<dyn Fn(RawFd) -> bool + Send + Sync>;
 
-/// A [`Protector`] that is also told where the socket goes: the address a
-/// TCP socket dials, `None` where the engine does not know it (a UDP socket,
-/// bound before its peers are known).
-pub type PeerProtector = Arc<dyn Fn(RawFd, Option<SocketAddr>) -> bool + Send + Sync>;
+/// A [`Protector`] that is also told where the socket goes.
+pub trait PeerProtector: Send + Sync {
+    /// Decides whether `fd` may be used; `false` refuses it. `peer` is the
+    /// address a TCP socket dials, `None` where the engine does not know it
+    /// (a UDP socket, bound before its peers are known).
+    fn allows(&self, fd: RawFd, peer: Option<SocketAddr>) -> bool;
 
-static PROTECTOR: RwLock<Option<PeerProtector>> = RwLock::new(None);
+    /// The error a dial to `peer` ends with when the system refused to
+    /// connect a socket this protector allowed: by default `error`, the
+    /// system's.
+    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+        let _ = peer;
+        error
+    }
+}
+
+/// A [`Protector`] in the place of one that is told the peer.
+struct Untold(Protector);
+
+impl PeerProtector for Untold {
+    fn allows(&self, fd: RawFd, _peer: Option<SocketAddr>) -> bool {
+        (self.0)(fd)
+    }
+}
+
+static PROTECTOR: RwLock<Option<Arc<dyn PeerProtector>>> = RwLock::new(None);
 
 /// Go's dial timeout for the engine's own connections (`defaultDialTimeout`).
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Installs the protector; `None` removes it.
 pub fn set_protector(p: Option<Protector>) {
-    set_peer_protector(p.map(|p| -> PeerProtector { Arc::new(move |fd, _peer| p(fd)) }));
+    set_peer_protector(p.map(|p| -> Arc<dyn PeerProtector> { Arc::new(Untold(p)) }));
 }
 
 /// Installs a protector that is told the peer; `None` removes it. It takes
 /// the place of one installed with [`set_protector`].
-pub fn set_peer_protector(p: Option<PeerProtector>) {
+pub fn set_peer_protector(p: Option<Arc<dyn PeerProtector>>) {
     *PROTECTOR.write().unwrap_or_else(PoisonError::into_inner) = p;
+}
+
+/// The protector in force, if there is one.
+fn installed() -> Option<Arc<dyn PeerProtector>> {
+    PROTECTOR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Whether a protector is installed (`protect.HasProtector`).
 pub fn has_protector() -> bool {
-    PROTECTOR
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+    installed().is_some()
 }
 
 /// Runs the protector on a socket, if there is one.
@@ -94,12 +120,8 @@ pub fn protect_to(fd: RawFd, peer: SocketAddr) -> io::Result<()> {
 }
 
 fn protect_peer(fd: RawFd, peer: Option<SocketAddr>) -> io::Result<()> {
-    let p = PROTECTOR
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    match p {
-        Some(p) if !p(fd, peer) => Err(io::Error::new(
+    match installed() {
+        Some(p) if !p.allows(fd, peer) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "protect: socket protector rejected the socket",
         )),
@@ -138,7 +160,10 @@ fn tcp_socket(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpSocke
 pub async fn dial_tcp_with(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpStream> {
     let socket = tcp_socket(addr, send_buffer)?;
     match tokio::time::timeout(DIAL_TIMEOUT, socket.connect(addr)).await {
-        Ok(r) => r,
+        Ok(r) => r.map_err(|e| match installed() {
+            Some(p) => p.refused(addr, e),
+            None => e,
+        }),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("dial tcp {addr}: i/o timeout"),

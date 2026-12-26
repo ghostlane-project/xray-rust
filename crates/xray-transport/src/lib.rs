@@ -483,6 +483,15 @@ pub trait SocketProtector: Send + Sync {
         self.protect(socket)
     }
 
+    /// The error a dial to `peer` ends with when the system refused to
+    /// connect a TCP socket this protector was handed: by default `error`,
+    /// the system's. A protector that knows why its hold on the socket was
+    /// in the way says so here.
+    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+        let _ = peer;
+        error
+    }
+
     /// Whether TCP sockets ask for Multipath TCP, as Go's
     /// `Dialer.SetMultipathTCP(true)` does for `sockopt.tcpMptcp`.
     fn multipath_tcp(&self) -> bool {
@@ -680,7 +689,10 @@ pub async fn connect_tcp_stream(
                 .protect_to(SocketHandle::from_tcp_socket(&socket), addr)
                 .map_err(TransportError::SocketProtection)?;
 
-            socket.connect(addr).await.map_err(TransportError::Tcp)?
+            socket
+                .connect(addr)
+                .await
+                .map_err(|error| TransportError::Tcp(socket_protector.refused(addr, error)))?
         }
     };
 

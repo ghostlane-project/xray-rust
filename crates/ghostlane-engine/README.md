@@ -122,6 +122,16 @@ Each of the two is one `log` line whose `source` is `engine`. The parent keeps
 one part: `bind` names an interface, so for another interface the session is
 started anew. A room is not watched: it finds a dead path by itself.
 
+## Another program in the way
+
+On Windows an antivirus, a filter or a program that sends others through a
+proxy can take over the connections of this one: it turns each back to itself
+on loopback. A socket bound by `bind` cannot go there, and the system refuses
+it with error 10049. The engine tells this from a peer it has no way to, ends
+the dial with "another program on this computer takes over the connections of
+ghostlane-engine" and says once in a `log` line, `source` `engine`, `level`
+`warning`, which file to add to that program's exceptions.
+
 ## Events
 
 One JSON object per line on stdout. The `event` field names the kind, and

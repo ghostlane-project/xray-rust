@@ -135,6 +135,7 @@ pub(crate) fn ask(
 #[cfg(feature = "rooms")]
 mod carried {
     use std::collections::{BTreeMap, HashSet};
+    use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::Arc;
     use std::time::Duration;
@@ -706,25 +707,34 @@ mod carried {
     /// process's one protector, as olc-ffi's setter would install it; a
     /// session without a way out removes it.
     fn protect_through(escape: Option<Escape>, events: &Events) {
-        let protector = escape.map(|escape| -> PeerProtector {
-            let events = events.clone();
-            Arc::new(move |fd: RawFd, peer: Option<SocketAddr>| {
-                match escape.bind(i64::from(fd), peer) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        events.log(
-                            Level::Warning,
-                            format!(
-                                "a socket of the room could not be bound to `{}`: {error}",
-                                escape.interface()
-                            ),
-                        );
-                        false
-                    }
+        set_peer_protector(escape.map(|escape| -> Arc<dyn PeerProtector> {
+            Arc::new(RoomProtector(escape, events.clone()))
+        }));
+    }
+
+    struct RoomProtector(Escape, Events);
+
+    impl PeerProtector for RoomProtector {
+        fn allows(&self, fd: RawFd, peer: Option<SocketAddr>) -> bool {
+            let Self(escape, events) = self;
+            match escape.bind(i64::from(fd), peer) {
+                Ok(()) => true,
+                Err(error) => {
+                    events.log(
+                        Level::Warning,
+                        format!(
+                            "a socket of the room could not be bound to `{}`: {error}",
+                            escape.interface()
+                        ),
+                    );
+                    false
                 }
-            })
-        });
-        set_peer_protector(protector);
+            }
+        }
+
+        fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+            self.0.refused(peer, error)
+        }
     }
 
     /// The room's log lines, as `log` events: one per line, without the

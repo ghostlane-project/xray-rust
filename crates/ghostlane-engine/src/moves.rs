@@ -143,7 +143,7 @@ pub(crate) fn leaving_from(escape: Option<&Escape>) -> Option<IpAddr> {
 /// The address a datagram to `peer` would leave from, by the way out when the
 /// session names one. A datagram socket that is given its peer is routed and
 /// sends nothing.
-fn address_towards(peer: SocketAddr, escape: Option<&Escape>) -> io::Result<IpAddr> {
+pub(crate) fn address_towards(peer: SocketAddr, escape: Option<&Escape>) -> io::Result<IpAddr> {
     let any = match peer {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),

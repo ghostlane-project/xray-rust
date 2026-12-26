@@ -59,14 +59,14 @@ impl Binder for IndexBinder {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
     use std::os::windows::io::AsRawSocket;
 
     use serde_json::{json, Map};
 
     use super::*;
-    use crate::escape::Escape;
-    use crate::moves::leaving_from;
+    use crate::escape::{Escape, TAKEN_OVER};
+    use crate::moves::{address_towards, leaving_from};
 
     fn bind_of(interface: &str) -> Bind {
         Bind {
@@ -157,6 +157,46 @@ mod tests {
             (1..=2000).any(|index| by_interface(index) == address),
             "no interface gives a socket bound to it {address:?}"
         );
+    }
+
+    /// What a program that takes connections over does to one, done by hand:
+    /// the socket is bound to the way out and sent back to this machine. The
+    /// system's refusal of it is known for that, and that of a peer the
+    /// interface has no way to is left as it is.
+    #[tokio::test]
+    async fn a_connection_turned_back_to_this_machine_is_known() {
+        let address = leaving_from(None);
+        assert!(address.is_some(), "the machine has a network");
+        let (escape, binder) = (1..=2000_u32)
+            .find_map(|index| {
+                let name = index.to_string();
+                let binder = open(&bind_of(&name), &Events::to(Box::new(std::io::sink()))).ok()?;
+                let escape = Escape::with_binder(name, binder.clone());
+                (leaving_from(Some(&escape)) == address).then_some((escape, binder))
+            })
+            .expect("one interface is the way out");
+
+        let here = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        binder
+            .bind(i64::try_from(socket.as_raw_socket()).unwrap())
+            .unwrap();
+        let turned_back = socket
+            .connect(here.local_addr().unwrap())
+            .await
+            .expect_err("a bound socket does not reach loopback");
+        let code = turned_back.raw_os_error();
+
+        let far = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 443));
+        let said = escape.refused(far, turned_back).to_string();
+        assert!(said.starts_with(TAKEN_OVER), "{said} ({code:?})");
+
+        let far = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
+        if address_towards(far, None).is_err() {
+            let error = std::io::Error::from_raw_os_error(code.unwrap());
+            let said = escape.refused(far, error);
+            assert_eq!(said.raw_os_error(), code, "no IPv6 here: {said}");
+        }
     }
 
     #[test]

@@ -2,17 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The protector that is told the peer: a TCP dial names the address it
-//! dials, and a protector of the old form is handed the same sockets as
-//! before. The protector is process-wide, so this is one test in a process of
-//! its own.
+//! dials, a dial the system refused ends with the protector's word, and a
+//! protector of the old form is handed the same sockets as before. The
+//! protector is process-wide, so this is one test in a process of its own.
 
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 
-use olc_net::net::{dial_tcp, set_peer_protector, set_protector, udp_socket};
+use olc_net::net::{dial_tcp, set_peer_protector, set_protector, udp_socket, PeerProtector};
 
 const REFUSED: &str = "protect: socket protector rejected the socket";
+
+/// Allows every socket or none, and writes down the peers it is told.
+struct Told {
+    allows: bool,
+    peers: Arc<Mutex<Vec<Option<SocketAddr>>>>,
+}
+
+impl PeerProtector for Told {
+    fn allows(&self, _: RawFd, peer: Option<SocketAddr>) -> bool {
+        self.peers.lock().unwrap().push(peer);
+        self.allows
+    }
+
+    fn refused(&self, peer: SocketAddr, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), format!("held on the way to {peer}"))
+    }
+}
 
 #[tokio::test]
 async fn a_dial_tells_the_protector_its_address_and_the_old_form_keeps_working() {
@@ -20,10 +38,9 @@ async fn a_dial_tells_the_protector_its_address_and_the_old_form_keeps_working()
     let addr = listener.local_addr().unwrap();
 
     let peers: Arc<Mutex<Vec<Option<SocketAddr>>>> = Arc::default();
-    let record = Arc::clone(&peers);
-    set_peer_protector(Some(Arc::new(move |_, peer| {
-        record.lock().unwrap().push(peer);
-        true
+    set_peer_protector(Some(Arc::new(Told {
+        allows: true,
+        peers: Arc::clone(&peers),
     })));
     dial_tcp(addr).await.unwrap();
     udp_socket(Ipv4Addr::UNSPECIFIED.into()).await.unwrap();
@@ -33,7 +50,19 @@ async fn a_dial_tells_the_protector_its_address_and_the_old_form_keeps_working()
         "a TCP dial names its address; a UDP socket has no peer yet"
     );
 
-    set_peer_protector(Some(Arc::new(|_, _| false)));
+    // Nobody listens there: the listener is gone once its address is read.
+    let nobody = {
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        gone.local_addr().unwrap()
+    };
+    let refused = dial_tcp(nobody).await.unwrap_err();
+    assert_eq!(refused.to_string(), format!("held on the way to {nobody}"));
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+
+    set_peer_protector(Some(Arc::new(Told {
+        allows: false,
+        peers,
+    })));
     let refused = dial_tcp(addr).await.unwrap_err();
     assert_eq!(refused.to_string(), REFUSED);
 
@@ -53,6 +82,8 @@ async fn a_dial_tells_the_protector_its_address_and_the_old_form_keeps_working()
             [stream.as_raw_fd(), socket.as_raw_fd()]
         );
     }
+    let refused = dial_tcp(nobody).await.unwrap_err();
+    assert!(refused.raw_os_error().is_some(), "{refused}");
     set_protector(Some(Arc::new(|_| false)));
     let refused = dial_tcp(addr).await.unwrap_err();
     assert_eq!(refused.to_string(), REFUSED);
