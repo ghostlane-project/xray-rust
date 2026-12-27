@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="#licence"><img src="https://img.shields.io/badge/license-MPL--2.0-b5f23d?labelColor=07080d" alt="License: MPL-2.0"></a>
-  <a href="https://github.com/ghostlane-project/ghostlane"><img src="https://img.shields.io/badge/app-Ghostlane-b5f23d?labelColor=07080d&logo=github&logoColor=white" alt="The app: ghostlane-project/ghostlane"></a>
-  <a href="https://opencollective.com/ghostlane"><img src="https://img.shields.io/badge/funding-Open_Collective-b5f23d?labelColor=07080d&logo=opencollective&logoColor=white" alt="Funding: Open Collective"></a>
+  <a href="#licence"><img src="docs/badges/license-mpl-2.0.svg" alt="License: MPL-2.0"></a>
+  <a href="https://github.com/ghostlane-project/ghostlane"><img src="docs/badges/app-ghostlane.svg" alt="The app: ghostlane-project/ghostlane"></a>
+  <a href="https://opencollective.com/ghostlane"><img src="docs/badges/funding.svg" alt="Funding: Open Collective"></a>
 </p>
 
 <p align="center">
