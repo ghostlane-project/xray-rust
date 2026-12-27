@@ -2784,6 +2784,8 @@ mod tests {
             let noise = strays(a.local_addr());
             reads(&a, 10).await;
             noise.abort();
+            // The reader counts a datagram before the driver sees it.
+            turn_the_driver(&a.sh);
             assert_eq!(
                 a.sh.udp_fed.load(Ordering::Relaxed),
                 0,
@@ -2796,8 +2798,18 @@ mod tests {
             let noise = strays(u.local_addr());
             reads(&u, 10).await;
             noise.abort();
-            let fed = u.sh.udp_fed.load(Ordering::Relaxed);
-            assert!(fed >= 10, "a UDP peer was fed {fed} of 10");
+            let fed = || u.sh.udp_fed.load(Ordering::Relaxed);
+            let wait = async {
+                while fed() < 10 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .is_err()
+            {
+                panic!("a UDP peer was fed {} of 10 in 5 s", fed());
+            }
             u.close();
         })
         .await;
