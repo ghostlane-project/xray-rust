@@ -1804,7 +1804,7 @@ fn large_geosite_categories_fit_the_domain_matcher_budget() {
 
     // 62,501 names are kept as text, and eight references to them are one
     // name each past the 500,000.
-    let rules = vec![r#"{"domain": ["geosite:middle"], "outboundTag": "proxy"}"#; 8].join(",");
+    let rules = [r#"{"domain": ["geosite:middle"], "outboundTag": "proxy"}"#; 8].join(",");
     let raw = raw_with_routing(&format!(r#""rules": [{rules}]"#));
     let error = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
         .expect_err("a name past the budget should be refused");

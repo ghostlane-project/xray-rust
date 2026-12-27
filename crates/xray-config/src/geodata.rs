@@ -3120,7 +3120,6 @@ mod tests {
             let mut body = vec![0; location.len];
             file.seek(SeekFrom::Start(location.offset)).unwrap();
             file.read_exact(&mut body).unwrap();
-            eprintln!("geosite:{code}: {} bytes", body.len());
             assert_eq!(
                 wire_site(&body).ok(),
                 prost_site(&body),
