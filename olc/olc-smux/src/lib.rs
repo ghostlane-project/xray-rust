@@ -11,7 +11,9 @@
 //! (olcRTC `internal/runtime/runtime.go:109-119,206-217` at 2d4266af). This
 //! crate speaks to them byte for byte: the same frames, the same window
 //! updates at the same points, the same keepalive, the same stream ids and
-//! the same close and half-close sequences. Every behaviour cites the Go
+//! the same close and half-close sequences. The shipped client leaves it in
+//! one thing: it says more often what it has read ([`WindowUpdates`]), so
+//! that a download uses the whole of its window. Every behaviour cites the Go
 //! file and line it reproduces; `smux/` means the module at
 //! `github.com/xtaci/smux@v1.5.57`.
 //!
@@ -52,7 +54,7 @@ mod state;
 mod stream;
 
 pub use config::{
-    clamp_max_frame_size, Config, HostClass, KeepAlive, DATACHANNEL_MAX_PAYLOAD,
+    clamp_max_frame_size, Config, HostClass, KeepAlive, WindowUpdates, DATACHANNEL_MAX_PAYLOAD,
     MIN_SMUX_WIRE_PAYLOAD, OLC_RECORD_OVERHEAD, SMUX_WIRE_OVERHEAD, VP8CHANNEL_MAX_PAYLOAD,
 };
 pub use driver::Driver;

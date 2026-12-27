@@ -294,7 +294,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             progress = true;
             let mut st = self.shared.lock();
             st.frame_written(f);
-            if st.rr_is_empty() && st.rx_total == 0 && st.tx_total == 0 {
+            if st.nothing_queued() && st.rx_total == 0 && st.tx_total == 0 {
                 st.trim_pool();
             }
         }
@@ -328,7 +328,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Future for Driver<T> {
                 // Every handle is gone and what they queued is written.
                 let idle = st.session_handles == 0
                     && st.stream_handles == 0
-                    && st.rr_is_empty()
+                    && st.nothing_queued()
                     && this.inflight.is_none();
                 // Both directions of the connection failed: nothing is left
                 // to do.
