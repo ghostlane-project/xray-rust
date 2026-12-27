@@ -463,9 +463,9 @@ impl State {
     /// max_frame_size` bytes): `shaperQueue.Pop` (`smux/shaper.go:115-172`).
     /// Each stream's own frames go control first (SYN, then UPD), then data
     /// in order, as its heap orders them (`smux/shaper.go:47-52`); streams
-    /// take turns, one frame each. A UPD waits for no other stream's turn, as
-    /// Go's does: the peer sends nothing more before it, and on a slow uplink
-    /// each turn is a frame of 32 KiB.
+    /// take turns, one frame each. Port only: a UPD goes ahead of them all,
+    /// where Go's takes its stream's turn. The peer sends nothing more before
+    /// it, and on a slow uplink each turn is a frame of 32 KiB.
     pub(crate) fn pop_frame(&mut self, cfg: &Config, out: &mut [u8]) -> Option<InFlight> {
         if let Some(cur) = self.upd_q.pop_front() {
             let s = self.slot_mut(cur);

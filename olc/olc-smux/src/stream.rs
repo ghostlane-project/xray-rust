@@ -17,10 +17,10 @@ use crate::{Error, WindowUpdates};
 ///
 /// - Reading ([`AsyncRead`]) returns at most the rest of one received frame
 ///   per call, as Go's `Read` does (`smux/stream.go:155-176,260-308`), and
-///   sends the window update Go sends at the same points: on the first read,
-///   and whenever the bytes read since the last update reach half of
-///   [`Config::max_stream_buffer`](crate::Config::max_stream_buffer). As in
-///   Go, the next read waits until that update is written. End of stream
+///   sends a window update on the first read and whenever the bytes read since
+///   the last one reach what [`Config::window_updates`] says: with
+///   [`WindowUpdates::HalfWindow`] that is where Go sends one, and as in Go the
+///   next read waits until it is written. End of stream
 ///   (`Ok(0)`) comes after the peer's FIN, after this stream was closed, or
 ///   after the connection's clean EOF.
 /// - Writing ([`AsyncWrite`]) cuts the data into frames exactly as Go's

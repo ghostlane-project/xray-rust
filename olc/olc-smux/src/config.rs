@@ -169,8 +169,10 @@ impl Config {
     /// peer's bursts and the updates for them came to wait for one another,
     /// and one download had 256 KiB under way: 4.5 Mbit/s of 28 in a room
     /// 470 ms away, 15 to 16 where the round trip is 190 ms. A download at the
-    /// full rate sends 53 of these frames a second and not 13; what is held
-    /// for the readers is what it was.
+    /// full rate sends 53 of these frames a second and not 13. The most that
+    /// is held for a reader is what it was, but one that stops leaves nearer to
+    /// it, some 470 of its 512 KiB and not 390: nine downloads that stand still
+    /// fill the session's 4 MiB, where it took eleven.
     pub fn client_data(max_wire_payload: usize, control_plane: bool) -> Config {
         Config {
             window_updates: WindowUpdates::Every(64 * 1024),

@@ -545,6 +545,7 @@ fn send_buffers_smaller_than_a_frame_are_refused() {
 /// has read, and where an update still waits for the wire, that one says all.
 #[tokio::test(start_paused = true)]
 async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
+    watchdog();
     let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
     let mut st = s.open_stream().await.unwrap();
     assert_eq!(raw.next().await, Some((Cmd::Syn, 3, vec![])));
@@ -568,6 +569,113 @@ async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
     let upd = encode_upd(416 << 10, 512 << 10).to_vec();
     assert_eq!(raw.next().await, Some((Cmd::Upd, 3, upd)));
     assert_eq!(raw.next_within(Duration::from_secs(5)).await, None);
+}
+
+/// A stream dropped while its update waits behind a frame that is stuck on the
+/// wire: the update goes out, then its FIN, and the stream opened meanwhile
+/// has a place of its own.
+#[tokio::test(start_paused = true)]
+async fn a_stream_dropped_with_its_update_waiting_leaves_its_place_clean() {
+    watchdog();
+    let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
+    let mut up = s.open_stream().await.unwrap();
+    let mut down = s.open_stream().await.unwrap();
+    assert_eq!(raw.next().await, Some((Cmd::Syn, 3, vec![])));
+    assert_eq!(raw.next().await, Some((Cmd::Syn, 5, vec![])));
+    // The peer lets the upload send more than the wire takes: 1 MiB.
+    raw.upd(3, 0, 4 << 20).await;
+    let filler = tokio::spawn(async move {
+        for _ in 0..64 {
+            up.write_all(&[1u8; 32 << 10]).await.unwrap();
+        }
+        up
+    });
+    settle().await;
+    let mut buf = vec![0u8; 32 << 10];
+    for _ in 0..2 {
+        raw.send(Cmd::Psh, 5, &[2u8; 32 << 10]).await;
+        down.read_exact(&mut buf).await.unwrap();
+    }
+    drop(down);
+    let opened = tokio::spawn({
+        let s = s.clone();
+        async move { s.open_stream().await.unwrap() }
+    });
+    settle().await;
+    // What the peer still sends to the stream that left finds nobody.
+    raw.send(Cmd::Psh, 5, &[2u8; 32 << 10]).await;
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let frame = raw.next().await.unwrap();
+        if frame.0 != Cmd::Psh {
+            seen.push(frame);
+        }
+    }
+    let upd = |sid, read| (Cmd::Upd, sid, encode_upd(read, 512 << 10).to_vec());
+    assert_eq!(
+        seen,
+        [
+            upd(5, 64 << 10),
+            (Cmd::Fin, 5, vec![]),
+            (Cmd::Syn, 7, vec![])
+        ]
+    );
+    let mut third = opened.await.unwrap();
+    raw.send(Cmd::Psh, 7, b"x").await;
+    let rest = tokio::spawn(async move {
+        let mut rest = Vec::new();
+        while let Some(frame) = raw.next_within(Duration::from_secs(1)).await {
+            if frame.0 != Cmd::Psh {
+                rest.push(frame);
+            }
+        }
+        (rest, raw)
+    });
+    assert_eq!(read_some(&mut third, 32 << 10).await, b"x");
+    let (rest, _raw) = rest.await.unwrap();
+    assert_eq!(rest, [upd(7, 1)]);
+    drop(filler.await.unwrap());
+}
+
+/// The updates go on after this side's FIN, and stop with the peer's.
+#[tokio::test(start_paused = true)]
+async fn the_updates_go_on_after_our_fin_and_stop_with_the_peers() {
+    watchdog();
+    let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
+    let mut st = s.open_stream().await.unwrap();
+    st.write_all(b"?").await.unwrap();
+    st.shutdown().await.unwrap();
+    let mut buf = vec![0u8; 32 << 10];
+    for _ in 0..4 {
+        raw.send(Cmd::Psh, 3, &[2u8; 32 << 10]).await;
+        st.read_exact(&mut buf).await.unwrap();
+        settle().await;
+    }
+    // Both FINs are out: what is still unread is read without a word.
+    for _ in 0..4 {
+        raw.send(Cmd::Psh, 3, &[2u8; 32 << 10]).await;
+    }
+    raw.send(Cmd::Fin, 3, &[]).await;
+    settle().await;
+    let mut rest = Vec::new();
+    st.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest.len(), 128 << 10);
+    drop(st);
+    let mut out = Vec::new();
+    while let Some(frame) = raw.next_within(Duration::from_secs(1)).await {
+        out.push(frame);
+    }
+    let upd = |read| (Cmd::Upd, 3, encode_upd(read, 512 << 10).to_vec());
+    assert_eq!(
+        out,
+        [
+            (Cmd::Syn, 3, vec![]),
+            (Cmd::Psh, 3, b"?".to_vec()),
+            (Cmd::Fin, 3, vec![]),
+            upd(32 << 10),
+            upd(96 << 10),
+        ]
+    );
 }
 
 /// One way of a path: `rate` Mbit/s, and `one_way` to the other end.
@@ -636,7 +744,8 @@ async fn one_download(trip: Duration, up: f64, uploads: usize) -> f64 {
         }
         let _ = source.close().await;
     });
-    let (mut read, mut buf, mut began) = (0, vec![0u8; 32 << 10], Instant::now());
+    // The client's copy buffer (`olc_client::copy::COPY_BUFFER`).
+    let (mut read, mut buf, mut began) = (0, vec![0u8; 16 << 10], Instant::now());
     let mut warm = 0;
     while read < SIZE {
         // As the client's copy reads: it waits first, and then it reads.

@@ -48,9 +48,8 @@ pub const HALF_OPEN_GRACE: Duration = Duration::from_secs(60);
 /// One read's buffer, at most: the read's size when the budget gives the
 /// bytes beyond the floor. Plan §9 gives the SOCKS front 2 × 16 KiB per moving
 /// connection: 16 KiB is more than a smux frame (12,236 on datachannel), so
-/// one read fills at most two frames, and the window updates the server
-/// sees keep the sizes they had (a read of the smux stream takes at most
-/// this much, so its `UPD` values are those of the Go client's reads).
+/// one read fills at most two frames, and a window update goes out within
+/// this much of its 64 KiB (`olc_smux::WindowUpdates`).
 pub const COPY_BUFFER: usize = 16 * 1024;
 
 /// [`COPY_BUFFER`]s the pool keeps for reuse when they come back (128 KiB);

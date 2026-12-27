@@ -9,12 +9,13 @@
 //!
 //! The olcRTC servers on the exits run smux v1.5.57 with `Version = 2`
 //! (olcRTC `internal/runtime/runtime.go:109-119,206-217` at 2d4266af). This
-//! crate speaks to them byte for byte: the same frames, the same window
-//! updates at the same points, the same keepalive, the same stream ids and
-//! the same close and half-close sequences. The shipped client leaves it in
-//! one thing: it says more often what it has read ([`WindowUpdates`]), so
-//! that a download uses the whole of its window. Every behaviour cites the Go
-//! file and line it reproduces; `smux/` means the module at
+//! crate speaks to them byte for byte: the same frames, the same keepalive,
+//! the same stream ids and the same close and half-close sequences. It leaves
+//! smux in the window updates alone: one goes out ahead of what the streams
+//! have to send, and the shipped client says more often what it has read
+//! ([`WindowUpdates`]), so that a download uses the whole of its window. Every
+//! behaviour cites the Go file and line it reproduces; `smux/` means the
+//! module at
 //! `github.com/xtaci/smux@v1.5.57`.
 //!
 //! # Shape
