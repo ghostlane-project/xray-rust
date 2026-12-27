@@ -1,7 +1,9 @@
-//! The keyed hash the packed name tables group their names by.
+//! The keyed hash the packed name tables group their names by, and the tables
+//! of hashes keep instead of them.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::OnceLock;
 
 /// What a table's hash is keyed with: numbers of its own that nobody is told,
 /// so that no list can be written whose names all fall into one bucket.
@@ -18,6 +20,13 @@ impl NameHashKey {
             first: source.hash_one(0_u8),
             second: source.hash_one(1_u8),
         }
+    }
+
+    /// One key for the whole process: what is compared by hashes, two tables
+    /// of hashes or a set's patterns with another's, is hashed under it.
+    pub(crate) fn process() -> Self {
+        static KEY: OnceLock<NameHashKey> = OnceLock::new();
+        *KEY.get_or_init(Self::random)
     }
 
     /// Sixteen bytes a step through one widening multiplication, as wyhash and

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::domain_pattern_set::{lowercase_ascii, DomainPatternSet, DomainPatternSetBuilder};
+use crate::name_hash::NameHashKey;
 use crate::{DomainMatcher, DomainNameMode};
 
 /// Small routing rules are more common than geosite-sized matcher sets. A
@@ -143,31 +144,31 @@ impl DomainMatcherSetInner {
     }
 
     /// Every normalized pattern, sorted and deduplicated per kind, whichever
-    /// table holds it.
+    /// table holds it. Names go by their hashes under the process's key: a
+    /// table of hashes holds nothing else of them.
     fn summary(&self) -> PatternSummary<'_> {
         let mut summary = PatternSummary::default();
+        let key = NameHashKey::process();
         for matcher in self.linear.iter() {
             match matcher {
-                DomainMatcher::Full(name) => summary.full.push(name.as_bytes()),
-                DomainMatcher::Suffix(name) => summary.suffix.push(name.as_bytes()),
+                DomainMatcher::Full(name) => summary.full.push(key.hash(name.as_bytes())),
+                DomainMatcher::Suffix(name) => summary.suffix.push(key.hash(name.as_bytes())),
                 DomainMatcher::Keyword(keyword) => summary.keywords.push(keyword.as_bytes()),
                 DomainMatcher::Regex(matcher) => summary.regex.push(matcher.pattern()),
             }
         }
         for patterns in self.pattern_sets() {
-            summary.full.extend(patterns.full_names());
-            summary.suffix.extend(patterns.suffix_names());
+            patterns.extend_full_hashes(&mut summary.full);
+            patterns.extend_suffix_hashes(&mut summary.suffix);
             summary.keywords.extend(patterns.keywords());
             summary.regex.extend(patterns.regex_patterns());
         }
-        for names in [
-            &mut summary.full,
-            &mut summary.suffix,
-            &mut summary.keywords,
-        ] {
+        for names in [&mut summary.full, &mut summary.suffix] {
             names.sort_unstable();
             names.dedup();
         }
+        summary.keywords.sort_unstable();
+        summary.keywords.dedup();
         summary.regex.sort_unstable();
         summary.regex.dedup();
         summary
@@ -176,8 +177,8 @@ impl DomainMatcherSetInner {
 
 #[derive(Default, PartialEq, Eq)]
 struct PatternSummary<'a> {
-    full: Vec<&'a [u8]>,
-    suffix: Vec<&'a [u8]>,
+    full: Vec<u64>,
+    suffix: Vec<u64>,
     keywords: Vec<&'a [u8]>,
     regex: Vec<&'a str>,
 }
@@ -700,6 +701,46 @@ mod tests {
         let mut builder = DomainMatcherSet::builder();
         builder.insert_shared(&shared(&["A.TEST"], &["b.test"]));
         assert_eq!(builder.build().unwrap(), small);
+    }
+
+    /// Equality goes by the names, not by the table that holds them: inline
+    /// matchers, a packed set and a set of hashes of one list are equal.
+    #[test]
+    fn a_set_of_hashes_equals_the_same_names_held_as_text() {
+        let count = DomainPatternSet::HASHED_FROM;
+        let names = (0..count)
+            .map(|index| format!("host-{index}.example"))
+            .collect::<Vec<_>>();
+        let compiled = |suffix: &[String], reserve: bool| {
+            let mut patterns = DomainPatternSet::builder();
+            if reserve {
+                patterns.reserve_suffix(suffix.len(), 0);
+            }
+            for name in suffix {
+                patterns.insert_suffix(name, DomainNameMode::Routing);
+            }
+            let mut builder = DomainMatcherSet::builder();
+            builder.insert_shared(&Arc::new(patterns.build().unwrap()));
+            builder.build().unwrap()
+        };
+        let inline = {
+            let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            compile(&[], &names, &[], &[])
+        };
+        let packed = compiled(&names, false);
+        let hashed = compiled(&names, true);
+        assert_eq!(hashed.shared_sets()[0].hashed_source_count(), count);
+        assert_eq!(packed.shared_sets()[0].hashed_source_count(), 0);
+
+        assert_eq!(hashed, inline);
+        assert_eq!(hashed, packed);
+        assert_eq!(packed, inline);
+        assert_eq!(hashed, compiled(&names, true));
+
+        let mut other = names.clone();
+        other[count / 2] = "another.example".to_owned();
+        assert_ne!(hashed, compiled(&other, true));
+        assert_ne!(packed, compiled(&other, true));
     }
 
     #[test]

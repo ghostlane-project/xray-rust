@@ -8,6 +8,14 @@
 //! Bloom filter per bucket of about four names. Keywords share one buffer as
 //! well; only regexes keep an allocation each.
 //!
+//! A list of hundreds of thousands of names or more is too much to keep on a
+//! phone even so: from [`DomainPatternSet::HASHED_FROM`] names of one kind on,
+//! only each name's 64-bit keyed hash is kept, about eight and a half bytes a
+//! name. A name that is in the list always matches. A name that is not matches
+//! with a chance of n/2^64 a lookup, about 1 in 10^13 for 1.8 million names.
+//! The key is drawn at random and told to nobody, so no list or site can be
+//! written against it.
+//!
 //! The set is immutable once built and is meant to be shared behind an
 //! [`std::sync::Arc`], so the geodata cache can hand the same compiled
 //! category to every rule, DNS selector and core that references it.
@@ -27,6 +35,10 @@ use crate::{DomainMatcher, DomainMatcherSetError, DomainNameMode, RegexMatcher};
 /// filter turns most misses away before the names are read.
 const NAMES_PER_BUCKET: usize = 4;
 
+/// Hashes under one slot of the index of a [`NameHashTable`], between half of
+/// this and this: a cache line or two of the array.
+const HASHES_PER_SLOT: usize = 8;
+
 /// Rough heap cost of one compiled regex, used only for cache accounting; the
 /// regex engine does not report its own size.
 const REGEX_HEAP_ESTIMATE: usize = 16 * 1024;
@@ -39,17 +51,22 @@ const REGEX_HEAP_ESTIMATE: usize = 16 * 1024;
 /// the [`DomainNameMode`] they were inserted with, and regexes see the
 /// ASCII-lowercased name.
 pub struct DomainPatternSet {
-    full: PackedNameTable,
-    suffix: PackedNameTable,
+    full: NameTable,
+    suffix: NameTable,
     /// A `domain:` pattern starts with `.`, so a dot in the query can open it.
     suffix_leading_dot: bool,
     keywords: PackedStrings,
     keyword_automaton: Option<AhoCorasick>,
     regex: Box<[Regex]>,
     source_count: usize,
+    hashed_source_count: usize,
 }
 
 impl DomainPatternSet {
+    /// Room reserved for this many `full:` or `domain:` names, or more, keeps
+    /// that kind as hashes; fewer are kept as text, and match exactly.
+    pub const HASHED_FROM: usize = 65_536;
+
     pub fn builder() -> DomainPatternSetBuilder {
         DomainPatternSetBuilder::default()
     }
@@ -57,6 +74,11 @@ impl DomainPatternSet {
     /// Returns the number of source patterns inserted, duplicates included.
     pub fn source_count(&self) -> usize {
         self.source_count
+    }
+
+    /// How many of [`Self::source_count`] are names kept as hashes.
+    pub fn hashed_source_count(&self) -> usize {
+        self.hashed_source_count
     }
 
     pub fn is_empty(&self) -> bool {
@@ -82,7 +104,7 @@ impl DomainPatternSet {
     }
 
     /// Returns the retained pattern payload in bytes, excluding table,
-    /// automaton and regex-engine overhead.
+    /// automaton and regex-engine overhead. A name kept as a hash is eight.
     pub fn pattern_bytes(&self) -> usize {
         self.full.name_bytes()
             + self.suffix.name_bytes()
@@ -154,12 +176,26 @@ impl DomainPatternSet {
             .map_or(0, AhoCorasick::memory_usage)
     }
 
+    /// The names of a kind kept as text; none of one kept as hashes.
+    #[cfg(test)]
     pub(crate) fn full_names(&self) -> impl Iterator<Item = &[u8]> {
-        self.full.iter()
+        self.full.names()
     }
 
+    #[cfg(test)]
     pub(crate) fn suffix_names(&self) -> impl Iterator<Item = &[u8]> {
-        self.suffix.iter()
+        self.suffix.names()
+    }
+
+    /// Appends the hash of every `full:` name under the process's key,
+    /// however the names are kept.
+    pub(crate) fn extend_full_hashes(&self, hashes: &mut Vec<u64>) {
+        self.full.extend_hashes(hashes);
+    }
+
+    /// [`Self::extend_full_hashes`] for the `domain:` suffixes.
+    pub(crate) fn extend_suffix_hashes(&self, hashes: &mut Vec<u64>) {
+        self.suffix.extend_hashes(hashes);
     }
 
     pub(crate) fn keywords(&self) -> impl Iterator<Item = &[u8]> {
@@ -188,15 +224,17 @@ impl fmt::Debug for DomainPatternSet {
 /// Names are copied, ASCII-lowercased, into one growing buffer per kind;
 /// [`Self::build`] then deduplicates them into the packed tables. Reserving
 /// the expected sizes up front keeps the collection to one allocation per
-/// kind.
+/// kind, and reserving [`DomainPatternSet::HASHED_FROM`] names or more of a
+/// kind takes their hashes only, from the first name on.
 #[derive(Debug, Default)]
 pub struct DomainPatternSetBuilder {
-    full: NameList,
-    suffix: NameList,
+    full: Names,
+    suffix: Names,
     suffix_leading_dot: bool,
     keywords: NameList,
     regex: Vec<Regex>,
     source_count: usize,
+    hashed_source_count: usize,
 }
 
 impl DomainPatternSetBuilder {
@@ -235,14 +273,14 @@ impl DomainPatternSetBuilder {
     }
 
     pub fn insert_full(&mut self, name: &str, mode: DomainNameMode) {
-        self.full.push_lowercase(mode.pattern(name));
+        self.hashed_source_count += self.full.push(mode.pattern(name));
         self.source_count += 1;
     }
 
     pub fn insert_suffix(&mut self, name: &str, mode: DomainNameMode) {
         let name = mode.pattern(name);
         self.suffix_leading_dot |= name.as_bytes().first() == Some(&b'.');
-        self.suffix.push_lowercase(name);
+        self.hashed_source_count += self.suffix.push(name);
         self.source_count += 1;
     }
 
@@ -274,14 +312,188 @@ impl DomainPatternSetBuilder {
             )
         };
         Ok(DomainPatternSet {
-            full: PackedNameTable::build(self.full)?,
-            suffix: PackedNameTable::build(self.suffix)?,
+            full: NameTable::build(self.full)?,
+            suffix: NameTable::build(self.suffix)?,
             suffix_leading_dot: self.suffix_leading_dot,
             keywords,
             keyword_automaton,
             regex: self.regex.into_boxed_slice(),
             source_count: self.source_count,
+            hashed_source_count: self.hashed_source_count,
         })
+    }
+}
+
+/// The names of one kind, as they are collected.
+#[derive(Debug)]
+enum Names {
+    Listed(NameList),
+    /// Their hashes under the process's key.
+    Hashed(Vec<u64>),
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self::Listed(NameList::default())
+    }
+}
+
+impl Names {
+    /// Which of the two a kind becomes is settled here, before its first name.
+    fn reserve(&mut self, count: usize, bytes: usize) {
+        match self {
+            Self::Listed(list) if list.is_empty() && count >= DomainPatternSet::HASHED_FROM => {
+                let mut hashes = Vec::new();
+                hashes.reserve_exact(count);
+                *self = Self::Hashed(hashes);
+            }
+            Self::Listed(list) => list.reserve(count, bytes),
+            Self::Hashed(hashes) => hashes.reserve_exact(count),
+        }
+    }
+
+    /// Returns how many names were kept as a hash: one or none.
+    fn push(&mut self, name: &str) -> usize {
+        match self {
+            Self::Listed(list) => {
+                list.push_lowercase(name);
+                0
+            }
+            Self::Hashed(hashes) => {
+                hashes.push(NameHashKey::process().hash(lowercase_ascii(name).as_bytes()));
+                1
+            }
+        }
+    }
+}
+
+/// The names of one kind, ready to be looked up.
+#[derive(Clone)]
+enum NameTable {
+    Packed(PackedNameTable),
+    Hashed(NameHashTable),
+}
+
+impl NameTable {
+    fn build(names: Names) -> Result<Self, DomainMatcherSetError> {
+        Ok(match names {
+            Names::Listed(list) => Self::Packed(PackedNameTable::build(list)?),
+            Names::Hashed(hashes) => Self::Hashed(NameHashTable::build(hashes)?),
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.len(),
+            Self::Hashed(table) => table.hashes.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn name_bytes(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.name_bytes(),
+            Self::Hashed(table) => size_of_val(table.hashes.as_ref()),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Packed(table) => table.heap_bytes(),
+            Self::Hashed(table) => table.heap_bytes(),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, name: &[u8]) -> bool {
+        match self {
+            Self::Packed(table) => table.contains(name),
+            Self::Hashed(table) => table.contains(name),
+        }
+    }
+
+    fn extend_hashes(&self, hashes: &mut Vec<u64>) {
+        match self {
+            Self::Packed(table) => {
+                let key = NameHashKey::process();
+                hashes.extend(table.iter().map(|name| key.hash(name)));
+            }
+            Self::Hashed(table) => hashes.extend_from_slice(&table.hashes),
+        }
+    }
+
+    #[cfg(test)]
+    fn names(&self) -> PackedNames<'_> {
+        match self {
+            Self::Packed(table) => table.iter(),
+            Self::Hashed(_) => PackedNames::new(&[]),
+        }
+    }
+}
+
+/// The hashes of the names under the process's key, sorted and without
+/// repeats, and an index over them by their top bits: the hashes of slot `s`
+/// are `hashes[starts[s]..starts[s + 1]]`, so a lookup reads one place of the
+/// index and a line or two of the array.
+#[derive(Clone)]
+struct NameHashTable {
+    hashes: Box<[u64]>,
+    starts: Box<[u32]>,
+    /// What a hash is shifted right by to give its slot.
+    shift: u32,
+}
+
+impl NameHashTable {
+    fn build(mut hashes: Vec<u64>) -> Result<Self, DomainMatcherSetError> {
+        // In place, and the room repeats leave is given back: building takes
+        // no more than keeping does, and the index.
+        hashes.sort_unstable();
+        hashes.dedup();
+        let hashes = hashes.into_boxed_slice();
+        if u32::try_from(hashes.len()).is_err() {
+            return Err(DomainMatcherSetError::TooLarge {
+                names: hashes.len(),
+                bytes: size_of_val(hashes.as_ref()),
+            });
+        }
+        if hashes.is_empty() {
+            return Ok(Self {
+                hashes,
+                starts: Box::default(),
+                shift: 0,
+            });
+        }
+        // Two slots at least, so that the shift stays below 64.
+        let slots = (hashes.len() / HASHES_PER_SLOT).next_power_of_two().max(2);
+        let shift = u64::BITS - slots.trailing_zeros();
+        let mut starts = vec![0_u32; slots + 1].into_boxed_slice();
+        for hash in &hashes {
+            starts[(hash >> shift) as usize + 1] += 1;
+        }
+        for slot in 1..starts.len() {
+            starts[slot] += starts[slot - 1];
+        }
+        Ok(Self {
+            hashes,
+            starts,
+            shift,
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of_val(self.hashes.as_ref()) + size_of_val(self.starts.as_ref())
+    }
+
+    fn contains(&self, name: &[u8]) -> bool {
+        if self.hashes.is_empty() {
+            return false;
+        }
+        let hash = NameHashKey::process().hash(name);
+        let slot = (hash >> self.shift) as usize;
+        self.hashes[self.starts[slot] as usize..self.starts[slot + 1] as usize].contains(&hash)
     }
 }
 
@@ -440,10 +652,6 @@ impl PackedNameTable {
         self.len
     }
 
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     fn name_bytes(&self) -> usize {
         self.name_bytes
     }
@@ -582,6 +790,8 @@ pub(crate) fn lowercase_ascii(value: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
 
+    const HASHED_FROM: usize = DomainPatternSet::HASHED_FROM;
+
     fn build(full: &[&str], suffix: &[&str], keyword: &[&str], regex: &[&str]) -> DomainPatternSet {
         let mut builder = DomainPatternSet::builder();
         for name in full {
@@ -597,6 +807,13 @@ mod tests {
             builder.insert_regex(&RegexMatcher::new(*pattern).unwrap());
         }
         builder.build().unwrap()
+    }
+
+    fn packed_data(table: &NameTable) -> &[u8] {
+        match table {
+            NameTable::Packed(table) => &table.data,
+            NameTable::Hashed(_) => panic!("a table of hashes"),
+        }
     }
 
     #[test]
@@ -664,9 +881,12 @@ mod tests {
         assert_eq!((once.source_count(), once.full_count()), (3_000, 3_000));
         assert_eq!((thrice.source_count(), thrice.full_count()), (9_000, 3_000));
         assert_eq!(thrice.pattern_bytes(), once.pattern_bytes());
-        assert_eq!(thrice.full.data.len(), once.full.data.len());
+        assert_eq!(
+            packed_data(&thrice.full).len(),
+            packed_data(&once.full).len()
+        );
         assert_eq!((one.source_count(), one.full_count()), (20_000, 1));
-        assert_eq!(one.full.data.len(), names[139].len() + 2);
+        assert_eq!(packed_data(&one.full).len(), names[139].len() + 2);
         for set in [&once, &thrice] {
             let mut held = set.full_names().collect::<Vec<_>>();
             held.sort_unstable();
@@ -764,5 +984,222 @@ mod tests {
         assert!(heap <= name_bytes + 73_515 + 73_515 * 2 * 8 / NAMES_PER_BUCKET);
         assert!(set.matches("www.blocked-73514.example"));
         assert!(!set.matches("blocked-73515.example"));
+    }
+
+    /// Names no two of which are alike, of real lengths, under labels and
+    /// endings that repeat.
+    fn random_names(seed: u64, count: usize) -> Vec<String> {
+        let mut state = seed;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        (0..count)
+            .map(|index| {
+                let label = (0..3 + next() % 14)
+                    .map(|_| char::from(b'a' + (next() % 26) as u8))
+                    .collect::<String>();
+                let ending = ["com", "net", "org", "co.example"][(next() % 4) as usize];
+                format!("{label}{index}.{ending}")
+            })
+            .collect()
+    }
+
+    /// `full` and `suffix` as the loader builds them: told how many are to
+    /// come, so that a long list is kept as hashes.
+    fn reserved(full: &[String], suffix: &[String]) -> DomainPatternSet {
+        let mut builder = DomainPatternSet::builder();
+        let bytes = |names: &[String]| names.iter().map(String::len).sum();
+        builder.reserve_full(full.len(), bytes(full));
+        builder.reserve_suffix(suffix.len(), bytes(suffix));
+        fill(builder, full, suffix)
+    }
+
+    /// The same names with nothing said beforehand: always packed.
+    fn unreserved(full: &[String], suffix: &[String]) -> DomainPatternSet {
+        fill(DomainPatternSet::builder(), full, suffix)
+    }
+
+    fn fill(
+        mut builder: DomainPatternSetBuilder,
+        full: &[String],
+        suffix: &[String],
+    ) -> DomainPatternSet {
+        for name in full {
+            builder.insert_full(name, DomainNameMode::Routing);
+        }
+        for name in suffix {
+            builder.insert_suffix(name, DomainNameMode::Routing);
+        }
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn a_table_of_hashes_answers_as_the_packed_table_does() {
+        let full = random_names(1, HASHED_FROM + 5_000);
+        let suffix = random_names(2, HASHED_FROM + 5_000);
+        let hashed = reserved(&full, &suffix);
+        let packed = unreserved(&full, &suffix);
+        assert_eq!(hashed.hashed_source_count(), full.len() + suffix.len());
+        assert_eq!(packed.hashed_source_count(), 0);
+        assert_eq!(hashed.full_count(), packed.full_count());
+        assert_eq!(hashed.suffix_count(), packed.suffix_count());
+
+        for name in &full {
+            for probe in [name.clone(), name.to_ascii_uppercase()] {
+                assert!(hashed.matches(&probe), "{probe}");
+            }
+        }
+        for name in &suffix {
+            for probe in [
+                name.clone(),
+                name.to_ascii_uppercase(),
+                format!("www.{name}"),
+                format!("A.b.{name}"),
+            ] {
+                assert!(hashed.matches(&probe), "{probe}");
+            }
+        }
+        // Children of a full name, parents and lookalikes of both.
+        for name in full.iter().chain(&suffix).step_by(37) {
+            for probe in [
+                format!("www.{name}"),
+                format!("x{name}"),
+                format!("{name}."),
+                name.split_once('.').unwrap().1.to_owned(),
+            ] {
+                assert_eq!(hashed.matches(&probe), packed.matches(&probe), "{probe}");
+            }
+        }
+        for name in random_names(3, 200_000) {
+            let probe = format!("other-{name}");
+            assert!(!hashed.matches(&probe), "{probe}");
+        }
+    }
+
+    #[test]
+    fn hashes_are_taken_from_the_threshold_on() {
+        let names = random_names(4, HASHED_FROM);
+        let name_bytes = names.iter().map(String::len).sum::<usize>();
+        let below = &names[1..];
+
+        for (full, suffix) in [(below, &[][..]), (&[][..], below)] {
+            let set = reserved(full, suffix);
+            assert_eq!(set.hashed_source_count(), 0);
+            assert_eq!(set.pattern_bytes(), name_bytes - names[0].len());
+        }
+        for (full, suffix) in [(&names[..], &[][..]), (&[][..], &names[..])] {
+            let set = reserved(full, suffix);
+            assert_eq!(set.hashed_source_count(), HASHED_FROM);
+            assert_eq!(set.source_count(), HASHED_FROM);
+            assert_eq!(set.pattern_bytes(), HASHED_FROM * 8);
+            // Eight bytes a name and the index over them.
+            assert!(set.heap_size_estimate() <= HASHED_FROM * 9);
+            assert!(set.matches(&names[0]) && set.matches(&names[HASHED_FROM - 1]));
+        }
+        // The kinds are counted apart.
+        let set = reserved(&names, below);
+        assert_eq!(set.hashed_source_count(), HASHED_FROM);
+        assert!(set.matches(&format!("www.{}", names[9])));
+    }
+
+    #[test]
+    fn repeats_across_a_long_list_are_dropped() {
+        let names = random_names(5, HASHED_FROM);
+        let thrice = names
+            .iter()
+            .chain(names.iter().rev())
+            .chain(&names)
+            .cloned()
+            .collect::<Vec<_>>();
+        let once = reserved(&[], &names);
+        let repeated = reserved(&[], &thrice);
+
+        assert_eq!(repeated.source_count(), 3 * HASHED_FROM);
+        assert_eq!(repeated.hashed_source_count(), 3 * HASHED_FROM);
+        assert_eq!(repeated.suffix_count(), HASHED_FROM);
+        assert_eq!(repeated.pattern_bytes(), once.pattern_bytes());
+        assert_eq!(repeated.heap_size_estimate(), once.heap_size_estimate());
+        assert!(names.iter().all(|name| repeated.matches(name)));
+    }
+
+    #[test]
+    fn a_long_list_stands_beside_keywords_and_regexes() {
+        let names = random_names(6, HASHED_FROM);
+        let mut builder = DomainPatternSet::builder();
+        builder.reserve_suffix(names.len(), 0);
+        for name in &names {
+            // Upper case in the list is lowered before it is hashed.
+            builder.insert_suffix(&name.to_ascii_uppercase(), DomainNameMode::Routing);
+        }
+        builder.insert_suffix(".Lead.test", DomainNameMode::Routing);
+        builder.insert_full("few.test", DomainNameMode::Routing);
+        builder.insert_keyword("kw-x");
+        builder.insert_regex(&RegexMatcher::new(r"^api\.[a-z]+\.test$").unwrap());
+        let set = builder.build().unwrap();
+
+        assert_eq!(set.source_count(), HASHED_FROM + 4);
+        assert_eq!(set.hashed_source_count(), HASHED_FROM + 1);
+        assert_eq!(set.full_count(), 1);
+        for probe in [
+            names[7].as_str(),
+            "x..lead.test",
+            "www.lead.test",
+            "few.test",
+            "a-kw-x-b",
+            "API.svc.test",
+        ] {
+            assert!(set.matches(probe), "{probe}");
+        }
+        for probe in ["lead.test", "www.few.test", "other.invalid", ""] {
+            assert!(!set.matches(probe), "{probe}");
+        }
+    }
+
+    #[test]
+    fn a_table_reserved_for_many_names_and_given_none_matches_nothing() {
+        let mut builder = DomainPatternSet::builder();
+        builder.reserve_full(HASHED_FROM, 0);
+        let set = builder.build().unwrap();
+        assert!(set.is_empty());
+        assert!(!set.matches("") && !set.matches("example.com"));
+        assert_eq!(set.heap_size_estimate(), 0);
+    }
+
+    /// Nanoseconds a lookup, packed against hashes, at 300,000 suffixes:
+    /// `cargo test -p xray-routing --release lookup_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, printed"]
+    fn lookup_cost_of_packed_and_hashed_tables() {
+        let names = random_names(7, 300_000);
+        let hits = names
+            .iter()
+            .step_by(3)
+            .map(|name| format!("www.{name}"))
+            .collect::<Vec<_>>();
+        let misses = random_names(8, hits.len())
+            .iter()
+            .map(|name| format!("www.other-{name}"))
+            .collect::<Vec<_>>();
+        for (label, set) in [
+            ("packed", unreserved(&[], &names)),
+            ("hashed", reserved(&[], &names)),
+        ] {
+            for (kind, probes, expected) in [("hit", &hits, hits.len()), ("miss", &misses, 0)] {
+                let started = std::time::Instant::now();
+                let mut matched = 0;
+                for _ in 0..10 {
+                    matched += probes.iter().filter(|probe| set.matches(probe)).count();
+                }
+                let each = started.elapsed().as_nanos() / (10 * probes.len() as u128);
+                assert_eq!(matched, 10 * expected);
+                eprintln!(
+                    "{label} {kind}: {each} ns a lookup, {} bytes held",
+                    set.heap_size_estimate()
+                );
+            }
+        }
     }
 }
