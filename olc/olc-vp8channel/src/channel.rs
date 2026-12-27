@@ -50,7 +50,8 @@ pub const KCP_WND: i32 = 4096;
 /// `kcpConstrainedSndWnd`, `kcpConstrainedRcvWnd`: the phone's.
 pub const KCP_CONSTRAINED_WND: i32 = 1024;
 /// `kcpOldPeerRcvWnd`: what a phone names for its data until the packets that
-/// come show a server with these lanes: as long as [`KCP_MTU`] and no longer.
+/// come show a server with these lanes: as long as
+/// [`KCP_MTU`](crate::wire::KCP_MTU) and no longer.
 /// One from before them writes packets of 1400 bytes and has no rule for its
 /// window. It keeps under way all that it is named, and 1024 of those are 2.3 s
 /// in front of a phone's line of 5 Mbit/s. 512 are what it was named then,
