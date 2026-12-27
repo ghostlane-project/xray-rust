@@ -26,9 +26,9 @@ func liveProvider(provider, transports string) error {
 			return fmt.Errorf("the live rust step runs %s over datachannel alone: -olcrtc.gate-transports=%s",
 				provider, transports)
 		}
-	case "jitsi", "mtslink", "vkcalls", "dion", providerKtalk:
+	case "jitsi", "mtslink", "vkcalls", "dion", providerKtalk, providerVkTeams:
 	default:
-		return fmt.Errorf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls, dion, ktalk or bitrix24: "+
+		return fmt.Errorf("the live rust step runs salutejazz, jitsi, mtslink, vkcalls, vkteams, dion, ktalk or bitrix24: "+
 			"-olcrtc.gate-providers=%s", provider)
 	}
 	return nil
