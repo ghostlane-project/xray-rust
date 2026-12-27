@@ -5671,9 +5671,14 @@ Kotlin adapters expose it as `geodataSearchDirectory`.
 
 File names must be relative and cannot escape a configured search directory.
 The parser accepts files up to 128 MiB and scans them to index category codes
-without buffering whole entry bodies. When reading a selected entry, it rejects
-bodies larger than 32 MiB before allocating the body buffer. An oversized
-entry that the configuration does not select leaves other categories usable.
+without buffering whole entry bodies. A selected GeoSite entry longer than
+256 KiB is read in pieces of that size, each of whole records, so it may be as
+long as the file: a first walk checks it and counts the selection, a second
+compiles it. A selected GeoIP entry, and a GeoSite entry that cannot be read in
+pieces (one that is not plain protobuf, or holds a record over 64 KiB), is held
+whole and rejected over 32 MiB before the buffer is allocated; an entry that
+only the protobuf decoder takes may hold 400,000 domains. An oversized entry
+that the configuration does not select leaves other categories usable.
 Separate matcher, rule, attribute, domain, and CIDR budgets bound expansion.
 
 A selected GeoIP entry may contain up to 500,000 CIDRs and is checked before
@@ -5681,17 +5686,21 @@ protobuf decoding. Every expansion is charged against the shared
 per-configuration IP and total matcher budgets, including repeated references
 to a cached category in different rules or DNS selectors.
 
-A selected GeoSite entry may contain up to 400,000 domains, with up to 400,000
-attributes among them, and is checked before protobuf decoding as well. A
-configuration may hold 500,000 domain matchers, and every reference to an
-entry is charged against that and the total budget. The entry limit is the
-lower one because an entry takes about 70 bytes a domain while it is compiled
-and about 26 once it is: the entry limit bounds the peak of a load at some
-28 MB, the configuration's budget what stays at some 13 MB (macOS, measured
-on names of 22 bytes). An entry over a limit is named in the error
-(``entry `CODE`: …``); the file itself is sound. The original project's limit
-is 250,000 domains an entry; here a host writes all names of one routing step
-into one entry, up to 300,000 of them.
+A selected GeoSite entry may contain up to 4,000,000 domains, with up to
+4,000,000 attributes among them. Of one kind (`full:` or `domain:`), fewer than
+65,536 names are kept as text and match exactly. From 65,536 names on, only
+each name's 64-bit keyed hash is kept: a listed name always matches, and a name
+that is not listed matches with a chance of n/2^64 a lookup (about 1 in 10^13
+for 1.8 million names). The key is random for each process and told to nobody.
+
+A configuration may hold 500,000 domain matchers kept as text (about 13 MB),
+and on top of those 4,000,000 domain names held as hashes (34 MB at most), and
+every reference to an entry is charged against the budget of each kind and the
+total. An entry over a limit is named in the error (``entry `CODE`: …``); the
+file itself is sound. A list of 1.8 million names takes about 15 MB, held and
+at the peak of its load alike. The original project's limit is 250,000 domains
+an entry; here a host writes all names of one routing step into one entry, up
+to 300,000 of them, and public lists reach 1.8 million.
 
 Loyalsoldier's `category-ads-all` passed the earlier 200,000 an entry in
 November 2026, and beside `geosite:cn` (reported at 203,233 and 110,258
@@ -5735,6 +5744,7 @@ display them. The C ABI exposes warnings through
 them through their platform logging paths.
 
 Current aggregate limits include 4,096 routing rules, 500,000 domain matchers,
-750,000 IP matchers, and 1,250,000 matchers total per config. These limits are
+4,000,000 domain names held as hashes, 750,000 IP matchers, and 5,250,000
+matchers total per config. These limits are
 implementation safeguards and may change across major ABI or documented
 configuration revisions.
