@@ -111,14 +111,6 @@ pub fn channel_config(cfg: &Config, carrier: Carrier) -> ChannelConfig {
     }
 }
 
-/// The transport's frame interval for `cfg`: the duration each sample an
-/// engine is given stands for.
-#[must_use]
-pub fn frame_interval(cfg: &Config) -> Duration {
-    let ns = channel_config(cfg, Carrier::Vp8).options.frame_interval();
-    Duration::from_nanos(u64::try_from(ns).unwrap_or(1).max(1))
-}
-
 /// What the transport calls with each datagram off the track. A datagram is
 /// a sealed record, so one shorter than a record's fixed overhead is nothing
 /// a peer sent: it is dropped before the sink's lock, a copy or an attempt to
@@ -444,7 +436,6 @@ mod tests {
         assert!(ch.constrained);
         assert_eq!(ch.carrier, Carrier::Vp8);
         assert_eq!(channel_config(&cfg, Carrier::Vp9).carrier, Carrier::Vp9);
-        assert_eq!(frame_interval(&cfg), Duration::from_nanos(16_666_666));
         let tuned = Config::from_json(
             br#"{"url":"u","key":"k","transport":"vp8channel","vp8_fps":30,"vp8_batch":8}"#,
         )
@@ -453,7 +444,6 @@ mod tests {
             channel_config(&tuned, Carrier::Vp8).options,
             Options::with_defaults(30, 8)
         );
-        assert_eq!(frame_interval(&tuned), Duration::from_nanos(33_333_333));
     }
 
     /// An engine in memory: it keeps the samples it is given and, wired to

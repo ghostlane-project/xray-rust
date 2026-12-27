@@ -20,7 +20,8 @@
 //! - [`transport`]: the channel on Tokio;
 //! - [`engine`]: what the transport needs of an engine that carries video;
 //! - [`rtp`]: what pion makes of a written sample (W36), [`vp9`]: the VP9
-//!   carrier (W34, W35);
+//!   carrier (W34, W35), [`alone`]: how both cut a sample so that each of its
+//!   packets is read by itself;
 //! - [`rtp_reader`]: the remote track back into frames: RED (W37), the
 //!   reorder buffer, the VP8 and VP9 assemblers (W36).
 //!
@@ -34,11 +35,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod alone;
 pub mod channel;
 pub mod conn;
 pub mod engine;
 pub mod frames;
 pub mod lane;
+pub mod line;
 pub mod log;
 pub mod pace;
 pub mod rtp;

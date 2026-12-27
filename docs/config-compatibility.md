@@ -12,10 +12,10 @@ and later runtime validation.
 
 See [Xray-core differences and verification gaps](xray-core-differences.md)
 for the reference revision, deliberate SOCKS restrictions, mobile integration
-gaps, and pending HTTP decisions from issues #79 and #81.
+gaps, and the decisions on issues #79 and #81 (both closed).
 
-The active compatibility reference is **Xray-core v26.11.9**; see the
-[migration record](xray-core-v26.11.9-migration.md) for checks and limitations.
+The active compatibility reference is **Xray-core v26.12.22**; see the
+[migration record](xray-core-v26.12.22-migration.md) for checks and limitations.
 References to earlier versions below describe the origin of unchanged behavior.
 
 ## v0.8 Hysteria carrier additions
@@ -128,7 +128,8 @@ does:
 "quicParams": {"brutalUp": "100 mbps", "brutalDown": "200 mbps"}
 ```
 
-Bandwidths use Xray's binary units: one `mbps` is 2^20 bits per second.
+Bandwidths use Xray's decimal units: one `mbps` is 10^6 bits per second. Before
+v26.12.22 they were binary, and one `mbps` was 2^20.
 `brutalDown` is announced to the server as `Hysteria-CC-RX`, so a server with
 its own Brutal rate sends at the lower of its `brutalUp` and this value; zero
 leaves the server on BBR. With the default congestion or `brutal`, the client
@@ -304,7 +305,9 @@ With ChromeParrot on, a dial:
   (the newer codepoint) for `h3`, and a GREASE ECH extension whose payload
   takes one of BoringSSL's four lengths, with the extensions in a new random
   order on every connection, drawn as uTLS draws it. Resumption and 0-RTT
-  stay off. `tlsSettings.fingerprint` does not reach QUIC either way;
+  stay off. `tlsSettings.fingerprint` does not reach QUIC either way: on
+  Hysteria a known name is accepted and ignored with a warning, as Xray-core
+  v26.11.9 ignores it, and an unknown one fails, as there;
 - encodes its transport parameters as Chrome does: in a random order, with
   `version_information` (QUIC v1, then v1 and a GREASE version in random
   order), `google_connection_options` "ORIG" and a GREASE parameter with an
@@ -378,7 +381,10 @@ What differs from Xray:
 `settings.remoteDNS` accepts up to eight usable IP literals. Missing, null or
 empty values select the upstream defaults `1.1.1.1`, `1.0.0.1`,
 `2606:4700:4700::1111`, `2606:4700:4700::1001`. Destination queries use UDP/53
-inside the WireGuard device, with TCP fallback for truncated replies. A failed
+inside the WireGuard device, with TCP fallback for truncated replies. A UDP
+query without an answer is sent again every second until its server's time is
+over, which Xray-core does not do: the tunnel loses a datagram as its carrier
+does, and one lost query otherwise fails the lookup after four seconds. A failed
 tunnel query never falls back to host DNS. Only when no `remoteDNS` server is
 routable through the tunnel (covered by a peer's `allowedIPs`, with a local
 `address` of its family) are destinations resolved by the caller's resolver
@@ -399,6 +405,140 @@ still bounds DNS-server and destination routing. WireGuard profile import
 preserves explicitly supplied DNS addresses in both the profile DNS
 configuration and `remoteDNS`; it never substitutes public resolvers during
 import. Port-qualified/hostname DNS, DoH and DoT are outside this field's contract.
+
+## WireGuard flow limits
+
+A WireGuard device, and each MASQUE tunnel, carries its TCP and UDP flows
+through a userspace TCP/IP stack with fixed bounds, where Xray-core's own
+stack (`proxy/tun`, which replaced gVisor in v26.10.21) has none. It takes 512 UDP flows and refuses the next. It takes the
+TCP flows of the core's TUN runtime profile at once, idle ones included, each
+with a receive and a send buffer of its own that may grow this far:
+
+| Profile | TCP flows | Waiting | Buffer each way, at most | All buffers, at most |
+| --- | --- | --- | --- | --- |
+| `LowMemory` | 32 | 16 | 256 KiB | 16 MiB |
+| `Mobile` | 64 | 32 | 256 KiB | 32 MiB |
+| `MobilePlus` | 64 | 48 | 256 KiB | 32 MiB |
+| `Desktop` | 128 | 256 | 1 MiB | 256 MiB |
+| `Throughput` | 128 | 512 | 1 MiB | 256 MiB |
+
+`Default` takes `Mobile`'s on Android and Apple's mobile systems and
+`Desktop`'s elsewhere. One flow's receive window, and so its download rate,
+is bounded by its buffer: 256 KiB a round trip on a phone, about 21 Mbit/s
+at 100 ms and 10 Mbit/s at 200 ms, where the 1 MiB buffers before allowed
+about 84 and 42. The send buffer bounds an upload the same way. The stack
+shares 1 MiB of receive and of send credit among its busy flows, as before.
+
+The table's sizes are bounds, and a flow holds memory only as far as it uses
+them. An open flow that is idle holds no buffer.
+
+- The receive buffer has its full size from the start, since the size fixes
+  the window scale the flow offers, but as address space: only the pages
+  data has reached are memory. A flow whose application reads as fast as
+  data arrives touches the first of them over and over; one whose
+  application is slow, or whose path loses packets, touches as much as its
+  window let the peer send. Those pages stay until the flow closes.
+- The send buffer is there from the first bytes the flow sends: 2 KiB,
+  which double each time the application has more to send than the buffer
+  holds, up to the flow's share of the send credit. What makes it grow is
+  the application writing faster than the peer acknowledges, on a loopback
+  as on a slow path, so an upload longer than the buffer fills it on either:
+  one flow reaches its whole buffer, eight together 128 KiB each. Every five
+  seconds the stack looks at the buffers, and one that held a quarter of its
+  size or less since the last look is replaced by one that fits, or by none,
+  as soon as the peer has acknowledged every byte in it. The buffer of a
+  flow that stops sending is gone five to ten seconds later.
+- The two pipes between a flow's application and the stack hold 64 KiB each
+  way at most, 2 KiB for a short exchange, and are given back in the same
+  five to ten seconds.
+
+Memory of 16 KiB and more is a mapping of its own on unix: zero when a flow
+takes it, and gone from the process when the flow gives it up. Less is a
+block of the allocator's.
+
+Through 0.11.0 every flow had both buffers at their full size from its first
+byte until it closed, and each pipe grew to 256 KiB under a transfer and
+stayed. Measured on macOS as `phys_footprint` of the CLI, which is 2.2 MiB
+idle, against Xray-core v26.11.9's WireGuard server on a loopback, eight
+flows of 16 MiB each, two or three runs of each binary:
+
+| Footprint, MiB | 0.11.0 | 0.12.0 |
+| --- | --- | --- |
+| Eight flows open, nothing sent | 2.7 | 2.7 |
+| Uploads, `Desktop` limits: at the highest | 14.4 | 6.1 to 6.2 |
+| 12 s after they end, flows open | 13.6 to 13.7 | 3.6 to 3.8 |
+| 30 s after the flows close | 13.6 to 13.7, once 3.0 | 3.5 to 3.6 |
+| Uploads, `Mobile` limits: at the highest | 8.2 to 8.6 | 6.1 to 6.6 |
+| 12 s after they end, flows open | 7.5 to 7.8 | 3.7 to 3.8 |
+| 30 s after the flows close | 7.8 or 3.0 | 3.5 to 3.7 |
+| Downloads: at the highest | 4.5 | 3.8 to 4.0 |
+| 12 s after they end, flows open | 4.5 | 3.4 to 3.5 |
+| 30 s after the flows close | 4.5, once 3.1 | 3.0 to 3.1 |
+| Downloads read two seconds late: at the highest | 6.3 to 6.6 | 5.3 to 5.4 |
+| 12 s after they end, flows open | 5.8 to 6.2 | 4.4 to 4.5 |
+| 30 s after the flows close | 6.2 or 3.0 | 3.0 |
+
+Two figures in one cell of the 0.11.0 column are the allocator's doing: the
+memory a closed flow freed did or did not leave the footprint. An idle flow
+cost nothing measurable before either, since the pages of a buffer nothing
+was written to are not memory until the allocator hands out one that was
+used. What a download's flows keep while open is the pages of their receive
+buffers, which leave when the flows close: 0.4 MiB here, 1.4 to 1.5 MiB when
+the readers were late.
+
+A TCP flow past the limit waits for an earlier one to close, in arrival
+order, for up to three seconds, and only then tries its addresses; one that
+gives up leaves the queue at once. The wait ends well inside the flow's open
+deadline, the handshake timeout (ten seconds by default; for MASQUE ten
+seconds more), so a wait that runs out is refused as an exhausted flow
+budget rather than timed out. A flow whose deadline passes first, as with a
+handshake timeout of three seconds or less, times out as any slow open does.
+A flow is refused at once when the queue is full. A TUN flow holds one of
+the TUN's pending-open permits while it waits, and flows to every outbound
+share those, so a tunnel lets at most half of them wait: the Waiting column.
+A flow's place is free again as soon as the application drops the stream or
+the connection is reset; a connection both sides closed frees it by itself,
+at the latest after the ten seconds of TCP's TIME-WAIT.
+
+The limits were 16 TCP flows of 1 MiB each way, the next refused at once: a
+phone's browser opens more for one page and keeps them open. The larger
+limits are what let it open the page; the wait helps a burst of short flows.
+Nothing closes an idle flow to make room, so once idle keep-alive
+connections hold every place, a new flow waits its three seconds and is
+refused, where before it was refused at once.
+
+## WireGuard reserved bytes
+
+`settings.reserved` is Xray-core's: three bytes the WireGuard outbound writes
+over bytes 1..3 of every datagram it sends, the three zero bytes after the
+message type. Cloudflare WARP's profiles carry the client id there.
+
+```json
+{"protocol": "wireguard",
+ "settings": {"secretKey": "...", "reserved": [209, 98, 59],
+   "peers": [{"publicKey": "...", "endpoint": "engage.cloudflareclient.com:2408"}]}}
+```
+
+- The field takes what Go's `encoding/json` takes for Xray-core's
+  `Reserved []byte`: null, an array of integers 0..255 (a null element is
+  zero), or padded standard base64 (`"0WI7"` for the bytes above, line
+  breaks skipped). Absent, null, `[]` and `""` set nothing. Any length but 0
+  or 3, a number out of range or not an integer, other base64 and any other
+  type fail, as `infra/conf/wireguard.go` fails them.
+- The value is the outbound's, not a peer's: every peer's datagrams carry it.
+  Every datagram the client sends, handshake initiations and responses,
+  cookie replies, data and keepalives, gets the bytes once it is longer than
+  three bytes, as Xray-core's `bind.Send` writes them.
+- Bytes 1..3 of every datagram received are cleared before WireGuard reads
+  it, with `reserved` or without, as Xray-core's bind clears them: a WARP
+  server may answer with its bytes there, and a handshake's mac1 covers them.
+- Under [UDP masks](#udp-masks-on-freedom-and-wireguard) the bytes are on the
+  WireGuard datagram, inside the masks, as in Xray-core, whose bind writes
+  into the socket `FinalMask.DialUDP` returns.
+- A plain WireGuard server, which expects zeros, refuses datagrams with
+  non-zero bytes there; Xray-core's WireGuard inbound and WARP take them.
+- [Profile import](v07-profile-import.md) reads a `Reserved` line of a
+  wg-quick file into this field.
 
 ## v0.8 TLS ClientHello fragmentation
 
@@ -450,7 +590,8 @@ can be selected, the mask steps aside. Reads never wait for staged pieces, as
 Go's reads never wait on its writer's sleeps. A zero, a negative or a
 reversed range, which Xray-core either refuses or accepts and never applies,
 is refused. Every write cut with delays slows the whole connection; Xray-core
-does the same. With freedom's `proxyProtocol`, the PROXY header goes beneath
+does the same. With freedom's `proxyProtocol`, or a
+[`proxy-protocol` mask](#proxy-protocol-tcp-mask), the PROXY header goes beneath
 the mask and is not counted, where Xray-core's FinalMask counts it as the
 first write. `scripts/check-v08-carrier-interop.sh` runs a TLS carrier with
 `"1-3"` and a plaintext one with every write cut against Xray-core's server.
@@ -565,9 +706,11 @@ Xray's newer protocol name `tunnel` is accepted as an alias of `dokodemo-door`.
 Use separate IPv4/IPv6 inbounds; IPv6 listeners are v6-only. `network` accepts
 `tcp`, `udp`, comma-separated values or arrays; `allowedNetwork` is the alias
 and `network` takes precedence. Default is TCP. TCP uses the accepted socket's
-original local address; UDP uses kernel original-destination ancillary data,
-never the listener address as a substitute. Truncated/missing metadata is
-rejected. UDP flows include both source and original destination in their key,
+original local address. UDP destination rules use the original destination
+reported by the kernel. Truncated or missing metadata is rejected. UDP
+`localIP` and `localPort` rules match the bound listener address, including
+a wildcard IP and the actual port assigned by the kernel.
+UDP flows include both source and original destination in their key,
 and replies retain the original destination address/port even after DNS or
 sniffing rewrites. A connection directly to the local interception listener is
 rejected to avoid self-dial loops.
@@ -577,17 +720,85 @@ close handling reuse the existing handlers. TCP is capped at 1024 concurrent
 connections per listener. UDP uses the shared 1024-flow/64-pending-open global
 budgets, at most 128 flows per listener and four queued packets per flow
 (at most 256 KiB); idle expiry is 60 seconds and all tasks close on core stop.
-Destination rewriting, `portMap`, REDIRECT mode, UNIX sockets and arbitrary
-inbound stream/socket overrides are unsupported. Apple, Android and Windows
-reject this inbound at start; mobile applications continue to use their TUN
-adapter. UDP noise is available through their ordinary JSON configuration.
+Destination rewriting and `portMap` belong to the forwarder form below, not
+to TPROXY. REDIRECT mode (`followRedirect` without `sockopt.tproxy`), UNIX
+sockets and arbitrary inbound stream/socket overrides are unsupported. Apple,
+Android and Windows reject this inbound at start; mobile applications continue
+to use their TUN adapter. UDP noise is available through their ordinary JSON
+configuration.
 
-## v0.8 development client protocols
+## dokodemo-door forwarder
 
-The current development tree adds Trojan, Shadowsocks 2022 and VMess AEAD.
-These additions are not part of the published 0.7 artifacts. See the
+```json
+{
+  "inbounds": [{
+    "tag": "dns-in", "protocol": "dokodemo-door",
+    "listen": "127.0.0.1", "port": 10853,
+    "settings": {"address": "1.1.1.1", "port": 53, "network": "tcp,udp"}
+  }],
+  "outbounds": [{"protocol": "freedom", "tag": "direct"},
+                {"protocol": "dns", "tag": "dns-out"}],
+  "routing": {"rules": [{"type": "field", "inboundTag": ["dns-in"], "outboundTag": "dns-out"}]}
+}
+```
+
+Without `followRedirect` (absent, `null` or `false`), `dokodemo-door` and its
+alias `tunnel` are Xray-core's fixed-destination forwarder
+(`infra/conf/dokodemo.go`, `proxy/dokodemo/dokodemo.go`): a TCP and/or UDP
+listener on one port, every flow of which is routed, like a SOCKS flow, to
+`address`:`port`. This is the form v2rayNG writes for its local DNS inbound
+and v2rayN 6.x for its `api` inbound. It runs on every platform, mobile hosts
+included, and `inbound_addr` finds it by tag like any other listener.
+
+- `address` is an IP literal (brackets allowed) or a domain; `rewriteAddress`
+  is read when `address` is absent or `null`. Without either, a flow goes to
+  the loopback address of the family it arrived on (`127.0.0.1` or `::1`), as
+  in Xray-core. An empty address and an `env:` address are refused.
+- `port` is an integer from 0 through 65535; `rewritePort` is read when
+  `port` is absent, `null` or 0. Without either, a flow goes to the port it
+  arrived on.
+- `network`: `tcp`, `udp`, both comma-separated, or an array (`allowedNetwork`
+  when `network` is absent or `null`); TCP by default. Both share the one port.
+- `portMap` maps a listening port to `host:port`, either part of which may be
+  empty. An entry keyed by the inbound's own port replaces the destination's
+  host and/or port with the nonempty parts. Any other key could only match on
+  another listening port, which needs port ranges, and is refused, as is a
+  `portMap` on an inbound with port 0; so is a value Go's `net.SplitHostPort`
+  cannot split, and a port that is not a number from 1 through 65535 (which
+  makes Xray-core panic).
+- `userLevel` selects the policy level, and `sniffing` works as on the SOCKS
+  inbound.
+- `udp` and `allowTransparent`, which v2rayN 6.x writes and Xray-core does not
+  read, are type-checked and ignored with a warning; other unknown fields are
+  refused.
+- `streamSettings` may only name raw transport without security; any socket
+  option is refused, `tproxy` with a pointer to the TPROXY form.
+
+A forwarder relays anyone who reaches it to its destination, so it follows
+the SOCKS/HTTP listen rule: loopback only (the default listen address is
+`127.0.0.1`), unless `settings.allowUnauthenticatedLan` is `true`. The parser
+refuses another address, and the core refuses it again when it binds, also for
+a configuration built in code.
+
+TCP connections and UDP flows reuse the SOCKS handlers, so routing, sniffing,
+DNS/FakeDNS, the `dns` outbound, connection accounting and close handling are
+those of a SOCKS flow. TCP is capped at 1024 concurrent connections per
+listener; a connection beyond it is closed on accept. UDP keeps one flow per
+client address, answered from the listening socket, under a SOCKS
+association's limits: at most 128 flows per listener, the least recently
+active one evicted for a new client, inside the shared 1024-flow and
+64-pending-open global budgets, 32 queued datagrams per flow, and a 60-second
+idle timeout. A destination that routes back to the listener itself through
+`freedom` is bounded by these caps; v2rayN's `api` inbound, routed to the tag
+of an `api` section that no outbound has, has its connections refused by
+routing. REDIRECT mode, UNIX sockets, port ranges and lists stay unsupported.
+
+## v0.8 client protocols
+
+Release 0.8.0 added Trojan, Shadowsocks 2022 and VMess AEAD; 0.9.0 added the
+classic Shadowsocks AEAD methods to the same outbound. See the
 [implementation evidence](v08-implementation-plan.md) for verified combinations,
-resource bounds and remaining release gates. The active reference is Xray-core v26.11.9; unsupported options fail closed.
+resource bounds and the 0.8 release gates. The active reference is Xray-core v26.12.22; unsupported options fail closed.
 
 | Outbound | Settings | Import |
 | --- | --- | --- |
@@ -612,8 +823,10 @@ it reads the parameters panels such as Remnawave write on every link:
 | `fm` | `streamSettings.finalmask` | the percent-encoded JSON object Remnawave writes from the host's `finalMask`, validated like canonical JSON; masks the core does not implement fail with an error naming `fm`. Empty means absent |
 
 The base64 JSON `vmess://` form keeps the gRPC mode in `type`, as v2rayN
-writes it; for other carriers `type` must be absent, empty or `none`. Any other
-query parameter still fails the import.
+writes it; for other carriers `type` must be absent, empty or `none`. With
+`tls` absent, empty or `none` its TLS fields `sni`, `alpn` and `fp` are
+ignored, as v2rayN ignores them; panels such as V2Board write `fp` on every
+link. Any other query parameter still fails the import.
 
 Flat and legacy settings cannot be mixed. Trojan passwords are 1–4096 UTF-8
 bytes, with no nonempty `flow`; public plaintext servers are rejected. SS2022
@@ -640,14 +853,19 @@ is no session, response binding or replay window; replies are authenticated
 and the address type's high nibble is ignored, matching the reference client.
 Salts are not replay-filtered on the client, as upstream's client does not.
 
-VMess requires a UUID and `alterId` absent/zero. Body encryption is `auto`
-(default), `aes-128-gcm` or `chacha20-poly1305`; `none`, `zero`, CFB and legacy
-VMess authentication are unsupported. `experiments` recognizes the exact names
+VMess requires a UUID and always uses AEAD authentication: `alterId`, which
+Xray-core v26.11.9's account no longer has, is ignored whatever it holds, and
+a `vmess://` link's `aid` only has to be a number. `security` is read as
+Xray-core's `VMessAccount.Build` reads it, ignoring case: `aes-128-gcm` and
+`chacha20-poly1305` select that body cipher, and every other string, absent,
+`null`, `none`, `zero` and CFB included, is `auto`; a value that is not a
+string fails. `experiments` recognizes the exact names
 `AuthenticatedLength` and `NoTerminationSignal`, separated by `|`, without
-duplicates. Unknown explicit encryption modes fail instead of falling back.
-VMess record counters stop before nonce reuse; see the record-count bound in
-the implementation evidence. No server-side proxy or response-command support
-is implied by these client additions.
+duplicates.
+VMess numbers the records of a direction with two bytes, and the number starts
+over after 65,536 records, as every server's does: a long transfer goes on. No
+server-side proxy or response-command support is implied by these client
+additions.
 
 All three use the shared raw/WS/HTTPUpgrade/gRPC/XHTTP stream carrier and core
 routing, accounting, SOCKS/HTTP/TUN and DNS paths. SS2022 ordinary UDP uses a
@@ -658,8 +876,9 @@ the flow stays up, as on other UDP paths. VMess ordinary
 UDP uses per-association XUDP except destinations on ports 53/443. Outer TLS
 verification cannot be disabled. Live tests cover REALITY over raw/gRPC/XHTTP,
 XHTTP H1/H2/H3 with independent downloads, and transport-layer chains among
-the three protocols. REALITY over a chained stream, chained split downloads
-and QUIC chaining retain the existing explicit graph restrictions.
+the three protocols, with REALITY on either end of a chain. Chained split
+downloads follow the outbound's `penetrate` rule; QUIC and XHTTP HTTP/3
+chaining retain the existing explicit graph restrictions.
 
 Both pinned SS2022 reference servers retain a UDP session's first return
 address. A network change that changes the client's external UDP port requires
@@ -668,21 +887,50 @@ Keeping the old cryptographic session does not provide seamless NAT rebinding.
 Server restart with unchanged keys is verified on an existing client session;
 forged, misbound and replayed replies remain rejected.
 
-`mux.enabled: true` activates bounded shared Mux for these three outbounds and
-for VLESS ([below](#vless-mux)). Both concurrencies are 16-bit integers, as in
-Xray-core. TCP `concurrency` from zero up to 128 runs as 128 children per
-parent, as Xray-core v26.11.9 runs it, a larger value stays, and a negative
-value disables TCP multiplexing. `xudpConcurrency: 0` shares the TCP pool, a
-positive value creates a separate UDP pool with that many children per
-parent, and a negative value uses the native protocol UDP path.
-`xudpProxyUDP443` is `reject` by default,
-or `allow`/`skip`; `skip` bypasses Mux for UDP/443. Each pool opens children
-on at most four parents, with 1024 lifetime child IDs per parent, Xray-core
-v26.11.9's `maxReuseTimes`. A parent that
-has used all 1024 IDs keeps serving its remaining children without counting
-toward the four, so a long-lived child does not block new connections; a pool
-holds at most 16 parents in all. Per-child queues are bounded (eight frames, at
-most 64 KiB, per direction) and an empty parent times out after 30 seconds.
+<a id="vless-mux"></a>
+VLESS and VMess outbounds share connections with bounded Mux.Cool pools. Xray-core
+v26.12.22 configures them in `settings.multiplex`:
+
+```json
+{"protocol": "vmess",
+ "settings": {"address": "server.example", "port": 443, "id": "<uuid>",
+   "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 16}}}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `maxInnerConns` | 0 | TCP connections one parent holds at once, 0 to 32767; 0 leaves TCP out of the pool |
+| `xudpMaxInnerConns` | 0 | UDP flows one parent of the separate UDP pool holds, 0 to 32767; 0 puts UDP in the TCP pool |
+| `maxReuseTimes` | 1024 | Children a TCP parent carries over its life; 0 is the default |
+| `xudpMaxReuseTimes` | 1024 | The same for a UDP parent |
+| `xudpProxyUDP443` | `reject` | `reject`, `allow` or `skip`; `skip` sends UDP/443 outside Mux |
+
+With both `maxInnerConns` and `xudpMaxInnerConns` at 0 there is no Mux.
+
+The top-level `mux`, which Xray-core v26.12.22 ignores with a warning, **still
+works here for VLESS and VMess**, so profiles written for older releases keep
+their pools. Its `concurrency` and `xudpConcurrency` are 16-bit integers read
+as v26.11.9 read them: a TCP `concurrency` from zero up to 128 runs as 128
+children per parent, a larger value stays, and a negative one disables TCP
+multiplexing; `xudpConcurrency: 0` shares the TCP pool, a positive value
+creates a separate UDP pool, and a negative one uses the protocol's own UDP
+path. When an outbound has both, `settings.multiplex` is used, an empty one
+included, and an enabled `mux` gets a warning.
+
+**On every other outbound an enabled `mux` is ignored with a warning**, Trojan
+and Shadowsocks included. Servers from v26.12.22 on no longer take Mux
+connections over those protocols and would drop every connection. Trojan
+carries UDP in its own stream as before. Shadowsocks UDP leaves as datagrams
+to the server's port, so over a WebSocket or gRPC transport it no longer goes
+through that transport, and it cannot go through an HTTP hop.
+
+A pool has room for 512 flows, and for at least four parents that take new
+ones: four at 128 flows a parent, 64 at eight. A parent that has used all its
+child IDs, or `maxReuseTimes`, keeps serving its remaining children without
+counting toward that number, so a long-lived child does not block new
+connections; a pool holds at most four times as many parents in all.
+Per-child queues are bounded (eight frames, at most
+64 KiB, per direction) and an empty parent times out after 30 seconds.
 A child whose receive queue is full pauses its parent's reader until the child
 drains, ends or is closed, as Xray-core's Mux client blocks on the session
 pipe. A slow child is therefore never reset, but, as in Xray-core, it delays
@@ -690,31 +938,28 @@ its siblings' downloads on the same parent. Parent failure terminates its
 children without replay. This Mux is distinct from XHTTP's existing `xmux`
 transport pooling.
 
-The pinned Xray XHTTP inbound permits only UDP Mux children. XHTTP therefore
-requires `mux.concurrency: -1`; use positive `xudpConcurrency` for UDP pooling.
-Enabling TCP Mux on XHTTP is rejected before dialing, including configurations
-built through the Rust API. Ordinary TCP still uses XHTTP's own transport pool.
+As in Xray-core's outbound handler, a VLESS parent is the VLESS Mux command to
+`v1.mux.cool:9527`, carrying the user's flow and VLESS encryption, over any
+supported carrier and security (raw, WebSocket, HTTPUpgrade, gRPC, XHTTP;
+none, TLS or REALITY). UDP follows the handler's order: `xudpProxyUDP443`
+first, then the XUDP pool, then the TCP pool; only a flow no pool takes uses
+the VLESS UDP command, and only that flow is subject to Vision's UDP/443
+refusal. A pooled UDP/443 flow under `allow` therefore reaches the server even
+with `xtls-rprx-vision`, exactly as in Xray.
 
-<a id="vless-mux"></a>
-VLESS uses the same pools and limits. As in Xray-core's outbound handler, a
-parent is the VLESS Mux command to `v1.mux.cool:9527`, carrying the user's flow
-and VLESS encryption, over any supported carrier and security (raw,
-WebSocket, HTTPUpgrade, gRPC, XHTTP; none, TLS or REALITY). UDP follows the
-handler's order: `xudpProxyUDP443` first, then the XUDP pool, then the TCP
-pool; only a flow no pool takes uses the VLESS UDP command, and only that
-flow is subject to Vision's UDP/443 refusal. A pooled UDP/443 flow under
-`allow` therefore reaches the server even with `xtls-rprx-vision`, exactly as
-in Xray.
+A VLESS server restricts a Vision account's Mux connection to UDP children and
+drops the whole connection on the first TCP child. xray-rust refuses the
+combination up front: with `xtls-rprx-vision` or `xtls-rprx-vision-udp443`,
+`maxInnerConns` must be 0 (`mux.concurrency` negative), and
+`xudpMaxInnerConns` (`xudpConcurrency`) pools XUDP while every TCP stream keeps
+its own Vision connection. Without a flow, VLESS encryption pools both.
 
-The pinned VLESS inbound restricts a Vision account's Mux connection to UDP
-children and drops the whole connection on the first TCP child — the same
-rule its XHTTP inbound applies. Xray's client still sends TCP children there;
-xray-rust refuses the combination up front instead: with
-`xtls-rprx-vision` or `xtls-rprx-vision-udp443`, `mux.concurrency` must be
-negative (`$.outbounds[i].mux.concurrency` otherwise), and
-`xudpConcurrency` pools XUDP while every TCP stream keeps its own Vision
-connection. Without a flow, VLESS encryption pools both. Share links carry no
-Mux settings, so the importer is unchanged.
+XHTTP servers older than v26.12.22 apply the same rule. A positive
+`maxInnerConns` over XHTTP therefore gets a warning, and a `mux.concurrency`
+that is not negative is refused as before. Ordinary TCP already shares XHTTP's
+own connections.
+
+Share links carry no Mux settings, so the importer is unchanged.
 
 The shared Rust importer, protocol capability discovery introduced in C ABI 1.8,
 Swift adapter and Kotlin adapter expose all three formats. Host applications still own secure
@@ -749,11 +994,27 @@ the host network:
 }
 ```
 
-Keep local inbounds on loopback. A non-loopback SOCKS/HTTP listener is rejected
-unless `settings.allowUnauthenticatedLan` is explicitly `true`; enabling it
-exposes an unauthenticated proxy to the network.
+Keep local inbounds on loopback. A non-loopback SOCKS/HTTP listener or
+`dokodemo-door` forwarder is rejected unless `settings.allowUnauthenticatedLan`
+is explicitly `true`; enabling it exposes an unauthenticated proxy or relay to
+the network.
 
 ## Top-level objects
+
+A configuration may carry comments, as Xray-core's local configuration files
+may: `//` and `#` to the end of the line and `/* */` blocks, outside strings,
+are removed before decoding by a port of Xray-core's reader
+(`infra/conf/json/reader.go`). This holds for the CLI, `xray_core_load_config_json`
+and the other configuration entry points of the core and the FFI, including
+a routing policy replacement. A comment's newlines are kept, so an error's
+line number is that of the input; valid strict JSON is read unchanged. An
+unterminated block comment ends the document, as in Xray-core. The one
+difference: after a `/` that starts no comment, Xray-core's reader prefixes
+every later byte with `/`, and here it does not; such a document is invalid
+JSON either way. Xray-core's `xray.json.strict` switch, which turns comments
+off, has no counterpart, and the profile import request (`schemaVersion`,
+`format`, `text`) stays strict JSON: it is this library's own API, written by
+programs.
 
 | Key | Status |
 | --- | --- |
@@ -761,11 +1022,14 @@ exposes an unauthenticated proxy to the network.
 | `outbounds` | Supported subset below |
 | `routing` | Ordered `field` rules and selector-group subset below |
 | `observatory` | Bounded periodic HTTP(S) URL probes for tagged outbounds |
+| `burstObservatory` | Xray's `pingConfig`: a window of `sampling` pings per outbound spread at random over `interval * sampling`; unused while `observatory` is present |
 | `dns` | Hosts, string/object servers with managed selection policy, global and per-server `queryStrategy` including `UseSystem`, and `fakeIp` subset |
 | `policy` | Level/system fields are parsed; runtime timeout/buffer behavior is a subset |
 | `log` | Read as Xray-core reads it, for the runtime log the embedding sets up (file logging or, since ABI 1.19, a log callback); see [log](#log) |
 | `reverse` | The legacy reverse proxy, refused unless `null` with Xray-core's message: upstream removed it for the [VLESS reverse proxy](#vless-reverse-proxy) |
 | `remarks`, `meta` | Subscription labels, such as those in Remnawave's XRAY_JSON format; `remarks` must be a string and `meta` an object (or null), and both are ignored, as in Xray-core |
+| `fakeDns` (or `fakedns`) | Xray-core's FakeDNS pools, used while `dns.servers` has a `fakedns` entry; see [DNS](#dns) |
+| `stats`, `api`, `metrics`, `version`, `geodata` | Xray-core apps with no runtime here: an object is accepted with a warning and ignored, `null` silently; any other value fails, as Go's decoding fails. `version`'s `min` and `max` must be strings. No traffic counters are kept, no gRPC API or metrics endpoint listens (a routing rule to the API's tag reaches no outbound), the config's version range is not checked, and `geodata` never downloads or refreshes files: the geosite and geoip files present are read as they are |
 
 Other top-level keys are rejected.
 
@@ -801,6 +1065,7 @@ previous one.
 | `socks` (alias `mixed`) | SOCKS5 `CONNECT` (and Tor's `RESOLVE`, as `CONNECT`), `UDP ASSOCIATE` and hev-socks5's `FWD_UDP` unless `"udp": false`, SOCKS 4/4a `CONNECT`, HTTP `CONNECT` and plain HTTP forwarding on the same port, `userLevel`, sniffing; `auth` `noauth` or `password` with RFC 1929 `accounts` (or `users`) | GSSAPI; SOCKS5 and SOCKS 4 `BIND`; `accounts` with `noauth`; an `auth` other than `noauth` or `password`; an absent `udp` keeps `UDP ASSOCIATE` and `FWD_UDP` enabled, unlike Xray-core, which has no `FWD_UDP` |
 | `http` | HTTP `CONNECT` and plain HTTP forwarding, `accounts` (Basic), timeout-shaped policy, `userLevel`, sniffing | Transparent proxy mode |
 | `tun` | Platform packet boundary or registered fd; port may be omitted | Platform interface creation and routes are host responsibilities |
+| `dokodemo-door` (alias `tunnel`) | Without `followRedirect`: a [forwarder](#dokodemo-door-forwarder) of TCP and/or UDP on one port to `address`:`port`, `portMap` for its own port, `userLevel`, sniffing. With it: [Linux TPROXY](#v08-linux-tproxy-inbound) | REDIRECT mode; UNIX sockets; port ranges and lists; `portMap` keys for other ports; listening beyond loopback without `allowUnauthenticatedLan` |
 
 `"auth": "password"` requires 1–64 `accounts` entries of `{"user", "pass"}`,
 and makes the inbound offer only RFC 1929 username/password; a client offering
@@ -974,7 +1239,12 @@ the same `user`. xray-rust takes at most 64 accounts, as for SOCKS; Xray-core
 has no limit.
 
 Common fields are `tag`, `protocol`, `listen`, `port`, `settings`, and
-`sniffing`. Sniffing reads `enabled`, `destOverride`, `metadataOnly`,
+`sniffing`. `port` is one port: a number from 0 to 65535 or, as Xray-core's
+`PortList` also takes it, a string naming one, such as `"1080"` (spaces
+around it and empty comma-separated entries are ignored, as there). A list of
+several ports, a `from-to` range and an `env:` port, which Xray-core also
+reads, are refused with an error saying so: an inbound listens on one port
+here. Sniffing reads `enabled`, `destOverride`, `metadataOnly`,
 `routeOnly`, `domainsExcluded` and `ipsExcluded` as Xray-core v26.10.31 builds
 them, checking every field even while sniffing is off; a `null` object is no
 sniffing. This is a routing-oriented subset rather than full Xray sniffing
@@ -993,6 +1263,18 @@ behavior.
 - `ipsExcluded` is a `StringList` of IP rules, read as a routing rule's `ip`
   is. When the destination is an IP it matches, a sniffed domain never
   replaces it. A destination given as a name is not checked against it.
+
+As in Xray-core's dispatcher, `destOverride` applies to every flow whatever
+its destination, so an app that connects to an IP address, from its own DoH
+lookup or a cached address, is routed by the name it sends. A sniffed domain
+routes the flow, and is dialed too unless `routeOnly` keeps the original
+destination. A fake IP whose domain the fake DNS knows keeps that domain, and
+a fake IP it does not know dials the sniffed domain even under `routeOnly`,
+since its address leads nowhere. On TUN a TCP flow is accepted before it is
+routed so that its first bytes can be read; it waits at most 200 ms for them,
+as Xray-core's sniffer does, then is routed on its original destination. The
+SOCKS and HTTP inbounds wait as long. A protocol in which the server speaks
+first, such as SMTP, waits that long before it is dialed.
 
 QUIC sniffing reads the SNI from a client's Initial packets (QUIC v1, v2 and
 draft-29). A ClientHello larger than one datagram, such as Chrome's with a
@@ -1058,9 +1340,11 @@ under `proxySettings` — while the uplink stays inside the session until this
 side sends its own `Direct`. Until then, reads beneath a Vision flow stop at
 TLS record boundaries so the outer session never consumes the cleartext that
 follows its last record; a flow without Vision, or one that resolves to
-`End`, drops that alignment.
+`End`, drops that alignment. A read of a session without it returns the
+plaintext of every record already received, up to 64 KiB, rather than of one
+record; a read of an aligned session returns at most one record.
 
-The development `0.6` line also accepts bounded
+Since `0.6` the parser also accepts bounded
 `mlkem768x25519plus.{native|xorpub|random}.{1rtt|0rtt}` configurations with one
 to eight ordered canonical unpadded base64url X25519 (32-byte) or ML-KEM-768
 (1,184-byte) public keys. Optional padding uses the upstream alternating
@@ -1092,17 +1376,45 @@ TCP transport to `raw` and XHTTP from `splithttp`; both pairs are accepted alias
   `null` or `false` verifies as Xray-core v26.7.28 does, while `true`, which
   that version refuses, waives the certificate check where the TLS section
   below says;
-- `reality`, with `serverName`, a supported `fingerprint`, base64url
-  `publicKey`, hexadecimal `shortId`, optional `spiderX`, and optional
-  `mldsa65Verify`. `spiderX` is the path crawled when the server answers
+- `reality`, with `serverName`, a supported `fingerprint`, the server's
+  base64url key in `password` or `publicKey` (a nonempty `password` wins, as
+  in Xray-core's `REALITYConfig.Build`), hexadecimal `shortId` (absent,
+  `null` or empty is the empty id, as in Xray-core), optional `spiderX`, and
+  optional `mldsa65Verify`. `spiderX` is the path crawled when the server answers
   with a real certificate instead of a REALITY one: empty means `/`, and any
   other value must start with `/`, as in Xray-core; its `p`, `c`, `t`, `i` and
   `r` query parameters set padding, concurrency, repeats, interval and return
   delay as in Xray-core, within the bounds listed in
   [REALITY real-certificate crawl](xray-core-differences.md#reality-real-certificate-crawl).
 
-`tcpSettings.header.type` — equally `rawSettings.header.type` — may be absent,
-empty, or `none`. Generic HTTP/2 and QUIC transports are not supported; HTTP/2
+`tcpSettings.header.type` — equally `rawSettings.header.type`, which wins
+when both are set — may be absent, empty, `none` or `http`. `http` is
+Xray-core's HTTP header obfuscation (`transport/internet/headers/http`) on
+the raw transport. The first write of every connection goes out after a
+request head, and the first read drops the server's response head, at most
+8192 bytes, through the blank line that ends it; nothing else is framed. As
+in Xray-core the layer sits above TLS or REALITY when one is set, and Vision
+cannot ride on it. Freedom and DNS outbounds dial their sockets without it,
+where Xray-core frames their TCP connections too, so on them it fails parsing
+rather than be ignored. The head is built as Xray-core's `AuthenticatorRequest`
+builds it:
+
+- `request.method` (default `GET`) and `request.version` (default `1.1`)
+  form the request line with a `path` drawn per connection from the
+  `request.path` `StringList` (default `/`);
+- `request.headers` maps names to `StringList`s, one value drawn per
+  connection and the names sent sorted; a string value splits at commas, as
+  Go's `StringList` does, so `"gzip, deflate"` is two values. Without
+  `headers` Xray-core's defaults go out: `Host` drawn from `www.baidu.com`
+  and `www.bing.com`, the same Chrome `User-Agent` and `Sec-CH-UA` the other
+  masqueraded requests of the process claim, then its `Sec-Fetch-*`,
+  `Accept-Encoding`, `Connection` and `Pragma` headers;
+- `response` is checked as Xray-core builds it and otherwise unused, since
+  the client skips whatever head the server sends.
+
+A `null` header value fails, as in Xray-core. Stricter than Xray-core, a
+carriage return or line feed anywhere in the request or an empty header name
+fails rather than breaking the head. Generic HTTP/2 and QUIC transports are not supported; HTTP/2
 and QUIC v1 are available only as XHTTP's selected wire engines. [mKCP](#mkcp)
 is described below. VLESS supports the shared [Mux](#vless-mux); `sendThrough`, multiple
 VLESS servers, and protocol-layer chaining remain unsupported. The supported chaining subset
@@ -1120,10 +1432,52 @@ Legacy `proxySettings` with `tag` and `transportLayer: true` is retained with
 a migration warning; Xray v26.10.21 rejects that removed field. Both forms
 cannot be combined. The referenced tag is resolved through the outbound graph before the
 core starts. Missing targets, self-cycles, and multi-node cycles fail closed.
-TCP Freedom and VLESS chains can use raw, TLS, WebSocket, HTTPUpgrade, gRPC,
-and TCP-backed XHTTP carriers. Chained UDP/DNS, protocol-layer
-`transportLayer: false`, REALITY inside a chain, and XHTTP HTTP/3 inside a
-chain remain rejected rather than bypassing the configured edge. When a VLESS
+TCP Freedom and VLESS chains can use raw, TLS, REALITY, WebSocket,
+HTTPUpgrade, gRPC, and TCP-backed XHTTP carriers. REALITY works on either end
+of a chain, as in Xray-core: on the outbound that has `dialerProxy`, its
+handshake runs over the stream the next hop returns, after that carrier's
+`header-custom`, `sudoku`, `xmc` and fragment masks, each applied once, with
+the same ClientHello, real-certificate crawl and verification as over a
+socket; a third-party REALITY engine that can only dial its own socket fails
+with "REALITY cannot use a chained TCP carrier" instead of leaving the chain.
+UDP whose outbound carries it inside its own stream goes through the chain
+as that stream does: VLESS, Trojan and VMess, and any outbound whose UDP rides
+Mux/XUDP, over any hop that carries TCP, HTTP and freedom included, each flow
+with the same XUDP global ID as without a chain. A UDP name server routed to
+such an outbound is answered through the chain, by the built-in resolver and
+by the TUN DNS proxy alike. A Mux or XUDP pool belongs to its outbound, whose
+chain the config fixes: its connections always dial through that chain and
+are never shared with another outbound. Shadowsocks and SOCKS,
+whose datagrams leave beside their stream, send them through the hop's own UDP
+to their server, as Xray-core's `dialerProxy` hands the hop a UDP flow: a
+VLESS, VMess, Trojan, Shadowsocks or SOCKS hop, and longer chains in turn. The
+hop looks the server's name up; SOCKS opens its control connection through the
+chain, declares `0.0.0.0:0` in `UDP ASSOCIATE`, as Xray-core does, and reads a
+relay of `0.0.0.0` or `::` as the configured server. No socket of this side's
+own carries those datagrams. Replies are taken as a socket connected to the
+server takes them: only from the server's address and port when it is an IP,
+as a SOCKS relay usually is. When the hop looks up a name, the first valid
+SOCKS or authenticated Shadowsocks reply from the configured port fixes the
+server IP for the session. A hop that reports no source (VLESS
+with its length prefix, VMess) has nothing to check. A VLESS reverse session's
+UDP through such a hop fails closed ("outbound chaining does not support UDP
+of a reverse session through a hop"), since a freedom the hop's own chain ends
+on could not refuse it. A datagram is carried whole up to what the hop's
+framing allows: 8192 bytes of payload over VLESS (XUDP, Mux or its length
+prefix) and Trojan, 8094 over VMess, what fits a Shadowsocks hop's own
+8192-byte packet with its framing, and a whole IP datagram over a SOCKS hop; Xray-core instead
+cuts every datagram at 8192 bytes on its way into the hop. A VLESS hop with
+Vision refuses a server on port 443 ("XTLS rejected UDP/443 traffic"), as its
+own UDP does. A freedom or HTTP hop cannot carry native datagrams. The core
+reports a known refusal before looking up or connecting to any hop
+("outbound chaining does not support UDP through a freedom hop" or
+"… through an HTTP hop"). When the next hop's Mux policy depends on the
+SOCKS relay port, the core checks it once UDP ASSOCIATE supplies the relay.
+UDP through a freedom outbound's own `dialerProxy` also fails by name
+("outbound chaining does not support freedom UDP").
+A `dns` outbound with its own `dialerProxy`, protocol-layer
+`transportLayer: false`, and XHTTP HTTP/3 inside a chain remain rejected
+rather than bypassing the configured edge. When a VLESS
 hop can carry the next domain target, the target stays unresolved until that
 hop; only terminal Freedom carriers use local destination resolution.
 
@@ -1166,9 +1520,9 @@ pinned CA is the sole root and the same OR list is checked. A matching leaf pin
 still short-circuits every PKI and name check before the list is considered.
 IP literals match IP SANs rather than DNS SANs.
 
-The TLS slice deliberately does not implement the `fromMitm` sentinel, ECH,
-custom certificate stores, or removed chain/SPKI pin fields. They are rejected
-with a path-aware error instead of being ignored. `allowInsecure: true`, which
+The TLS slice deliberately does not implement the `fromMitm` sentinel, ECH (a
+nonempty `echConfigList`), custom certificate stores, or removed chain/SPKI pin
+fields. They are rejected with a path-aware error instead of being ignored. `allowInsecure: true`, which
 Xray-core v26.7.28 refuses, is kept as an explicit opt-in: on a VLESS, Trojan,
 VMess, Hysteria, MASQUE or DNS outbound it waives the certificate check (chain,
 name and dates; the handshake signature is still checked), and the parse warns
@@ -1181,8 +1535,8 @@ it, and the hello's server name and ALPN are the same with it or without it.
 ### Freedom outbound
 
 `freedom` (alias `direct`) dials destinations itself. Its `settings` take
-Xray-core v26.10.31's `redirect`, `userLevel`, `proxyProtocol` and
-`finalRules`, the deprecated `domainStrategy` and `targetStrategy` (see the
+Xray-core v26.12.22's `redirect`, `userLevel`, `proxyProtocol` and
+`firewall`, the deprecated `domainStrategy` and `targetStrategy` (see the
 [domain strategy socket option](#domain-strategy-socket-option)), and the
 legacy `fragment` (see [TLS ClientHello
 fragmentation](#v08-tls-clienthello-fragmentation)). As in Xray-core, the
@@ -1231,7 +1585,14 @@ for Xray-core; other values are ignored. The header names the inbound's client
   peer, and the header names `0.0.0.0:0`, as Xray-core's chained connection
   reports it.
 
-`finalRules` decide, in order, which addresses freedom may reach. Each rule has
+Xray-core v26.12.22 has a [`proxy-protocol` mask](#proxy-protocol-tcp-mask) for
+the same header and writes freedom's own only on TCP. Here freedom's
+`proxyProtocol` keeps its UDP datagram; the mask, when present, is what TCP
+connections carry.
+
+`firewall` decides, in order, which addresses freedom may reach. `finalRules`,
+its name before Xray-core v26.12.22, still works with a deprecation warning;
+`firewall`, an empty one included, takes its place. Each rule has
 an `action`, `allow` or `block`, and optional `network`, `port` and `ip`
 conditions. The first rule whose conditions all hold decides, and an address
 that no rule matches is allowed.
@@ -1256,10 +1617,17 @@ that no rule matches is allowed.
   or `error`, matched without case; any other value is refused. xray-rust
   writes no log line for a blocked connection, so the level is checked and
   has no other effect.
-- `delay`, `blockDelay` and a nonempty `logLevel` belong to block rules. An
-  allow rule with any of them is refused, as Xray-core v26.11.9 refuses it.
+- `reply` is what a block rule answers before it holds the connection:
+  `{"type": "none"}`, the default; `"http"`, Xray-core's HTTP 403 response; or
+  `"custom"` with the bytes of `customResponseData` in standard base64. TCP
+  gets it as the first data, a UDP flow as datagrams of at most 8192 bytes from
+  the address the client sent to.
+- `delay`, `blockDelay`, `reply` and a nonempty `logLevel` belong to block
+  rules. An allow rule with any of them is refused, as Xray-core refuses it.
 - A blocked UDP flow discards its datagrams for the block delay. An open flow
   drops each reply whose source a rule blocks.
+- When the first rule blocks every address, port and network, a domain is
+  blocked without being looked up.
 - When freedom carries another outbound through `dialerProxy`, the rules check
   that outbound's server. When freedom itself dials through `dialerProxy`, it
   is not the last hop, and Xray-core ignores its rules; the parser warns and
@@ -1299,14 +1667,17 @@ Differences from Xray-core:
 
 - Queries that the built-in DNS client or the TUN DNS proxy route to a freedom
   outbound go to their DNS server even when that outbound has a `redirect`,
-  `proxyProtocol`, `finalRules` or `noises`. Xray-core's DNS client dispatches
+  `proxyProtocol`, `firewall` or `noises`. Xray-core's DNS client dispatches
   them through freedom.
 - A host that trims to nothing, such as `" :53"`, is rejected. Xray-core
   accepts it as an empty domain that never resolves.
 - Xray-core's UDP is full cone: one freedom flow serves every destination a
   client source sends to, so only the first destination gets the PROXY protocol
-  header and the noises. Here each destination is a flow of its own and gets
-  both.
+  header and the noises. Here a TUN app port's destinations share one freedom
+  socket only when the outbound has no `redirect`, `proxyProtocol`, `noises`
+  or `finalmask.udp`; with any of them each destination is a flow of its own
+  and gets the header and the noises. See
+  [full-cone UDP](xray-core-differences.md#full-cone-udp-through-the-tun).
 - With a FinalMask fragment instead of freedom's own `fragment`, Xray-core
   writes the header through the fragmenter, which then leaves the TLS hello
   unfragmented. Here the header always goes beneath the fragmenter.
@@ -1437,7 +1808,7 @@ through them to the services the bridge's routing lets it reach:
        "email": "home", "reverse": {"tag": "from-portal"}},
      "streamSettings": {"security": "reality", "realitySettings": {}}},
     {"tag": "home", "protocol": "freedom",
-     "settings": {"finalRules": [{"action": "allow", "network": "tcp",
+     "settings": {"firewall": [{"action": "allow", "network": "tcp",
        "ip": ["192.168.1.10"], "port": "22,443"}]}}
   ],
   "routing": {"rules": [{"inboundTag": ["from-portal"], "outboundTag": "home"}]}
@@ -1451,13 +1822,13 @@ through them to the services the bridge's routing lets it reach:
   `localPort` the address that client reached on the portal, `user` the
   outbound's `email`, and `protocol` and `attrs` what `reverse.sniffing`
   finds. Access logs name the portal's client.
-- A freedom outbound refuses these connections unless its `finalRules` allow
+- A freedom outbound refuses these connections unless its `firewall` allows
   them, as Xray-core's freedom gives connections from a reverse proxy a final
   rule that blocks every address: a refused TCP connection is held and
   discarded as a blocked final rule holds it, a refused UDP flow drops its
   datagrams. Write an `allow` rule for each service the portal may reach.
 - The freedom a `dialerProxy` chain ends on refuses them too, unless its
-  `finalRules` allow the hop before it: routed to a `vless` outbound with
+  `firewall` allows the hop before it: routed to a `vless` outbound with
   `dialerProxy: "direct"`, a connection opens only when `direct` allows the
   VLESS server, as Xray-core hands each link of a chain the connection's
   context. A freedom that itself dials through `dialerProxy` applies no rule.
@@ -1466,12 +1837,14 @@ through them to the services the bridge's routing lets it reach:
   connections without the connection's context, and a refused shared
   connection would stall every flow on it. Under an XHTTP link the connection
   is refused before anything is dialed unless the freedom the chain ends on
-  allows the link's server, and so through a dedicated freedom fragment
-  outbound that `dialerProxy` names, which this implementation folds into the
-  outbound, unless that freedom's `finalRules` allow the server, for UDP flows
+  allows the link's server, and the freedom a chained `downloadSettings` leg
+  ends on allows the download server, and so through a dedicated freedom
+  fragment outbound that `dialerProxy` names, which this implementation folds
+  into the outbound, unless that freedom's `firewall` allows the server, for UDP flows
   as well; Xray-core refuses these only on the dials that carry them
-  ([difference](xray-core-differences.md#vless-reverse-proxy)). UDP does not
-  go through other `dialerProxy` chains here at all.
+  ([difference](xray-core-differences.md#vless-reverse-proxy)). Reverse
+  sessions refuse native Shadowsocks and SOCKS datagrams that need a separate
+  UDP hop. UDP carried inside a stream follows the stream's chain rules.
 - Other outbounds take what routing sends them: another proxy, `blackhole`,
   `dns`. Without a matching rule the first outbound does; when that is the
   bridge itself, its server refuses the request, as a user with `reverse` may
@@ -1484,7 +1857,7 @@ through them to the services the bridge's routing lets it reach:
   times. Inside it the portal is a Mux.Cool client and the bridge its server.
   `testpre` is not used and the outbound's `mux` applies only to connections
   routed to it, as in Xray-core. Through `dialerProxy`, the freedom the chain
-  ends on refuses the tunnel unless its `finalRules` allow the portal's
+  ends on refuses the tunnel unless its `firewall` allows the portal's
   address, as Xray-core's bridge then never connects. Over an XHTTP carrier,
   and through a folded freedom fragment outbound, the tunnel is refused before
   it dials unless that freedom allows the portal; over gRPC the chain is left
@@ -1520,7 +1893,8 @@ Mobile platforms: the tunnel is a long-lived outbound connection.
   the outbound user's policy level: 300 seconds by default, while the portal
   sends a control message every 10 seconds. A `connIdle` of 30 seconds for
   that level brings the tunnel back sooner. The Hysteria and WireGuard rebind
-  calls do not touch it.
+  calls and the network-change report (`xray_core_network_changed`) do not
+  touch it.
 - While the portal is unreachable the bridge dials up to five times every two
   seconds or so, as Xray-core does, with no longer backoff.
 
@@ -1607,7 +1981,7 @@ model's debug output and are never echoed in diagnostics.
   datagram whose header and payload exceed 8 KiB, the buffer Xray reads relay
   datagrams into, is refused with an error that ends the flow, instead of the
   empty datagram Xray sends.
-- Enabled `mux` fails parsing; SOCKS is not a Mux carrier.
+- Enabled `mux` is ignored with a warning; SOCKS is not a Mux carrier.
 - `streamSettings` may select any transport, as in Xray: `raw`/`tcp`,
   WebSocket, HTTPUpgrade, gRPC or XHTTP, with `security` `none`, `tls`, or
   `reality` on `raw`, gRPC and XHTTP.
@@ -1619,9 +1993,11 @@ model's debug output and are never echoed in diagnostics.
   network.
 - Chaining uses `sockopt.dialerProxy` (or the warned legacy `proxySettings` form).
   A SOCKS outbound can be the hop that carries another TCP outbound, and it can
-  itself be carried over another outbound's TCP carrier. Chained UDP/DNS,
-  including UDP through a chained SOCKS outbound, and REALITY inside a chain
-  stay rejected. Dedicated fragment handlers still use the normalization described above.
+  itself be carried over another outbound's TCP carrier, REALITY included on
+  either side. A SOCKS outbound that has `dialerProxy` opens its UDP
+  association through the chain, and its relay datagrams ride the hop's UDP
+  (see chaining); as the hop, SOCKS carries the TCP of another outbound's UDP,
+  and Shadowsocks' and SOCKS' own datagrams as UDP. Dedicated fragment handlers still use the normalization described above.
 
 `scripts/check-socks-interop.sh` verifies this subset against pinned Xray-core
 v26.7.28: both settings forms, TCP authentication over plain TCP and UDP
@@ -1642,8 +2018,8 @@ and XHTTP (`packet-up`) in plaintext, the same four over TLS (XHTTP
 `stream-up` over HTTP/2), and REALITY over `raw`, gRPC and XHTTP
 (`stream-one`).
 
-Mobile carrier preparation is tracked separately in
-[PR #86](https://github.com/aimalygin/xray-rust/pull/86). UDP support does not
+Mobile carrier preparation arrived with
+[PR #86](https://github.com/aimalygin/xray-rust/pull/86) in 0.9.0. UDP support does not
 remove the requirement to pin proxy hostnames before entering `StaticOnly`
 mode or to install Apple carrier exclusions. The HTTP outbound from #79 is
 described [below](#http-outbound).
@@ -1751,7 +2127,7 @@ rather than being converted to Punycode as Go does.
   transport's TLS. Its own REALITY server negotiates none.
 - Only TCP is supported. UDP routed to an HTTP outbound is refused without
   dialing the proxy, and DNS queries over UDP through it fail, so use `tcp://`
-  DNS servers on such a route. Enabled `mux` fails parsing.
+  DNS servers on such a route. Enabled `mux` is ignored with a warning.
 - A plaintext public server is accepted, because HTTP proxies are usually
   plaintext, and so is a plaintext XHTTP `downloadSettings` leg to one.
   Without `tls` or `reality`, the Basic credentials and the destination of
@@ -1867,6 +2243,9 @@ The Xray server unescapes the transport path back, so both round-trip.
 `heartbeatPeriod` is in seconds and applies to WebSocket only. It sends an
 empty ping every period, the first one a full period after connect. Closing
 writes a close frame with code 1000 and no reason before the socket closes.
+On reads, code 1000 or an empty close frame ends the byte stream. Other codes
+and a carrier EOF without a close frame return errors. A malformed one-byte
+close body also returns an error. Gorilla treats that body as an absent status.
 
 HTTPUpgrade now sends a fresh 16-byte base64 `Sec-Websocket-Key` and
 `Sec-Websocket-Version: 13`, matching v26.10.21. Explicit canonical spellings
@@ -1976,7 +2355,10 @@ All three modes are active on HTTP/1.1, HTTP/2, and HTTP/3:
 - `packet-up` opens one session downlink and sends numbered, bounded uplink
   requests. HTTP/1.1 waits for and drains each response before safely reusing
   that upload socket; H2/H3 may monitor bounded responses concurrently after
-  the corresponding request body has uploaded.
+  the corresponding request body has uploaded. Uplink bytes wait in a pipe
+  that holds at most the flow's `scMaxEachPostBytes` and leave it whole as the
+  next request's body, as Xray-core's pipe hands over its buffers; between
+  requests a flow owns no body buffer, whatever it has uploaded before.
 - `stream-up` opens a separate session downlink and streaming uplink. H1 uses
   chunked transfer encoding; H2/H3 use streaming DATA. The upload response is
   drained in the background and participates in cancellation/error teardown.
@@ -2007,22 +2389,38 @@ The accepted `xhttpSettings` surface is:
   `sessionIDTable`, `sessionIDLength`, `seqPlacement`, `seqKey`,
   `uplinkDataPlacement`, `uplinkDataKey`, and `uplinkChunkSize`;
 - packet/stream controls: `noGRPCHeader`, `noSSEHeader`,
-  `scMaxEachPostBytes`, `scMinPostsIntervalMs`, `scMaxBufferedPosts`,
-  `scStreamUpServerSecs`, `serverMaxHeaderBytes` and `h2Params`;
+  `scMaxEachPostBytes` (positive, or 0 for the default), `scMinPostsIntervalMs`,
+  `scMaxBufferedPosts`, `scStreamUpServerSecs`, `serverMaxHeaderBytes` and
+  `h2Params`;
 - Rust-specific H2 receive credit: `h2StreamReceiveWindow`;
 - `xmux`, with `maxConcurrency`, `maxConnections`, `cMaxReuseTimes`,
   `hMaxRequestTimes`, `hMaxReusableSecs`, and `hKeepAlivePeriod`.
 
-`h2StreamReceiveWindow` is an optional **xray-rust extension**, in bytes.
-It accepts an integer from **65,535 through 16,777,216** inclusive. An absent
-field or `null` selects **4,194,304 bytes (4 MiB)**; zero, fractional numbers,
-strings and ranges are rejected. It controls the receive window of each
-HTTP/2 stream opened by this XHTTP carrier, in all XHTTP modes, including
-reused, rotated and replacement connections. It does not change upload
-credit, H1, H3, gRPC or the fixed **16 MiB connection receive window**.
-Go Xray-core does not implement this extension.
+#### HTTP/2 stream receive window
 
-For example, the following is a `streamSettings` fragment:
+`h2StreamReceiveWindow` is an optional **xray-rust extension**. Go Xray-core
+does not implement it. It applies to HTTP/2 downloads in all XHTTP modes,
+including reused, rotated and replacement connections. The server controls
+upload credit. The setting leaves H1, H3 and gRPC unchanged.
+
+| Value | Standard host | Constrained host (mobile profiles) |
+| --- | --- | --- |
+| Absent or `null` | Fixed 4 MiB | Starts at 65,535 bytes and adapts up to 4 MiB |
+| Integer from 65,535 through 16,777,216 | Fixed at the given byte count | Fixed at the given byte count |
+
+Zero, fractions, strings and ranges are rejected. **Leave the field out to
+keep mobile flow control.** Setting `4194304` explicitly fixes the window
+at 4 MiB and takes that carrier out of the shared read limit.
+
+On constrained hosts, each adaptive download receives additional credit
+after its response headers arrive. Its share of a 4 MiB opening budget sets
+the window to between 64 KiB and 1 MiB. The window can then grow if the
+reader keeps up. The core pauses socket reads when these connections
+together hold 8 MiB of unread response data. Each connection may still
+finish the frame in progress. The 16 MiB connection window remains
+available on top of data held by the streams.
+
+This `streamSettings` fragment requests a fixed 4 MiB window on every host.
 
 ```json
 {
@@ -2044,13 +2442,14 @@ replacement semantics apply and an outer value is discarded. An independent
 it does not inherit the upload carrier's override. H1/H3 carriers accept a
 valid value but do not use it.
 
-Larger values permit more unread data per stream; they do not eagerly
-allocate the entire window. At 8 MiB, two entirely unread streams can exhaust
-the 16 MiB connection credit; at 16 MiB, one can. This setting is not a
-process-memory budget, and separate H2 connections have separate limits.
-The 4 MiB default retains the issue #28 policy. See the
-[window audit](transport-window-audit.md) for measured tradeoffs and the
+A fixed window permits unread data without allocating the whole window
+in advance. At 8 MiB, two entirely unread streams can exhaust the 16 MiB
+connection credit. At 16 MiB, one can. Separate connections have separate
+limits. See the [window audit](transport-window-audit.md) for measured
+tradeoffs and the
 [deferred protocol decisions](transport-window-followups.md).
+
+#### Session IDs and request settings
 
 An empty `sessionIDTable` selects Xray's lowercase UUID v4 fallback. A non-empty
 table selects target-compatible custom IDs after Xray's ASCII, positive-length,
@@ -2075,7 +2474,21 @@ TLS/REALITY identity, HTTP version, XHTTP settings, QUIC policy and XMUX pool.
 The download request uses the upload's session ID. Upload modes are `packet-up`
 and `stream-up`; REALITY `auto` becomes `stream-up` when downloadSettings exists.
 `stream-one`, effective nested downloads, protected-upload/plaintext-download
-combinations, and transport-layer chaining with downloads are refused. Without
+combinations remain refused. Transport-layer chaining with downloads follows
+the outbound's own chain for the upload leg and `penetrate` or the download
+leg's `sockopt.dialerProxy` for the download leg: with
+`sockopt.penetrate: true` both legs use the upload outbound's chain and the
+download leg's own `sockopt` (including its `dialerProxy`) is replaced;
+otherwise the download leg dials with its own options and chains through its
+independent `downloadSettings.sockopt.dialerProxy` target. A split-download
+outbound of any protocol is accepted as a chain entry or proxy target once all
+upload and download chain edges are cycle-free and targets exist. Only a leg
+that dials through a chain must be TCP: exact H3 ALPN on such a leg fails the
+config, because QUIC cannot ride a TCP carrier, and stays allowed on a leg that
+dials directly. `domainStrategy` and
+`addressPortStrategy` cannot be combined with `downloadSettings.sockopt.dialerProxy`
+yet (the chain receives the server's name instead of a resolved address).
+Without
 VLESS encryption the independent plaintext destination must satisfy the same
 private/test address exemption as the upload. Unknown fields and `allowInsecure`
 remain errors. The endpoints must converge on the same server session namespace.
@@ -2133,7 +2546,10 @@ receive windows,
 `maxIdleTimeout`, `keepAlivePeriod`, `disablePathMTUDiscovery`,
 `maxIncomingStreams` and `disableGSO`. With no overrides it uses Xray's 2 MiB
 stream and 3 MiB connection initial windows, a 300-second idle timeout, and a
-ten-second H3 keepalive.
+ten-second H3 keepalive. When QUIC `keepAlivePeriod` is zero or absent, a
+positive `xmux.hKeepAlivePeriod` sets the interval in seconds and a negative
+value disables keepalive. As in quic-go, the interval is at most half the
+idle timeout, on every H3 dial (XHTTP, XDRIVE, MASQUE and Hysteria).
 
 XHTTP downloads grow their receive windows from the initial values toward the
 maxima, by default 6 MiB per stream and 15 MiB per connection, as quic-go does;
@@ -2446,7 +2862,9 @@ block and each field keep the default.
 | `cwndMultiplier` | 1 | Multiplies what one flush may send; at least 1 |
 | `maxSendingWindow` | 2 MiB | Bytes waiting for acks before writes wait; at least `mtu` |
 
-`header` and `seed` are read and ignored, as Xray-core v26 ignores them, with a
+`congestion`, `readBufferSize` and `writeBufferSize`, which releases before
+v26 read and v26 no longer decodes, are accepted with a warning and ignored,
+whatever their value. `header` and `seed` are read and ignored, as Xray-core v26 ignores them, with a
 warning when they ask for something: since v26 the old header and seed are
 `mkcp-legacy` masks. Both ends need the same masks, in the same order:
 
@@ -2546,6 +2964,34 @@ supported on mKCP, Hysteria, XHTTP over HTTP/3 and MASQUE over HTTP/3, as
 described below.
 Deliberate differences and the evidence are in
 [header-custom TCP](xray-core-differences.md#header-custom-tcp).
+
+<a id="proxy-protocol-tcp-mask"></a>
+### proxy-protocol TCP mask
+
+A `proxy-protocol` entry in `finalmask.tcp` writes a PROXY protocol header as
+the first bytes of every TCP connection of the outbound, for a server or relay
+that takes one (Xray-core's `sockopt.acceptProxyProtocol`):
+
+```json
+"finalmask": {"tcp": [{"type": "proxy-protocol", "settings": {"version": 2}}]}
+```
+
+- `version` is 1 or 2; absent, `null` or 0 is 2.
+- The mask must be the last one in the list, [filters](#filter-mask) aside:
+  Xray-core applies the last mask nearest to the socket, so the header goes
+  out in the clear beneath `fragment`, `header-custom`, `sudoku` and `xmc`.
+  Two such masks are refused, where Xray-core writes both headers.
+- The header names the client the connection is opened for (for TUN, the app's
+  address) and the server the outbound connected to. A connection that carries
+  many clients, one of Mux.Cool, `testpre` or gRPC, names its own local
+  address instead. The connection of a UDP flow carries `PROXY UNKNOWN`, or a
+  version 2 `LOCAL`.
+- An outbound that dials through another one has no direct peer, and its
+  header names `0.0.0.0:0`, as Xray-core's chained connection reports it.
+- It runs on the raw, WebSocket, HTTPUpgrade, gRPC and XHTTP transports over
+  TCP for VLESS, VMess, Trojan, Shadowsocks, SOCKS and HTTP, on MASQUE over
+  HTTP/2 and on `freedom`. It is refused on mKCP, HTTP/3 and a split XHTTP
+  download.
 
 ### header-custom UDP mask
 
@@ -2661,6 +3107,9 @@ mask and runs every carrier against its servers.
 
 ### xmc mask
 
+**The server must be Xray-core v26.11.9 or older.** v26.12.22 changed the login;
+that one is not supported yet, and its new settings are refused.
+
 `xmc` makes every TCP carrier look like a Minecraft 26.1.2 login. It is
 supported as a TCP mask on raw, TLS, WebSocket, HTTPUpgrade, gRPC and XHTTP
 over TCP, but not under REALITY:
@@ -2723,7 +3172,9 @@ its queries to recursive resolvers:
   ask for, one drawn for each packet: A (1), CNAME (5), TXT (16) or AAAA
   (28), TXT when empty. `edns0` is 0 or 512 to 4096, the UDP size an OPT
   record advertises. Sizes and types keep their low 16 bits, as Go converts
-  them.
+  them. A label outside ASCII goes out in Punycode. `alphabet` is the 32
+  different letters or digits the data is written in, the usual base32 when
+  empty; the server must have the same.
 - `resolvers`: `udp://` (the default) or `tcp://` with an IP address and an
   optional port, 53 by default. The client picks the next resolver that has
   sent fewer queries since it last answered, as Xray-core does. `worker` is
@@ -2767,8 +3218,9 @@ and no chaining; the `masque` network takes no other outbound.
      "user": "alice", "pass": "secret"}}}
 ```
 
-- `settings`: a nonempty `address` and a nonzero `port`, as Xray-core
-  requires. `remoteDNS` takes up to 8 IP addresses, scoped IPv6 ones
+- `settings`: an `address` and a nonzero `port`. An absent, null or empty
+  `address` reads as `0.0.0.0`, as Xray-core v26.12.22 reads it.
+  `remoteDNS` takes up to 8 IP addresses, scoped IPv6 ones
   refused; absent, null or empty means Cloudflare's `1.1.1.1`, `1.0.0.1`,
   `2606:4700:4700::1111` and `2606:4700:4700::1001`.
 - `masqueSettings.host` is the request authority and must be what Go's
@@ -2848,15 +3300,17 @@ capsules are queued for the stream, and the stream is read no further while
 128 packets wait for the stack, as in Xray-core.
 
 Each tunnel runs the WireGuard outbound's userspace TCP/IP stack, MTU 1280,
-on the assigned addresses: 16 TCP and 512 UDP flows at once, the stack's
-bounds. TCP and UDP flows from SOCKS, HTTP and TUN go to their destination
+on the assigned addresses, with its flow limits
+([WireGuard flow limits](#wireguard-flow-limits)): 512 UDP flows, and 32, 64
+or 128 TCP flows at once by runtime profile, a TCP flow past them waiting
+for a place. TCP and UDP flows from SOCKS, HTTP and TUN go to their destination
 through it; a name resolves through the tunnel, with the `remoteDNS`
 servers of the families the tunnel has an address of (all of them when none
 matches), for those families, IPv6 first when there is one. A TCP flow tries
-up to eight of its addresses, three seconds each and ten for the last; a UDP
-flow goes to the first. A flow's open deadline is the handshake timeout plus
-the ten seconds a tunnel dial may take, which goes on for the next flows if
-the one that started it gives up.
+up to eight of its addresses, three seconds each and ten for the last, each
+after it has a place; a UDP flow goes to the first. A flow's open deadline
+is the handshake timeout plus the ten seconds a tunnel dial may take, which
+goes on for the next flows if the one that started it gives up.
 
 `warp` reaches Cloudflare WARP, as Xray-core v26.10.31 does:
 
@@ -2899,6 +3353,9 @@ storage, and the address is never looked up. This release reaches all four
 services: `local`, a folder; `google-drive`, a Google Drive folder, its
 sessions in rings of slots; `s3`, a bucket; and `template`, an HTTP storage a
 JSON template describes.
+
+**The server must be Xray-core v26.11.9 or older.** v26.12.22 changed what a
+session stores; that format is not supported yet.
 
 ```json
 {"protocol": "vless",
@@ -2996,6 +3453,9 @@ that makes no progress for 60 seconds fails. Each session takes its
 connections from XMUX until it ends, and the sessions of one outbound share
 them; a connection closes once XMUX drops it and its requests are done.
 Connections go through the outbound's `sockopt`, chain and TCP masks.
+For HTTP storage, including HTTP/3, `sockopt.domainStrategy` selects the
+address family for the storage host or its fronting address. A literal IP
+needs no lookup. The server address in the VLESS settings stays unused.
 
 `s3` signs every request with SigV4 (`X-Amz-Date`,
 `X-Amz-Content-Sha256`, `Content-Type` on a put, `X-Amz-Security-Token`
@@ -3238,9 +3698,10 @@ connection, a sequence number counting from one, then the client's random
 server answers with the identifier and sequence of the client's last request
 and the packet alone. The server's own system echoes each request back as
 well; the client drops a reply that starts with its id. On a raw socket,
-and on an Apple datagram socket, which keeps the identifier and receives
-every reply from its address, it also drops replies with another
-identifier; a Linux datagram socket gets only its own.
+and on an Apple datagram socket, which keeps the identifier, it also drops
+replies with another identifier; a Linux datagram socket gets only its own.
+An Apple socket, unconnected (below), also reads the replies from other
+addresses, and drops them.
 
 Where the sockets come from:
 
@@ -3248,15 +3709,31 @@ Where the sockets come from:
 |---|---|---|
 | macOS | Granted to any process (checked) | Root only |
 | Linux | Granted to the groups in `net.ipv4.ping_group_range`: the kernel's default `1 0` refuses everyone, systemd and Docker set `0 2147483647` (both checked in a container) | `CAP_NET_RAW` |
-| Android | Granted to apps: `init.rc` sets `ping_group_range` to `0 2147483647`; the sockets take the VPN's protection like the core's others (not checked on a device) | Not granted to apps |
-| iOS | Granted without entitlements, as Apple's SimplePing uses them; inside a Network Extension Apple's forum reports `bind` and reads on an unconnected socket failing with `EPERM`, which the client avoids (not checked on a device) | Not granted |
+| Android | Granted to apps: `init.rc` sets `ping_group_range` to `0 2147483647`; the sockets take the VPN's protection like the core's others (checked on devices: mKCP under `xicmp` against Xray-core's server on a Samsung SM-A145F, Android 15, in the 0.10.0 and 0.11.0 release campaigns, and on a OnePlus 15, Android 17, in a contributor's run reported in [#236](https://github.com/aimalygin/xray-rust/issues/236)) | Not granted to apps |
+| iOS | Granted without entitlements, as Apple's SimplePing uses them; inside a Network Extension a connected socket fails after its first echo request, so the client's is bound to the wildcard and unconnected (checked on an iPhone), and connected only where the bind is refused, as Apple's forum once reported there (below) | Not granted |
 
-Each server address gets its own socket, never bound and connected to it: an
-unbound socket is bound on its first send, and replies come only from the
-address each packet went to, as Xray-core's Linux server makes them. Linux
-datagram sockets put their own identifier in the request, and the server's
-replies with it reach them. On macOS and iOS an IPv4 datagram socket would
-return the IP header, which the client switches off as Go does.
+Each server address gets its own socket. On macOS and iOS it is bound to the
+wildcard and left unconnected, as Xray-core's sockets are, and keeps the echo
+replies from its address. Inside a Network Extension a connected ICMP socket
+fails: XNU leaves its local address empty, the tunnel's policy matches such a
+flow, and NECP defuncts a connected socket with that result, after which every
+send fails with `EPIPE` and every read with `ENOTCONN`. Where the bind is
+refused, the socket is connected instead. Elsewhere it is connected to its
+address, and replies come only from there, as Xray-core's Linux server makes
+them. Linux datagram sockets put their own identifier in the request, and the
+server's replies with it reach them. On macOS and iOS an IPv4 datagram socket
+would return the IP header, which the client switches off as Go does.
+
+On macOS and iOS a socket nothing bound takes the interface the system
+scopes a UDP socket of the process to on its way to the same address, and
+asks again at most once a second while it sends, so that it moves between
+Wi-Fi and cellular as the UDP sockets opened after a change do; the server
+knows the client by its id and answers where its latest request came from.
+Inside a Network Extension the system scopes a socket to the physical
+interface when it binds, and leaves it there when the network changes.
+Elsewhere the system scopes no UDP socket and the socket stays unbound,
+following the routes. A socket `sockopt.interface` bound keeps that
+interface.
 
 The mask must be the last UDP mask: Xray-core fails every dial with it
 anywhere else, even before a [filter](#filter-mask). The masks listed
@@ -3294,6 +3771,9 @@ xdns and xicmp.
   second peer fails the core at start. The socket and the masks' state, the
   noise already sent included, open anew at every rebind, as Xray-core opens
   them whenever WireGuard binds again.
+- WireGuard's [`reserved` bytes](#wireguard-reserved-bytes) go on the
+  WireGuard datagram before the masks wrap it and are cleared after the
+  masks unwrap a received one, as in Xray-core.
 - The datagrams keep the system's fragmentation, without the don't-fragment
   bit a QUIC carrier sets. Under Salamander one may exceed 4096 bytes, which
   Xray-core's header masks never write: its server cannot answer one that
@@ -3310,7 +3790,7 @@ xdns and xicmp.
 
 ### filter mask
 
-Xray-core v26.11.9 registers `filter` in both `finalmask.tcp` and
+Xray-core registers `filter` in both `finalmask.tcp` and
 `finalmask.udp`. A server uses it to drop incoming connections and
 datagrams by their source address; on a client, `WrapConnClient` and
 `WrapPacketConnClient` return the connection unchanged. xray-rust does
@@ -3394,22 +3874,13 @@ a lab captured from Chrome 156 (`tests/fixtures/chrome156`, lab names and
 throwaway keys only) carry Chrome 155's lists unchanged -- suites, groups, key
 shares, signature algorithms, trust anchor IDs, ECH GREASE -- and
 `crates/xray-transport/tests/chrome156_hello_tests.rs` holds this build's
-hellos to them. Two things differ from the hello uTLS's profile gets here:
-
-- The cipher suites. Chrome lists fifteen behind its GREASE suite, six of them
-  TLS-1.2-only (`0xc013`, `0xc014`, `0x009c`, `0x009d`, `0x002f`, `0x0035`),
-  which rustls does not implement. Every other profile leaves out what this
-  build cannot negotiate; Chrome 156 lists them all, as Chrome does. A server
-  that picks one of the six ends the handshake with a `handshake_failure` alert
-  and `PeerIncompatible::ServerChoseAdvertisedOnlyCipherSuite`, where Chrome
-  would go on. A server that also has an ECDHE AEAD suite or TLS 1.3 prefers
-  those.
-- The extension order. Chrome draws it for every connection with BoringSSL's
-  `ssl_setup_extension_permutation`: the first GREASE extension first, the
-  second last, and every other one in a uniformly drawn order. uTLS's shuffle
-  skips every swap that would move a GREASE extension, which leaves an
-  extension in place twice as often as it should at each step; a few thousand
-  hellos tell the two apart.
+hellos to them. One thing differs from the hello uTLS's Chrome 155 gets here,
+the extension order. Chrome draws it for every connection with BoringSSL's
+`ssl_setup_extension_permutation`: the first GREASE extension first, the second
+last, and every other one in a uniformly drawn order. uTLS's shuffle skips
+every swap that would move a GREASE extension, which leaves an extension in
+place twice as often as it should at each step; a few thousand hellos tell the
+two apart.
 
 Every hello draws what uTLS draws for each connection, on TLS and REALITY
 alike: the GREASE value of each slot (cipher suite, the group that
@@ -3424,14 +3895,28 @@ BoringSSL does, above. Other profiles keep their fixed order. The Chrome
 profiles draw their ECH GREASE payload length per hello too (see
 [ECH GREASE](#ech-grease)).
 
+Every profile advertises its whole uTLS cipher suite list, in uTLS's order
+and with the GREASE value where uTLS puts it, on TLS and REALITY alike. That
+includes the CBC and RSA key exchange suites rustls does not implement:
+Chrome's `0xc013`, `0xc014`, `0x009c`, `0x009d`, `0x002f` and `0x0035`, so
+`chrome` sends the fifteen suites Chrome sends, Firefox's `0xc00a` and
+`0xc009` on top of those, for seventeen, and Safari's and iOS's longer tails.
+Up to 0.10.0 those suites were left off the wire, which gave every profile a
+cipher list, and so a JA3/JA4, that no browser sends. They are advertised
+only: the handshake negotiates nothing but a suite this build implements, and
+a server that picks one of the others fails it with a TLS alert and the error
+`ServerChoseAdvertisedOnlyCipherSuite`, where Xray-core would complete it. A
+server that prefers a CBC suite over every AEAD one Chrome offers is rare, and
+real Chrome reaches it on the CBC suite. A profile offering no suite this build
+implements is refused before the handshake (`hello360_7_5`, below).
+
 A profile with BoringSSL's padding extension pads as BoringSSL does, and uTLS
 with it (`BoringPaddingStyle`): a hello of 256 to 511 bytes before padding is
 padded to 512, by a single byte when only the extension's header would fit
 below 512, and any other hello goes out without the extension. What decides
 is the length uTLS's own hello has: shaped-rustls measures each ClientHello as
-it encodes it and adds what uTLS's hello has on top -- the suites this build
-cannot negotiate and leaves out, less the `supported_versions` rustls adds to a
-TLS-1.2-era hello -- so a padded hello is exactly as long as uTLS's.
+it encodes it, less the `supported_versions` rustls adds to a TLS-1.2-era
+hello, so a padded hello is exactly as long as uTLS's, byte for byte.
 
 A HelloRetryRequest is answered as uTLS answers it. A retry that names a
 group gets that group's key share alone, without the GREASE share and any
@@ -3474,14 +3959,52 @@ same, because its uTLS path does not pass the session cache on to uTLS. With
 rustls keeps its session cache whatever the value, while Xray-core resumes
 there only when the value is `true`.
 
-`tlsSettings.alpn` is an array of strings; a non-string entry is rejected with
-an indexed path. Where the configured list lands follows Xray rather than
-approximating it: uTLS takes ALPN from the fingerprint profile and overwrites
-the configured list, so on this transport the configured list reaches the
-ClientHello only when it is exactly `["http/1.1"]`, the one case Xray rebuilds
-the hello for. Every other list is ignored, leaving whatever ALPN the profile
-itself declares — for some profiles, none at all. With `fingerprint: "unsafe"`
-there is no profile, so a nonempty configured list is sent as-is.
+Panel and client exports write TLS fields that only Xray-core's server side,
+or only Go's own crypto/tls, reads. They are type-checked as Go decodes them
+and accepted with a warning; empty strings, empty lists and `false` say
+nothing:
+
+- `minVersion`, `maxVersion` and `cipherSuites` (strings) and
+  `curvePreferences` (a string or an array of strings). With a uTLS
+  fingerprint, the default, Xray-core's `copyConfig` drops all four and the
+  fingerprint's ClientHello decides them; here the same profile does. On
+  QUIC, where TLS is 1.3 and the handshake is shaped too, they are ignored
+  with the same warning. With `fingerprint: "unsafe"` Xray-core's crypto/tls
+  applies all four, and the rustls handshake here would not, so there a
+  nonempty one fails: ignored, a `minVersion` of `1.3` would still accept a
+  TLS 1.2 server, and `curvePreferences` could not hold the key exchange to a
+  group.
+- `useSystemCA: true`, which in Xray-core trusts the operating system's store
+  instead of Go's bundled roots. Here the bundled Mozilla roots stay in use,
+  so a server whose chain needs a privately installed CA fails verification.
+- `show`, REALITY's debug switch, which `TLSConfig` does not have.
+- `disableSystemRoot: true` beside a nonempty `pinnedPeerCertSha256`, where
+  the pins decide which certificates are trusted, here as in Xray-core.
+  Without a pin it fails: Xray-core would then trust only `certificates`,
+  which this client does not support, and ignoring the field would trust the
+  system roots the config turned off.
+
+Other TLS fields Xray-core reads, such as `certificates`, `masterKeyLog`,
+`echServerKeys` and `echSockopt`, are still rejected. So is a nonempty
+`echConfigList`: Encrypted Client Hello is not implemented, and connecting
+without it would send `serverName` in the clear, where Xray-core would hide
+it in the encrypted inner hello. Xray-core fails a connection it cannot give
+ECH (`transport/internet/tls/ech.go` installs an invalid config), so a
+profile that hides a blocked name behind ECH fails here too rather than
+showing the name to on-path filters. An empty string or `null` asks for no
+ECH and is accepted.
+
+`tlsSettings.alpn` is Xray-core's `StringList`: an array of strings, or one
+string split at commas (`"h2,http/1.1"`); a non-string entry is rejected with
+an indexed path. On RAW, a shaped ClientHello uses the profile's own ALPN
+unless the configured list is exactly `["http/1.1"]`. Some profiles have no
+ALPN extension. On RAW with `fingerprint: "unsafe"`, a nonempty configured
+list is sent as-is.
+
+WebSocket and HTTPUpgrade offer `["h2", "http/1.1"]` when configured with
+that exact pair in that order. Otherwise they offer only `http/1.1`. This
+also adds ALPN to a shaped profile that lacks the extension, such as Android.
+The upgrade request itself still uses HTTP/1.1.
 
 A shaped connection runs on the aws-lc-rs crypto backend rather than ring, and
 offers the post-quantum key share its profile plans — X25519MLKEM768 for
@@ -3551,7 +4074,7 @@ browser-profile draw rather than a port of uTLS's randomized-spec generator.
 
 #### What `random` and `randomized` resolve to
 
-For plain TLS, `fingerprint: "random"` draws one of the eleven names in Xray's
+For plain TLS, `fingerprint: "random"` draws one of the twelve names in Xray's
 `ModernFingerprints` table is drawn from the OS CSPRNG the first time the name
 is used, and that draw stands for the rest of the process. Two installs
 therefore send different hellos, while a single install never changes its hello
@@ -3713,6 +4236,19 @@ looks the domain up for both families, and the strategy keeps:
 `Use` and `Force` do not differ there: with no address kept, the connection
 fails. An endpoint written as an IP address is dialed as it is.
 
+On VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP and Hysteria it decides
+which addresses a domain server resolves to before it is dialed, as
+Xray-core's `DialSystem` resolves it, after `addressPortStrategy` has
+replaced the server: the same families, order and `Use`/`Force` fallback as
+on freedom, through the bootstrap resolver that looks the server up without
+a strategy (`dns.hosts`, then the platform resolver or nothing more under
+`StaticOnly`). An XHTTP download leg takes the strategy of its own `sockopt`,
+or of the outbound's under `penetrate`; combining it with the download leg's
+own `dialerProxy` fails parsing yet. A server written as an IP address is
+dialed as it is. Such an outbound refuses a strategy beside `dialerProxy` or
+`proxySettings`: Xray-core resolves the server and hands the chain an
+address, while a chain here carries the server's name.
+
 Xray-core v26.10.31 deprecates freedom's own `settings.domainStrategy` (and
 `settings.targetStrategy`, which wins when nonempty), as well as an outbound
 `targetStrategy` on freedom, and migrates them into `sockopt.domainStrategy`.
@@ -3734,18 +4270,23 @@ Differences from Xray-core:
 - Xray-core's WireGuard picks one of the addresses kept at random.
   xray-rust's takes the first. MASQUE reads it for its server's address the
   same way.
+- Xray-core resolves a proxy's server with its DNS client (`dns.servers`);
+  xray-rust resolves it with the bootstrap resolver, as it does without a
+  strategy, so a server lookup never waits on a DNS server reached through
+  that same proxy.
 - Outbounds other than freedom accept only `AsIs` in `targetStrategy`, and
-  those other than freedom, WireGuard and MASQUE only `AsIs` in
-  `sockopt.domainStrategy`. A different value on VLESS, Trojan and the other
-  proxies fails parsing, because their server lookup and target resolution do
-  not read a strategy yet. For the same reason, `dialerProxy` refuses a
-  dedicated freedom fragment handler that has a strategy, since inlining it
-  would drop the strategy.
+  `blackhole`, `dns` and `loopback` only `AsIs` in
+  `sockopt.domainStrategy`, as no server address of theirs is resolved for
+  dialing.
+- `dialerProxy` refuses a dedicated freedom fragment handler that has a
+  strategy, since inlining it would drop the strategy.
 
 ### Socket options
 
 The rest of `streamSettings.sockopt` is read as Xray-core v26.10.31 reads it
-and set on every socket the outbound opens:
+and set on every socket the outbound opens. `tcpNoDelay`, which Xray-core
+no longer reads, is accepted with a warning and ignored, whatever its value:
+every TCP socket here, as in Go, already has `TCP_NODELAY` set.
 
 - the TCP carrier of VLESS, Trojan, VMess, Shadowsocks, SOCKS and HTTP, over
   every transport;
@@ -3833,10 +4374,15 @@ after it, as in Xray-core.
 - An empty `opt` or another `type` fails, which stops the options after it.
 
 **`penetrate`** makes an XHTTP `downloadSettings` leg dial with the
-outbound's own `sockopt`, chaining included. Without it, the download leg
-dials with its own `sockopt` and never chains. The outbound's `dialerProxy`
-carries only the upload leg, as in Xray-core. A `dialerProxy`, or a
-`domainStrategy` other than `AsIs`, inside `downloadSettings` fails parsing.
+outbound's own `sockopt`, chaining included, replacing the download leg's
+entire own `sockopt`. Without it, the download leg dials with its own
+`sockopt` and chains independently through its own `dialerProxy` when one is
+set; the outbound's top-level `dialerProxy` still carries only the upload
+leg, as in Xray-core. A `domainStrategy` other than `AsIs` or a non-`None`
+`addressPortStrategy` inside `downloadSettings` cannot be combined with its
+`dialerProxy` yet and fails parsing. Without its own `dialerProxy`, a
+`domainStrategy` other than `AsIs` inside `downloadSettings` applies to the
+download leg's own resolution.
 
 **`addressPortStrategy`** replaces a domain server's address, its port or
 both with what a DNS lookup of its name finds, before each dial, as
@@ -3855,9 +4401,10 @@ The lookup goes where Go's resolver sends it for Xray-core, not to the
 platform's resolver: to the nameservers of `/etc/resolv.conf`, over UDP and
 then over TCP when an answer is truncated, with the file's search list and
 its `ndots`, `timeout`, `attempts`, `rotate`, `use-vc` and `trust-ad`
-options. Without the file, as on Android, it asks `127.0.0.1:53` and
-`[::1]:53`. Its sockets take the platform's socket protection, not the
-outbound's options.
+options. These lookup sockets use the platform's socket protection and the
+outbound's socket options. On Android, iOS and tvOS without that file, the
+core instead asks eligible `dns.servers` directly through its protected
+local DNS path, outside routing. Without a usable server it skips the lookup.
 
 - A failed lookup, or one without a usable record, dials the configured
   server. A server given as an IP address looks nothing up.
@@ -3894,7 +4441,13 @@ Not supported yet:
 
 Supported routing configuration:
 
-- `domainStrategy`: `AsIs`, `IPIfNonMatch`, or `IPOnDemand` (since `0.6.0-dev.0`);
+- `domainStrategy`: `AsIs`, `IPIfNonMatch`, or `IPOnDemand` (since `0.6.0-dev.0`),
+  ignoring case; absent, `null`, empty or any other string is `AsIs`, as
+  Xray-core v26.11.9's `getDomainStrategy` reads it, and an unknown name
+  warns;
+- `domainMatcher` (`hybrid` or `linear` in older releases): accepted with a
+  warning and ignored, whatever its value, as Xray-core v26.10.31 does not
+  read it; either matcher matched the same names;
 - rule `type`: not read, as in Xray-core v26.10.31, so it may be absent or
   hold anything;
 - selectors: `inboundTag`, `domain`/`domains`, `ip`, `network`, `port`,
@@ -3958,7 +4511,7 @@ rule. A request the HTTP inbound forwards, rather than tunnels, is
 `http/1.1`, as in Xray-core. When a rule has `protocol`, flows are sniffed for it even where
 `destOverride` would not read them, though only `destOverride` decides whether
 a sniffed domain replaces the destination. On TUN that opens a TCP flow
-before routing it, as for an unmapped fake IP. A flow is read only until every
+before routing it, as `destOverride` does. A flow is read only until every
 sniffer has ruled it out, as in Xray-core, so a protocol no sniffer knows is
 routed as soon as its first bytes arrive.
 
@@ -4038,8 +4591,8 @@ The new strategy inherits configured DNS families, single-flight, bounded
 stale service, and cancellation; it does not introduce its own resolver or
 background tasks. Literal IP targets never require DNS.
 
-Balancer selectors use Xray's prefix semantics and accept either one string or
-an array. Tagged outbound candidates are deduplicated through the same
+Balancer selectors use Xray's prefix semantics and, as Xray-core's
+`StringList`, accept an array or one string split at commas. Tagged outbound candidates are deduplicated through the same
 first-tag index used by direct routing and sorted lexicographically before a
 strategy sees them. An empty prefix selects every tagged outbound. At most 256
 balancers and 4,096 selector prefixes are accepted per configuration.
@@ -4052,14 +4605,26 @@ they pick among every candidate, the unhealthy ones too, as Xray-core's two
 strategies consult the observatory only when one is set. `leastPing` requires a successful observation and deterministically
 chooses the lowest delay, using lexicographic candidate order to break ties.
 `leastLoad` retains the latest 16 probe outcomes per outbound and orders healthy
-candidates by RTT deviation, average RTT, failures, sample count, and tag. It
+candidates by RTT deviation, average RTT, failures, sample count, and tag.
+Under `burstObservatory` every strategy reads Xray's burst statistics instead:
+the window is the latest `pingConfig.sampling` pings no older than two sampling
+periods, an outbound is alive while that window holds one success, and its
+delay, which `leastPing` and `maxRTT` compare, is the window's average. It
 accepts `expected` from 0 through 16, `maxRTT` up to the 5-second probe timeout,
 `tolerance` from 0 through 1, at most 16 positive duration `baselines`, and at
-most 64 positive literal-substring `costs`. The cost multiplier is applied to
+most 64 `costs`. A cost matches an outbound tag in declaration order: a literal
+substring (absent or false `regexp`), or Rust's bounded `regex` engine when
+`regexp` is true, matching as Go's `regexp.FindString` finds the first match
+(an invalid pattern fails the config; an empty match counts as none). The first
+matching cost decides. A
+positive `value` up to 1000 is its multiplier; an absent, null or non-positive
+`value` selects Xray's automatic weight, the first decimal number in the
+matched text (`\d+(\.\d+)?`, the literal pattern or the regex match), or 1
+when none parses, with zero applying no multiplier. The cost multiplier is applied to
 the squared deviation, which is ordering-equivalent to Xray's
 `deviation * sqrt(cost)`. New flows are randomly distributed inside the
-resulting bounded top-N. Regex costs and the undocumented zero-value automatic
-cost coefficient fail closed.
+resulting bounded top-N. Explicit values above 1000 remain refused by the
+bounded mobile profile.
 
 If the strategy picks no candidate, `fallbackTag` is used. A `fallbackTag`
 that names no outbound fails the connection. Without a `fallbackTag` the
@@ -4069,8 +4634,13 @@ healthy, for `random` and `roundRobin` only when the selectors match no
 outbound. The core API can install or clear a validated
 per-group override atomically. An explicit override is authoritative even when
 that member is currently unhealthy. It affects only new flows, while already
-opened flows and lazy handler/transport pools remain intact. Non-empty strategy
-`settings` remain unsupported outside `leastLoad`.
+opened flows and lazy handler/transport pools remain intact. For `random`,
+`roundRobin` and `leastPing`, strategy `settings` accepts an object (including
+unknown fields) or `null` and is ignored, as Xray-core decodes it into an
+empty strategy config; any other JSON type is refused with its path. Only
+`leastLoad` interprets `settings`. `tests/fixtures/balancer/config-verdicts.json`
+records Xray-core's verdicts for these forms and is rechecked by
+`scripts/check-config-verdicts.py` from `scripts/check-xray-verdicts.sh`.
 
 ABI 1.4 can reparse and atomically publish a scoped top-level `routing` object
 for new flows. Ordered rules, `domainStrategy`, and their compiled
@@ -4099,6 +4669,67 @@ Sequential mode sleeps for the interval after each outbound, matching Xray's
 pacing. Concurrent mode probes at most four outbounds at once, then sleeps for
 the interval after the full round.
 
+Real traffic also feeds the observer, which Xray-core's does not. When a TCP
+flow from a SOCKS, HTTP or TUN inbound, or a UDP flow from TUN, fails to open
+through an observed outbound, the observer wakes from its interval and probes
+that outbound again once 10 seconds have passed since its last probe finished.
+A failure is reported when the open timed out, when the connection was
+refused, reset or timed out, when the TLS or REALITY handshake was broken off
+or failed, or when a Hysteria, MASQUE or WireGuard handshake timed out or a
+Hysteria server refused its credentials. A remote close, a target the server
+refuses, a destination that does not resolve and the local network errors
+`NetworkDown`, `NetworkUnreachable`, `HostUnreachable`, `ConnectionAborted`
+and `AddrNotAvailable` are not reported. Neither are XHTTP, gRPC, XDRIVE,
+WebSocket, HTTP upgrade, HTTP/2 CONNECT and chained-hop errors, which carry
+only a message whatever the cause; such an outbound is reported only when its
+open times out. Only outbounds with a server of their own are watched:
+freedom, blackhole, DNS and loopback outbounds are never reported.
+
+A timeout is also what a local network that is down or changing produces, and
+re-probes run exactly when traffic fails, so one failed re-probe of an
+outbound that is not unhealthy is not recorded: the outbound is probed again
+10 seconds after that probe finished, and only that second result counts.
+When it fails too the outbound is marked unhealthy, so `leastPing` and
+`leastLoad` move new flows to the next healthy member: a dead server is left
+after one failed open and two failed probes 10 seconds apart. An outbound
+re-probes marked unhealthy gets no flows that could report it again, so it is
+probed again 10 seconds later, then at twice the previous wait while it fails,
+up to `probeInterval`, after which the scheduled round takes over. The
+outbound a balancer with an observed member falls back to, its `fallbackTag`
+or else the default outbound, is watched too when it has a server of its own:
+when a report through a member or that fallback reaches a balancer none of
+whose observed members is healthy, all of them are probed again, 15 seconds
+at the earliest after the last such pass finished, and twice the previous
+wait, up to `probeInterval`, after a pass in which every probe failed. Reports
+only bring probes forward: the scheduled round is not moved and its results
+are recorded as they are, and re-probes use the same concurrency bound. The 16-sample window
+that `leastLoad` reads for `tolerance`, the average and the deviation counts
+scheduled probes only: a re-probe sets the health state, the last delay and
+the failure count, but adds no sample to it. Startup and on-demand probes
+report nothing.
+
+Unlike Xray-core, the observer also skips the scheduled probe of an observed
+member of a balancer when no flow was routed through any of its balancers since
+that member's last probe, so a device nobody uses sends no probes and does not
+wake its radio every `probeInterval`. The first round probes every observed
+outbound. The first flow through a balancer whose members were skipped wakes
+the observer, which probes them at once, up to four at a time even with
+`enableConcurrency: false`, so that a member that died meanwhile delays the
+refresh by one probe timeout rather than one per member; until those probes
+finish, flows are routed by the results from before the skip. Those probes are
+re-probes: that first flow often comes as a phone wakes, when its network may
+not carry traffic yet, so one that fails on an outbound that is not unhealthy
+is recorded only when the probe 10 seconds later fails too, and none adds a
+`leastLoad` sample. Failure re-probes and their follow-ups run whether or not
+the balancer was used. While no observed outbound is due, the observer sets no
+timer at all: only a flow through a balancer, a reported failure or a
+follow-up wakes it, and the interval starts again after the probes that flow
+brings. An observed outbound outside every balancer is always due and keeps the
+interval. A selection, including one that ends at the balancer's fallback or an
+override, is a use; a flow routed to a member by tag is not. The health
+snapshot's last-try time of a skipped outbound stays at its last probe. The
+burst observatory below keeps its own schedule.
+
 The observer starts only after the core and any configured startup probe have
 started successfully. It dials each leaf directly by tag, so routing rules and
 selector state cannot redirect its measurement. Stop cancels the observer with
@@ -4114,6 +4745,50 @@ dials one leaf by tag or the default outbound with routing bypassed, takes a
 host timeout of 1 to 60000 ms, and returns the delay or the same typed failure
 category. Its result is not written to health snapshots and does not
 influence selector groups.
+
+### Burst observatory
+
+The top-level `burstObservatory` object accepts Xray's `subjectSelector` and
+`pingConfig`. `subjectSelector` is read as for `observatory`. `pingConfig` is
+required, with Xray-core's error when it is absent or null, and takes:
+
+| Field | Meaning and default |
+| --- | --- |
+| `destination` | URL pinged through every subject. Trimmed; empty means `https://connectivitycheck.gstatic.com/generate_204` |
+| `connectivity` | URL requested over the device's own network after a failed ping. Trimmed; empty means no check |
+| `interval` | Average time between two pings of one outbound. `0` means `1m`; a shorter or negative one becomes `10s` with a warning, as in Xray-core; above `24h` becomes `24h` with a warning |
+| `sampling` | Pings of one outbound per period, and the size of its window. Zero or negative means 10; above 100 becomes 100 with a warning |
+| `timeout` | Bound of one ping. Zero or negative means `5s`; above `60s` becomes `60s` with a warning |
+| `httpMethod` | Request method, sent as written. Absent or empty means `HEAD`; only whitespace means `GET`, as Go's `net/http` reads the empty method Xray-core's trim leaves. Anything but an HTTP token is refused |
+
+Durations are Go duration strings and may carry a sign; a number is refused, as
+in Xray-core. Unknown fields are refused in both objects. Both URLs must be
+HTTP or HTTPS URLs the startup-probe parser accepts.
+
+One sampling period is `interval * sampling`. When the core starts every
+subject is pinged once; in each period every subject is then pinged `sampling`
+times, each at a uniformly random point of the period, at most four pings at a
+time. A ping is the observatory's probe with `httpMethod`: any HTTP response
+is a success, whatever its status. A ping still pending when the period ends is
+dropped.
+
+A failed ping counts against its outbound unless `connectivity` is set and
+that URL fails too: then the network is taken to be down and nothing is
+recorded for the outbound. xray-rust then holds the scheduled pings back and
+lets one through after 5 seconds, doubling up to `interval`, until a ping
+produces a sample again. A sample older than two periods no longer counts; an
+outbound whose samples have all expired is not alive until a ping succeeds.
+
+When the host reports a network change (`rebind_quic`), xray-rust starts a new
+period. Each subject gets a re-probe scheduled 1 to 3 seconds later. Its
+regular pings are spread over the rest of the period, starting at that
+re-probe. An outbound's first sample on the new network replaces its window.
+Until then the old samples keep driving selection.
+
+With both `observatory` and `burstObservatory` present, `observatory` drives
+selection, as in Xray-core where strategies read the first registered
+observatory. `burstObservatory` is still validated, raises a warning, and is
+not run.
 
 Domain matchers, read in routing rules as Xray-core's `ParseDomainRules`
 reads them:
@@ -4190,24 +4865,56 @@ system has a route for, as Xray-core v26.10.31's `checkSystem` narrows them:
   hijacked from TUN and fake IP answers follow the same routes. Bootstrap
   resolution keeps ignoring the global strategy.
 
-`dns.servers` accepts at most eight string or object entries. String shorthand
+`dns.servers` accepts at most 32 string or object entries; Xray-core sets
+no limit, and the bound only keeps a server list small. String shorthand
 accepts IP addresses, socket addresses, domain names with an optional nonzero
-port, `tcp://host[:port]` / `tcp+local://host[:port]`, routed
-`tls://host[:port]`, and `https://host[:port][/path][?query]` /
-`https+local://host[:port][/path][?query]`, plus provider-local
-`quic+local://host[:port]`. Schemes are case-insensitive, TCP defaults to port
-`53`, TLS and DoQ to `853`, and HTTPS to `443`; bracketed IPv6
-literals are supported, and these transports are used from the first query
-rather than as a truncation retry. `tcp://`, `tls://`, and `https://` enter
-normal outbound routing; the `+local` forms bypass routing and open protected
-direct sockets. DoT and DoH wrap the selected carrier in certificate-verified
-TLS and derive SNI/verification identity from the configured domain or IP
-literal. DoH negotiates HTTP/2 and sends bounded RFC 8484 POST messages; an
-omitted path becomes `/`, while a query-only suffix is attached to that path.
+port, `tcp://`, `tcp+local://`, `tls://`, `https://`, `https+local://`,
+`h2c://`, `h2c+local://` and `quic+local://`. Another `scheme://host:port`
+string reads as a classic server name, as in Xray-core, where it fails when
+queried; an object `address` with any other scheme fails parsing. Use a bare
+address for classic UDP. Schemes are case-insensitive. TCP defaults to port `53`, TLS
+and DoQ to `853`, and both HTTPS and h2c to `443`. Bracketed IPv6 literals
+are supported. The chosen transport applies from the first query.
+`tcp://`, `tls://`, `https://` and `h2c://` enter normal outbound routing.
+The `+local` forms bypass routing and open protected direct sockets.
+
+DoT and DoH wrap the selected carrier in certificate-verified TLS and derive
+the verification identity from the configured domain or IP literal. DoH
+negotiates HTTP/2. For both HTTPS and h2c, the server URL accepts
+`host[:port][/path][?query]`. An omitted path becomes `/`, with any query
+string appended. The client sends bounded DNS POST messages.
+
+**Privacy.** `h2c://` and `h2c+local://` send HTTP/2 directly over the TCP
+stream without TLS or server authentication. Use them only when the server
+accepts cleartext HTTP/2 from the first byte and the path is trusted. Anyone
+on an unprotected path can read or alter DNS traffic. An HTTPS endpoint
+always requires TLS. Normal failover can still choose a separately configured
+h2c server. A phone's direct SRV/TXT bootstrap skips `h2c://` and can use
+`h2c+local://`.
+
 DoQ uses a protected provider-local UDP socket, QUIC v1, exact ALPN `doq`, and
-one RFC 9250 bidirectional stream per connection and query. Routed DoQ and DoQ
-connection pooling are not implemented. TCP/TLS/DoQ URLs are authority-only.
-HTTPS permits an ASCII path/query but rejects
+one RFC 9250 bidirectional stream per query. Routed DoQ is not implemented.
+HTTPS, h2c and DoQ keep connections between queries. HTTPS and h2c use
+separate pools even for the same host and port. Each pool keeps one HTTP/2
+connection per local server or per routed server, inbound tag and selected
+outbound. Concurrent queries use parallel streams. A DoQ server has one
+QUIC connection. A connection is
+dropped when a query fails on it, when the server closes it, after 300 seconds
+without a query for HTTP/2 (with Xray-core's 45-second PING while nothing is
+read) and 30 seconds for DoQ, and when the host reports an OS network change
+with `rebind_quic`; the next query dials a new one. A query that a kept
+connection drops before answering goes once more on a fresh one. After 2
+seconds without a reply, the query also goes on a fresh connection. A late
+answer from the old connection can still win, including NXDOMAIN or NODATA.
+A malformed, truncated or failed reply from that connection lets the fresh
+query continue within the original deadline. A reply from the fresh connection
+returns immediately, even on a server error.
+A Core keeps at most 8 connections of each kind and closes the least recently
+used to make room. Concurrent first queries wait for one dial.
+The differences from Xray-core are listed in
+[xray-core-differences.md](xray-core-differences.md#dns-over-https-and-quic-connection-reuse).
+TCP/TLS/DoQ URLs are authority-only.
+HTTPS and h2c permit an ASCII path/query but reject
 userinfo, fragments, backslashes, whitespace/control characters, scoped or
 unbracketed IPv6, and zero ports. In an object entry, the port embedded in the
 stream URI is authoritative and the separate `port` field is ignored after validation,
@@ -4230,13 +4937,97 @@ requires caching plus an explicit `serveExpiredTTL` from 1 through 86400
 seconds. Xray treats zero as an unbounded stale lifetime; this mobile-oriented
 core rejects that value rather than silently retaining records forever.
 Per-server cache/stale overrides remain unsupported because the current cache
-is owned once per Core rather than once per upstream. Special
-`localhost`/`fakedns` clients and routed DoQ are rejected until their
-runtime semantics exist; they are not silently approximated as classic UDP.
+is owned once per Core rather than once per upstream. Routed DoQ is
+rejected until its runtime semantics exist; it is not silently approximated
+as classic UDP.
 
-`enableParallelQuery: true` asks every server a lookup selects at once, as
-Xray-core v26.10.31's parallel query does, instead of one after another. The
-selection is the serial one. Servers next to each other in it that share a
+Xray-core's FakeDNS is a `fakedns` entry in `dns.servers` (a string or an
+object's `address`, in any case) with the pools of root `fakeDns`:
+
+- The pool is the first IPv4 `ipPool` of `fakeDns`, an object or an array of
+  them (Go also reads the key spelled `fakedns`; both at once fail), with its
+  `poolSize`; an absent or zero `poolSize` takes up to 65535 addresses, and
+  one larger than the pool's usable addresses fails. Without `fakeDns` it is
+  Xray-core's automatic `198.18.0.0/15`, with 65535 addresses under
+  `queryStrategy: "UseIPv4"` and 32768 otherwise.
+- Fake addresses are IPv4 only: IPv6 pools are ignored with a warning, and
+  an AAAA query the entry would answer is answered empty, where Xray-core
+  hands out an address from its IPv6 pool. It is not passed on to the real
+  servers after the entry: a real IPv6 address would take the flow around
+  the fake address and the domain routing it carries.
+- Answers carry a 60-second TTL, not Xray-core's 1 second.
+- A plain first `fakedns` enables [`dns.fakeIp`](#dns-outbound) when no real
+  server lists `domains` or is `localhost`, which takes local names first.
+  Plain means it has no `domains`, `skipFallback`, `expectIPs`, `unexpectedIPs`
+  or `queryStrategy` other than `UseIP`. Without an IPv4 pool (a `fakeDns`
+  with none, or `UseIPv6` without `fakeDns`) it stays off with a warning.
+  For application A queries, a later `fakedns` matching the name applies its
+  address family and IP filters before fallback. If `finalQuery`,
+  `disableFallback` or `disableFallbackIfMatch` cuts off the plain client and
+  no selected client accepts the address, the answer is empty and no lease
+  is created or renewed. The core's own lookups still use the real servers
+  or, when there are none, the platform resolver.
+- Any other `fakedns` entry stays a server in its place, as in Xray-core
+  (`app/dns/dns.go`). Each A query the TUN DNS anchor or a DNS outbound
+  answers walks the name's plan, built from `domains`, `skipFallback`,
+  `finalQuery`, `disableFallback` and `disableFallbackIfMatch` over every
+  entry: the real servers ahead of a `fakedns` entry are asked first, and if
+  none answers, an NXDOMAIN, an empty answer or no response alike, the entry
+  answers with a fake address. Its `queryStrategy` (a family it leaves out
+  moves the plan on) and its `expectIPs` and `unexpectedIPs` (which see the
+  fake address) apply as in Xray-core; its `tag`, `clientIp`, `timeoutMs` and
+  `port` are not used. A name whose plan has no `fakedns` entry is answered
+  by the real servers through the destination cache. Lookups of the core's
+  own, for routing and for dialing, never get a fake address: they skip the
+  `fakedns` entries, which still shape their plan, so a name only a `fakedns`
+  entry would answer finds nothing, as in Xray-core. Several entries are
+  each a server in their place, sharing one pool. If a client's IP filters
+  reject the proposed address, the core tries the next client without
+  creating or renewing a mapping for the rejected answer.
+- With such entries, the TUN DNS anchor forwards as it does without fake
+  addresses and fakes only what the plan fakes, over UDP and TCP; queries to
+  another resolver's address on port 53 pass through as they do without
+  fake addresses, where the plain first mode answers them too.
+- Such an entry fails parsing beside an explicit `dns.fakeIp`, which fakes
+  every name; with `enableParallelQuery`, as Xray-core races it against the
+  other servers of its group, an outcome that cannot be reproduced; without
+  another server, as Xray-core's own lookups then fail where this core asks
+  the system resolver; and with a `fakeDns` that has no IPv4 pool. It also
+  fails with a core that takes an injected resolver instead of `dns.servers`.
+- `fakeDns` without a `fakedns` server is ignored with a warning, as it hands
+  out nothing in Xray-core either. An explicit `dns.fakeIp` wins over the
+  plain first client and its domain matches, with a warning.
+
+`localhost`, as a string entry or an object's `address` and in any case, is
+Xray-core's system-resolver client. It sends nothing on the wire: it asks the
+resolver the core bootstraps with, which is `dns.hosts` and then the platform
+resolver under the `System` bootstrap mode, bypassing routing. An object's
+`port` is ignored, and its other fields apply as to any server. As in
+Xray-core, its `domains` gain `regexp:^[^.]+$` and the `domain:` rules
+`local`, `localdomain`, `localhost`, `lan`, `home.arpa`, `example`, `invalid`
+and `test`, so dotless and local names are asked of it first. An A or AAAA
+lookup returns the platform's addresses of that family; the answer carries
+the platform's TTL, or Xray-core's 300 seconds when it reports none, as
+`getaddrinfo` never does. It enters the destination cache like any other
+server's answer, where Xray-core keeps no cache of its own for this client
+and asks the platform each time; the platform's own cache applies in both. A
+lookup that fails or finds nothing moves on to the next server, as in
+Xray-core. Under the `StaticOnly` bootstrap mode, which a mobile VPN uses
+because the platform resolver would ask the tunnel itself, `localhost` can
+answer only names `dns.hosts` maps and fails every other, so the next server
+is asked. The TUN DNS proxy asks a `localhost` upstream the same way, locally,
+over UDP and TCP. The platform resolver answers addresses only, so any other
+question (SRV, TXT, MX, PTR, HTTPS, or a class other than IN) fails at a
+`localhost` upstream and the proxy asks the next one, rather than taking an
+empty answer as final.
+
+`enableParallelQuery: true` asks the servers a lookup selects at once, as
+Xray-core v26.10.31's parallel query does, instead of one after another, but
+at most eight at a time: the next server in selection order starts as each
+one settles. Xray-core starts every one; with up to 32 servers, and an A and
+an AAAA exchange each under `UseIP`, that would be 64 exchanges for one
+lookup, more than the managed resolver admits at once on the low-memory and
+mobile profiles. The selection is the serial one. Servers next to each other in it that share a
 policy race as a group: the first of them, in selection order, to answer with
 addresses gives the answer. Groups settle in order, so a later group's answer
 waits until every member of the earlier groups failed, and the remaining
@@ -4258,9 +5049,10 @@ configuration. The query then carries Xray-core's OPT record byte for byte: a
 1350-byte UDP payload size, the DNSSEC OK bit, an extended RCODE byte of
 `0xE0` (from Go packing `SetEDNS0(1350, 0xfe00, true)`), and the address cut to
 /24 for IPv4 or /96 for IPv6. With the DNSSEC OK bit, servers may add
-signature records; answers keep only the addresses. Every DoH query carries
-EDNS padding (RFC 7830) of 100 to 299 zero bytes, drawn once per lookup for both
-families, as Xray-core pads it, with or without a client subnet.
+signature records. Answers keep only the addresses. The built-in resolver
+pads HTTPS and h2c queries with 100 to 299 zero bytes of EDNS padding
+(RFC 7830), drawn once per lookup for both families, with or without a
+client subnet.
 
 Object servers support Xray's `expectedIPs`, legacy `expectIPs` alias, and
 `unexpectedIPs`. Each accepts an array, one comma-separated string, or `null`.
@@ -4308,6 +5100,14 @@ share the deadline. UDP-to-TCP retry and the Rust CNAME continuation extension
 also consume only its remaining time. IP response filters run after the timed
 query. Failure advances to the next selected server with the original name and
 a fresh full per-server budget.
+
+Within that budget a UDP query routed through an outbound whose carrier can
+lose a datagram is sent again every second until its answer comes: SOCKS's UDP
+relay, Shadowsocks UDP outside Mux, Hysteria, WireGuard and MASQUE. Xray-core
+sends one query. Lookups of one name share a single flight in both, so its one
+lost datagram fails every lookup waiting on it after the full budget; a tunnel
+over QUIC datagrams loses the ones on their way whenever its network goes away.
+A query over a stream carrier is sent once, as the stream delivers it.
 
 The core consumes these policy matchers once during construction. Exact rules
 are indexed by hash and suffix rules by reversed domain labels, following
@@ -4398,12 +5198,15 @@ resolver to find the upstream itself, but never to retry the original qname.
 
 When fake-IP is disabled and at least one usable server is present, TUN clients
 can use `198.18.0.1:53` as a local UDP/TCP DNS proxy. The proxy keeps
-server order and removes duplicates by endpoint, effective tag, and transport.
-Classic, `tcp://`, and `tls://` attempts enter the normal outbound router, so Freedom
-sockets retain platform socket protection and VLESS routes do not gain a
-hidden direct-DNS bypass. `tcp+local://` deliberately skips route selection and
-uses the same protected, non-recursive direct dialer as managed DNS. DNS
-sessions route on their original IP/domain metadata and the selected server's
+server order and removes duplicates by endpoint, effective tag, and transport,
+and forwards to the first eight that remain: its five-second budget is shared
+among the servers it tries. Destination lookups use every server.
+Classic, `tcp://`, `tls://`, `https://` and `h2c://` enter the normal outbound
+router. Freedom sockets retain platform socket protection. The `+local`
+forms use the same protected direct dialer as managed DNS. The proxy maps
+both UDP and TCP questions to HTTP/2 POST messages for HTTPS and h2c,
+preserving the application's DNS transaction ID. DNS sessions route on
+their original IP/domain metadata and the selected server's
 effective DNS tag. As in Xray's internal DNS context, upstream routing never
 runs the `IPIfNonMatch` DNS second pass; domain/tag rules apply to a domain
 upstream without recursively resolving the server needed to perform that
@@ -4618,10 +5421,14 @@ response wire messages while applying network/address/port rewrite
 independently; UDP/TCP framing conversion is supported. The outbound's TCP
 `streamSettings` are honored, including TLS (with target-derived SNI when
 omitted), REALITY, and Happy Eyeballs socket policy. Security configured for a
-UDP rewrite fails closed instead of silently sending plaintext. A domain
-rewrite uses the non-recursive bootstrap resolver and all direct sockets retain
-platform protection. The direct exchange is capped at eight candidates and
-five seconds and rejects tunnel-local endpoints. UDP clients rewritten to
+UDP rewrite fails closed instead of silently sending plaintext.
+Direct applies the outbound's `sockopt` to both UDP and TCP sockets, retaining
+platform protection. On a new dial, `addressPortStrategy` can change the
+endpoint after the DNS rewrite. An implicit TLS server name still comes from
+the rewrite. Direct resolves the final endpoint through the non-recursive
+bootstrap resolver if needed and rejects runtime-local addresses. Reusing an
+open TCP session skips the SRV or TXT lookup. The direct exchange is capped
+at eight candidates and five seconds. UDP clients rewritten to
 TCP/TLS, managed `dns.servers` selected through the DNS outbound, and ordinary
 TCP clients share one Core-wide keyed session pool. Ordinary TCP clients check
 out and recycle an upstream session for each message, so idle client flows do
@@ -4651,9 +5458,15 @@ SERVFAIL rather than recursing into `198.18.0.1:53`.
 All managed `dns.servers` exchanges have a separate Core-wide operation cap of
 8/16/32/32/64 for `LowMemory`/`Mobile`/`MobilePlus`/`Desktop`/`Throughput`.
 It applies uniformly to routed and local TCP, VLESS UDP/TCP, Freedom UDP, and a
-selected DNS outbound; saturation fails closed without an unbounded waiter
-queue. Direct DNS-outbound UDP and managed Freedom UDP also share a protected
-UDP-socket cap with the same profile values. These budgets are separate from
+selected DNS outbound. An exchange past the cap waits for a place, for as long
+as its lookup's own deadline lets it, in a queue of four waiters for every
+place (32/64/128/128/256); past that queue saturation fails closed. It used to
+fail closed at the cap itself, which a TUN answers with SERVFAIL: a phone asks
+for a dozen names at once when its tunnel starts or its network changes, the
+moments when the exchanges before them are slow, and the system resolver keeps
+that SERVFAIL for the name. Direct DNS-outbound UDP and managed Freedom UDP
+also share a protected UDP-socket cap with the same profile values, which
+still fails closed without waiting. These budgets are separate from
 the ingress DNS policy semaphore and from TCP pool permits, so a Hijack that
 performs a managed lookup cannot self-deadlock by reacquiring its own permit.
 
@@ -4755,6 +5568,23 @@ carries every candidate and TTL metadata. An explicitly enabled
 raw-TCP race described above; its Xray-compatible zero-delay default leaves the
 race disabled and dials the candidates the way Go's `net.Dialer` does.
 
+A `Core` that stops, or is dropped while running, leaves its fake-IP mappings
+in its `FakeIpStore`: the process-wide one unless the embedding gave the `Core`
+another with `Core::with_fake_ip_store`; every C ABI handle uses the process
+store. The next `Core` started with that store takes them before it answers
+anything, and adopts them when its `ipv4Pool` and `poolSize` are the same; a
+`Core` started without fake IP or with another pool drops them. A lease still
+running is extended to at least a full `ttl` from that start; one already
+expired stays mapped but reusable, so a table of stale mappings cannot fail the
+new `Core` closed. New domains are still allocated sequentially from the new
+`Core`'s random start, past the adopted addresses. A store holds at most one
+set, at most `poolSize` mappings, until a `Core` started with it takes them or
+`FakeIpStore::clear` drops them. Applications keep fake IPs in caches and
+connection pools beyond the DNS TTL, and a host that restarts the core to
+switch servers otherwise found those addresses unmapped. Clash's
+`store-fake-ip` and sing-box's `store_fakeip` persist the mapping in a file;
+nothing here is written to disk, so a new process starts with an empty table.
+
 A fake-IP profile does not inherently need `dns.servers` when its restored
 domains always use VLESS, because VLESS preserves them for remote resolution.
 Freedom cannot do that: in `StaticOnly`, a default or domain-routed Freedom
@@ -4773,20 +5603,52 @@ timeouts and relay buffer size use the applicable inbound/VLESS user level.
 SOCKS and HTTP relays follow Xray-core's half-close timer: `connIdle` while
 both directions are open, `downlinkOnly` once the client finished sending, and
 `uplinkOnly` once the server finished sending. Each phase uses the shorter of
-the inbound and outbound level values. TUN TCP applies `downlinkOnly` after
-the app finished sending and closes the flow when the server finished sending.
+the inbound and outbound level values. TUN TCP applies the inbound
+`downlinkOnly` after the app finishes sending and `uplinkOnly` after a clean
+server EOF, each capped by the connection idle timeout. A server read error
+ends both directions immediately.
 Missing values default to Xray-core's `connIdle` 300 s and `uplinkOnly` and
 `downlinkOnly` 1 s.
 
 `bufferSize` is the most one read of a SOCKS or HTTP relay takes, in KiB:
 128 KiB when absent, never less than 1 KiB or more than 1 MiB. A direction
-starts at 4 KiB and doubles while its reads fill. Up to 128 KiB, the memory
-past those first 4 KiB is lent by the process and given back whenever the
-direction finds nothing to read, so a connection that is open but quiet does
-not keep it. The process keeps up to 64 such buffers free, 16 on a phone (the
-constrained memory class), and each worker thread one more. A larger
+starts at 4 KiB and doubles while its reads fill, and owns none of that
+memory. The first 4 KiB are a buffer of the thread that runs the relay: a
+direction has it from a read until what it read is written and the next read
+finds nothing, and the thread keeps it for the direction it runs next. Up to
+128 KiB, the memory past those first 4 KiB is lent by the process and given
+back whenever the direction finds nothing to read. So a connection that is
+open but quiet keeps neither.
+
+Every five seconds, for as long as free 128 KiB buffers exist and no longer,
+the process looks at them: it gives up those no direction took since its
+last look, and of the others keeps at most 64, 16 on a phone (the
+constrained memory class). A free buffer that no direction takes is therefore
+gone in five to ten seconds, and a burst of parallel transfers does not stay
+in the process's memory. Between two looks the process keeps every buffer
+that comes back, so transfers that stop and start together take the same
+buffers again instead of having them unmapped and mapped at each turn; that
+is never more than those transfers held a moment before. Each worker thread
+keeps one buffer more of each size, which stays.
+On unix each lent buffer is an anonymous mapping of its own and is unmapped
+when given up, because an allocator may keep freed blocks of this size (on
+macOS they stay in `phys_footprint`); a memory tool shows these buffers as
+mapped regions of 128 KiB, untagged in `vmmap`, and not as heap. A larger
 `bufferSize` gives each direction a buffer of its own that grows the same way
 and stays until the connection closes. TUN TCP flows do not use this buffer.
+
+What a SOCKS or HTTP connection keeps while it is open is its relay. The
+task that serves it runs what makes the connection (the client's request,
+then sniffing, routing, the outbound's dial and every handshake on its way)
+as two futures of their own, 3 and 6.5 KiB, and frees them when the relay
+starts; the task itself is 1.8 KiB. With the two sockets' registrations and
+the connection's entry in the registry, a connection to a freedom outbound
+that is open and carries nothing holds 3.7 KiB of heap in 17 allocations
+(`crates/xray-core-rs/tests/idle_flow_memory.rs` holds it to 5 KiB). A
+connection kept alive for plain HTTP requests holds the first of the two
+futures between requests and the second never. An outbound's stream adds its
+own: over VLESS with TLS a connection holds 29 KiB, 20 KiB of which are the
+TLS session's record buffer.
 
 System statistics flags are modeled for config compatibility, but this is not
 the Xray statistics service.
@@ -4808,16 +5670,64 @@ with `xray_core_set_geodata_search_dir` before loading the config. The Swift and
 Kotlin adapters expose it as `geodataSearchDirectory`.
 
 File names must be relative and cannot escape a configured search directory.
-Parsing enforces file, entry, matcher, rule, attribute, domain, and CIDR budgets
-to bound untrusted input.
+The parser accepts files up to 128 MiB and scans them to index category codes
+without buffering whole entry bodies. A selected GeoSite entry longer than
+256 KiB is read in pieces of that size, each of whole records, so it may be as
+long as the file: a first walk checks it and counts the selection, a second
+compiles it. A selected GeoIP entry, and a GeoSite entry that cannot be read in
+pieces (one that is not plain protobuf, or holds a record over 64 KiB), is held
+whole and rejected over 32 MiB before the buffer is allocated; an entry that
+only the protobuf decoder takes may hold 400,000 domains. An oversized entry
+that the configuration does not select leaves other categories usable.
+Separate matcher, rule, attribute, domain, and CIDR budgets bound expansion.
 
-A selected geosite entry may contain up to 400,000 domains, and a selected
-GeoIP entry up to 500,000 CIDRs. The entry is checked before protobuf decoding.
-A geosite entry named without attributes is read record by record into the
-rule's matcher and never decoded as a whole; `full:` and `domain:` names are
-kept at their own length plus about eight bytes each. Every expansion is charged against the shared
+A selected GeoIP entry may contain up to 500,000 CIDRs and is checked before
+protobuf decoding. Every expansion is charged against the shared
 per-configuration IP and total matcher budgets, including repeated references
 to a cached category in different rules or DNS selectors.
+
+A selected GeoSite entry may contain up to 4,000,000 domains, with up to
+4,000,000 attributes among them. Of one kind (`full:` or `domain:`), fewer than
+65,536 names are kept as text and match exactly. From 65,536 names on, only
+each name's 64-bit keyed hash is kept: a listed name always matches, and a name
+that is not listed matches with a chance of n/2^64 a lookup (about 1 in 10^13
+for 1.8 million names). The key is random for each process and told to nobody.
+
+A configuration may hold 500,000 domain matchers kept as text (about 13 MB),
+and on top of those 4,000,000 domain names held as hashes (34 MB at most), and
+every reference to an entry is charged against the budget of each kind and the
+total. An entry over a limit is named in the error (``entry `CODE`: …``); the
+file itself is sound. A list of 1.8 million names takes about 15 MB, held and
+at the peak of its load alike. The original project's limit is 250,000 domains
+an entry; here a host writes all names of one routing step into one entry, up
+to 300,000 of them, and public lists reach 1.8 million.
+
+Loyalsoldier's `category-ads-all` passed the earlier 200,000 an entry in
+November 2026, and beside `geosite:cn` (reported at 203,233 and 110,258
+domains) it passed the earlier 250,000 a configuration.
+
+Compiled categories are cached for the whole process: a configuration that
+names a category another one already compiled, such as the next core a host
+starts after a server switch, reuses it without reading the file entry again.
+The cache key is the file's identity (path, device and inode, size,
+modification and status-change times), the code, the attribute filter and,
+when a name ends with a dot, the name mode, so a geodata file the host
+rewrites or replaces is compiled again. A file whose modification or
+status-change time is within two seconds of when the configuration opens it
+is compiled for that configuration only and not cached, because a rewrite in
+place that keeps its size within one timestamp tick would keep its identity.
+Categories no configuration references are kept, most recently used first,
+up to 4 MiB of estimated heap; the C API releases those beyond it after every
+call that loads a configuration, replaces a routing policy or frees a handle.
+The matcher budgets above are charged on every reference, cached or not.
+
+A geosite category is shared by reference with every rule that names it. A
+GeoIP category is shared only by a rule in which it is the only entry of its
+group (the positive entries are one group, the negated GeoIP codes another);
+with other entries beside it, such as `"ip": ["geoip:private", "geoip:ru"]`
+or a code next to a CIDR, the rule merges a copy of its ranges with theirs, as
+before; the cached category is then unused, and kept for the next
+configuration only within the 4 MiB.
 
 This allows large current country sets: for example, Loyalsoldier's
 [202609082347 snapshot](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202609082347)
@@ -4834,6 +5744,7 @@ display them. The C ABI exposes warnings through
 them through their platform logging paths.
 
 Current aggregate limits include 4,096 routing rules, 500,000 domain matchers,
-750,000 IP matchers, and 1,250,000 matchers total per config. These limits are
+4,000,000 domain names held as hashes, 750,000 IP matchers, and 5,250,000
+matchers total per config. These limits are
 implementation safeguards and may change across major ABI or documented
 configuration revisions.

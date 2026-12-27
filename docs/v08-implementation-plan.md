@@ -339,11 +339,12 @@ Trojan/SS2022). The workspace package version is still the 0.7 development base.
 The pinned Go oracle covers command-key/KDF/AuthID, both body ciphers, masking,
 padding and authenticated lengths. Stream tests cover every truncated boundary,
 cancelled read/write/flush/shutdown, response binding, forged headers/data/EOF,
-UDP packet boundaries and nonce exhaustion. Counters fail before nonce reuse:
-a VMess direction is limited to 65,536 AEAD records (roughly 507 MiB of maximum
-outgoing chunks, less for small records). Exhaustion terminates the flow; no
-transparent reconnect or replay is performed. Response headers are limited to
-259 authenticated bytes; unsupported response commands/options are rejected.
+UDP packet boundaries and the record counters. The counters first failed
+before nonce reuse, which ended a VMess direction after 65,536 AEAD records
+(roughly 507 MiB of maximum outgoing chunks, less for small records) while the
+servers go on; since 27 December 2026 they start over as the servers' do, and a
+long transfer goes on. Response headers are limited to 259 authenticated bytes;
+unsupported response commands/options are rejected.
 
 Live Xray tests pass for raw, WS, HTTPUpgrade, gRPC and XHTTP stream-one;
 AES/ChaCha/auto and both options; SOCKS/HTTP, TUN TCP/UDP, routed DNS and managed

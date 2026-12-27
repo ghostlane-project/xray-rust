@@ -108,7 +108,16 @@ environment variables and pkg-config metadata, and links it if found; otherwise
 it falls back to building the bundled source.
 This makes the crate link against the AWS-LC provided by the surrounding
 environment (for example, the AWS-LC present in a build's dependency closure)
-with no extra configuration. Discovery order, highest precedence first:
+with no extra configuration.
+
+Paths selected by these variables or pkg-config are trusted build inputs. With
+the `fips` feature, validation may load and execute a candidate before adoption,
+including shared-library initialization and candidates later rejected. The
+probe runs only when the host can launch the target directly or through
+`CARGO_TARGET_<TRIPLE>_RUNNER`. To disable automatic detection, leave
+`AWS_LC_SYS_SYSTEM_DIR` unset and set `AWS_LC_SYS_USE_SYSTEM=0`.
+
+Discovery order, highest precedence first:
 
 1. `AWS_LC_SYS_SYSTEM_DIR` — explicit install prefix (above). Any problem with
    an explicit prefix is a hard error, never a silent fallback.
@@ -200,16 +209,39 @@ Bindings are resolved in this order:
    `bindings.rs`. A misconfigured path is a hard error.
 2. **`<install_dir>/share/rust/aws_lc_bindings.rs`** — populated by AWS-LC's
    CMake install when built with `-DGENERATE_RUST_BINDINGS=ON`
-   (AWS-LC v1.68.0+, see [aws-lc#2999](https://github.com/aws/aws-lc/pull/2999)).
+   (AWS-LC v1.68.0+ and FIPS 4.x v4.0.0+, see
+   [aws-lc#2999](https://github.com/aws/aws-lc/pull/2999) and
+   [aws-lc#3048](https://github.com/aws/aws-lc/pull/3048)).
 
 If neither is available the build fails with guidance on how to proceed.
 
 ### Version compatibility
 
-The installed AWS-LC version must be at least the minimum supported by this
-crate, independent of the bundled version. That floor is declared as the
-`MINIMUM_AWS_LC_VERSION` constant in `builder/system_library.rs`. To bypass this
-check (not recommended), set `AWS_LC_SYS_SYSTEM_SKIP_VERSION_CHECK=1`.
+The installed AWS-LC must be at least the minimum version below for the
+`aws-lc-rs` features in use. These floors are independent of the bundled
+version; each is declared by the named constant in `builder/system_library.rs`
+and proven by CI.
+
+| `aws-lc-rs` features | Minimum AWS-LC version | Declared by                       |
+|----------------------|------------------------|-----------------------------------|
+| default              | 4.2.0                  | `MINIMUM_AWS_LC_VERSION`          |
+| `unstable`           | 5.7.0                  | `MINIMUM_AWS_LC_VERSION_UNSTABLE` |
+
+The default floor admits both AWS-LC mainline (5.x) and the FIPS 4.x LTS branch
+(`fips-2025-09-12-lts`); AWS-LC's mainline and LTS version lines never overlap.
+System installs from the FIPS LTS branch are assumed to include all applicable
+security fixes.
+
+The `unstable` floor is higher because unstable APIs may depend on recent
+mainline releases that the LTS branch lacks (currently Keccak-256, added in
+AWS-LC v5.6.0). The v5.7.0 minimum also includes the `EVP_DecryptUpdate`
+output-boundary fix ([aws-lc#3460](https://github.com/aws/aws-lc/pull/3460)).
+An install that satisfies only the default floor is then rejected -- a hard
+error when selected via `AWS_LC_SYS_SYSTEM_DIR`, or skipped in favor of a
+source build when it was merely auto-detected.
+
+To bypass these checks (not recommended), set
+`AWS_LC_SYS_SYSTEM_SKIP_VERSION_CHECK=1`.
 
 ### Limitations
 

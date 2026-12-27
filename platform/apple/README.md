@@ -85,12 +85,18 @@ links; see the [VLESS import contract](../../docs/vless-profile-import.md).
 owns input, profile storage and the existing DNS bootstrap/startup path.
 
 - `XrayMobileAdapter`: `XrayCore`, atomic routing-policy replacement and
-  snapshots, packet batching/pump, stats/events, connection inventory, close
+  snapshots, packet batching/pump, stats/events (TUN path counters since
+  ABI 1.19), connection inventory, close
   and per-outbound accounting (completed totals plus live bytes of active
   flows, see [connection management](../../docs/ffi.md#connection-management)),
   startup probe, blocking on-demand outbound probe (ABI 1.9) with in-flight
   cancellation (ABI 1.15), TUN MTU (ABI 1.16, `tunMtu()` override of the
-  provider), and optional Darwin-utun fd discovery.
+  provider), the runtime's worker threads (ABI 1.18, `runtimeWorkerThreads`
+  of the `XrayCore` initializers, `runtimeWorkerThreads()` override of the
+  provider), the network-change report (ABI 1.20, `networkChanged()`, which
+  the provider calls on a path change; see
+  [network changes](../../docs/ffi.md#network-changes)), and optional
+  Darwin-utun fd discovery.
 - `XrayAppleShared`: profile/config models, secure config storage, sanitized
   logging, and app-to-extension message keys.
 - `XrayAppleClient`: SwiftUI profile editor and `NETunnelProviderManager`
@@ -127,11 +133,35 @@ final class PacketTunnelProvider: XrayPacketTunnelProvider {
 }
 ```
 
-The default hooks return `nil`: Hysteria2 opens up to 1024 TCP streams / 128
-UDP sessions per QUIC session, and admission remains disabled with no callbacks or
+The default hooks return `nil`: Hysteria2 opens up to 1024 TCP streams / 128 UDP
+sessions per QUIC session, a new UDP session past the limit closing the least
+recently active one, and admission remains disabled with no callbacks or
 additional packet-loop work. Explicit Hysteria2 limits accept 1...1024 TCP and
 1...128 UDP (ABI 1.10+); admission requires ABI 1.11+. Neither changes the wire
 protocol or creates extra QUIC sessions.
+
+To answer app messages of its own, a subclass overrides
+`handleCustomAppMessage(_:core:)`. The provider calls it with the active
+data-path core for every message it does not handle itself (the built-in
+close-connections request is handled first, the stats request after), so a host
+can, for example, return the core's connection or accounting snapshot to its
+app. The message is the app's bytes as sent and need not be text. Return `nil`
+to fall through to the built-in handling. Keep the work short and do not start,
+stop or replace the core from the hook.
+
+```swift
+final class PacketTunnelProvider: XrayPacketTunnelProvider {
+    override func handleCustomAppMessage(_ messageData: Data, core: XrayCore) -> Data? {
+        guard messageData == Data("connections".utf8) else { return nil }
+        return try? JSONEncoder().encode(core.connectionSnapshot())
+    }
+}
+```
+
+Outside an app message, `activeCore` returns the running core, or `nil` while
+no start has finished. It can be read from any thread, so the tunnel can sample
+a snapshot on a timer of its own. Read it again on each use rather than keeping
+it, since a restart replaces the core.
 
 Admission receives the original TCP/UDP tuple before routing/FakeDNS restoration.
 Its `@Sendable` callback runs concurrently on bounded native workers; keep it
@@ -182,13 +212,15 @@ fallback.
 and defaults to port 853. `https://host[:port][/path][?query]` adds
 certificate-verified HTTP/2 DoH over the routed carrier; `https+local://...`
 uses the provider-local protected socket instead. HTTPS defaults to port 443
-and path `/`.
+and path `/`. The equivalent `h2c://` and `h2c+local://` forms use the
+same defaults and routing rules, sending HTTP/2 without TLS. Use these only
+over a trusted path.
 `quic+local://host[:port]` uses a protected provider-local UDP socket with
 QUIC v1 and exact ALPN `doq`; it defaults to port 853 and is authority-only.
 
 Stream URL schemes are case-insensitive. TCP/TLS intentionally accept only an
 authority: IPv4, a domain, or bracketed IPv6, followed by an optional nonzero
-port. HTTPS additionally accepts an ASCII path/query but rejects userinfo,
+port. HTTPS and h2c also accept an ASCII path/query but reject userinfo,
 fragments, backslashes, unbracketed IPv6, whitespace/control characters, and
 malformed brackets before network settings are applied. In an
 object server, the URL's embedded/default port is authoritative. A sibling
@@ -198,7 +230,8 @@ pinning a domain onto, a tunnel-owned address is rejected on every URL port;
 classic non-URL servers retain their legacy port-53 check.
 
 Fake-IP without `dns.servers` is accepted only when TUN domain traffic cannot
-select Freedom or WireGuard. Before applying Network Extension settings, the
+select Freedom or WireGuard. A `fakedns` entry in `dns.servers`, which the core
+maps onto fake-IP, counts as fake-IP here and not as an upstream. Before applying Network Extension settings, the
 provider rejects either protocol as the default or through a TUN-applicable
 rule that is not strictly IP-only. Balancer prefix candidates and `fallbackTag`
 are included in this check. A VLESS or Hysteria 2 default remains valid, as do
@@ -236,7 +269,14 @@ require an explicit host `dnsServers` or `xrayDNSServers` override. The
 reference UI's **Default DNS** and **DNS Proxy** test overrides described below
 are explicit alternatives. Imported VLESS profiles keep VLESS as the default
 outbound and only bypass private IP ranges through Freedom; the importer does
-not add domain-based captive-portal bypasses.
+not add domain-based captive-portal bypasses. Their TUN inbound sniffs with
+`routeOnly`, so a flow to a real address is routed by its sniffed name and
+dialed by its address. Profiles the importer built before 0.11.0 sniff without
+`routeOnly`; `XrayPacketTunnelProvider` adds it at every start, and a host
+that creates `XrayCore` itself can apply
+`XrayVlessURLImporter.configJSONAddingRouteOnlyToImportedSniffing(_:)` or
+`XrayClientProfile.addingRouteOnlyToImportedSniffingIfNeeded()`. A
+configuration that sets `routeOnly` itself is left as it is.
 
 Development `0.6` also imports bounded
 `mlkem768x25519plus.{native|xorpub|random}.{1rtt|0rtt}` with one-to-eight
@@ -309,7 +349,13 @@ new VLESS URL is imported; choose `Config JSON` to disable the override.
 Before applying Network Extension DNS and routes, the provider bootstraps every
 domain VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, and Hysteria 2 server, every
 WireGuard peer endpoint host, and every domain-valued classic, TCP, DoT, DoH, or
-DoQ DNS endpoint. SOCKS and HTTP preparation supports both flat settings and the
+DoQ DNS endpoint. Xray-core's `localhost` and `fakedns` servers have no
+endpoint and need no bootstrap: the core answers `localhost` from its own
+bootstrap resolver and maps `fakedns` onto fake-IP. Inside the tunnel that
+resolver answers from `dns.hosts` alone, since the platform resolver would ask
+the tunnel itself, so `localhost` is no upstream: the DNS preflight refuses a
+profile whose only servers are `localhost`, and beside `fakedns` it leaves
+Freedom and WireGuard nothing to resolve restored names with. SOCKS and HTTP preparation supports both flat settings and the
 legacy single-entry `servers` form; it resolves only the proxy endpoint,
 leaving destination-domain resolution to the proxy. An IP-literal stream URL needs
 no system lookup. URL modes use their
@@ -510,7 +556,7 @@ errors and no access line. For debug and access lines, as the switch gave
 before the core read `log`, the profile's config sets
 `"log": {"loglevel": "debug", "access": "on"}`; the provider does not add it.
 Each file is capped at 1 MiB with one rotation to `<name>.1`. See
-[the runtime log](../../docs/ffi.md#runtime-log-abi-119).
+[the runtime log](../../docs/ffi.md#runtime-log-abi-121).
 
 ## macOS Packet Tunnel debugging
 

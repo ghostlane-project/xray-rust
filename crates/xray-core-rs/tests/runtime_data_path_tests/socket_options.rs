@@ -167,3 +167,44 @@ async fn tun_dns_queries_through_freedom_take_its_socket_options() {
         core.stop().await.unwrap();
     }
 }
+
+/// The queries of a DNS outbound take its socket options, whether its server
+/// is asked alone or `rewriteFallbacks` name others behind it.
+#[tokio::test]
+async fn a_dns_outbounds_queries_take_its_socket_options() {
+    for (sockopt, expected) in [("{}", true), (MISSING_INTERFACE, false)] {
+        for others in ["", r#""rewriteFallbacks": ["127.0.0.2"],"#] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let raw = format!(
+                r#"{{
+                "inbounds": [{SOCKS_IN}],
+                "outbounds": [{{"tag": "dns-out", "protocol": "dns",
+                                "settings": {{"rewriteAddress": "127.0.0.1", "rewritePort": {port},
+                                              {others} "rules": [{{"action": "direct"}}]}},
+                                "streamSettings": {{"sockopt": {sockopt}}}}}]
+            }}"#
+            );
+            let config = parse_xray_json(&raw)
+                .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics))
+                .config;
+            let mut core = Core::new(config).unwrap();
+            core.start().await.unwrap();
+            let socks = core.inbound_addr(Some("socks-in")).unwrap();
+            let mut control = TcpStream::connect(socks).await.unwrap();
+            let relay = socks5_udp_associate(&mut control).await;
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let target = Target::new(
+                RoutingTargetAddr::Ip(Ipv4Addr::new(192, 0, 2, 53).into()),
+                53,
+                RoutingNetwork::Udp,
+            );
+            let query = build_dns_query(0x2421, "options.example", 16, 1);
+            let request = encode_socks5_udp_datagram(&target, &query).unwrap();
+            client.send_to(&request, relay).await.unwrap();
+            assert_eq!(arrives(&server).await, expected, "{sockopt} {others}");
+            drop(control);
+            core.stop().await.unwrap();
+        }
+    }
+}

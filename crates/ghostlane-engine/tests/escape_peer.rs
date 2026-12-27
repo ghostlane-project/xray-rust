@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ghostlane_engine::core_run::CoreLine;
-use ghostlane_engine::escape::{Binder, Escape, RawSocket};
+use ghostlane_engine::escape::{Binder, Escape, RawSocket, TAKEN_OVER};
 use ghostlane_engine::events::Events;
 use ghostlane_engine::Ctx;
 use serde_json::{json, Value};
@@ -272,12 +272,18 @@ async fn connect(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
     stream
 }
 
-/// A round trip through `proxy` to the TCP echo at `target`.
-async fn tcp_round_trip(proxy: SocketAddr, target: SocketAddr) {
+/// A flow through `proxy` to `target`, the CONNECT accepted.
+async fn flow(proxy: SocketAddr, target: SocketAddr) -> TcpStream {
     let mut stream = connect(proxy, target).await;
     let mut reply = [0_u8; 10];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[..2], [5, 0], "the CONNECT is accepted");
+    stream
+}
+
+/// A round trip through `proxy` to the TCP echo at `target`.
+async fn tcp_round_trip(proxy: SocketAddr, target: SocketAddr) {
+    let mut stream = flow(proxy, target).await;
     stream.write_all(b"tcp through the front").await.unwrap();
     let mut echoed = [0_u8; 21];
     stream.read_exact(&mut echoed).await.unwrap();
@@ -390,5 +396,71 @@ async fn a_fronts_dials_elsewhere_reach_the_binder() {
         );
         let _ = timeout(SOON, line.stop()).await;
         let _ = timeout(SOON, udp_line.stop()).await;
+    }
+}
+
+/// Room for the sockets of a test that opens hundreds.
+fn many_sockets() {
+    // SAFETY: an all-zero rlimit is a valid value, and each call gets a local
+    // one of the size it expects.
+    unsafe {
+        let mut limits: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits), 0);
+        limits.rlim_cur = limits.rlim_max.min(4096);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limits), 0);
+    }
+}
+
+/// A program that takes the engine's connections over may send them on to the
+/// engine's own port. Each one let through comes back as a flow to the same
+/// server and asks for the next: that ends, in words, long before the computer
+/// is out of sockets. The flows are known for it by the server's address, and
+/// by the name sniffed in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_led_back_here_is_not_let_through_without_end() {
+    many_sockets();
+    let (server, _) = echoes().await;
+    let hello = b"GET / HTTP/1.1\r\nHost: server.test\r\n\r\n";
+    for sniffs in [false, true] {
+        let mut inbound = socks_inbound("socks-in", "127.0.0.1");
+        inbound["sniffing"] = json!({"enabled": sniffs, "destOverride": ["http"]});
+        let config = json!({
+            "dns": {"hosts": {"server.test": "127.0.0.1"}},
+            "inbounds": [inbound],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        // The interface that has the server's address: Linux asks it for one.
+        let escape = Escape::with_binder("lo", Arc::new(Recorder::default()));
+        let line = CoreLine::start(&config, None, &ctx(Some(escape.clone())))
+            .await
+            .unwrap_or_else(|failure| panic!("the line: {failure:?}"));
+        let own_port = line.inbounds()[0].address.parse().unwrap();
+        // What Windows says of a bound socket that is turned back to loopback.
+        let dial = || escape.refused(server, io::Error::from_raw_os_error(10049));
+
+        let mut led_back = Vec::new();
+        let said = loop {
+            if let Err(said) = dial() {
+                break said;
+            }
+            assert!(led_back.len() < 1000, "let through without end");
+            let mut stream = flow(own_port, server).await;
+            stream.write_all(hello).await.unwrap();
+            let mut echoed = vec![0; hello.len()];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, hello);
+            led_back.push(stream);
+        };
+        assert!(said.to_string().starts_with(TAKEN_OVER), "{said}");
+        // What a busy program opens to one host is no sign of it.
+        assert!(led_back.len() > 128, "after {} flows", led_back.len());
+
+        drop(led_back);
+        let deadline = Instant::now() + SOON;
+        while dial().is_err() {
+            assert!(Instant::now() < deadline, "the flows ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        line.stop().await.unwrap();
     }
 }

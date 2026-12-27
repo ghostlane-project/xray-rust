@@ -1,4 +1,5 @@
 //! Shared endpoint, authenticated connector and stream transport compilation.
+use super::domain_strategy::DomainStrategyResolver;
 use super::*;
 use std::borrow::Cow;
 use xray_transport::stream::XhttpConnectTarget;
@@ -17,6 +18,16 @@ pub(super) const TROJAN_PATHS: ServerConfigPaths = ServerConfigPaths {
     endpoint: "settings.address/port or settings.servers[0].address/port",
 };
 
+/// What an XHTTP download leg needs before it dials.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ResolvedDownload {
+    /// The download server's addresses; empty when a chain takes its name.
+    pub(super) candidates: Vec<SocketAddr>,
+    /// The dialer through the leg's own `dialerProxy`, boxed since every open
+    /// holds the field and few configurations fill it.
+    pub(super) proxy_dialer: Option<Box<TransportDialer>>,
+}
+
 #[derive(Debug)]
 pub(super) struct StreamCarrier {
     pub(super) server: Target,
@@ -30,6 +41,9 @@ pub(super) struct StreamCarrier {
     pub(super) folded_fragment_rules: Option<Arc<[xray_config::FreedomFinalRule]>>,
     /// The `header-custom` TCP mask, run on every TCP carrier it opens.
     pub(super) header_custom: Option<Arc<xray_transport::header_custom::HeaderCustomTcpConfig>>,
+    /// The `proxy-protocol` TCP mask, whose header every TCP carrier starts
+    /// with.
+    pub(super) proxy_protocol: Option<xray_config::ProxyProtocolVersion>,
     /// The `sudoku` TCP mask, outermost on every TCP carrier it opens.
     pub(super) sudoku: Option<Arc<xray_transport::sudoku::SudokuConfig>>,
     /// The `xmc` TCP mask, outermost on every TCP carrier it opens.
@@ -38,6 +52,9 @@ pub(super) struct StreamCarrier {
     pub(super) socket_options: Option<Arc<xray_transport::SocketOptions>>,
     /// `sockopt.addressPortStrategy`, for the server's address and port.
     pub(super) address_port: xray_config::AddressPortStrategy,
+    /// `sockopt.domainStrategy`, for the address a domain server resolves
+    /// to.
+    pub(super) domain_strategy: xray_config::DomainStrategy,
 }
 
 impl StreamCarrier {
@@ -54,6 +71,7 @@ impl StreamCarrier {
         super::validate_udp_noise(stream)?;
         let fragment = fragment_config(stream)?;
         let header_custom = header_custom_config(stream.tcp_header_custom.as_ref());
+        let proxy_protocol = stream.tcp_proxy_protocol;
         let sudoku = stream
             .tcp_sudoku
             .as_ref()
@@ -63,7 +81,10 @@ impl StreamCarrier {
         let transport_layer = build_transport_layer(stream, server, port, &transport, paths)?;
         // Only TCP carriers take TCP masks; a split XHTTP download keeps its
         // own dialer, which does not run the handshake.
-        if (header_custom.is_some() || sudoku.is_some() || xmc.is_some())
+        if (header_custom.is_some()
+            || proxy_protocol.is_some()
+            || sudoku.is_some()
+            || xmc.is_some())
             && (matches!(&transport_layer, TransportLayer::Xhttp(xhttp) if xhttp.http_version() == XhttpHttpVersion::Http3)
                 || matches!(transport_layer, TransportLayer::Kcp(_))
                 || matches!(&stream.transport, StreamTransport::Xhttp(xhttp) if xhttp.download.is_some()))
@@ -98,6 +119,7 @@ impl StreamCarrier {
                 .and_then(|fragment| fragment.folded_final_rules.as_deref())
                 .map(Arc::from),
             header_custom,
+            proxy_protocol,
             sudoku,
             xmc,
             transport,
@@ -105,10 +127,11 @@ impl StreamCarrier {
             happy_eyeballs: happy_eyeballs_config(stream),
             socket_options: socket_options::compile(stream),
             address_port: address_port_strategy(stream),
+            domain_strategy: domain_strategy(stream),
         })
     }
 
-    /// `dialer` with this carrier's socket options and fragment mask.
+    /// `dialer` with this carrier's socket options and TCP masks.
     pub(super) fn dialer<'a>(&self, dialer: &'a TransportDialer) -> Cow<'a, TransportDialer> {
         let dialer = socket_options::dialer(dialer, self.socket_options.as_ref());
         let dialer = match &self.fragment {
@@ -119,6 +142,15 @@ impl StreamCarrier {
             Some(header) => Cow::Owned(dialer.into_owned().with_tcp_header_custom(header.clone())),
             None => dialer,
         };
+        let dialer = match self.proxy_protocol {
+            // Unless `naming` named the client already.
+            Some(version) if !dialer.has_tcp_preamble() => Cow::Owned(
+                dialer
+                    .into_owned()
+                    .with_tcp_preamble(proxy_protocol::tcp_preamble(version, None)),
+            ),
+            _ => dialer,
+        };
         let dialer = match &self.sudoku {
             Some(sudoku) => Cow::Owned(dialer.into_owned().with_tcp_sudoku(sudoku.clone())),
             None => dialer,
@@ -128,6 +160,23 @@ impl StreamCarrier {
             None => dialer,
         }
     }
+    /// `dialer` for a stream that serves `source` alone, when this carrier's
+    /// `proxy-protocol` header is to name it. gRPC dials its connections for
+    /// every stream alike, and an XHTTP connection keeps the name of the
+    /// client it was dialed for, both as in Xray-core.
+    pub(super) fn naming(
+        &self,
+        dialer: &TransportDialer,
+        source: InboundSource,
+    ) -> Option<TransportDialer> {
+        let version = self.proxy_protocol?;
+        if matches!(self.transport_layer, TransportLayer::Grpc(_)) {
+            return None;
+        }
+        let preamble = proxy_protocol::tcp_preamble(version, Some(source));
+        Some(dialer.clone().with_tcp_preamble(preamble))
+    }
+
     /// Whether every stream this carrier opens is a connection of its own.
     /// gRPC's and XHTTP's streams share the connections their transport
     /// keeps.
@@ -154,41 +203,136 @@ impl StreamCarrier {
         if matches!(self.transport_layer, TransportLayer::Xdrive(_)) {
             return Ok(Vec::new());
         }
-        address_port::resolve_server(&self.server, self.address_port, resolver, dialer).await
+        // Through `dialerProxy`, the hop looks the server up as it would.
+        if let RoutingTargetAddr::Domain(domain) = &self.server.addr {
+            if let Some(found) = dialer
+                .lookup_chained_server(domain, self.server.port, resolver)
+                .await
+            {
+                return Ok(found?);
+            }
+        }
+        let resolver = DomainStrategyResolver::new(resolver, self.domain_strategy);
+        address_port::resolve_server(&self.server, self.address_port, &resolver, dialer).await
     }
 
     /// The XHTTP download server's candidates, after its leg's
-    /// `addressPortStrategy`.
+    /// `addressPortStrategy`, and the dialer through the leg's own
+    /// `dialerProxy`. `dialer` is the one the outbound is given, with its
+    /// chain.
     pub(super) async fn resolve_download(
         &self,
         resolver: &dyn DnsResolver,
         dialer: &TransportDialer,
-    ) -> Result<Vec<SocketAddr>, CoreError> {
-        match &self.download {
-            Some(down) => {
-                address_port::resolve_server(&down.server, down.address_port, resolver, dialer)
-                    .await
+    ) -> Result<ResolvedDownload, CoreError> {
+        let Some(down) = &self.download else {
+            return Ok(ResolvedDownload::default());
+        };
+        let proxy_dialer = match down.proxy.get() {
+            Some(proxy) => {
+                let base = dialer.clone().without_resolved_tcp_connector();
+                // The connections are shared, so a hop that names the client
+                // names none.
+                let dialer = prepare_outbound_proxy_dialer(proxy, resolver, &base, None).await?;
+                Some(Box::new(dialer))
             }
-            None => Ok(Vec::new()),
+            None => None,
+        };
+        // As for the upload server, a chain looks the server up as its first
+        // hop would. A leg that dials directly is not in the upload's chain.
+        let chain = match &proxy_dialer {
+            Some(proxy_dialer) => Some(proxy_dialer.as_ref()),
+            None => down.takes_the_upload_chain().then_some(dialer),
+        };
+        if let (Some(chain), RoutingTargetAddr::Domain(domain)) = (chain, &down.server.addr) {
+            if let Some(found) = chain
+                .lookup_chained_server(domain, down.server.port, resolver)
+                .await
+            {
+                return Ok(ResolvedDownload {
+                    candidates: found?,
+                    proxy_dialer,
+                });
+            }
+        }
+        let resolver = DomainStrategyResolver::new(resolver, down.domain_strategy);
+        let candidates =
+            address_port::resolve_server(&down.server, down.address_port, &resolver, dialer)
+                .await?;
+        Ok(ResolvedDownload {
+            candidates,
+            proxy_dialer,
+        })
+    }
+
+    /// Gives the download leg the outbound its `dialerProxy` names. The
+    /// carrier may be shared by an outbound's TCP and UDP sides, which name
+    /// the same one, so a second call keeps the first.
+    pub(super) fn set_download_proxy(&self, proxy: TcpOutbound) -> Result<(), CoreError> {
+        let Some(down) = &self.download else {
+            return Err(invalid_xhttp_configuration(
+                "downloadSettings proxy requires an XHTTP download leg",
+            ));
+        };
+        let _ = down.proxy.set(Box::new(proxy));
+        Ok(())
+    }
+
+    /// Whether a freedom that a chain of this XHTTP carrier ends on refuses a
+    /// connection from a VLESS reverse proxy, and how long to hold it then:
+    /// `proxy`, the outbound's chain, for the upload server, and the download
+    /// leg's own chain or `proxy` under `penetrate` for the download server.
+    /// Xray-core dials both legs with the flow's context.
+    pub(super) async fn xhttp_chain_refusal(
+        &self,
+        proxy: Option<&TcpOutbound>,
+        resolver: &dyn DnsResolver,
+    ) -> Result<Option<Duration>, CoreError> {
+        if let Some(proxy) = proxy {
+            let refusal = chain_end_refusal(proxy, self.server.clone(), resolver).await?;
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
+        }
+        let Some(down) = &self.download else {
+            return Ok(None);
+        };
+        let proxy = if down.takes_the_upload_chain() {
+            proxy
+        } else {
+            down.proxy.get().map(Box::as_ref)
+        };
+        match proxy {
+            Some(proxy) => chain_end_refusal(proxy, down.server.clone(), resolver).await,
+            None => Ok(None),
         }
     }
 
     pub(super) async fn open(
         &self,
         candidates: &[SocketAddr],
-        download_candidates: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         let base = dialer;
         let dialer = self.dialer(base);
         let dialer = dialer.as_ref();
+        if let TransportLayer::Xdrive(xdrive) = &self.transport_layer {
+            if self.domain_strategy.has_strategy() {
+                let resolver = Arc::new(DomainStrategyResolver::new(
+                    dialer.realm_env().resolver,
+                    self.domain_strategy,
+                ));
+                return Ok(xdrive.open_stream_with_resolver(dialer, resolver).await?);
+            }
+        }
         if let Some(down) = &self.download {
             let TransportLayer::Xhttp(up) = &self.transport_layer else {
                 return Err(invalid_xhttp_configuration(
                     "split download requires XHTTP upload",
                 ));
             };
-            let down_dialer = down.dialer(base, dialer);
+            let down_dialer = down.dialer(base, dialer, download.proxy_dialer.as_deref());
             return up
                 .open_split_stream(
                     dialer,
@@ -203,7 +347,7 @@ impl StreamCarrier {
                     XhttpConnectTarget {
                         connector: &down.connector,
                         target: &down.server,
-                        candidates: download_candidates,
+                        candidates: &download.candidates,
                         happy_eyeballs: down.happy_eyeballs.as_ref(),
                     },
                 )
@@ -220,6 +364,15 @@ impl StreamCarrier {
             )
             .await?)
     }
+}
+
+/// `stream`'s `sockopt.domainStrategy`, `AsIs` without one.
+pub(super) fn domain_strategy(stream: &StreamSettings) -> xray_config::DomainStrategy {
+    stream
+        .socket_options
+        .as_ref()
+        .map(|options| options.domain_strategy)
+        .unwrap_or_default()
 }
 
 /// `stream`'s `sockopt.addressPortStrategy`.
@@ -298,7 +451,19 @@ fn build_transport_layer(
     };
 
     Ok(match &stream.transport {
-        StreamTransport::Raw => TransportLayer::Raw,
+        StreamTransport::Raw => match &stream.raw_http_header {
+            None => TransportLayer::Raw,
+            Some(header) => TransportLayer::RawHttpHeader(Arc::new(
+                xray_transport::stream::RawHttpHeaderConfig {
+                    method: header.method.clone(),
+                    version: header.version.clone(),
+                    paths: header.paths.clone(),
+                    headers: header.headers.clone().unwrap_or_else(
+                        xray_transport::stream::RawHttpHeaderConfig::default_headers,
+                    ),
+                },
+            )),
+        },
         StreamTransport::Hysteria(_) | StreamTransport::Masque(_) => {
             return Err(CoreError::UnsupportedOutboundNetwork)
         }
@@ -690,6 +855,7 @@ pub(super) fn xdns_config(xdns: &xray_config::XdnsMask) -> Arc<xray_transport::x
                 label_limit: domain.label_limit,
                 types: domain.types.clone(),
                 edns0: domain.edns0,
+                alphabet: domain.alphabet,
             })
             .collect(),
         resolvers: xdns

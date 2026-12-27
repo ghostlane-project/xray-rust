@@ -29,7 +29,7 @@ use xray_transport::{
 const TEST_UUID: &str = "00010203-0405-0607-0809-0a0b0c0d0e0f";
 const TLS_SERVER_NAME: &str = "vless.test";
 const XRAY_CORE_EXPECTED_REVISION_ENV: &str = "XRAY_CORE_EXPECTED_REVISION";
-const PINNED_XRAY_CORE_REVISION: &str = "676eaf66f8f05d4d558ee7a74b4736623d3feeb9";
+const PINNED_XRAY_CORE_REVISION: &str = "cb0b20ee851d7fd68a903756b0c6ae3cd6486349";
 // This external-origin legacy suite needs X25519MLKEM support. The hermetic
 // ML-DSA/Vision matrix uses its own local cover origin instead.
 const REALITY_SERVER_NAME: &str = "www.google.com";
@@ -1378,6 +1378,24 @@ impl XrayServer {
             fs::read_to_string(&self.stderr_path).unwrap_or_default()
         )
     }
+
+    /// Whether `text` shows up in the logs within `within`. Xray-core writes
+    /// its log from a goroutine behind a buffered channel, and a handler's
+    /// error only after the handler returns, which can be after the client
+    /// already holds the answer the error follows: a line about what the
+    /// client has just seen is waited for, not read once.
+    async fn wait_for_log(&self, text: &str, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if self.logs().contains(text) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 fn resolve_xray_checkout() -> PathBuf {
@@ -1468,20 +1486,45 @@ fn create_temp_dir(prefix: &str) -> TempDir {
     panic!("failed to create unique temp dir for {prefix}");
 }
 
+/// A loopback port that was free for both TCP and UDP when picked: Xray binds
+/// both on one number for a UDP-capable inbound (Shadowsocks with `tcp,udp`),
+/// and a parallel test's UDP socket can hold a number the kernel hands out
+/// for TCP. Nothing holds the port once this returns, so a start still has to
+/// survive losing it ([`start_xray_on_fresh_port`]); only another call never
+/// returns it again ([`loopback_ports`]).
 fn allocate_loopback_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("read local addr")
-        .port()
+    allocate_loopback_port_from(false)
 }
 
+/// [`allocate_loopback_port`], starting from the kernel's pick for UDP.
 fn allocate_loopback_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral UDP port")
-        .local_addr()
-        .expect("read local UDP addr")
-        .port()
+    allocate_loopback_port_from(true)
+}
+
+fn allocate_loopback_port_from(udp: bool) -> u16 {
+    for _ in 0..64 {
+        let (port, other_free) = if udp {
+            let socket =
+                std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral port");
+            let port = socket.local_addr().expect("read local addr").port();
+            (
+                port,
+                std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
+            )
+        } else {
+            let listener =
+                std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral port");
+            let port = listener.local_addr().expect("read local addr").port();
+            (
+                port,
+                std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
+            )
+        };
+        if other_free && loopback_ports::claim(port) {
+            return port;
+        }
+    }
+    panic!("no new loopback port was free for both TCP and UDP in 64 picks");
 }
 
 fn generate_tls_identity(temp_dir: &TempDir, server_name: &str) -> GeneratedTlsIdentity {
@@ -1793,11 +1836,6 @@ async fn start_xray_vless_server_listening(
             ..
         } | XrayInboundTransport::Kcp
     );
-    let port = if uses_udp_listener {
-        allocate_loopback_udp_port()
-    } else {
-        allocate_loopback_port()
-    };
     let tls_identity = match server_config.security {
         XrayInboundSecurity::None => None,
         XrayInboundSecurity::Tls => Some(generate_tls_identity(&temp_dir, TLS_SERVER_NAME)),
@@ -1806,11 +1844,11 @@ async fn start_xray_vless_server_listening(
     let tls_client_config = tls_identity
         .as_ref()
         .map(|identity| Arc::clone(&identity.client_config));
-    write_xray_vless_config(&config_path, port, &server_config, tls_identity.as_ref());
+    // Port 0 stands in until each start below writes the port it picked.
+    write_xray_vless_config(&config_path, 0, &server_config, tls_identity.as_ref());
     let mut json: serde_json::Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     customize(&mut json);
-    fs::write(&config_path, serde_json::to_vec(&json).unwrap()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1838,27 +1876,28 @@ async fn start_xray_vless_server_listening(
         binary
     };
 
-    let mut child = Command::new(&binary)
-        .arg("run")
-        .arg("-config")
-        .arg(&config_path)
-        .stdout(Stdio::from(
-            fs::File::create(&stdout_path).expect("create xray stdout log"),
-        ))
-        .stderr(Stdio::from(
-            fs::File::create(&stderr_path).expect("create xray stderr log"),
-        ))
-        .spawn()
-        .expect("start xray process");
-
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    if uses_udp_listener && udp_listener {
-        wait_for_udp_listener(&mut child, addr, &stdout_path, &stderr_path).await;
-    } else if uses_udp_listener {
-        wait_for_xray_startup(&mut child, &stdout_path, &stderr_path).await;
-    } else {
-        wait_for_tcp_listener(&mut child, addr, &stdout_path, &stderr_path).await;
-    }
+    let readiness = match (uses_udp_listener, udp_listener) {
+        (true, true) => XrayReadiness::Udp,
+        (true, false) => XrayReadiness::Startup,
+        (false, _) => XrayReadiness::Tcp,
+    };
+    let (child, addr) = start_xray_on_fresh_port(readiness, &stdout_path, &stderr_path, |port| {
+        json["inbounds"][0]["port"] = port.into();
+        fs::write(&config_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        Command::new(&binary)
+            .arg("run")
+            .arg("-config")
+            .arg(&config_path)
+            .stdout(Stdio::from(
+                fs::File::create(&stdout_path).expect("create xray stdout log"),
+            ))
+            .stderr(Stdio::from(
+                fs::File::create(&stderr_path).expect("create xray stderr log"),
+            ))
+            .spawn()
+            .expect("start xray process")
+    })
+    .await;
 
     XrayServer {
         child,
@@ -1882,8 +1921,6 @@ async fn start_xray_vless_client(
     let config_path = temp_dir.path.join("client.json");
     let stdout_path = temp_dir.path.join("xray-client.stdout.log");
     let stderr_path = temp_dir.path.join("xray-client.stderr.log");
-    let port = allocate_loopback_port();
-    write_xray_vless_client_config(&config_path, port, server_addr, fingerprint);
 
     let build_output = Command::new("go")
         .arg("build")
@@ -1900,21 +1937,23 @@ async fn start_xray_vless_client(
         String::from_utf8_lossy(&build_output.stderr)
     );
 
-    let mut child = Command::new(&binary)
-        .arg("run")
-        .arg("-config")
-        .arg(&config_path)
-        .stdout(Stdio::from(
-            fs::File::create(&stdout_path).expect("create xray client stdout log"),
-        ))
-        .stderr(Stdio::from(
-            fs::File::create(&stderr_path).expect("create xray client stderr log"),
-        ))
-        .spawn()
-        .expect("start xray client process");
-
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    wait_for_tcp_listener(&mut child, addr, &stdout_path, &stderr_path).await;
+    let (child, addr) =
+        start_xray_on_fresh_port(XrayReadiness::Tcp, &stdout_path, &stderr_path, |port| {
+            write_xray_vless_client_config(&config_path, port, server_addr, fingerprint);
+            Command::new(&binary)
+                .arg("run")
+                .arg("-config")
+                .arg(&config_path)
+                .stdout(Stdio::from(
+                    fs::File::create(&stdout_path).expect("create xray client stdout log"),
+                ))
+                .stderr(Stdio::from(
+                    fs::File::create(&stderr_path).expect("create xray client stderr log"),
+                ))
+                .spawn()
+                .expect("start xray client process")
+        })
+        .await;
 
     XrayServer {
         child,
@@ -1926,25 +1965,108 @@ async fn start_xray_vless_client(
     }
 }
 
+/// Starts of an Xray process whose port another socket took, each on a fresh
+/// port. The harness picks a port by binding it and lets go for Xray to bind;
+/// a parallel test's socket can take it in between, for TCP or, since Xray
+/// binds both for a UDP-capable inbound, for UDP ("address already in use").
+const XRAY_PORT_ATTEMPTS: usize = 5;
+
+/// What proves a started Xray ready: its startup record, then a listener on
+/// its port for [`Self::Tcp`] and [`Self::Udp`].
+#[derive(Debug, Clone, Copy)]
+enum XrayReadiness {
+    Startup,
+    Tcp,
+    Udp,
+}
+
+/// Xray exited before it was ready: the message has its status and logs.
+struct XrayExited(String);
+
+impl XrayExited {
+    /// Whether Xray exited because another socket held `port`, as Go words a
+    /// failed listen: `listen udp 127.0.0.1:40433: bind: address already in
+    /// use`. A port it was not given (another inbound's) is not a lost port:
+    /// a fresh one for the first inbound would not help.
+    fn lost_port(&self, port: u16) -> bool {
+        self.0
+            .contains(&format!(":{port}: bind: address already in use"))
+    }
+}
+
+/// Starts Xray with `start`, which writes its config for the given port and
+/// spawns it logging to `stdout_path` and `stderr_path`, until it is ready.
+/// When Xray exits because another socket took its port, it is started again
+/// on a fresh one, up to [`XRAY_PORT_ATTEMPTS`] times. Any other early exit
+/// fails at once with Xray's logs.
+async fn start_xray_on_fresh_port(
+    readiness: XrayReadiness,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    mut start: impl FnMut(u16) -> Child,
+) -> (Child, SocketAddr) {
+    for attempt in 1..=XRAY_PORT_ATTEMPTS {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, allocate_loopback_port()));
+        let mut child = start(addr.port());
+        let ready = match readiness {
+            XrayReadiness::Startup => {
+                try_wait_for_xray_startup(&mut child, stdout_path, stderr_path).await
+            }
+            XrayReadiness::Tcp => {
+                try_wait_for_tcp_listener(&mut child, addr, stdout_path, stderr_path).await
+            }
+            XrayReadiness::Udp => {
+                try_wait_for_udp_listener(&mut child, addr, stdout_path, stderr_path).await
+            }
+        };
+        match ready {
+            Ok(()) => return (child, addr),
+            Err(exited) if !exited.lost_port(addr.port()) => panic!("{}", exited.0),
+            Err(XrayExited(message)) if attempt == XRAY_PORT_ATTEMPTS => {
+                panic!("xray's port was taken on all {XRAY_PORT_ATTEMPTS} starts; last: {message}")
+            }
+            Err(_) => eprintln!(
+                "xray lost {addr} to another socket; starting it again on a fresh port \
+                 ({attempt} of {XRAY_PORT_ATTEMPTS})"
+            ),
+        }
+    }
+    unreachable!("the last start returns or panics")
+}
+
 // A successful connect to a freshly released ephemeral port does not prove
 // that our child is ready: another concurrent fixture can own it, and Linux
 // can even establish a TCP self-connection before the server binds. Wait for
 // this child's startup record before touching its listening port.
 async fn wait_for_xray_startup(child: &mut Child, stdout_path: &Path, stderr_path: &Path) {
+    if let Err(XrayExited(message)) =
+        try_wait_for_xray_startup(child, stdout_path, stderr_path).await
+    {
+        panic!("{message}");
+    }
+}
+
+/// [`wait_for_xray_startup`], returning an early exit for the caller to judge.
+async fn try_wait_for_xray_startup(
+    child: &mut Child,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<(), XrayExited> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let status = child.try_wait().expect("check xray process status");
         let stdout = fs::read_to_string(stdout_path).unwrap_or_default();
         let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-        assert!(
-            status.is_none(),
-            "xray exited before startup: {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
+        if let Some(status) = status {
+            return Err(XrayExited(format!(
+                "xray exited before startup: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            )));
+        }
         if stdout.lines().chain(stderr.lines()).any(|line| {
             line.split_once("core: Xray ")
                 .is_some_and(|(_, message)| message.ends_with(" started"))
         }) {
-            return;
+            return Ok(());
         }
         assert!(
             Instant::now() < deadline,
@@ -2031,27 +2153,133 @@ async fn xray_readiness_requires_its_own_startup_record_even_when_port_is_occupi
     }
 }
 
+/// A start whose own port was taken is tried again on a fresh one, a bounded
+/// number of times; any other early exit, a port it was not given among
+/// them, fails at once. `sh` stands in for Xray, so neither Go nor the pinned
+/// checkout is needed.
+#[cfg(unix)]
+#[tokio::test]
+async fn xray_start_tries_a_fresh_port_only_when_its_own_was_taken() {
+    // Prints its argument, then runs on like a started Xray after a startup
+    // record and exits 23, as Xray does when it fails to start, otherwise.
+    const STAND_IN: &str = r#"echo "$1"; case "$1" in *started) exec sleep 60;; esac; exit 23"#;
+    const STARTED: &str = "[Warning] core: Xray 26.12.22 started";
+    fn lost(port: u16) -> String {
+        format!(
+            "Failed to start: main: failed to start server > listen udp \
+             127.0.0.1:{port}: bind: address already in use"
+        )
+    }
+    fn own_port_taken_once(start: usize, port: u16) -> String {
+        if start == 1 {
+            lost(port)
+        } else {
+            STARTED.to_owned()
+        }
+    }
+    fn own_port_always_taken(_: usize, port: u16) -> String {
+        lost(port)
+    }
+    fn other_port_taken(_: usize, port: u16) -> String {
+        lost(port ^ 1)
+    }
+    fn other_failure(_: usize, _: u16) -> String {
+        "Failed to start: main: failed to load config files: [server.json] > EOF".to_owned()
+    }
+    /// What the stand-in prints on a start (1-based) given a port.
+    type Output = fn(usize, u16) -> String;
+    // What each start prints, the starts expected, and the panic expected
+    // (none when the last start is ready).
+    let cases: [(Output, usize, Option<&str>); 4] = [
+        (own_port_taken_once, 2, None),
+        (
+            own_port_always_taken,
+            XRAY_PORT_ATTEMPTS,
+            Some("xray's port was taken on all"),
+        ),
+        (other_port_taken, 1, Some("xray exited before startup")),
+        (other_failure, 1, Some("xray exited before startup")),
+    ];
+    for (output, starts, expected_panic) in cases {
+        let temp_dir = create_temp_dir("xray-port-retry");
+        let stdout_path = temp_dir.path.join("stdout");
+        let stderr_path = temp_dir.path.join("stderr");
+        let ports = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = tokio::spawn({
+            let ports = Arc::clone(&ports);
+            async move {
+                let (mut child, addr) = start_xray_on_fresh_port(
+                    XrayReadiness::Startup,
+                    &stdout_path,
+                    &stderr_path,
+                    |port| {
+                        let mut ports = ports.lock().unwrap();
+                        ports.push(port);
+                        Command::new("sh")
+                            .args(["-c", STAND_IN, "sh", &output(ports.len(), port)])
+                            .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+                            .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+                            .spawn()
+                            .unwrap()
+                    },
+                )
+                .await;
+                let _ = child.kill();
+                let _ = child.wait();
+                addr.port()
+            }
+        })
+        .await;
+        let ports = ports.lock().unwrap().clone();
+        assert_eq!(ports.len(), starts, "{ports:?}");
+        match (started, expected_panic) {
+            (Ok(port), None) => assert_eq!(Some(&port), ports.last()),
+            (Err(error), Some(expected)) => {
+                let message = *error.into_panic().downcast::<String>().unwrap();
+                assert!(message.contains(expected), "{message}");
+            }
+            (started, expected_panic) => {
+                panic!("{started:?}, expected a panic: {expected_panic:?}")
+            }
+        }
+    }
+}
+
 async fn wait_for_tcp_listener(
     child: &mut Child,
     addr: SocketAddr,
     stdout_path: &Path,
     stderr_path: &Path,
 ) {
-    wait_for_xray_startup(child, stdout_path, stderr_path).await;
+    if let Err(XrayExited(message)) =
+        try_wait_for_tcp_listener(child, addr, stdout_path, stderr_path).await
+    {
+        panic!("{message}");
+    }
+}
+
+/// [`wait_for_tcp_listener`], returning an early exit for the caller to judge.
+async fn try_wait_for_tcp_listener(
+    child: &mut Child,
+    addr: SocketAddr,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<(), XrayExited> {
+    try_wait_for_xray_startup(child, stdout_path, stderr_path).await?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait().expect("check xray process status") {
             let stdout = fs::read_to_string(stdout_path).unwrap_or_default();
             let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-            panic!(
+            return Err(XrayExited(format!(
                 "xray exited before listening on {addr}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
+            )));
         }
 
         match TcpStream::connect(addr).await {
             Ok(stream) => {
                 drop(stream);
-                return;
+                return Ok(());
             }
             Err(error) if Instant::now() < deadline => {
                 let _ = error;
@@ -2068,19 +2296,33 @@ async fn wait_for_udp_listener(
     stdout_path: &Path,
     stderr_path: &Path,
 ) {
-    wait_for_xray_startup(child, stdout_path, stderr_path).await;
+    if let Err(XrayExited(message)) =
+        try_wait_for_udp_listener(child, addr, stdout_path, stderr_path).await
+    {
+        panic!("{message}");
+    }
+}
+
+/// [`wait_for_udp_listener`], returning an early exit for the caller to judge.
+async fn try_wait_for_udp_listener(
+    child: &mut Child,
+    addr: SocketAddr,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<(), XrayExited> {
+    try_wait_for_xray_startup(child, stdout_path, stderr_path).await?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait().expect("check xray process status") {
             let stdout = fs::read_to_string(stdout_path).unwrap_or_default();
             let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-            panic!(
+            return Err(XrayExited(format!(
                 "xray exited before listening on UDP {addr}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
+            )));
         }
 
         match std::net::UdpSocket::bind(addr) {
-            Err(error) if error.kind() == ErrorKind::AddrInUse => return,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => return Ok(()),
             Ok(probe) if Instant::now() < deadline => {
                 drop(probe);
                 sleep(Duration::from_millis(50)).await;
@@ -2130,6 +2372,7 @@ fn rust_core_config_with_transport(
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -2147,6 +2390,7 @@ fn rust_vless_outbound(
         tag: Some(tag.to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport,
             security,
@@ -2160,6 +2404,7 @@ fn rust_vless_outbound(
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -3015,12 +3260,19 @@ async fn run_local_xray_xhttp_interop(case: XhttpInteropCase) {
     run_local_xray_xhttp_interop_with_noise(case, false).await;
 }
 async fn run_local_xray_xhttp_interop_with_noise(case: XhttpInteropCase, noise: bool) {
-    run_local_xray_xhttp_interop_with(case, noise, "POST").await;
+    run_local_xray_xhttp_interop_with(case, noise, "POST", None).await;
 }
+
+/// Where a packet-up scenario carries its uplink when not in the POST body:
+/// the client's placement, its name in Xray's JSON, and the key both sides
+/// use.
+type XhttpInteropUplinkData = (XhttpUplinkDataPlacement, &'static str, &'static str);
+
 async fn run_local_xray_xhttp_interop_with(
     case: XhttpInteropCase,
     noise: bool,
     uplink_http_method: &str,
+    uplink_data: Option<XhttpInteropUplinkData>,
 ) {
     let xray_checkout = resolve_xray_checkout();
     let (server_security, tls_alpn, client_security) = match case.security {
@@ -3070,7 +3322,7 @@ async fn run_local_xray_xhttp_interop_with(
     let mode = xhttp_mode_name(case.mode);
     let xray = timeout(
         Duration::from_secs(60),
-        start_xray_vless_server(
+        start_xray_vless_server_customized(
             &xray_checkout,
             XrayVlessServerConfig {
                 security: server_security,
@@ -3080,6 +3332,15 @@ async fn run_local_xray_xhttp_interop_with(
                     tls_alpn,
                 },
                 flow: None,
+            },
+            |json| {
+                // The server reads the uplink from where its own setting
+                // says, whatever the request carries.
+                if let Some((_, placement, key)) = uplink_data {
+                    let xhttp = &mut json["inbounds"][0]["streamSettings"]["xhttpSettings"];
+                    xhttp["uplinkDataPlacement"] = placement.into();
+                    xhttp["uplinkDataKey"] = key.into();
+                }
             },
         ),
     )
@@ -3091,6 +3352,10 @@ async fn run_local_xray_xhttp_interop_with(
         unreachable!("rust_xhttp_core_config builds an XHTTP outbound");
     };
     xhttp.uplink_http_method = uplink_http_method.to_owned();
+    if let Some((placement, _, key)) = uplink_data {
+        xhttp.uplink_data_placement = placement;
+        xhttp.uplink_data_key = key.to_owned();
+    }
     if noise {
         let raw = serde_json::json!({"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},"finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"synthetic","delay":2},{"rand":"16-24","delay":1},{"type":"exp","packet":"<b 16 fe ff><t><c><rc 3-5><rd 2><n><r 4-8>","delay":1}]}}]}}}]});
         rust_config.outbounds[0].stream.udp_noise =
@@ -3807,6 +4072,7 @@ fn bulk_interop_payload(len: usize) -> Vec<u8> {
         .collect()
 }
 
+mod loopback_ports;
 #[path = "local_xray_interop_tests/vless_encryption.rs"]
 mod vless_encryption;
 
@@ -4555,10 +4821,52 @@ async fn xhttp_options_uplink_interop() {
         eprintln!("running XHTTP OPTIONS uplink case={id}");
         timeout(
             Duration::from_secs(60),
-            run_local_xray_xhttp_interop_with(case, false, "OPTIONS"),
+            run_local_xray_xhttp_interop_with(case, false, "OPTIONS", None),
         )
         .await
         .unwrap_or_else(|error| panic!("XHTTP OPTIONS case {id} timed out: {error}"));
+    }
+}
+
+/// With `uplinkDataPlacement` `header` or `cookie` a packet-up POST carries
+/// its payload in the request head and has no body. Go's HTTP/2 client ends
+/// such a request on its HEADERS frame. This client sent HEADERS and then
+/// `RST_STREAM`, so an H2 flow failed on its first uplink POST, and nothing
+/// ran either placement against Xray-core. H1 and H3 end an empty body in
+/// their own way and are here to show that they carry a flow too.
+#[tokio::test]
+#[ignore = "requires pinned Xray-core checkout/binary"]
+async fn xhttp_packet_up_uplink_in_headers_and_cookies_interop() {
+    for (id, uplink_data) in [
+        (
+            "h2-tls-packet-up",
+            (XhttpUplinkDataPlacement::Header, "header", "X-Data"),
+        ),
+        (
+            "h2-tls-packet-up",
+            (XhttpUplinkDataPlacement::Cookie, "cookie", "x_data"),
+        ),
+        (
+            "h1-none-packet-up",
+            (XhttpUplinkDataPlacement::Header, "header", "X-Data"),
+        ),
+        (
+            "h3-tls-packet-up",
+            (XhttpUplinkDataPlacement::Header, "header", "X-Data"),
+        ),
+    ] {
+        let case = *XHTTP_INTEROP_CASES
+            .iter()
+            .find(|case| case.id == id)
+            .unwrap();
+        let placement = uplink_data.1;
+        eprintln!("running XHTTP uplink-in-{placement} case={id}");
+        timeout(
+            Duration::from_secs(60),
+            run_local_xray_xhttp_interop_with(case, false, "POST", Some(uplink_data)),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("XHTTP {placement} case {id} timed out: {error}"));
     }
 }
 

@@ -23,6 +23,10 @@ mod dialer;
 mod fragment;
 pub use fragment::{FragmentPackets, TcpFragmentConfig};
 mod dns;
+mod dns_pool;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod happy_eyeballs;
 pub mod header_custom;
 pub mod hysteria;
@@ -59,19 +63,24 @@ mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+#[cfg(test)]
 mod tls_send;
+mod tls_stream;
 mod utls_profiles;
 mod utls_shaping;
 mod utls_tls;
 
-pub use dialer::TransportDialer;
+pub use dialer::{TcpPreamble, TransportDialer};
 pub use dns::{
-    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_quic_candidates,
-    select_name_server_indices, CachingDnsResolver, CompiledNameServerPolicies,
-    ConfiguredDnsResolver, DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy,
-    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, NameServer, NameServerPolicy,
+    dns_response_matches_query, exchange_dns_https_h2, exchange_dns_https_pooled,
+    exchange_dns_quic_candidates, exchange_system_dns_query, select_name_server_indices,
+    CachingDnsResolver, CompiledNameServerPolicies, ConfiguredDnsResolver, DnsConnectionPools,
+    DnsHttpsDialer, DnsLookup, DnsQueryDispatch, DnsQueryMetadata, DnsQueryStrategy,
+    DnsQueryTransport, DnsQueryTransportKind, DnsResolver, FakeAddressSource, FakeDnsPolicy,
+    FakeDnsSplit, FakeIpv4Error, FakeSplitDnsResolver, NameServer, NameServerPolicy,
     NameServerTransport, SystemDnsResolver, SystemRouteDnsResolver,
 };
+pub use dns_pool::{DnsConnectionKey, DnsConnectionRoute};
 pub use ghostlane_runtime::{memory_class, set_memory_class, MemoryClass};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
 pub use httpupgrade_key_fallback::{HttpUpgradeKeyEvent, HttpUpgradeKeyReport, Refusal};
@@ -79,8 +88,8 @@ pub use memory_budget::{
     byte_budget, byte_budget_usage, reset_byte_budget_peak, set_byte_budget, ByteBudgetSettings,
     ByteBudgetUsage,
 };
-pub use network_change::{NetworkChanges, NetworkResets};
-pub(crate) use penetrating_tls::{CapturedStream, Carrier, PenetratingTlsStream, ServerReadLog};
+pub use network_change::NetworkChanges;
+pub(crate) use penetrating_tls::{Carrier, PenetratingTlsStream};
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_hello_fallback::{RealityHelloEvent, RealityHelloReport, ShortHelloVerdict};
 pub use reality_runtime::{
@@ -94,13 +103,17 @@ pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
 #[cfg(windows)]
 pub use socket_options::windows as windows_interface;
 pub use socket_options::{
-    CustomSocketOption, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
-    DEFAULT_TCP_KEEPALIVE_SECS,
+    concerns_one_datagram, CustomSocketOption, SocketOptions, SocketOptionsProtector,
+    SocketOptionsReport, DEFAULT_TCP_KEEPALIVE_SECS,
 };
-pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
+pub use system_records::{
+    is_domain_name, ConfiguredRecordResolver, RecordResolver, RecordResolverSlot, RecordServer,
+    SrvRecord, SystemRecordResolver,
+};
 pub use tls::{
     browser_tls_client_hello_bytes, plain_tls_client_hello_bytes, TlsConnector, WarpTls,
 };
+pub(crate) use tls_stream::{ClientTlsStream, ServerReadLog};
 pub use utls_profiles::draw_modern_fingerprint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +396,18 @@ pub trait ResolvedTcpConnector: Send + Sync {
         candidates: &[SocketAddr],
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, TransportError>;
+
+    /// Looks the next server's name up for a dial through this connector as
+    /// the hop it leads to would: no addresses when the far end looks the
+    /// name up itself, `None` to leave the lookup to the caller.
+    async fn lookup_server(
+        &self,
+        _domain: &str,
+        _port: u16,
+        _resolver: &dyn DnsResolver,
+    ) -> Option<Result<Vec<SocketAddr>, TransportError>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +481,20 @@ pub trait SocketProtector: Send + Sync {
     fn protect_to(&self, socket: SocketHandle, peer: SocketAddr) -> io::Result<()> {
         let _ = peer;
         self.protect(socket)
+    }
+
+    /// Asked when the system refused to connect a TCP socket this protector
+    /// was handed for `peer`: it may make `socket`, a fresh one, ready for one
+    /// more dial, in another way. An error ends the dial: by default it is
+    /// `refusal`, the system's own.
+    fn protect_again(
+        &self,
+        socket: SocketHandle,
+        peer: SocketAddr,
+        refusal: io::Error,
+    ) -> io::Result<()> {
+        let _ = (socket, peer);
+        Err(refusal)
     }
 
     /// Whether TCP sockets ask for Multipath TCP, as Go's
@@ -644,18 +683,31 @@ pub async fn connect_tcp_stream(
             .await
             .map_err(TransportError::Tcp)?,
         Some(socket_protector) => {
-            let socket = if addr.is_ipv4() {
-                TcpSocket::new_v4()
-            } else {
-                TcpSocket::new_v6()
-            }
-            .map_err(TransportError::Tcp)?;
+            let fresh = || {
+                if addr.is_ipv4() {
+                    TcpSocket::new_v4()
+                } else {
+                    TcpSocket::new_v6()
+                }
+                .map_err(TransportError::Tcp)
+            };
 
+            let socket = fresh()?;
             socket_protector
                 .protect_to(SocketHandle::from_tcp_socket(&socket), addr)
                 .map_err(TransportError::SocketProtection)?;
-
-            socket.connect(addr).await.map_err(TransportError::Tcp)?
+            match socket.connect(addr).await {
+                Ok(stream) => stream,
+                Err(refusal) => {
+                    let Ok(socket) = fresh() else {
+                        return Err(TransportError::Tcp(refusal));
+                    };
+                    socket_protector
+                        .protect_again(SocketHandle::from_tcp_socket(&socket), addr, refusal)
+                        .map_err(TransportError::Tcp)?;
+                    socket.connect(addr).await.map_err(TransportError::Tcp)?
+                }
+            }
         }
     };
 
@@ -695,11 +747,28 @@ pub(crate) fn canonicalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Windows alone reports to an unconnected socket what became of a datagram it
+/// sent. One that cannot be told not to is left to its reader
+/// ([`concerns_one_datagram`]).
+fn ignore_refusals(socket: &StdUdpSocket) {
+    #[cfg(windows)]
+    let _ =
+        socket_options::windows::ignore_refusals(SocketHandle::from_std_udp_socket(socket).raw());
+    #[cfg(not(windows))]
+    let _ = socket;
+}
+
 /// Protect a bound UDP socket before async registration or any network I/O.
+///
+/// Every carrier's socket comes through here (or
+/// [`protect_std_udp_socket_to`]) and outlives the network's answer to one of
+/// its datagrams: Windows is told to keep those to itself. The sockets of one
+/// DNS question go through [`protect_udp_socket`] and hear them, as a quick no.
 pub fn protect_std_udp_socket(
     socket: &StdUdpSocket,
     socket_protector: Option<&dyn SocketProtector>,
 ) -> Result<(), TransportError> {
+    ignore_refusals(socket);
     if let Some(protector) = socket_protector {
         protector
             .protect(SocketHandle::from_std_udp_socket(socket))
@@ -728,6 +797,7 @@ pub fn protect_std_udp_socket_to(
     peer: SocketAddr,
     socket_protector: Option<&dyn SocketProtector>,
 ) -> Result<(), TransportError> {
+    ignore_refusals(socket);
     if let Some(protector) = socket_protector {
         protector
             .protect_to(SocketHandle::from_std_udp_socket(socket), peer)

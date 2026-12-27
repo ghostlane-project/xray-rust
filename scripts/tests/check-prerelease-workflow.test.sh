@@ -128,7 +128,7 @@ done
 
 rc_interop_job="$(job_body rc-interop)"
 [[ -n "$rc_interop_job" ]] || die "RC interoperability job is missing"
-grep -Fxq '          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9' <<<"$rc_interop_job" || \
+grep -Fxq '          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349' <<<"$rc_interop_job" || \
   die "RC interoperability does not pin the audited Xray-core commit"
 grep -Fxq '        run: bash scripts/check-rc-interop.sh' <<<"$rc_interop_job" || \
   die "RC interoperability script is not part of the tag workflow"
@@ -250,7 +250,7 @@ grep -Fxq '            --name "$EVIDENCE_PROFILE-release-evidence-$CANDIDATE_COM
   die "release boundary does not download the profile's evidence artifact"
 grep -Fxq '          archive="$RUNNER_TEMP/release-evidence/$EVIDENCE_PROFILE-release-evidence.zip"' <<<"$evidence_job" || \
   die "release boundary does not revalidate the profile's evidence archive"
-for release in 0.6.0:v06 0.7.0:v07 0.8.1:v08 0.9.0:v09 0.10.0:v010; do
+for release in 0.6.0:v06 0.7.0:v07 0.8.1:v08 0.9.0:v09 0.10.0:v010 0.11.0:v011; do
   profile="$(bash "$WORKSPACE_ROOT/scripts/release-evidence-profile.sh" "v${release%%:*}")"
   [[ "$profile" == "${release##*:}" ]] || die "v${release%%:*} selects evidence profile $profile"
   evidence_workflow="$WORKSPACE_ROOT/.github/workflows/$profile-release-evidence.yml"

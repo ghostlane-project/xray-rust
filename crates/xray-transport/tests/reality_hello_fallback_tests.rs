@@ -67,8 +67,8 @@ static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn forget_everything() {
     TransportDialer::system()
         .expect("the system dialer")
-        .network_resets()
-        .reset();
+        .network_changes()
+        .retire_pooled();
     assert_eq!(remembered_servers(), 0);
 }
 
@@ -884,8 +884,8 @@ async fn a_network_reset_forgets_the_server_and_the_hybrid_hello_is_tried_again(
     // with the one that dialed.
     TransportDialer::system()
         .expect("the system dialer")
-        .network_resets()
-        .reset();
+        .network_changes()
+        .retire_pooled();
     assert_eq!(remembered_servers(), 0);
 
     drop(client.dial(&route).await.expect("the fallback connects"));
@@ -917,7 +917,7 @@ async fn a_dial_under_way_at_a_network_reset_remembers_nothing() {
             !relay.flights().is_empty()
         })
         .await;
-        client.dialer.network_resets().reset();
+        client.dialer.network_changes().retire_pooled();
     });
     drop(dialed.expect("the fallback connects"));
     assert_eq!(client.events(), [fallback_used(&route, STALL)]);
@@ -954,7 +954,7 @@ async fn the_memory_stays_within_its_capacity() {
     }
     assert_eq!(remembered_servers(), REALITY_HELLO_MEMORY_CAPACITY);
 
-    client.dialer.network_resets().reset();
+    client.dialer.network_changes().retire_pooled();
     assert_eq!(remembered_servers(), 0);
 }
 

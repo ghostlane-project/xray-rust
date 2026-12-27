@@ -28,7 +28,7 @@ impl DomainMatcher {
 }
 
 /// Selects how `full:` and `domain:` patterns are normalized when compiled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainNameMode {
     /// Routing targets match label-exactly: a trailing dot on either side is
     /// significant, as in [`DomainMatcher::matches`].
@@ -83,6 +83,12 @@ impl RegexMatcher {
         self.regex.is_match(text)
     }
 
+    /// Returns the first match in `text` as written, without lowercasing,
+    /// as Go's `regexp.FindString` does.
+    pub fn find<'a>(&self, text: &'a str) -> Option<&'a str> {
+        self.regex.find(text).map(|matched| matched.as_str())
+    }
+
     /// Matches the ASCII-lowercased domain; the pattern itself is not
     /// lowercased and carries no case-insensitive flag.
     pub fn matches(&self, domain: &str) -> bool {
@@ -116,20 +122,22 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 /// Label-boundary suffix test shared with [`DomainMatcher::Suffix`]:
 /// `suffix` matches `domain` itself or any `<label>.suffix`, ASCII
-/// case-insensitively.
+/// case-insensitively. A suffix that starts with `.` also matches when those
+/// bytes are a final suffix, so `.example.com` matches `www.example.com` and
+/// not `example.com`.
 pub fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
     if domain.eq_ignore_ascii_case(suffix) {
         return true;
     }
-
     if domain.len() <= suffix.len() {
         return false;
     }
-
-    let boundary_index = domain.len() - suffix.len() - 1;
     let domain_bytes = domain.as_bytes();
-    domain_bytes[boundary_index] == b'.'
-        && domain_bytes[boundary_index + 1..].eq_ignore_ascii_case(suffix.as_bytes())
+    let suffix_bytes = suffix.as_bytes();
+    let tail = &domain_bytes[domain.len() - suffix.len()..];
+    let at_boundary = domain_bytes[domain.len() - suffix.len() - 1] == b'.';
+    let leading_dot = suffix_bytes.first() == Some(&b'.');
+    (at_boundary || leading_dot) && tail.eq_ignore_ascii_case(suffix_bytes)
 }
 
 #[cfg(test)]

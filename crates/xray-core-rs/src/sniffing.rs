@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::Aes128;
@@ -34,6 +35,56 @@ const QUIC_INITIAL_IV_LEN: usize = 12;
 const QUIC_INITIAL_HP_LEN: usize = 16;
 const QUIC_TAG_LEN: usize = 16;
 const QUIC_HP_SAMPLE_LEN: usize = 16;
+/// The ordinary inspection budget. A TLS record may grow it once its length is known.
+pub(crate) const TCP_SNIFF_BUFFER_SIZE: usize = 8 * 1024;
+const TLS_PLAINTEXT_LIMIT: usize = 16 * 1024;
+
+/// How many of a TCP flow's first bytes the sniffers may hold: the ordinary
+/// budget, or a whole TLS record up to the plaintext limit once its header
+/// says so. The header test is Xray-core's (`IsValidTLSVersion` in
+/// `common/protocol/tls/sniff.go`): a handshake record with major version 3,
+/// any minor, as [`tls_record`] reads it.
+pub(crate) fn tcp_sniff_limit(prefix: &[u8]) -> usize {
+    match prefix {
+        [0x16, 3, _, hi, lo, ..] => {
+            let length = usize::from(u16::from_be_bytes([*hi, *lo]));
+            if length <= TLS_PLAINTEXT_LIMIT {
+                return TCP_SNIFF_BUFFER_SIZE.max(5 + length);
+            }
+            TCP_SNIFF_BUFFER_SIZE
+        }
+        _ => TCP_SNIFF_BUFFER_SIZE,
+    }
+}
+
+/// Appends what the sniffers may inspect of `segment` to `buffer` and says
+/// whether the buffer reached its budget. The TLS header that decides the
+/// budget is taken first, so a segment past the budget is never copied
+/// beyond it: a large first segment that is not a TLS record does not grow
+/// the buffer past the ordinary budget.
+pub(crate) fn append_tcp_sniff_segment(buffer: &mut bytes::BytesMut, segment: &[u8]) -> bool {
+    const TLS_HEADER_LEN: usize = 5;
+    let header = segment
+        .len()
+        .min(TLS_HEADER_LEN.saturating_sub(buffer.len()));
+    buffer.extend_from_slice(&segment[..header]);
+    let limit = tcp_sniff_limit(buffer);
+    let rest = &segment[header..];
+    let inspected = rest.len().min(limit.saturating_sub(buffer.len()));
+    buffer.extend_from_slice(&rest[..inspected]);
+    buffer.len() >= limit
+}
+
+/// How long the inbound and TUN readers wait for a TCP flow's first bytes
+/// before routing it on its original destination: Xray-core's dispatcher
+/// gives its sniffer 200 ms in all. A protocol in which the server speaks
+/// first waits this long before it is dialed.
+pub(crate) const TCP_SNIFF_WAIT: Duration = Duration::from_millis(200);
+/// The most prefixes of a TCP payload the fuzz entry point sniffs. Each call
+/// reads its prefix from the start, so a byte at a time over a whole buffer
+/// is quadratic.
+#[cfg(feature = "fuzzing")]
+const FUZZ_TCP_PREFIXES_MAX: usize = 256;
 /// Xray-core reassembles at most 32767 bytes of Initial CRYPTO data.
 pub(crate) const QUIC_MAX_CRYPTO_STREAM_SIZE: usize = 32_767;
 /// Chrome scatters a ClientHello over a handful of CRYPTO frames; more
@@ -132,10 +183,6 @@ pub(crate) fn should_sniff_udp(
                 .iter()
                 .any(|override_kind| matches!(override_kind, SniffingDestination::Quic)))
 }
-
-/// How long an inbound waits for a TCP flow's first bytes before it goes on
-/// without a name: the deadline of Xray-core's dispatcher.
-pub(crate) const TCP_SNIFF_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What sniffing a TCP flow's first bytes found once it is over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -277,6 +324,9 @@ fn tls_record(payload: &[u8]) -> TlsRecord {
         return TlsRecord::Partial;
     }
     let length = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
+    if length > TLS_PLAINTEXT_LIMIT {
+        return TlsRecord::NotTls;
+    }
     if payload.len() < 5 + length {
         TlsRecord::Partial
     } else {
@@ -358,6 +408,12 @@ fn override_target(
         .contains(&kind)
         .then(|| sniffed_target(config, original, domain, kind))
         .flatten()
+}
+
+/// A datagram without a QUIC long header or a uTP SYN cannot start
+/// either UDP sniffer. Leave any decryption to the flow's task.
+pub(crate) fn may_sniff_udp_payload(datagram: &[u8]) -> bool {
+    is_utp_syn(datagram) || parse_quic_long_header(datagram).is_some()
 }
 
 /// What sniffing the first datagrams of a UDP flow has established.
@@ -676,6 +732,68 @@ pub fn sniff_quic_initial_sni_for_fuzzing<'a>(
         }
     }
     None
+}
+
+/// Exercises the TCP sniffers (HTTP, TLS ClientHello, BitTorrent) and the
+/// first-datagram UDP sniffers (QUIC, uTP) on `payload`, as a flow's reader
+/// feeds them: the TCP sniffers within their inspection budget,
+/// every prefix the flags pick and then all of them, the UDP sniffers on the
+/// whole payload. A domain a sniffer names must be one a target can carry.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn sniff_initial_payload_for_fuzzing(flags: u8, payload: &[u8]) {
+    let config = InboundSniffingConfig {
+        enabled: true,
+        dest_override: vec![
+            SniffingDestination::Http,
+            SniffingDestination::Tls,
+            SniffingDestination::Quic,
+        ],
+        metadata_only: false,
+        route_only: flags & 1 != 0,
+        ..Default::default()
+    };
+    let address = TargetAddr::Ip(IpAddr::from([192, 0, 2, 1]));
+    let tcp = Target::new(address.clone(), 443, xray_routing::Network::Tcp);
+    let record_attributes = flags & 2 != 0;
+    // A step of one byte over libFuzzer's 64 KiB inputs, with an HTTP method
+    // and no blank line to end the headers, took quadratic time past its
+    // per-input timeout under ASan. A reader stops at the sniff buffer, and
+    // a longer payload widens the step to keep the prefixes few.
+    let tcp_payload = &payload[..payload.len().min(tcp_sniff_limit(payload))];
+    let step = (usize::from(flags >> 2) + 1).max(tcp_payload.len().div_ceil(FUZZ_TCP_PREFIXES_MAX));
+    let check = |sniffed: Option<&Sniffed>| {
+        if let Some(SniffedTarget { route_target, .. }) =
+            sniffed.and_then(|sniffed| sniffed.target.as_ref())
+        {
+            let TargetAddr::Domain(domain) = &route_target.addr else {
+                panic!("a sniffed target is not a domain");
+            };
+            assert!(!domain.is_empty() && !domain.contains(char::is_whitespace));
+        }
+    };
+    let mut end = step.min(tcp_payload.len());
+    loop {
+        let complete = end == tcp_payload.len();
+        match sniff_tcp_initial_payload(
+            &config,
+            &tcp,
+            &tcp_payload[..end],
+            complete,
+            record_attributes,
+        ) {
+            TcpSniff::Done(done) => {
+                check(done.sniffed.as_ref());
+                break;
+            }
+            TcpSniff::NeedMore if complete => panic!("a complete payload needs more"),
+            TcpSniff::NeedMore => end = (end + step).min(tcp_payload.len()),
+        }
+    }
+    let udp = Target::new(address, 443, xray_routing::Network::Udp);
+    if let UdpSniffProgress::Done(sniffed) = UdpSniffer::new(&config, &udp).feed(payload) {
+        check(sniffed.as_ref());
+    }
 }
 
 enum QuicSniff {
@@ -1544,6 +1662,77 @@ mod tests {
             TargetAddr::Domain("routed.example".to_owned())
         );
         assert_eq!(sniffed.protocol, SniffingDestination::Http);
+    }
+
+    #[test]
+    fn tls_sniff_budget_follows_xrays_major_version_check() {
+        // Xray-core sniffs any record whose major version is 3, so the
+        // budget grows for every minor, not just 3.1 to 3.4.
+        for minor in [0, 1, 4, 5, 0xff] {
+            assert_eq!(
+                tcp_sniff_limit(&[0x16, 3, minor, 0x30, 0x00]),
+                5 + 0x3000,
+                "3.{minor}"
+            );
+        }
+        assert_eq!(
+            tcp_sniff_limit(&[0x16, 2, 1, 0x30, 0x00]),
+            TCP_SNIFF_BUFFER_SIZE
+        );
+        assert_eq!(
+            tcp_sniff_limit(&[0x16, 3, 1, 0x50, 0x00]),
+            TCP_SNIFF_BUFFER_SIZE
+        );
+        assert_eq!(
+            tcp_sniff_limit(&[0x16, 3, 1, 0x00, 0x10]),
+            TCP_SNIFF_BUFFER_SIZE
+        );
+    }
+
+    #[test]
+    fn a_large_first_segment_is_copied_only_up_to_its_budget() {
+        let mut buffer = bytes::BytesMut::with_capacity(TCP_SNIFF_BUFFER_SIZE);
+        assert!(append_tcp_sniff_segment(&mut buffer, &[b'x'; 12 * 1024]));
+        assert_eq!(buffer.len(), TCP_SNIFF_BUFFER_SIZE);
+        assert_eq!(buffer.capacity(), TCP_SNIFF_BUFFER_SIZE, "buffer grew");
+
+        // A TLS header split over segments still sets the record's budget.
+        let mut record = vec![0x16, 3, 3, 0x30, 0x00];
+        record.resize(5 + 0x3000 + 100, 1);
+        let mut buffer = bytes::BytesMut::with_capacity(TCP_SNIFF_BUFFER_SIZE);
+        assert!(!append_tcp_sniff_segment(&mut buffer, &record[..3]));
+        assert!(!append_tcp_sniff_segment(&mut buffer, &record[3..9000]));
+        assert!(append_tcp_sniff_segment(&mut buffer, &record[9000..]));
+        assert_eq!(buffer.as_ref(), &record[..5 + 0x3000]);
+    }
+
+    #[tokio::test]
+    async fn tls_sniffing_reads_the_complete_record_within_the_wire_limit() {
+        let host = "tls.example";
+        let base_len = tls_client_hello_handshake_with_padding_and_sni(1, host).len() - 1;
+        for length in [8187, 8188, TLS_PLAINTEXT_LIMIT, TLS_PLAINTEXT_LIMIT + 1] {
+            let hello = tls_client_hello_handshake_with_padding_and_sni(length - base_len, host);
+            assert_eq!(hello.len(), length);
+            let mut record = vec![22, 3, 1];
+            record.extend_from_slice(&(length as u16).to_be_bytes());
+            record.extend_from_slice(&hello);
+            let (prefix, sniffed) = crate::socks::read_tcp_sniff_payload(
+                &mut record.as_slice(),
+                &sniffing_config(true),
+                &original_ip_target(),
+                false,
+            )
+            .await;
+            if length <= TLS_PLAINTEXT_LIMIT {
+                assert_eq!(prefix.as_ref(), record.as_slice());
+                assert_eq!(
+                    sniffed.sniffed.unwrap().target.unwrap().route_target.addr,
+                    TargetAddr::Domain(host.into())
+                );
+            } else {
+                assert!(sniffed.sniffed.is_none());
+            }
+        }
     }
 
     #[test]

@@ -11,8 +11,14 @@ gate and publishes the GitHub prerelease itself.
 
 ## Core
 
-1. **Release commit.** Bump the workspace version, date the changelog section,
-   regenerate the configuration contract
+1. **Release commit.** Bump the workspace version, fold the changelog entries
+   into the dated section with
+   `python3 scripts/changelog.py release X.Y.Z YYYY-MM-DD` (it writes the
+   section into `CHANGELOG.md` from the files in `changelog.d/` and the
+   entries already under Unreleased, then deletes those files; tag CI fails
+   while any remain; for a later candidate, the same command folds the fixes'
+   new files into the top of that section and keeps its date), regenerate the
+   configuration contract
    (`cargo run -p xray-config --example config_contract > docs/config-contract.json`)
    and merge. That commit is the candidate; every later step binds to its
    revision and tree.
@@ -25,7 +31,10 @@ gate and publishes the GitHub prerelease itself.
    the newest passing run.
 3. **Device evidence.** Collect it on the candidate, then dispatch the
    `vXY-release-evidence.yml` workflow for the minor version on the candidate
-   with the archive URL and SHA-256.
+   with the archive URL and SHA-256. From 0.12 the performance part is the
+   `perf-gate` artifact that `scripts/run-perf-gate.py` writes on the candidate
+   ([v0.12 evidence](v012-release-evidence.md)); up to 0.11 it was the release
+   comparison and the protocol suite of that release's evidence page.
 4. **Publish the evidence on `main`**: `docs/releases/vX.Y.Z-owner-decisions.json`,
    `vX.Y.Z-device-evidence.json` and `.zip`, and the dated report directory under
    `docs/device-results/`.

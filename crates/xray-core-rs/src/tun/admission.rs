@@ -73,7 +73,7 @@ impl UdpAdmission {
             ..
         }) = self.entries.get_mut(&key)
         {
-            *generation = flows.get(&key).map(|flow| flow.generation);
+            *generation = flows.get(&key).map(|flow| flow.generation & !UDP_JOINED);
         }
     }
 
@@ -98,7 +98,7 @@ impl UdpAdmission {
         let stale = self.entries.get(&key).is_some_and(|entry| {
             now.duration_since(entry.last_seen) >= UDP_IDLE_TIMEOUT
                 || matches!(entry.decision, Decision::Allowed { generation: Some(generation) }
-                    if flows.get(&key).is_none_or(|flow| flow.generation != generation))
+                    if flows.get(&key).is_none_or(|flow| flow.generation & !UDP_JOINED != generation))
         });
         if stale {
             let removed = self.entries.remove(&key);
@@ -121,7 +121,7 @@ impl UdpAdmission {
                     if packets.len() < MAX_PACKETS_PER_FLOW
                         && self.buffered_bytes + packet.len() <= MAX_BUFFERED_BYTES
                     {
-                        packets.push(packet.clone());
+                        packets.push(Bytes::copy_from_slice(packet));
                         self.buffered_bytes += packet.len();
                     }
                     false
@@ -147,7 +147,9 @@ impl UdpAdmission {
             Entry {
                 id,
                 last_seen: now,
-                decision: Decision::Pending(vec![packet.clone()]),
+                // A copy, so a held packet does not keep its whole TUN read
+                // buffer alive while the host decides.
+                decision: Decision::Pending(vec![Bytes::copy_from_slice(packet)]),
             },
         );
         false

@@ -115,11 +115,14 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     use serde_json::{json, Map};
 
     use super::*;
+    use crate::escape::Escape;
+    use crate::moves::leaving_from;
 
     fn bind(interface: &str, more: Map<String, serde_json::Value>) -> Bind {
         Bind {
@@ -233,9 +236,14 @@ mod tests {
 
     /// The interface the system's default route leaves by. `route`'s answer
     /// goes through a file: `events.rs` is the only source that may name the
-    /// standard output, and a source test holds it to that.
+    /// standard output, and a source test holds it to that. Each call has a
+    /// file of its own: the tests of a process run side by side, and one took
+    /// the file away before the other had read it.
     fn default_interface() -> String {
-        let file = std::env::temp_dir().join(format!("escape-macos-route-{}", std::process::id()));
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let file =
+            std::env::temp_dir().join(format!("escape-macos-route-{}-{call}", std::process::id()));
         let status = Command::new("sh")
             .arg("-c")
             .arg("route -n get default > \"$1\"")
@@ -320,5 +328,17 @@ mod tests {
             connects(&fd, peer, Duration::from_secs(8))
         });
         assert!(reached, "no address answered through {interface}");
+    }
+
+    /// What `moves.rs` asks: by the interface of the default route, a socket
+    /// would leave from the address an unbound one is given.
+    #[test]
+    fn a_bound_socket_is_given_its_interfaces_address() {
+        let interface = default_interface();
+        let binder = open(&bind(&interface, Map::new()), &quiet()).expect("the default interface");
+        let bound = Escape::with_binder(interface, binder);
+        let address = leaving_from(None);
+        assert!(address.is_some(), "the machine has a network");
+        assert_eq!(leaving_from(Some(&bound)), address);
     }
 }

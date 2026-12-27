@@ -191,7 +191,6 @@ impl PipeLink {
 
     async fn join(&self) -> io::Result<(OwnedReadHalf, CancellationToken)> {
         let stream = net::dial_tcp_host_with(&self.addr, Some(SEND_HIGH_WATER)).await?;
-        stream.set_nodelay(true)?;
         let (read, mut half) = stream.into_split();
         let mut buf = Vec::with_capacity(FRAME_HEADER + MAX_PAYLOAD);
         frame_into(&mut buf, KIND_JOIN, self.room.as_bytes())?;

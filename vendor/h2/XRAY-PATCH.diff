@@ -1,3 +1,140 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -139,32 +139,6 @@
+ ]
+ 
+ [[package]]
+-name = "h2"
+-version = "0.4.20"
+-dependencies = [
+- "atomic-waker",
+- "bytes",
+- "env_logger",
+- "fnv",
+- "futures-core",
+- "futures-sink",
+- "hex",
+- "http",
+- "indexmap",
+- "quickcheck",
+- "rand 0.8.7",
+- "serde",
+- "serde_json",
+- "slab",
+- "tokio",
+- "tokio-rustls",
+- "tokio-util",
+- "tracing",
+- "walkdir",
+- "webpki-roots",
+-]
+-
+-[[package]]
+ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -702,6 +676,32 @@
+ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+ 
+ [[package]]
++name = "xray-h2"
++version = "0.4.2001"
++dependencies = [
++ "atomic-waker",
++ "bytes",
++ "env_logger",
++ "fnv",
++ "futures-core",
++ "futures-sink",
++ "hex",
++ "http",
++ "indexmap",
++ "quickcheck",
++ "rand 0.8.7",
++ "serde",
++ "serde_json",
++ "slab",
++ "tokio",
++ "tokio-rustls",
++ "tokio-util",
++ "tracing",
++ "walkdir",
++ "webpki-roots",
++]
++
++[[package]]
+ name = "zerocopy"
+ version = "0.8.55"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,8 +12,8 @@
+ [package]
+ edition = "2021"
+ rust-version = "1.63"
+-name = "h2"
+-version = "0.4.20"
++name = "xray-h2"
++version = "0.4.2001"
+ authors = [
+     "Carl Lerche <me@carllerche.com>",
+     "Sean McArthur <sean@seanmonstar.com>",
+@@ -22,14 +22,16 @@
+ exclude = [
+     "fixtures/**",
+     "ci/**",
++    "Cargo.toml.orig",
++    ".cargo_vcs_info.json",
+ ]
+ autolib = false
+ autobins = false
+ autoexamples = false
+ autotests = false
+ autobenches = false
+-description = "An HTTP/2 client and server"
+-documentation = "https://docs.rs/h2"
++description = "A fork of h2 0.4.20 with client options for Go's stream WINDOW_UPDATE policy and request header block, a wait for the server's SETTINGS, and a receive window grant for one stream."
++documentation = "https://docs.rs/xray-h2"
+ readme = "README.md"
+ keywords = [
+     "http",
+@@ -42,7 +44,7 @@
+     "network-programming",
+ ]
+ license = "MIT"
+-repository = "https://github.com/hyperium/h2"
++repository = "https://github.com/aimalygin/xray-rust"
+ 
+ [package.metadata.docs.rs]
+ features = ["stream"]
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,25 @@
++# xray-h2
++
++xray-h2 is a fork of [h2](https://github.com/hyperium/h2) 0.4.20, published for
++[xray-rust](https://github.com/aimalygin/xray-rust). It is not affiliated with
++or endorsed by the h2 project: please report its bugs
++[to xray-rust](https://github.com/aimalygin/xray-rust/issues), not upstream.
++
++The library is still named `h2`:
++
++```toml
++h2 = { package = "xray-h2", version = "0.4.2001" }
++```
++
++The patch number of a version is h2's patch release times 100 plus the
++fork's release: `0.4.2001` is h2 0.4.20, fork release 1.
++`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
++is the whole difference from the crates.io archive of h2 0.4.20.
++
++Everything below is upstream's own README.
++
++---
++
+ # H2
+ 
+ A Tokio aware, HTTP/2 client & server implementation for Rust.
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -348,6 +348,23 @@
@@ -1671,16 +1808,53 @@
              // Queue the stream for sending the WINDOW_UPDATE frame.
              self.pending_window_updates.push(stream);
  
-@@ -492,8 +546,6 @@
+@@ -492,6 +546,45 @@
                  task.wake();
              }
          }
--
--        Ok(())
-     }
++    }
++
++    /// Raises the stream's receive window by `capacity` beyond what it has
++    /// received, as a WINDOW_UPDATE may at any time (RFC 9113 6.9): the
++    /// update is queued as `release_capacity` queues one, and the connection
++    /// window is left alone.
++    pub fn grant_capacity(
++        &mut self,
++        capacity: WindowSize,
++        stream: &mut store::Ptr,
++        task: &mut Option<Waker>,
++    ) -> Result<(), UserError> {
++        tracing::trace!("grant_capacity; size={}", capacity);
++
++        // The window the peer would see once the update is sent.
++        let granted = stream
++            .recv_flow
++            .available()
++            .add(capacity)
++            .map_err(|_| UserError::ReleaseCapacityTooBig)?;
++        if granted.as_size() > MAX_WINDOW_SIZE {
++            return Err(UserError::ReleaseCapacityTooBig);
++        }
++        stream
++            .recv_flow
++            .assign_capacity(capacity)
++            .map_err(|_| UserError::ReleaseCapacityTooBig)?;
++
++        if stream
++            .recv_flow
++            .unclaimed_capacity_at(self.stream_window_update_threshold)
++            .is_some()
++        {
++            self.pending_window_updates.push(stream);
++
++            if let Some(task) = task.take() {
++                task.wake();
++            }
++        }
  
-     /// Release any unclaimed capacity for a closed stream.
-@@ -1159,6 +1211,7 @@
+         Ok(())
+     }
+@@ -1159,6 +1252,7 @@
          T: AsyncWrite + Unpin,
          B: Buf,
      {
@@ -1688,7 +1862,7 @@
          loop {
              // Ensure the codec has capacity
              if !dst.has_send_capacity() {
-@@ -1186,7 +1239,7 @@
+@@ -1186,7 +1280,7 @@
                  }
  
                  // TODO: de-dup
@@ -1697,7 +1871,7 @@
                      // Create the WINDOW_UPDATE frame
                      let frame = frame::WindowUpdate::new(stream.id, incr);
  
-@@ -1273,6 +1326,66 @@
+@@ -1273,6 +1367,51 @@
  mod tests {
      use super::*;
  
@@ -1705,7 +1879,10 @@
 +    /// up released bytes the connection still gets back.
 +    #[test]
 +    fn one_streams_window_grows_and_shrinks_beside_the_connections() {
-+        let config = config();
++        let config = Config {
++            local_stream_window_update_threshold: None,
++            ..config()
++        };
 +        let mut recv = Recv::new(peer::Dyn::Client, &config);
 +        let mut store = Store::new();
 +        let mut stream = store.insert(
@@ -1743,11 +1920,29 @@
 +            .is_err());
 +    }
 +
+     #[test]
+     fn clear_recv_buffer_caps_capacity_before_overflow() {
+         const FRAME_LEN: usize = 1 << 20;
+@@ -1291,6 +1430,7 @@
+             remote_max_initiated: None,
+             local_max_error_reset_streams: None,
+             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
++            local_stream_window_update_threshold: None,
+         };
+         let mut recv = Recv::new(peer::Dyn::Server, &config);
+         let mut store = Store::new();
+@@ -1319,6 +1459,129 @@
+         assert_eq!(stream.in_flight_recv_data, 0);
+         assert_eq!(recv.in_flight_data, 0);
+     }
++
++    use crate::proto::streams::store::Resolve;
++
 +    fn config() -> Config {
 +        Config {
 +            initial_max_send_streams: 0,
 +            local_max_buffer_size: 0,
-+            local_next_stream_id: 2.into(),
++            local_next_stream_id: 1.into(),
 +            local_push_enabled: false,
 +            extended_connect_protocol_enabled: false,
 +            local_reset_duration: Duration::ZERO,
@@ -1757,21 +1952,115 @@
 +            remote_max_initiated: None,
 +            local_max_error_reset_streams: None,
 +            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
-+            local_stream_window_update_threshold: None,
++            local_stream_window_update_threshold: Some(4096),
 +        }
 +    }
 +
-     #[test]
-     fn clear_recv_buffer_caps_capacity_before_overflow() {
-         const FRAME_LEN: usize = 1 << 20;
-@@ -1291,6 +1404,7 @@
-             remote_max_initiated: None,
-             local_max_error_reset_streams: None,
-             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
-+            local_stream_window_update_threshold: None,
-         };
-         let mut recv = Recv::new(peer::Dyn::Server, &config);
-         let mut store = Store::new();
++    /// A client stream whose response HEADERS arrived, on a connection whose
++    /// window is large enough for anything the tests send.
++    fn open_stream(recv: &mut Recv, store: &mut Store) -> store::Key {
++        let id = StreamId::from(1);
++        let mut stream = store.insert(id, Stream::new(id, 0, DEFAULT_INITIAL_WINDOW_SIZE));
++        stream.state.send_open(true).unwrap();
++        let headers = frame::Headers::new(
++            id,
++            frame::Pseudo::response(http::StatusCode::OK),
++            HeaderMap::new(),
++        );
++        stream.state.recv_open(&headers).unwrap();
++        recv.flow.inc_window(1 << 30).unwrap();
++        recv.flow.assign_capacity(1 << 30).unwrap();
++        stream.key()
++    }
++
++    /// What `send_stream_window_updates` does for one stream: the update the
++    /// stream has due, applied to the window the peer sees.
++    fn send_update(recv: &mut Recv, stream: &mut store::Ptr) -> Option<WindowSize> {
++        let _ = recv;
++        let incr = stream.recv_flow.unclaimed_capacity_at(Some(4096))?;
++        stream.recv_flow.inc_window(incr).unwrap();
++        Some(incr)
++    }
++
++    fn data(len: usize) -> frame::Data {
++        frame::Data::new(StreamId::from(1), Bytes::from(vec![0; len]))
++    }
++
++    #[test]
++    fn a_granted_window_is_announced_and_bounds_what_is_accepted() {
++        let mut recv = Recv::new(peer::Dyn::Client, &config());
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++        let init = DEFAULT_INITIAL_WINDOW_SIZE as usize;
++
++        recv.grant_capacity(1 << 20, &mut stream, &mut None).unwrap();
++        assert!(stream.is_pending_window_update, "the update is queued");
++        assert_eq!(send_update(&mut recv, &mut stream), Some(1 << 20));
++
++        // Up to the raised window is accepted; one byte more is not.
++        let window = init + (1 << 20);
++        recv.recv_data(data(window - 1), &mut stream).unwrap();
++        recv.recv_data(data(1), &mut stream).unwrap();
++        let error = recv.recv_data(data(1), &mut stream).unwrap_err();
++        assert!(matches!(
++            error,
++            Error::Reset(_, Reason::FLOW_CONTROL_ERROR, _)
++        ));
++
++        // Releasing what was received still works, and is announced again.
++        recv.release_capacity(window as WindowSize, &mut stream, &mut None)
++            .unwrap();
++        assert_eq!(stream.in_flight_recv_data, 0);
++        assert_eq!(send_update(&mut recv, &mut stream), Some(window as WindowSize));
++    }
++
++    #[test]
++    fn a_grant_past_the_largest_window_is_refused() {
++        let mut recv = Recv::new(peer::Dyn::Client, &config());
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++
++        let room = MAX_WINDOW_SIZE - DEFAULT_INITIAL_WINDOW_SIZE;
++        assert!(recv.grant_capacity(room + 1, &mut stream, &mut None).is_err());
++        recv.grant_capacity(room, &mut stream, &mut None).unwrap();
++        assert!(recv.grant_capacity(1, &mut stream, &mut None).is_err());
++    }
++
++    #[test]
++    fn a_grant_leaves_the_connection_window_alone() {
++        let mut recv = Recv::new(peer::Dyn::Client, &config());
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++        let (window, available) = (recv.flow.window_size(), recv.flow.available());
++
++        recv.grant_capacity(1 << 20, &mut stream, &mut None).unwrap();
++        assert_eq!(recv.flow.window_size(), window);
++        assert_eq!(recv.flow.available(), available);
++    }
++
++    #[test]
++    fn a_closed_stream_sends_no_update_for_a_grant() {
++        let mut recv = Recv::new(peer::Dyn::Client, &config());
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++        let end = data(0);
++        let mut end = end;
++        end.set_end_stream(true);
++        recv.recv_data(end, &mut stream).unwrap();
++        assert!(!stream.state.is_recv_streaming());
++
++        // Granting is harmless; `send_stream_window_updates` skips streams
++        // that no longer receive, so no update goes out.
++        recv.grant_capacity(1 << 20, &mut stream, &mut None).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 0);
++    }
+ }
+ 
+ // ===== impl Open =====
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -103,6 +103,12 @@
@@ -1853,7 +2142,7 @@
  
          tracing::trace!("Streams::recv_eof");
  
-@@ -1580,6 +1608,30 @@
+@@ -1580,6 +1608,44 @@
              .release_capacity(capacity, &mut stream, &mut me.actions.task)
      }
  
@@ -1881,10 +2170,24 @@
 +            .release_and_shrink(by, &mut stream, &mut me.actions.task)
 +    }
 +
++    /// Raises the stream's receive window beyond what it has received. This
++    /// may result in a WINDOW_UPDATE frame on the stream, never on the
++    /// connection.
++    pub fn grant_capacity(&mut self, capacity: WindowSize) -> Result<(), UserError> {
++        let mut me = self.inner.lock().unwrap();
++        let me = &mut *me;
++
++        let mut stream = me.store.resolve(self.key);
++
++        me.actions
++            .recv
++            .grant_capacity(capacity, &mut stream, &mut me.actions.task)
++    }
++
      /// Clear the receive queue and set the status to no longer receive data frames.
      pub(crate) fn clear_recv_buffer(&mut self) {
          let mut me = self.inner.lock().unwrap();
-@@ -1833,6 +1885,13 @@
+@@ -1833,6 +1899,13 @@
          }
      }
  
@@ -1910,7 +2213,36 @@
  
 --- a/src/share.rs
 +++ b/src/share.rs
-@@ -537,6 +537,35 @@
+@@ -513,6 +513,28 @@
+         self.inner.used_recv_capacity() as usize
+     }
+ 
++    /// Raise the stream's receive window by `sz`, beyond what has been
++    /// received.
++    ///
++    /// A WINDOW_UPDATE frame may raise a window at any time (RFC 9113
++    /// section 6.9): this lets a stream open with a small window and be given
++    /// more as its reader shows it uses it, rather than every stream getting
++    /// the same initial window. Only the stream's window changes; the
++    /// connection window is left alone.
++    ///
++    /// # Errors
++    ///
++    /// This function errors if the window the peer would see grew past
++    /// 2^31 - 1.
++    pub fn grant_capacity(&mut self, sz: usize) -> Result<(), crate::Error> {
++        if sz > proto::MAX_WINDOW_SIZE as usize {
++            return Err(UserError::ReleaseCapacityTooBig.into());
++        }
++        self.inner
++            .grant_capacity(sz as proto::WindowSize)
++            .map_err(Into::into)
++    }
++
+     /// Release window capacity back to remote stream.
+     ///
+     /// This releases capacity back to the stream level and the connection level
+@@ -537,6 +559,35 @@
              .release_capacity(sz as proto::WindowSize)
              .map_err(Into::into)
      }

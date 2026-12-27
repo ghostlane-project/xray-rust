@@ -55,6 +55,12 @@ func TestBitrix24LiveIsDatachannelAlone(t *testing.T) {
 	}
 }
 
+func TestTheLiveStepRunsVkTeams(t *testing.T) {
+	if err := liveProvider(providerVkTeams, transportVP8); err != nil {
+		t.Errorf("vkteams over vp8channel was refused: %v", err)
+	}
+}
+
 func TestARustGuestHasADeviceOfItsOwn(t *testing.T) {
 	base := rustClient{extra: func(cfg *rustConfig) { cfg.Provider, cfg.DeviceID = providerBitrix24, "gate-rust" }}
 	var cfg rustConfig

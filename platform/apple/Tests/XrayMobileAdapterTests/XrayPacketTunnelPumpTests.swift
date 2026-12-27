@@ -209,7 +209,11 @@ final class XrayPacketTunnelPumpTests: XCTestCase {
     func testFFIInfoReportsCurrentCapabilities() {
         let info = XrayCore.ffiInfo
 
-        XCTAssertEqual(info.version, XrayFFIVersion(major: 1, minor: 19))
+        XCTAssertEqual(info.version, XrayFFIVersion(major: 1, minor: 21))
+        XCTAssertTrue(info.supports(.runtimeWorkerThreads))
+        XCTAssertEqual(XrayFFICapabilities.runtimeWorkerThreads.rawValue, 1 << 31)
+        XCTAssertTrue(info.supports(.networkChange))
+        XCTAssertEqual(XrayFFICapabilities.networkChange.rawValue, 1 << 32)
         XCTAssertTrue(info.supports(.hysteriaStreamLimits))
         XCTAssertTrue(info.supports(.tunMtu))
         XCTAssertTrue(info.supports(.hysteria2Outbound))
@@ -531,7 +535,7 @@ final class XrayPacketTunnelPumpTests: XCTestCase {
     func testStatsDebugLogMessagesStayBelowTruncationLimit() {
         let messages = Self.sampleStats.debugLogMessages()
 
-        XCTAssertEqual(messages.count, 9)
+        XCTAssertEqual(messages.count, 10)
         XCTAssertTrue(
             messages.allSatisfy { $0.count < 512 },
             messages.map { "\($0.count): \($0)" }.joined(separator: "\n")
@@ -550,6 +554,7 @@ final class XrayPacketTunnelPumpTests: XCTestCase {
         XCTAssertTrue(joined.contains("tunFdWriteLoopExits=2"))
         XCTAssertTrue(joined.contains("tunFdTransientIoErrors=9"))
         XCTAssertTrue(joined.contains("udpOversizeDatagrams=11"))
+        XCTAssertTrue(joined.contains("tunFdReadWouldBlock=0"))
     }
 
     func testTunRuntimeProfileNameMapsToFfiProfile() {

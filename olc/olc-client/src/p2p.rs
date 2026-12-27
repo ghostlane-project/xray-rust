@@ -89,10 +89,14 @@ pub const RESEND_AGE: Duration = REORDER_HOLD;
 /// the far reader holds behind a gap. MTS Link's SFU forwarded 19 Mbit/s
 /// (vp8channel's `carrier.go`, measured 2026-10-11): 1979 packets a second
 /// of 1200 bytes, 594 in 300 ms. The reader (Go's `reorderWindow`,
-/// [`REORDER_WINDOW`]) gives a gap up once 256 packets wait behind it, so
-/// the 257th newest is the oldest a resend can still fill in. pion's
-/// responder keeps 1024 by default, the Go engine's phone profile 256
-/// (`interceptors.go:19`), str0m 1000 for 3 s.
+/// [`REORDER_WINDOW`]) gives a gap up once 256 packets wait behind it, and
+/// packets that can be read by themselves do not wait, so it may still ask for
+/// one older than the 257th. That one is not here: on a full lane (53 packets
+/// a frame, sixty a second) the cache is the newest 80 ms, which a resend
+/// asked for within 30 ms leaves to a round trip of 50. What a relay further
+/// off asks for too late KCP sends again. pion's responder
+/// keeps 1024 by default, the Go engine's phone profile 256
+/// (`interceptors.go`, `constrainedNackResponderSize`), str0m 1000 for 3 s.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;
 
 /// The share of resends in what is sent past which str0m drops the queued
@@ -347,7 +351,6 @@ pub struct P2pLink {
     /// The URL's `ice=`, else UDP.
     ice: IceMode,
     host_ip: IpAddr,
-    frame_ns: i64,
     st: tokio::sync::Mutex<State>,
     media: Mutex<Media>,
     on_frame: Mutex<Option<FrameHandler>>,
@@ -382,15 +385,13 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl P2pLink {
-    /// Joins the room `url` names and says hello. `frame_interval` is the
-    /// transport's, the duration each written sample stands for.
+    /// Joins the room `url` names and says hello.
     ///
     /// # Errors
     /// The URL or the hub.
     pub async fn connect(
         url: &str,
         host_ip: IpAddr,
-        frame_interval: Duration,
         events: mpsc::Sender<P2pEvent>,
     ) -> Result<Arc<Self>, P2pError> {
         let set = parse_settings(url)?;
@@ -422,7 +423,6 @@ impl P2pLink {
             relay_only: set.relay_only,
             ice,
             host_ip,
-            frame_ns: i64::try_from(frame_interval.as_nanos()).unwrap_or(i64::MAX),
             st: tokio::sync::Mutex::new(State {
                 id: new_id(),
                 remote: None,
@@ -941,8 +941,8 @@ impl P2pLink {
         *locked(&self.on_frame) = handler;
     }
 
-    /// `track.WriteSample`: one sample as the transport's frame interval,
-    /// packetized and written; dropped (and taken) while no line is up, as
+    /// `track.WriteSample`: one sample as a frame of now, packetized and
+    /// written; dropped (and taken) while no line is up, as
     /// pion's track without a binding does.
     pub fn write_sample(&self, sample: &[u8]) -> bool {
         let mut m = locked(&self.media);
@@ -953,7 +953,7 @@ impl P2pLink {
         if !self.connected.load(Ordering::Acquire) {
             return true;
         }
-        let packets = m.packetizer.packetize(sample, self.frame_ns);
+        let packets = m.packetizer.frame(sample);
         let written = line.write(
             peer,
             Instant::now(),
@@ -1234,7 +1234,7 @@ mod tests {
         let (b_tx, _b_rx) = mpsc::channel(4);
         let (got_a, mut at_a) = mpsc::unbounded_channel::<Vec<u8>>();
         let (got_b, mut at_b) = mpsc::unbounded_channel::<Vec<u8>>();
-        let a = P2pLink::connect(&url, lo, tick, a_tx).await.unwrap();
+        let a = P2pLink::connect(&url, lo, a_tx).await.unwrap();
         a.set_frame_handler(Some(Arc::new(move |f: &[u8]| {
             let _ = got_a.send(f.to_vec());
         })));
@@ -1245,7 +1245,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        let b = P2pLink::connect(&url, lo, tick, b_tx).await.unwrap();
+        let b = P2pLink::connect(&url, lo, b_tx).await.unwrap();
         b.set_frame_handler(Some(Arc::new(move |f: &[u8]| {
             let _ = got_b.send(f.to_vec());
         })));
@@ -1283,10 +1283,9 @@ mod tests {
         crate::testing::bounded_for(Duration::from_secs(20), async {
             let (url, hub, (read_frames, _)) = relay_hub(0).await;
             let lo = IpAddr::from([127, 0, 0, 1]);
-            let tick = Duration::from_millis(16);
             let (a_tx, _a_rx) = mpsc::channel(4);
             let (b_tx, _b_rx) = mpsc::channel(4);
-            let a = P2pLink::connect(&url, lo, tick, a_tx).await.unwrap();
+            let a = P2pLink::connect(&url, lo, a_tx).await.unwrap();
             let waiting = a.clone();
             let wait = tokio::spawn(async move { waiting.wait_peer_settled().await });
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1294,7 +1293,7 @@ mod tests {
             while read_frames.load(Ordering::Acquire) == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let b = P2pLink::connect(&url, lo, tick, b_tx).await.unwrap();
+            let b = P2pLink::connect(&url, lo, b_tx).await.unwrap();
             wait.await.unwrap();
             let settled = tokio::time::Instant::now();
             let up = (*a.up_since.borrow()).expect("settled with no line up");
@@ -1574,11 +1573,11 @@ mod tests {
             let (a_tx, _a_rx) = mpsc::channel(4);
             let (b_tx, _b_rx) = mpsc::channel(4);
             let (got_b, mut at_b) = mpsc::unbounded_channel::<Vec<u8>>();
-            let a = P2pLink::connect(&url, lo, tick, a_tx).await.unwrap();
+            let a = P2pLink::connect(&url, lo, a_tx).await.unwrap();
             while read_frames.load(Ordering::Acquire) == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let b = P2pLink::connect(&url, lo, tick, b_tx).await.unwrap();
+            let b = P2pLink::connect(&url, lo, b_tx).await.unwrap();
             b.set_frame_handler(Some(Arc::new(move |f: &[u8]| {
                 let _ = got_b.send(f.to_vec());
             })));
@@ -1647,11 +1646,11 @@ mod tests {
             let (a_tx, _a_rx) = mpsc::channel(4);
             let (b_tx, _b_rx) = mpsc::channel(4);
             let (got_b, mut at_b) = mpsc::unbounded_channel::<Vec<u8>>();
-            let a = P2pLink::connect(&url, lo, tick, a_tx).await.unwrap();
+            let a = P2pLink::connect(&url, lo, a_tx).await.unwrap();
             while read_frames.load(Ordering::Acquire) == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            let b = P2pLink::connect(&url, lo, tick, b_tx).await.unwrap();
+            let b = P2pLink::connect(&url, lo, b_tx).await.unwrap();
             b.set_frame_handler(Some(Arc::new(move |f: &[u8]| {
                 let _ = got_b.send(f.to_vec());
             })));

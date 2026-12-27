@@ -20,8 +20,8 @@ JSON reports, exit codes and exclusive geodata lookup. See
 ### Tagged release candidates
 
 A tagged release candidate adds a blocking `rc-interop` gate. That job checks
-out Xray-core `v26.11.9` at the exact commit
-`676eaf66f8f05d4d558ee7a74b4736623d3feeb9` and invokes only
+out Xray-core `v26.12.22` at the exact commit
+`cb0b20ee851d7fd68a903756b0c6ae3cd6486349` and invokes only
 `scripts/check-rc-interop.sh` for release interoperability. The script verifies
 the checkout independently and does not accept a revision override. A tagged
 RC therefore cannot publish unless this exact compatibility gate passes.
@@ -43,9 +43,9 @@ Reproduce the pinned scheduled gate from the xray-rust repository root with a
 clean checkout at the audited commit:
 
 ```sh
-git -C "/absolute/path/to/Xray-core-v26.11.9" switch --detach \
-  676eaf66f8f05d4d558ee7a74b4736623d3feeb9
-XRAY_CORE_CHECKOUT="/absolute/path/to/Xray-core-v26.11.9" \
+git -C "/absolute/path/to/Xray-core-v26.12.22" switch --detach \
+  cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+XRAY_CORE_CHECKOUT="/absolute/path/to/Xray-core-v26.12.22" \
   bash scripts/check-scheduled-pinned-interop.sh
 ```
 
@@ -121,7 +121,21 @@ bounded TUN queue, and the public FFI lifecycle. `stream_decoders` feeds
 server-to-client gRPC Hunk and WebSocket frames, Shadowsocks AEAD and 2022 TCP
 responses, and VLESS responses with Vision unpadding in read sizes chosen by
 the input, and parses the same bytes as REALITY server records for the
-ServerHello capture. The corpus and targets live under `fuzz/`. The release
+ServerHello capture. Further targets read what a server, a resolver or
+anyone on the path sends: `dns_response` the resolver's A/AAAA answers (raw,
+and forged onto the query's ID and question) and the system resolver's
+SRV/TXT answers; `sniff_payload` the HTTP, TLS ClientHello and BitTorrent
+sniffers on growing prefixes up to 8 KiB, or a full 16 KiB TLS record plus its header, at
+most 256 of them, and the uTP sniffer; `kcp_segments` mKCP
+datagrams through each `mkcp-legacy`, Salamander, `header-custom` and sudoku
+mask stack into the connection engine; `masque_capsules` the CONNECT-IP
+capsule stream and the packets it carries; `finalmask_udp` Salamander with
+Gecko reassembly, `header-custom` and sudoku stacked over a scripted socket
+as the QUIC carrier stacks them, and the xdns, xicmp and realm decoders; and
+`finalmask_tcp` the `header-custom` handshake, the sudoku stream and the xmc
+login and stream. XHTTP's HTTP/2 and HTTP/3 framing is the `h2` and `h3`
+crates' own, with no parser of this repository's to drive. The corpus and
+targets live under `fuzz/`. The release
 command runs each target for 60 seconds with AddressSanitizer and keeps all
 generated corpus/artifact files outside the worktree:
 
@@ -162,12 +176,53 @@ XRAY_CORE_CHECKOUT=/absolute/path/to/pinned/Xray-core \
 The supply-chain CI job additionally runs:
 
 ```sh
+bash scripts/check-vendored-sources.sh
+bash scripts/check-vendored-packages.sh
+bash scripts/check-vendored-published.sh
 cargo audit
+bash scripts/check-vendored-advisories.sh
 cargo deny --locked check advisories bans licenses sources
 ```
 
 CI installs `cargo-audit` 0.22.2 and `cargo-deny` 0.19.4. Install those tools
 before reproducing this part locally.
+
+`cargo audit` matches advisories only against registry packages, and the
+crates in `vendor/` are path dependencies (a git dependency would be skipped
+the same way). The rustls fork is a registry package, but under the name
+`shaped-rustls`, which no advisory is filed against.
+`check-vendored-sources.sh` proves each vendored crate is its pinned upstream
+release plus `XRAY-PATCH.diff`; `check-vendored-advisories.sh` then audits
+those upstream releases, the rustls release the fork's version carries
+([shaped-rustls.md](shaped-rustls.md)), and any git dependency in
+`Cargo.lock`, as if they were crates.io packages. A copy published under a
+name of its own, such as `xray-h2` 0.4.2000, is audited as the upstream
+release its version carries, h2 0.4.20; the first script holds that version
+to the archive it verified ([vendored-forks.md](vendored-forks.md)). The
+audit fails on an advisory unless the script acknowledges it with the vendored
+directory (or the fork's package name) and the upstream fix the copy carries,
+and it reports an acknowledgement that no longer matches, so a rebase onto a
+fixed release can drop it. Extra arguments go to `cargo audit`, for example `--no-fetch`
+offline. Rebase a vendored crate onto the fixed release where its local patch
+allows; backport and acknowledge only when it does not, as the rustls fork
+needed until it merged rustls 0.23.46.
+
+`check-vendored-packages.sh` packages the `xray-*` copies as `cargo publish`
+would, together and in dependency order, and lets cargo build each package
+from its archive, so a manifest crates.io would refuse, an archive without a
+file the build needs, or a default feature that does not compile fails here
+and not at the upload. It uploads nothing.
+
+`check-vendored-published.sh` holds each `xray-*` copy to the crates.io
+package of its name. The version in the copy's manifest must not be yanked,
+and its archive, checked against the SHA-256 recorded in the script, has to
+equal the copy file for file, apart from the files cargo writes into a
+package: the workspace builds the copies by path and a crate published from
+it takes the registry packages, so a copy changed without a new fork release
+fails here. The script's table is also the list of the fork releases made
+from this repository, and the crates.io index has to list exactly those: a
+release nobody recorded fails. A fork release that is not uploaded yet is
+reported and does not fail ([vendored-forks.md](vendored-forks.md)).
 
 The dedicated secret-scan job checks the complete reachable history. On a tag
 push it scans only the tag's ancestry (`--log-opts=HEAD`) with the policy the
@@ -299,8 +354,8 @@ root.
 
 ## Local Xray-core interoperability
 
-By default, the local interop suite pins Xray-core `v26.11.9` at
-`676eaf66f8f05d4d558ee7a74b4736623d3feeb9` and rejects a checkout at any
+By default, the local interop suite pins Xray-core `v26.12.22` at
+`cb0b20ee851d7fd68a903756b0c6ae3cd6486349` and rejects a checkout at any
 other `HEAD`. The scheduled `main` smoke may override that default only with
 the full lowercase commit already resolved from, and equal to, the selected
 checkout's `HEAD`; it never accepts `main` or `HEAD` as the override. Provide an
@@ -310,9 +365,16 @@ checkout itself clean:
 
 ```sh
 export XRAY_CORE_CHECKOUT="/absolute/path/to/Xray-core"
-git -C "$XRAY_CORE_CHECKOUT" switch --detach v26.11.9
+git -C "$XRAY_CORE_CHECKOUT" switch --detach v26.12.22
 git -C "$XRAY_CORE_CHECKOUT" rev-parse --verify HEAD
 ```
+
+`scripts/check-xmc-interop.sh` and `scripts/check-xdrive-interop.sh` need the
+release before, `v26.11.9` at
+`676eaf66f8f05d4d558ee7a74b4736623d3feeb9`: v26.12.22 changed both protocols,
+and the client still speaks the older ones. They take that checkout from
+`PREVIOUS_XRAY_CORE_CHECKOUT`, or from `Xray-core-v26.11.9` in the repository
+root.
 
 Run a focused REALITY+Vision interoperability test:
 

@@ -743,6 +743,21 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
         XCTAssertNil(configuration)
     }
 
+    func testResolvedDnsConfigurationUsesLocalAnchorForLocalhostAndFakeDNSServers() {
+        for servers in [
+            #"["localhost"]"#,
+            #"[{"address":"FakeDNS"}]"#,
+            #"[{"address":"LocalHost","domains":["domain:lan"]},"fakedns","192.0.2.53"]"#,
+        ] {
+            let configuration = XrayPacketTunnelProvider.resolvedDNSConfiguration(
+                configJSON: "{\"dns\":{\"servers\":\(servers)}}",
+                explicit: .system
+            )
+
+            XCTAssertEqual(configuration, .localDNSAnchor, "servers=\(servers)")
+        }
+    }
+
     func testResolvedDnsConfigurationFailsClosedWithoutFakeIPOrExplicitServers() {
         let configuration = XrayPacketTunnelProvider.resolvedDNSConfiguration(
             configJSON: #"{"inbounds":[]}"#,
@@ -865,6 +880,9 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
             #""https://DoH.Example/dns-query""#,
             #""HTTPS+LOCAL://192.0.2.53:8443/custom?profile=mobile""#,
             #""https://[2001:db8::53]/dns-query""#,
+            #""h2c://Clear.Example?profile=mobile""#,
+            #""h2c://[2001:db8::53]/dns-query""#,
+            #"{"address":"H2C+LOCAL://Local.Example:8080/dns-query","port":53}"#,
             #""QUIC+LOCAL://DoQ.Example""#,
             #"{"address":"tcp+local://resolver.example","port":0,"tag":"dns-local"}"#,
             #"{"address":"https://resolver.example/dns-query","port":0,"tag":"dns-doh"}"#,
@@ -906,6 +924,9 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
             #""https://2001:db8::53/dns-query""#,
             #""https://198.18.0.1/dns-query""#,
             #""https+local://[fd00:7872::2]/dns-query""#,
+            #""h2c://resolver.example/dns-query#fragment""#,
+            #""h2c://198.18.0.1/dns-query""#,
+            #""h2c+local://[fd00:7872::2]/dns-query""#,
             #""quic://resolver.example""#,
             #""quic+local://resolver.example/dns-query""#,
             #""quic+local://198.18.0.1""#,
@@ -1754,6 +1775,41 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
         XCTAssertEqual(resolved.geodataSelection.policy, .exclusive)
     }
 
+    func testStartAddsRouteOnlyToTheSniffingAnImporterSavedBefore0110() throws {
+        // The TUN inbound every SDK importer wrote up to 0.10.1.
+        let saved = #"{"inbounds":[{"tag":"tun-in","protocol":"tun","listen":"127.0.0.1","port":0,"settings":{},"sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"metadataOnly":false}}],"outbounds":[{"tag":"direct","protocol":"freedom","settings":{}}]}"#
+        let explicit = saved.replacingOccurrences(
+            of: #""metadataOnly":false"#,
+            with: #""metadataOnly":false,"routeOnly":false"#
+        )
+        let secureStore = TunnelTestSecureConfigStore()
+        try secureStore.store(configJSON: saved, reference: "imported")
+        try secureStore.store(configJSON: explicit, reference: "explicit")
+        func startJSON(_ reference: String) throws -> String {
+            let tunnelProtocol = NETunnelProviderProtocol()
+            tunnelProtocol.providerConfiguration = [
+                XrayTunnelProviderMessage.providerConfigReferenceKey: reference,
+            ]
+            return try XCTUnwrap(
+                XrayPacketTunnelProvider.configJSON(
+                    options: nil,
+                    protocolConfiguration: tunnelProtocol,
+                    secureConfigStore: secureStore
+                )
+            ).json
+        }
+
+        let migrated = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try startJSON("imported").utf8))
+                as? [String: Any]
+        )
+        let inbounds = try XCTUnwrap(migrated["inbounds"] as? [[String: Any]])
+        let sniffing = try XCTUnwrap(inbounds.first?["sniffing"] as? [String: Any])
+        XCTAssertEqual(sniffing["routeOnly"] as? Bool, true)
+        // A configuration that sets routeOnly itself reaches the core as stored.
+        XCTAssertEqual(try startJSON("explicit"), explicit)
+    }
+
     func testGeodataSelectionRejectsPartialProviderConfiguration() throws {
         let containerURL = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: containerURL) }
@@ -2391,6 +2447,33 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
         )
         XCTAssertEqual(resolvedDomains, ["object-dns.example", "string-dns.example"])
         XCTAssertEqual(objectServer["tag"] as? String, "dns-route")
+        XCTAssertEqual(prepared.excludedServerAddresses, [])
+    }
+
+    func testConfigPinningSkipsLocalhostAndFakeDNSServers() throws {
+        // The core answers `localhost` from its own bootstrap resolver and
+        // maps `fakedns` onto fake-IP: neither has an address to pin.
+        let resolved = resolvedConfig(
+            json: #"{"dns":{"servers":["localhost",{"address":"FakeDNS"},{"address":"LocalHost","port":53,"domains":["domain:lan"],"tag":"dns-local"},"fakedns","resolver.example"]},"outbounds":[{"protocol":"freedom"}]}"#
+        )
+        var resolvedDomains: [String] = []
+
+        let prepared = try XrayPacketTunnelProvider.configPinningOutboundServerAddresses(
+            resolved,
+            resolveAddress: { domain in
+                resolvedDomains.append(domain)
+                return ["192.0.2.53"]
+            }
+        )
+        let root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(prepared.json.utf8)) as? [String: Any]
+        )
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let hosts = try XCTUnwrap(dns["hosts"] as? [String: Any])
+
+        XCTAssertEqual(resolvedDomains, ["resolver.example"])
+        XCTAssertEqual(Set(hosts.keys), ["full:resolver.example"])
+        XCTAssertEqual((dns["servers"] as? [Any])?.count, 5)
         XCTAssertEqual(prepared.excludedServerAddresses, [])
     }
 

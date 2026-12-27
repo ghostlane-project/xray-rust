@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rcgen::{CertificateParams, CertifiedKey, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -113,8 +113,8 @@ const REALITY_FIXTURE_WARMUP: Duration = Duration::from_secs(8);
 /// network-dependent, so the fixed default may need adjusting per environment.
 const REALITY_FIXTURE_WARMUP_MS_ENV: &str = "XRAY_BENCH_REALITY_WARMUP_MS";
 const SING_BOX_BUILD_TAGS: &str = "with_gvisor,with_utls,badlinkname,tfogo_checklinkname0";
-const XRAY_CORE_ORACLE_VERSION: &str = "26.11.9";
-const XRAY_CORE_ORACLE_REVISION: &str = "676eaf66f8f05d4d558ee7a74b4736623d3feeb9";
+const XRAY_CORE_ORACLE_VERSION: &str = "26.12.22";
+const XRAY_CORE_ORACLE_REVISION: &str = "cb0b20ee851d7fd68a903756b0c6ae3cd6486349";
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
 const DARWIN_UTUN_HEADER_LEN: usize = 4;
@@ -6224,9 +6224,19 @@ struct FakeTlsServerConfig {
     cert_sha256: String,
 }
 
+/// A self-signed certificate on an ECDSA P-256 key, as rcgen's
+/// `generate_simple_self_signed` made it before 0.14.12 changed its key to
+/// P-384. The curve is named so that the fixtures every engine is measured
+/// against do not change with a dependency.
+fn self_signed_p256(names: Vec<String>) -> Result<CertifiedKey<KeyPair>, rcgen::Error> {
+    let signing_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let cert = CertificateParams::new(names)?.self_signed(&signing_key)?;
+    Ok(CertifiedKey { cert, signing_key })
+}
+
 fn fake_tls_server_config() -> Result<FakeTlsServerConfig, BenchError> {
-    let CertifiedKey { cert, signing_key } =
-        generate_simple_self_signed(vec!["vless.test".to_owned()]).map_err(|error| {
+    let CertifiedKey { cert, signing_key } = self_signed_p256(vec!["vless.test".to_owned()])
+        .map_err(|error| {
             BenchError::InvalidArguments(format!("generating fake TLS certificate: {error}"))
         })?;
     let cert_der = cert.der().clone();
@@ -8734,6 +8744,7 @@ fn dns_outbound_selector_probe_config(rule_count: usize) -> CoreConfig {
         tag: Some("direct".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: ConfigNetwork::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -8747,6 +8758,7 @@ fn dns_outbound_selector_probe_config(rule_count: usize) -> CoreConfig {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -8758,6 +8770,7 @@ fn dns_outbound_selector_probe_config(rule_count: usize) -> CoreConfig {
         tag: Some("dns-out".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: ConfigNetwork::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -8771,6 +8784,7 @@ fn dns_outbound_selector_probe_config(rule_count: usize) -> CoreConfig {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -8824,6 +8838,7 @@ fn dns_outbound_selector_probe_config(rule_count: usize) -> CoreConfig {
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -9271,6 +9286,7 @@ fn phase2_probe_outbound(tag: String, proxy_tag: Option<String>) -> OutboundConf
             transport_layer: true,
         }),
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: ConfigNetwork::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -9284,6 +9300,7 @@ fn phase2_probe_outbound(tag: String, proxy_tag: Option<String>) -> OutboundConf
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -9322,6 +9339,7 @@ fn phase2_selector_config(member_count: usize) -> CoreConfig {
             ..RoutingConfig::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -9340,6 +9358,7 @@ fn phase2_chain_config(chain_depth: usize) -> CoreConfig {
         default_outbound_tag: Some("chain-0000".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -9456,6 +9475,7 @@ async fn measure_phase2_connection_registry(
         default_outbound_tag: Some("direct".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     })
@@ -10715,6 +10735,7 @@ fn route_probe_config(
             tag: Some(format!("out-{index}")),
             proxy_settings: None,
             stream: StreamSettings {
+                tcp_proxy_protocol: None,
                 network: ConfigNetwork::Tcp,
                 transport: StreamTransport::Raw,
                 security: StreamSecurity::None,
@@ -10728,6 +10749,7 @@ fn route_probe_config(
                 udp_realm: None,
                 udp_xicmp: None,
                 udp_salamander: None,
+                raw_http_header: None,
                 udp_sudoku: None,
                 udp_noise: None,
                 socket_options: None,
@@ -10802,6 +10824,7 @@ fn route_probe_config(
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     })
@@ -12057,7 +12080,7 @@ mod tests {
     #[test]
     fn xray_core_version_output_requires_the_pinned_release() {
         let binary = Path::new("/tmp/xray-core");
-        let pinned = "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.3 darwin/arm64)\nA unified platform for anti-censorship.\n";
+        let pinned = "Xray 26.12.22 (Xray, Penetrates Everything.) cb0b20e (go1.27.3 darwin/arm64)\nA unified platform for anti-censorship.\n";
 
         assert!(validate_xray_core_version_output(binary, pinned, None).is_ok());
         assert!(
@@ -12067,14 +12090,14 @@ mod tests {
 
         let old = "Xray 26.5.9 (Xray, Penetrates Everything.) 1bdb488 (go1.27.3 darwin/arm64)\n";
         let error = validate_xray_core_version_output(binary, old, None).unwrap_err();
-        assert!(error.to_string().contains("requires Xray 26.11.9"));
+        assert!(error.to_string().contains("requires Xray 26.12.22"));
     }
 
     #[test]
     fn auto_built_xray_core_version_output_requires_the_pinned_revision() {
         let binary = Path::new("/tmp/xray-core");
         let wrong_revision =
-            "Xray 26.11.9 (Xray, Penetrates Everything.) deadbee (go1.27.3 darwin/arm64)\n";
+            "Xray 26.12.22 (Xray, Penetrates Everything.) deadbee (go1.27.3 darwin/arm64)\n";
 
         let error = validate_xray_core_version_output(
             binary,
@@ -12082,18 +12105,19 @@ mod tests {
             Some(XRAY_CORE_ORACLE_REVISION),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("requires revision `676eaf6`"));
+        assert!(error.to_string().contains("requires revision `cb0b20e`"));
 
         // A caller-supplied official binary must report the pinned release,
         // but it may not carry the checkout's VCS build token.
-        let custom = "Xray 26.11.9 (Xray, Penetrates Everything.) Custom (go1.27.3 darwin/arm64)\n";
+        let custom =
+            "Xray 26.12.22 (Xray, Penetrates Everything.) Custom (go1.27.3 darwin/arm64)\n";
         assert!(validate_xray_core_version_output(binary, custom, None).is_ok());
 
         // Go includes untracked checkout artifacts in its VCS dirty bit. The
         // auto-build path has already verified exact HEAD and no tracked or
         // staged edits, so this form is still the pinned source oracle.
         let untracked_dirty =
-            "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6-dirty (go1.27.3 darwin/arm64)\n";
+            "Xray 26.12.22 (Xray, Penetrates Everything.) cb0b20e-dirty (go1.27.3 darwin/arm64)\n";
         assert!(validate_xray_core_version_output(
             binary,
             untracked_dirty,
@@ -14747,7 +14771,8 @@ mod tests {
         assert!(last.ip_matchers.is_none());
         assert!(last.matches_domain(Some(ROUTE_PROBE_DOMAIN)));
         assert!(!last.matches_domain(Some("sub.route-probe.invalid")));
-        assert!(route_probe_config(1 << 16, 2, 1, 8).is_err());
+        // One rule more than the configuration's domain matcher budget holds.
+        assert!(route_probe_config(MAX_CONFIG_DOMAIN_MATCHERS / 8 + 1, 2, 1, 8).is_err());
 
         let router = OutboundRouter::new(Arc::new(config));
         let target = route_probe_target(true);

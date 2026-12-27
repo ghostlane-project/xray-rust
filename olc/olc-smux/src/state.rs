@@ -47,7 +47,8 @@ pub(crate) mod flag {
     /// <-s.die`).
     pub const READ_PARKED: u16 = 1 << 12;
 
-    pub const PENDING: u16 = SYN_QUEUED | UPD_QUEUED | NOP_QUEUED;
+    /// Frames that wait for their stream's turn; a UPD does not.
+    pub const PENDING: u16 = SYN_QUEUED | NOP_QUEUED;
     pub const KEEP: u16 =
         REGISTERED | HANDLE | IN_RR | SYN_QUEUED | SYN_FLIGHT | UPD_QUEUED | UPD_FLIGHT;
 }
@@ -85,8 +86,6 @@ pub(crate) struct Slot {
     pub num_written: u32,
     pub peer_consumed: u32,
     pub peer_window: u32,
-    /// The consumed count of the queued UPD.
-    pub upd_consumed: u32,
     pub rr_prev: u32,
     pub rr_next: u32,
     pub read_waker: Option<Waker>,
@@ -110,7 +109,6 @@ impl Slot {
             peer_consumed: 0,
             // smux/stream.go:190
             peer_window: INITIAL_PEER_WINDOW,
-            upd_consumed: 0,
             rr_prev: NIL,
             rr_next: NIL,
             read_waker: None,
@@ -240,6 +238,8 @@ pub(crate) struct State {
     /// Payload received and unread, all streams; `max_receive_buffer - bucket`.
     pub rx_total: usize,
     room_q: VecDeque<u32>,
+    /// Streams whose UPD waits, oldest first.
+    upd_q: VecDeque<u32>,
     pub session_handles: usize,
     pub stream_handles: usize,
     /// `sessionIsActive` (`smux/session.go:126,410`).
@@ -280,6 +280,7 @@ impl State {
             tx_total: 0,
             rx_total: 0,
             room_q: VecDeque::new(),
+            upd_q: VecDeque::new(),
             session_handles: 1,
             stream_handles: 0,
             active: false,
@@ -453,16 +454,35 @@ impl State {
         }
     }
 
-    pub(crate) fn rr_is_empty(&self) -> bool {
-        self.rr_next == NIL
+    /// Whether no frame waits to be written.
+    pub(crate) fn nothing_queued(&self) -> bool {
+        self.rr_next == NIL && self.upd_q.is_empty()
     }
 
     /// The next frame to write, into `out` (at least `HEADER_SIZE +
     /// max_frame_size` bytes): `shaperQueue.Pop` (`smux/shaper.go:115-172`).
     /// Each stream's own frames go control first (SYN, then UPD), then data
     /// in order, as its heap orders them (`smux/shaper.go:47-52`); streams
-    /// take turns, one frame each.
+    /// take turns, one frame each. Port only: a UPD goes ahead of them all,
+    /// where Go's takes its stream's turn. The peer sends nothing more before
+    /// it, and on a slow uplink each turn is a frame of 32 KiB.
     pub(crate) fn pop_frame(&mut self, cfg: &Config, out: &mut [u8]) -> Option<InFlight> {
+        if let Some(cur) = self.upd_q.pop_front() {
+            let s = self.slot_mut(cur);
+            s.clear(flag::UPD_QUEUED);
+            s.set(flag::UPD_FLIGHT);
+            // smux/stream.go:421-425: consumed, then this side's MaxStreamBuffer.
+            out[..HEADER_SIZE]
+                .copy_from_slice(&Header::new(Cmd::Upd, UPD_SIZE as u16, s.sid).encode());
+            out[HEADER_SIZE..HEADER_SIZE + UPD_SIZE]
+                .copy_from_slice(&encode_upd(s.num_read, cfg.max_stream_buffer as u32));
+            s.incr = 0;
+            return Some(InFlight {
+                slot: cur,
+                kind: Kind::Upd,
+                wire_len: HEADER_SIZE + UPD_SIZE,
+            });
+        }
         if self.rr_next == NIL {
             return None;
         }
@@ -478,15 +498,6 @@ impl State {
             s.set(flag::SYN_FLIGHT);
             out[..HEADER_SIZE].copy_from_slice(&Header::new(Cmd::Syn, 0, s.sid).encode());
             (Kind::Syn, HEADER_SIZE)
-        } else if s.has(flag::UPD_QUEUED) {
-            s.clear(flag::UPD_QUEUED);
-            s.set(flag::UPD_FLIGHT);
-            out[..HEADER_SIZE]
-                .copy_from_slice(&Header::new(Cmd::Upd, UPD_SIZE as u16, s.sid).encode());
-            // smux/stream.go:421-425: consumed, then this side's MaxStreamBuffer.
-            out[HEADER_SIZE..HEADER_SIZE + UPD_SIZE]
-                .copy_from_slice(&encode_upd(s.upd_consumed, cfg.max_stream_buffer as u32));
-            (Kind::Upd, HEADER_SIZE + UPD_SIZE)
         } else {
             let n =
                 s.tx.pop_frame(arena, &mut out[HEADER_SIZE..])
@@ -559,11 +570,15 @@ impl State {
         self.push_rr(NOP_SLOT);
     }
 
-    pub(crate) fn queue_upd(&mut self, idx: u32, consumed: u32) {
+    /// Queues a UPD, or leaves it to the one that waits: either goes out with
+    /// what the stream has read by then ([`State::pop_frame`]).
+    pub(crate) fn queue_upd(&mut self, idx: u32) {
         let s = self.slot_mut(idx);
-        s.upd_consumed = consumed;
-        s.set(flag::UPD_QUEUED);
-        self.push_rr(idx);
+        if !s.has(flag::UPD_QUEUED) {
+            s.set(flag::UPD_QUEUED);
+            self.upd_q.push_back(idx);
+            self.wake_driver();
+        }
     }
 
     /// Queues one PSH frame, or a FIN marker for an empty `data`.
@@ -818,6 +833,7 @@ impl State {
             s.wake_write();
         }
         self.room_q.clear();
+        self.upd_q.clear();
         while let Some(idx) = self.accept_q.pop_front() {
             self.slot_mut(idx).clear(flag::HANDLE);
             self.free_if_done(idx);
@@ -863,6 +879,7 @@ impl State {
             s.wake_write();
         }
         self.room_q.clear();
+        self.upd_q.clear();
         for i in 1..self.slots.len() {
             self.free_if_done(i as u32);
         }

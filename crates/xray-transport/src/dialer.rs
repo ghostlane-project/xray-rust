@@ -42,24 +42,18 @@ pub struct TransportDialer {
     /// What most dialers leave unset, behind one pointer: every open future
     /// holds dialers.
     replaced: Option<Arc<Replaced>>,
-    /// The OS network-change and host network-reset signals, behind one
-    /// pointer for the same reason. Every dialer made from this one shares
-    /// them.
-    network: Arc<NetworkSignals>,
+    network_changes: crate::NetworkChanges,
 }
 
-/// What [`TransportDialer::network_changes`] and
-/// [`TransportDialer::network_resets`] return.
-#[derive(Default)]
-struct NetworkSignals {
-    changes: crate::NetworkChanges,
-    resets: crate::NetworkResets,
-}
+/// The first bytes of a TCP carrier, given its own address and its peer's;
+/// see [`TransportDialer::with_tcp_preamble`].
+pub type TcpPreamble = dyn Fn(SocketAddr, SocketAddr) -> Vec<u8> + Send + Sync;
 
 /// What [`TransportDialer::with_route_probe`],
 /// [`TransportDialer::with_record_resolver`],
 /// [`TransportDialer::with_tcp_header_custom`],
 /// [`TransportDialer::with_tcp_sudoku`], [`TransportDialer::with_tcp_xmc`],
+/// [`TransportDialer::with_tcp_preamble`],
 /// [`TransportDialer::with_reality_hello_report`],
 /// [`TransportDialer::with_httpupgrade_key_report`] and
 /// [`TransportDialer::with_reality_hello_stall_window`] set.
@@ -67,10 +61,14 @@ struct NetworkSignals {
 struct Replaced {
     route_probe: Option<Arc<dyn RouteProbe>>,
     record_resolver: Option<Arc<dyn RecordResolver>>,
+    unconfigured_records: Option<Arc<crate::RecordResolverSlot>>,
+    resolver_configuration: Option<(std::path::PathBuf, bool)>,
     tcp_header_custom: Option<Arc<crate::header_custom::HeaderCustomTcpConfig>>,
     tcp_sudoku: Option<Arc<crate::sudoku::SudokuConfig>>,
     tcp_xmc: Option<Arc<crate::xmc::XmcConfig>>,
+    tcp_preamble: Option<Arc<TcpPreamble>>,
     realm_resolver: Option<Arc<dyn crate::DnsResolver>>,
+    datagram_hop: Option<Arc<dyn std::any::Any + Send + Sync>>,
     reality_hello_report: Option<RealityHelloReport>,
     httpupgrade_key_report: Option<HttpUpgradeKeyReport>,
     reality_hello_stall_window: Option<Duration>,
@@ -142,7 +140,7 @@ impl TransportDialer {
             resolved_tcp_connector: None,
             tcp_fragment: None,
             replaced: None,
-            network: Arc::default(),
+            network_changes: crate::NetworkChanges::default(),
         })
     }
 
@@ -158,7 +156,7 @@ impl TransportDialer {
             resolved_tcp_connector: None,
             tcp_fragment: None,
             replaced: None,
-            network: Arc::default(),
+            network_changes: crate::NetworkChanges::default(),
         }
     }
 
@@ -167,6 +165,18 @@ impl TransportDialer {
     pub fn with_record_resolver(mut self, resolver: Arc<dyn RecordResolver>) -> Self {
         Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).record_resolver =
             Some(resolver);
+        self
+    }
+
+    /// Where Go's resolver has no configuration on a phone, asks the resolver
+    /// `slot` holds for `addressPortStrategy` lookups instead of skipping
+    /// them.
+    pub fn with_unconfigured_record_resolver(
+        mut self,
+        slot: Arc<crate::RecordResolverSlot>,
+    ) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).unconfigured_records =
+            Some(slot);
         self
     }
 
@@ -182,8 +192,34 @@ impl TransportDialer {
             .and_then(|replaced| replaced.record_resolver.as_ref())
         {
             Some(resolver) => Arc::clone(resolver),
-            None => Arc::new(SystemRecordResolver::new(self.socket_protector.clone())),
+            None => {
+                let replaced = self.replaced.as_ref();
+                let protector = self.socket_protector.clone();
+                let system = match replaced.and_then(|r| r.resolver_configuration.as_ref()) {
+                    Some((config, phone)) => SystemRecordResolver::with_config(config, protector)
+                        .skipping_without_config(*phone),
+                    None => SystemRecordResolver::new(protector),
+                };
+                Arc::new(system.with_unconfigured_resolver(
+                    replaced.and_then(|replaced| replaced.unconfigured_records.clone()),
+                ))
+            }
         }
+    }
+
+    /// Reads the resolver configuration for `addressPortStrategy` lookups
+    /// from `config` instead of `/etc/resolv.conf` and, with `phone`, takes a
+    /// missing file as Android, iOS and tvOS do, whatever the target. It lets
+    /// a test on a desktop run the lookup as a phone runs it.
+    #[doc(hidden)]
+    pub fn with_resolver_configuration(
+        mut self,
+        config: impl Into<std::path::PathBuf>,
+        phone: bool,
+    ) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).resolver_configuration =
+            Some((config.into(), phone));
+        self
     }
 
     /// Resolves the STUN servers' and rendezvous's names of a `realm`
@@ -215,14 +251,7 @@ impl TransportDialer {
     /// when the OS network changes. Every dialer made from this one shares
     /// it, so one [`crate::NetworkChanges::notify`] reaches them all.
     pub fn network_changes(&self) -> &crate::NetworkChanges {
-        &self.network.changes
-    }
-
-    /// The signal this dialer's pooled connections and DNS caches follow
-    /// when the host resets its network. Every dialer made from this one
-    /// shares it, so one [`crate::NetworkResets::reset`] reaches them all.
-    pub fn network_resets(&self) -> &crate::NetworkResets {
-        &self.network.resets
+        &self.network_changes
     }
 
     pub fn with_reality_engine(mut self, reality: Arc<dyn RealityTlsEngine>) -> Self {
@@ -379,6 +408,37 @@ impl TransportDialer {
             .and_then(|replaced| replaced.tcp_xmc.as_deref())
     }
 
+    /// Starts every TCP carrier with `preamble`, a PROXY protocol header, on
+    /// the bare socket or chained stream, beneath every mask. It takes the
+    /// carrier's own address and its peer's, both `0.0.0.0:0` for a chained
+    /// one, as Xray-core's chained connection says.
+    pub fn with_tcp_preamble(mut self, preamble: Arc<TcpPreamble>) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).tcp_preamble =
+            Some(preamble);
+        self
+    }
+
+    pub fn has_tcp_preamble(&self) -> bool {
+        self.tcp_preamble().is_some()
+    }
+
+    fn tcp_preamble(&self) -> Option<&TcpPreamble> {
+        self.replaced
+            .as_ref()
+            .and_then(|replaced| replaced.tcp_preamble.as_deref())
+    }
+
+    async fn write_tcp_preamble<S>(stream: &mut S, preamble: Vec<u8>) -> Result<(), TransportError>
+    where
+        S: tokio::io::AsyncWrite + Unpin + ?Sized,
+    {
+        stream
+            .write_all(&preamble)
+            .await
+            .map_err(TransportError::Tcp)?;
+        stream.flush().await.map_err(TransportError::Tcp)
+    }
+
     /// Whether a mask that transforms every byte, `sudoku` or `xmc`, sits
     /// outermost on the wire.
     fn has_wire_mask(&self) -> bool {
@@ -446,6 +506,34 @@ impl TransportDialer {
         self.resolved_tcp_connector.is_some()
     }
 
+    /// Attaches what carries datagrams that would otherwise leave on a
+    /// socket of their own, beside the outbound that carries TCP. The core
+    /// owns its type; this dialer only hands it back.
+    pub fn with_datagram_hop(mut self, hop: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).datagram_hop = Some(hop);
+        self
+    }
+
+    /// What [`Self::with_datagram_hop`] attached.
+    pub fn datagram_hop(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.replaced.as_ref()?.datagram_hop.as_deref()
+    }
+
+    /// The addresses a dial through the outbound that carries TCP takes for
+    /// the server named `domain`, as that outbound looks it up; `None` when
+    /// there is no such outbound or it leaves the lookup to the caller.
+    pub async fn lookup_chained_server(
+        &self,
+        domain: &str,
+        port: u16,
+        resolver: &dyn crate::DnsResolver,
+    ) -> Option<Result<Vec<SocketAddr>, TransportError>> {
+        self.resolved_tcp_connector
+            .as_ref()?
+            .lookup_server(domain, port, resolver)
+            .await
+    }
+
     /// The same trust policy and socket protector used by this dialer.
     pub fn tls_connector(&self) -> &TlsConnector {
         &self.tls
@@ -475,7 +563,7 @@ impl TransportDialer {
                 server_name: tls.server_name.clone(),
                 tls_config: self.tls.h3_client_config_for(tls, b"h3", chrome_parrot)?,
                 socket_protector: self.socket_protector.clone(),
-                network_changes: self.network.changes.clone(),
+                network_changes: self.network_changes.clone(),
             }),
             ConnectorConfig::Tcp => Err(TransportError::UnsupportedHttp3Security("TCP")),
             ConnectorConfig::Reality(_) => Err(TransportError::UnsupportedHttp3Security("REALITY")),
@@ -537,6 +625,20 @@ impl TransportDialer {
                     TlsAlpnPolicy::Raw,
                 )
                 .await
+            }
+            TransportLayer::RawHttpHeader(header) => {
+                let stream = self
+                    .connect_resolved_with_alpn_policy(
+                        config,
+                        original_target,
+                        candidates,
+                        happy_eyeballs,
+                        TlsAlpnPolicy::Raw,
+                    )
+                    .await?;
+                Ok(Box::new(crate::stream::RawHttpHeaderStream::client(
+                    stream, header,
+                )))
             }
             TransportLayer::WebSocket(websocket) => {
                 connect_websocket(
@@ -702,7 +804,7 @@ impl TransportDialer {
                 self.socket_protector.clone(),
                 kcp,
                 realm.as_ref(),
-                Some(&self.network.changes),
+                Some(&self.network_changes),
             )
             .await?,
         );
@@ -781,42 +883,6 @@ impl TransportDialer {
         Ok((stream, peer))
     }
 
-    /// Opens a raw TCP carrier as [`Self::connect_resolved`] does with
-    /// [`ConnectorConfig::Tcp`], first writing `preamble(peer)` on the bare
-    /// carrier, beneath any fragment mask.
-    ///
-    /// `peer` is the direct TCP peer, or `None` when a resolved connector
-    /// carries the stream through another outbound.
-    pub async fn connect_tcp_with_preamble(
-        &self,
-        original_target: &Target,
-        candidates: &[SocketAddr],
-        happy_eyeballs: Option<&HappyEyeballsConfig>,
-        preamble: impl FnOnce(Option<SocketAddr>) -> Vec<u8> + Send,
-    ) -> Result<BoxedTransportStream, TransportError> {
-        let (mut stream, peer): (BoxedTransportStream, _) = match &self.resolved_tcp_connector {
-            Some(connector) => (
-                connector
-                    .connect_resolved(original_target, candidates, happy_eyeballs)
-                    .await?,
-                None,
-            ),
-            None => {
-                let (tcp, peer) = self
-                    .connect_direct_tcp(original_target, candidates, happy_eyeballs)
-                    .await?;
-                (Box::new(tcp), Some(peer))
-            }
-        };
-        let preamble = preamble(peer);
-        stream
-            .write_all(&preamble)
-            .await
-            .map_err(TransportError::Tcp)?;
-        stream.flush().await.map_err(TransportError::Tcp)?;
-        Ok(self.mask_tcp_carrier(stream))
-    }
-
     pub(crate) async fn connect_resolved_with_alpn_policy(
         &self,
         config: &ConnectorConfig,
@@ -858,12 +924,24 @@ impl TransportDialer {
                 }
             }
             ConnectorConfig::Reality(reality_config) => {
-                if self.resolved_tcp_connector.is_some() {
-                    return Err(TransportError::UnsupportedChainedTransport("REALITY"));
-                }
                 let Some(reality) = &self.reality else {
                     return Err(TransportError::UnsupportedConnectorConfig("reality"));
                 };
+                if self.resolved_tcp_connector.is_some() {
+                    // Xray-core runs `reality.UClient` over whatever its
+                    // `dialerProxy` returns. Validate before the chain does
+                    // any I/O; an engine that dials its own socket would
+                    // leave the chain, so it fails instead.
+                    let prepared = reality
+                        .prepare_preconnected(reality_config, original_target)?
+                        .ok_or(TransportError::UnsupportedChainedTransport("REALITY"))?;
+                    // The chained carrier with its masks and fragment, each
+                    // applied once, as under chained TLS.
+                    let stream = self
+                        .connect_tcp_carrier(original_target, candidates, happy_eyeballs)
+                        .await?;
+                    return prepared.complete_over_stream(stream).await;
+                }
 
                 let first = candidates
                     .first()
@@ -887,8 +965,7 @@ impl TransportDialer {
                         return prepared.complete_over_stream(Box::new(stream)).await;
                     }
                     let mut stream = stream;
-                    self.direct_header_custom_handshake(&mut stream, peer)
-                        .await?;
+                    self.direct_carrier_opening(&mut stream, peer).await?;
                     return prepared.complete_fragmented(stream, fragment.clone()).await;
                 }
 
@@ -909,6 +986,11 @@ impl TransportDialer {
                     }
                     if self.tcp_xmc().is_some() {
                         return Err(TransportError::UnsupportedConnectorConfig("REALITY xmc"));
+                    }
+                    if self.has_tcp_preamble() {
+                        return Err(TransportError::UnsupportedConnectorConfig(
+                            "REALITY proxy-protocol",
+                        ));
                     }
                     // Legacy engines remain usable. They may override
                     // `connect_socket_addr` to preserve scoped IPv6 metadata.
@@ -957,8 +1039,7 @@ impl TransportDialer {
                     return prepared.complete_over_stream(stream).await;
                 }
                 let mut stream = stream;
-                self.direct_header_custom_handshake(&mut stream, peer)
-                    .await?;
+                self.direct_carrier_opening(&mut stream, peer).await?;
 
                 prepared.complete(stream).await
             }
@@ -1005,8 +1086,7 @@ impl TransportDialer {
                 let (mut stream, peer) = self
                     .connect_candidates(candidates, first, race_config)
                     .await?;
-                self.direct_header_custom_handshake(&mut stream, peer)
-                    .await?;
+                self.direct_carrier_opening(&mut stream, peer).await?;
                 let completed = prepared.complete(stream).await;
                 if completed.is_err() {
                     reality_hello_fallback::forget(&server);
@@ -1020,8 +1100,7 @@ impl TransportDialer {
         let (mut stream, peer) = self
             .connect_candidates(candidates, first, race_config)
             .await?;
-        self.direct_header_custom_handshake(&mut stream, peer)
-            .await?;
+        self.direct_carrier_opening(&mut stream, peer).await?;
         prepared.watch_first_answer(window);
         let stall = match prepared.complete(stream).await {
             Err(error) if reality_hello_fallback::is_unanswered(&error) => error,
@@ -1043,7 +1122,7 @@ impl TransportDialer {
             return Err(stall);
         };
         if self
-            .direct_header_custom_handshake(&mut stream, peer)
+            .direct_carrier_opening(&mut stream, peer)
             .await
             .is_err()
         {
@@ -1136,11 +1215,15 @@ impl TransportDialer {
         happy_eyeballs: Option<&HappyEyeballsConfig>,
     ) -> Result<BoxedTransportStream, TransportError> {
         if let Some(connector) = &self.resolved_tcp_connector {
-            let stream = connector
+            let mut stream = connector
                 .connect_resolved(original_target, candidates, happy_eyeballs)
                 .await?;
             // Xray's chained connection says 0.0.0.0:0 for both of its ends.
             let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
+            if let Some(preamble) = self.tcp_preamble() {
+                let preamble = preamble(unspecified, unspecified);
+                Box::pin(Self::write_tcp_preamble(&mut stream, preamble)).await?;
+            }
             let mut stream = self.wire_carrier(stream, unspecified).await?;
             self.header_custom_handshake(&mut stream, unspecified, unspecified)
                 .await?;
@@ -1153,35 +1236,44 @@ impl TransportDialer {
         self.masked_direct_carrier(stream, peer).await
     }
 
-    /// A direct carrier in `sudoku` or `xmc`, then past the `header-custom`
-    /// handshake, which reads the socket's own addresses.
+    /// A direct carrier past its preamble, in `sudoku` or `xmc`, then past the
+    /// `header-custom` handshake, which reads the socket's own addresses.
     async fn masked_direct_carrier(
         &self,
         mut stream: tokio::net::TcpStream,
         peer: SocketAddr,
     ) -> Result<BoxedTransportStream, TransportError> {
         if !self.has_wire_mask() {
-            self.direct_header_custom_handshake(&mut stream, peer)
-                .await?;
+            self.direct_carrier_opening(&mut stream, peer).await?;
             return Ok(Box::new(stream));
         }
         let local = stream.local_addr().map_err(TransportError::Tcp)?;
+        if let Some(preamble) = self.tcp_preamble() {
+            let preamble = preamble(local, peer);
+            Box::pin(Self::write_tcp_preamble(&mut stream, preamble)).await?;
+        }
         let mut stream = self.wire_carrier(Box::new(stream), peer).await?;
         self.header_custom_handshake(&mut stream, local, peer)
             .await?;
         Ok(stream)
     }
 
-    /// The `header-custom` handshake over a direct socket connected to `peer`.
-    async fn direct_header_custom_handshake(
+    /// The preamble and the `header-custom` handshake over a direct socket
+    /// connected to `peer`, which no `sudoku` or `xmc` mask wraps.
+    async fn direct_carrier_opening(
         &self,
         stream: &mut tokio::net::TcpStream,
         peer: SocketAddr,
     ) -> Result<(), TransportError> {
-        if self.tcp_header_custom().is_none() {
+        let preamble = self.tcp_preamble();
+        if preamble.is_none() && self.tcp_header_custom().is_none() {
             return Ok(());
         }
         let local = stream.local_addr().map_err(TransportError::Tcp)?;
+        if let Some(preamble) = preamble {
+            // Boxed: few carriers have one, and all would hold its state.
+            Box::pin(Self::write_tcp_preamble(stream, preamble(local, peer))).await?;
+        }
         self.header_custom_handshake(stream, local, peer).await
     }
 
@@ -1282,6 +1374,74 @@ mod tests {
         assert!(
             error.to_string().contains("failed to bind to interface"),
             "{error}"
+        );
+    }
+
+    struct NoHop;
+    #[async_trait::async_trait]
+    impl crate::ResolvedTcpConnector for NoHop {
+        async fn connect_resolved(
+            &self,
+            _: &Target,
+            _: &[SocketAddr],
+            _: Option<&HappyEyeballsConfig>,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            panic!("a refused carrier dials nothing")
+        }
+    }
+
+    /// The carriers a chain cannot carry fail with their exact text before
+    /// anything is dialed: their own UDP, or a direct peer.
+    #[tokio::test]
+    async fn chained_carriers_that_need_their_own_socket_keep_their_text() {
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_resolved_tcp_connector(Arc::new(NoHop));
+        let target = Target::new(
+            TargetAddr::Domain("server.test".to_owned()),
+            443,
+            xray_routing::Network::Tcp,
+        );
+        let kcp = crate::kcp::KcpConfig {
+            mtu: 1350,
+            tti: 20,
+            uplink_capacity: 5,
+            downlink_capacity: 20,
+            cwnd_multiplier: 1,
+            max_sending_window: 2 * 1024 * 1024,
+            masks: Vec::new(),
+            noise: None,
+            xdns: None,
+            realm: None,
+            xicmp: None,
+        };
+        let tls = ConnectorConfig::Tls(crate::TlsClientConfig {
+            server_name: "server.test".into(),
+            allow_insecure: false,
+            pinned_peer_cert_sha256: vec![],
+            verify_peer_cert_by_name: vec![],
+            alpn: vec!["h3".into()],
+            fingerprint: None,
+        });
+        let mkcp = dialer
+            .connect_kcp(&ConnectorConfig::Tcp, &kcp, &target, &[])
+            .await
+            .err()
+            .unwrap();
+        let h3 = dialer.h3_dial_material(&tls, false).err().unwrap();
+        let association = dialer
+            .connect_raw_stream_with_peer(&ConnectorConfig::Tcp, &target, &[], None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(mkcp.to_string(), "mKCP cannot use a chained TCP carrier");
+        assert_eq!(
+            h3.to_string(),
+            "XHTTP HTTP/3 cannot use a chained TCP carrier"
+        );
+        assert_eq!(
+            association.to_string(),
+            "UDP association cannot use a chained TCP carrier"
         );
     }
 }

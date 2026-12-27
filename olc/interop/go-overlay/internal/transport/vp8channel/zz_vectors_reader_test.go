@@ -10,7 +10,9 @@
 package vp8channel
 
 import (
+	"cmp"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,11 +40,13 @@ func zzREDPayload(primaryType uint8, primary []byte, redundant ...[]byte) []byte
 }
 
 // zzFrameSpec is one frame the generator packetizes: the epoch header from
-// the peer to us, then Pattern(len, seed); keyframe is for the VP9 dress.
+// the peer to us, then Pattern(len, seed) or a batch of zzKCPPackets; keyframe
+// is for the VP9 dress.
 type zzFrameSpec struct {
-	Len      int  `json:"len"`
-	Seed     byte `json:"seed"`
-	Keyframe bool `json:"keyframe,omitempty"`
+	Len      int                     `json:"len"`
+	Seed     byte                    `json:"seed"`
+	Entries  []zzvectors.PatternSpec `json:"entries,omitempty"`
+	Keyframe bool                    `json:"keyframe,omitempty"`
 }
 
 // zzStep is one packet the script hands the reader: the i-th generated
@@ -78,7 +82,15 @@ func zzGenerate(t *testing.T, payloader rtp.Payloader, seq uint16, frames []zzFr
 	tok := bindingToken(zzChannel)
 	var out []*rtp.Packet
 	for _, f := range frames {
-		frame := zzFrame(tok, zzPeer, zzLocal, zzvectors.Pattern(f.Len, f.Seed))
+		body := zzvectors.Pattern(f.Len, f.Seed)
+		if len(f.Entries) > 0 {
+			entries := make([][]byte, 0, len(f.Entries))
+			for _, e := range f.Entries {
+				entries = append(entries, zzKCPPacket(e.Len, e.Seed))
+			}
+			body = zzBatch(kcpBatchMagic, entries...)
+		}
+		frame := zzFrame(tok, zzPeer, zzLocal, body)
 		if vp9 {
 			frame = vp9Dress(nil, frame, f.Keyframe)
 		}
@@ -104,14 +116,12 @@ func zzListDigest(pkts []*rtp.Packet) map[string]any {
 	return map[string]any{"packets": len(pkts), "sha256": zzvectors.Sum(all)}
 }
 
-// zzRunReader is readVP8Track's loop body (rtp_reader.go:264-302, copied:
-// it reads a live TrackRemote) over the script, past the RTP parse the
-// WebRTC stack does: RED unwrapped when red, then the reorder buffer and
-// the carrier's assembler.
+// zzRunReader is readVP8Track's loop body (rtp_reader.go, copied: it reads a
+// live TrackRemote) over the script, past the RTP parse the WebRTC stack does:
+// RED unwrapped when red, then the track reader.
 func zzRunReader(t *testing.T, c *carrier, red bool, gen []*rtp.Packet, steps []zzStep) []map[string]any {
 	t.Helper()
-	state := c.assembler()
-	reorder := newReorderBuffer()
+	reader := newTrackReader(c)
 	out := make([]map[string]any, 0, len(steps))
 	for n, s := range steps {
 		var pkt *rtp.Packet
@@ -149,27 +159,75 @@ func zzRunReader(t *testing.T, c *carrier, red bool, gen []*rtp.Packet, steps []
 			pkt.PayloadType = payloadType
 			pkt.Payload = data
 		}
-		// The hold, made deterministic: a gap counts as older than
+		// The hold, made deterministic: the gaps count as older than
 		// reorderHold only on an aged step.
-		if !reorder.gapSince.IsZero() {
-			if s.Aged {
-				reorder.gapSince = time.Now().Add(-time.Second)
-			} else {
-				reorder.gapSince = time.Now()
-			}
+		since := time.Now()
+		if s.Aged {
+			since = since.Add(-time.Second)
+		}
+		for i := range reader.reorder.held {
+			reader.reorder.held[i].since = since
 		}
 		frames := []map[string]any{}
-		reorder.push(pkt, func(ordered *rtp.Packet) {
-			if f := state.processRTPPacket(ordered); f != nil {
-				frames = append(frames, zzBytes(f))
-			}
-		})
+		reader.push(pkt, func(f []byte) { frames = append(frames, zzBytes(f)) })
 		e["frames"] = frames
-		e["next_seq"] = reorder.nextSeq
-		e["held"] = len(reorder.pkts)
+		e["next_seq"] = reader.reorder.nextSeq
+		e["held"] = len(reader.reorder.held)
 		out = append(out, e)
 	}
 	return out
+}
+
+// zzOverABadWay is a script of its own on c's reader: frames whose packets are
+// read alone, among them some that have to be put together, over a way that
+// shuffles them, loses one in ten, brings half of those much later, and has
+// one in twenty twice.
+func zzOverABadWay(t *testing.T, c *carrier, payloader rtp.Payloader, vp9 bool) map[string]any {
+	t.Helper()
+	state := uint64(1)
+	random := func(below int) int {
+		state = state*6364136223846793005 + 1442695040888963407
+		return int(state>>33) % below //nolint:gosec // G115: 31 bits
+	}
+	frames := make([]zzFrameSpec, 40)
+	for i := range frames {
+		entries := make([]zzvectors.PatternSpec, 1+random(12))
+		for k := range entries {
+			entries[k] = zzvectors.PatternSpec{Len: kcpMTU, Seed: byte(i*12 + k)} //nolint:gosec // G115: a seed
+			if random(4) == 0 {
+				entries[k].Len = 24 + random(kcpMTU-24)
+			}
+		}
+		if i%7 == 6 {
+			entries[len(entries)/2].Len = 1400 // no packet holds it: this frame is read whole
+		}
+		frames[i] = zzFrameSpec{Entries: entries, Keyframe: i%16 == 0}
+	}
+	const seq = 65400
+	gen := zzGenerate(t, payloader, seq, frames, vp9)
+	type arrival struct{ at, i int }
+	way := []arrival{{-1, 0}}
+	for i := 1; i < len(gen); i++ {
+		at := 4*i + random(20)
+		switch random(20) {
+		case 0:
+			way = append(way, arrival{at + 100 + random(200), i})
+		case 1:
+		case 2:
+			way = append(way, arrival{at, i}, arrival{at + random(100), i})
+		default:
+			way = append(way, arrival{at, i})
+		}
+	}
+	slices.SortStableFunc(way, func(a, b arrival) int { return cmp.Compare(a.at, b.at) })
+	steps := make([]zzStep, 0, len(way))
+	for n, a := range way {
+		steps = append(steps, zzStep{I: zzIdx(a.i), Aged: n%97 == 96})
+	}
+	return map[string]any{
+		"seq": seq, "picture_id": 0x1234, "frames": frames, "generated": zzListDigest(gen),
+		"steps": steps, "out": zzRunReader(t, c, false, gen, steps),
+	}
 }
 
 func zzReaderVectors(t *testing.T) {
@@ -304,7 +362,7 @@ func zzReaderVectors(t *testing.T) {
 	}
 	vp9Out := zzRunReader(t, vp9c, false, vp9Gen, vp9Steps)
 
-	zzvectors.Write(t, "vp8/rtp-reader.json", zzWireGen,
+	zzvectors.WriteEngine(t, "vp8/rtp-reader.json", zzWireGen,
 		[]string{
 			"internal/transport/vp8channel/rtp_reader.go", "internal/transport/vp8channel/carrier.go:28-100,255-305",
 			"internal/transport/common/red.go", "pion/rtp@v1.10.2/codecs/vp8_packet.go:121-219",
@@ -322,5 +380,7 @@ func zzReaderVectors(t *testing.T) {
 				"seq": 200, "picture_id": 0x7ffe, "frames": vp9Frames, "generated": zzListDigest(vp9Gen),
 				"steps": vp9Steps, "out": vp9Out,
 			},
+			"vp8_bad_way": zzOverABadWay(t, vp8c, &vp8Payloader{pictureID: 0x1234}, false),
+			"vp9_bad_way": zzOverABadWay(t, vp9c, &vp9Payloader{pictureID: 0x1234}, true),
 		})
 }

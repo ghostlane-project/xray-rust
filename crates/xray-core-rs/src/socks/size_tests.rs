@@ -1,7 +1,7 @@
-//! Size guards for the SOCKS inbound's futures (memory model 05, section 15 T1).
-//! Release sizes: run with `cargo test --release`. On Linux the relay phase is
-//! `copy_bidirectional_with_splice` (2,648 B), on iOS the 1,992 B copy loop, so
-//! the connection guards are about 650 B above what iOS holds.
+//! Size guards for the SOCKS inbound's UDP futures (memory model 05, section 15
+//! T1). Release sizes: run with `cargo test --release`. A TCP connection's task
+//! is its relay and no more: `a_connection_task_is_no_larger_than_its_relay`
+//! holds it, beside [`serve_connection`]'s callers.
 use super::*;
 use crate::size_guard::{never, size_of_returned};
 
@@ -10,16 +10,6 @@ use crate::size_guard::{never, size_of_returned};
 /// shutdown receiver, the open permit) plus one pointer for the boxed arm it
 /// awaits. Base 36,192 B, reached 2,288 B; ceiling 2,560 B (reached + 12 %).
 const UDP_FLOW_FUTURE_MAX: usize = 2_560;
-/// One SOCKS TCP connection's task future. Base 9,264 B, 5,776 B reached
-/// (SOCKS 4 and HTTP handlers, 5.7 and 7.3 KB, boxed; the relay phase's
-/// state is what is left). Ceiling 6,144 B = 6 KiB, reached plus 368.
-/// The model's 4 KB needs the relay phase's locals shrunk, not boxed: boxing
-/// the relay moves its 2.6 KB to another block and saves nothing.
-const CONNECTION_FUTURE_MAX: usize = 6_144;
-/// The CONNECT handler. Base 6,640 B, 4,816 B reached with the dial boxed;
-/// ceiling 5,120 B, reached plus 304.
-const CONNECT_FUTURE_MAX: usize = 5_120;
-
 #[test]
 #[cfg_attr(debug_assertions, ignore = "sizes are release-mode sizes")]
 fn udp_flow_future_stays_under_one_page() {
@@ -28,57 +18,6 @@ fn udp_flow_future_stays_under_one_page() {
     assert!(
         size <= UDP_FLOW_FUTURE_MAX,
         "bridge_socks_udp_flow future is {size} B, ceiling {UDP_FLOW_FUTURE_MAX} B"
-    );
-}
-
-#[test]
-#[cfg_attr(debug_assertions, ignore = "sizes are release-mode sizes")]
-fn socks_connection_future_stays_small() {
-    let size = size_of_returned(|| {
-        handle_socks_connection(
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-        )
-    });
-    assert!(
-        size <= CONNECTION_FUTURE_MAX,
-        "handle_socks_connection future is {size} B, ceiling {CONNECTION_FUTURE_MAX} B"
-    );
-}
-
-#[test]
-#[cfg_attr(debug_assertions, ignore = "sizes are release-mode sizes")]
-fn socks_connect_future_stays_within_model_ceiling() {
-    let size = size_of_returned(|| {
-        handle_socks_connect::<true>(
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-            never(),
-        )
-    });
-    assert!(
-        size <= CONNECT_FUTURE_MAX,
-        "handle_socks_connect future is {size} B, ceiling {CONNECT_FUTURE_MAX} B"
     );
 }
 

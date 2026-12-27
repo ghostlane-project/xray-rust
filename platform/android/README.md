@@ -23,7 +23,7 @@ Check the complete host setup:
 scripts/check-mobile-toolchains.sh --android
 ```
 
-The wrapper pins Gradle 9.8.1. Both Android plugins use AGP 9.4.1 and
+The wrapper pins Gradle 9.9.3. Both Android plugins use AGP 9.5.3 and
 [AGP built-in Kotlin](https://developer.android.com/build/migrate-to-built-in-kotlin),
 with Kotlin 2.4.21 pinned on the buildscript classpath. Do not apply the legacy
 `org.jetbrains.kotlin.android` plugin alongside built-in Kotlin. Update the
@@ -59,29 +59,35 @@ artifact directory.
 ## Library surface
 
 - `XrayCore`: lifecycle, config warnings, atomic routing-policy replacement and
-  snapshots, packet push/batched poll, stats, selection/health snapshots,
+  snapshots, packet push/batched poll, stats (TUN path counters since
+  ABI 1.19), selection/health snapshots,
   connection inventory/close, per-outbound accounting (completed totals plus
   live bytes of active flows, see
   [connection management](../../docs/ffi.md#connection-management)), seven
   typed TUN diagnostic queues,
   startup probe with a pre-start preflight (ABI 1.12), blocking on-demand
-  outbound probe (ABI 1.9) with in-flight cancellation (ABI 1.15), TUN MTU (ABI 1.16), runtime profiles, DNS bootstrap policy, and socket
-  protection.
+  outbound probe (ABI 1.9) with in-flight cancellation (ABI 1.15), TUN MTU (ABI 1.16), runtime profiles,
+  the runtime's worker threads (ABI 1.18, `runtimeWorkerThreads` of `XrayCore.create`,
+  `runtimeWorkerThreads()` override of `XrayVpnService`), the network-change
+  report (ABI 1.20, `networkChanged()`), DNS bootstrap
+  policy, and socket protection.
 - `XrayCore.create(fileLoggingDirectory = dir)` writes the core's runtime log
   to `xray-error.log` and `xray-access.log` in `dir`. Which lines they get is
   the config's `log` object, read as Xray-core reads it: without `log`,
   warnings and errors and no access line. For debug and access lines the
   config sets `"log": {"loglevel": "debug", "access": "on"}`; the adapter does
   not add it. Each file is capped at 1 MiB with one rotation to `<name>.1`
-  ([the runtime log](../../docs/ffi.md#runtime-log-abi-119)).
+  ([the runtime log](../../docs/ffi.md#runtime-log-abi-121)).
 - `XrayVlessUrlImporter`: fail-closed VLESS share-link conversion into a
   self-contained mobile TUN profile.
 - `XrayVpnService`: reference VPN interface setup and lifecycle coordination.
 - `XrayTunInterface` and `VpnService.Builder.applyXrayTunInterface(dnsAnchor)`:
   the interface addresses, MTU and DNS anchor that `XrayVpnService` uses, for
   hosts that run their own `VpnService`.
-- `XrayNetworkChangeCoordinator`: opt-in underlying-network observation and
-  Hysteria2/WireGuard rebind requests with application-owned selection/binding.
+- `XrayNetworkChangeCoordinator`: opt-in underlying-network observation that
+  reports each change to the core (one `networkChanged()` call from ABI 1.20,
+  the Hysteria2/WireGuard rebind requests before it) with application-owned
+  selection/binding.
 - `XrayTunBackend.FileDescriptor`: default direct borrowed raw-IP fd path.
 - `XrayTunBackend.PacketPump`: fallback with reusable direct buffers and
   batched blocking poll.
@@ -174,7 +180,15 @@ Apple importer: `tcp`/`raw` with TLS (optionally Vision) or REALITY,
 (`serviceName`, `authority`, `mode=gun|multi`). A JSON-object `fm` (Remnawave's
 percent-encoded `streamSettings.finalmask`) is copied unchanged and validated
 by the core when the profile loads. The generated profile uses the TUN inbound, VLESS
-`proxy`, private-address Freedom split, and bounded IPv4 fake-IP defaults.
+`proxy`, private-address Freedom split, and bounded IPv4 fake-IP defaults. Its
+TUN inbound sniffs with `routeOnly`: a flow to a fake IP the fake DNS no longer
+knows recovers its domain, and every other flow is dialed by the address its
+app chose. Profiles the importer built before 0.11.0 sniff without
+`routeOnly`; `XrayVpnService` adds it at every start, and a host that creates
+`XrayCore` itself can apply
+`XrayVlessUrlImporter.configJsonAddingRouteOnlyToImportedSniffing(configJson)`,
+which returns null for any other configuration. A configuration that sets
+`routeOnly` itself is left as it is.
 
 Development `0.6` also imports bounded
 `mlkem768x25519plus.{native|xorpub|random}.{1rtt|0rtt}` with one-to-eight
@@ -210,10 +224,17 @@ domain-valued `dns.servers` with Android's system resolver. SOCKS and HTTP
 preparation supports both flat settings and the legacy single-entry `servers`
 form; it resolves only the proxy endpoint, leaving destination-domain
 resolution to the proxy. DNS upstream preparation includes
-`tcp://`, `tcp+local://`, `tls://`, `https://`, `https+local://`, and
-`quic+local://` endpoints;
-an IP-literal URL needs no
-bootstrap lookup. It preserves every usable A/AAAA result in resolver order,
+`tcp://`, `tcp+local://`, `tls://`, `https://`, `https+local://`, `h2c://`,
+`h2c+local://` and `quic+local://` endpoints. Both h2c schemes use HTTP/2
+without TLS, defaulting to port 443 and path `/`. The `+local` form connects
+directly. An IP-literal URL needs no
+bootstrap lookup, and neither do Xray-core's `localhost` and `fakedns`
+servers, which the core answers from its own bootstrap resolver or maps onto
+fake-IP. Inside the VPN that resolver answers from `dns.hosts` alone, since
+the platform resolver would ask the tunnel itself, so `localhost` is no
+upstream: preparation refuses a profile whose only servers are `localhost`,
+and beside `fakedns` it leaves Freedom and WireGuard nothing to resolve
+restored names with. Up to 32 `dns.servers` entries are accepted, as by the core. It preserves every usable A/AAAA result in resolver order,
 removes duplicates, and writes a nonempty exact `full:` IP array under
 `dns.hosts`, then creates the core with `XrayDnsBootstrapMode.StaticOnly`. The
 original carrier address/endpoint strings, authentication, DNS server URI, and
@@ -312,8 +333,8 @@ validation. NXDOMAIN/NODATA are cached for 30 seconds, while transport failures
 are never cached.
 
 Fake-IP does not provide the real destination address needed by Freedom or
-WireGuard. When `dns.fakeIp.enabled` is true and `dns.servers` is empty, the
-reference service rejects either protocol as the default or through a
+WireGuard. When `dns.fakeIp.enabled` is true or `dns.servers` has a `fakedns`
+entry, and `dns.servers` has no other entry, the reference service rejects either protocol as the default or through a
 TUN-applicable domain-capable rule, including balancer prefix candidates and
 `fallbackTag`, before `Builder.establish()`. VLESS/Hysteria defaults with IP-only
 Freedom/WireGuard split routes remain valid. Configuring a `dns.servers`
@@ -337,6 +358,15 @@ request without waiting for the start worker. Custom integrations can call
 is unchanged.
 
 ### Network changes and Hysteria limits
+
+`XrayCore.networkChanged()` (ABI >=1.20, `XrayFfiCapability.NetworkChange`)
+is the one call for a network change. It makes both rebind requests below and
+returns their counts as `XrayNetworkChangeResult`, and it also retires what
+the core kept of the old network and cannot move: pooled Mux, gRPC, XHTTP and
+HTTP/2 connections, the VLESS `testpre` connections, cached DNS answers and
+persistent DNS connections. It closes no flow and dials nothing; see
+[network changes](../../docs/ffi.md#network-changes). Before the first
+configuration is loaded, before start and after stop it returns zero counts.
 
 `XrayCore.rebindHysteria()` (ABI >=1.7) and `rebindWireGuard()` (ABI >=1.6)
 request fresh protected carrier sockets while retaining live inner flows and
@@ -395,12 +425,16 @@ Duplicate observations and bursts share one pending task and use the latest
 snapshot. Without an initial network, the first usable selection establishes a
 baseline without rebind; pass the actual already-applied network to `start` if
 it is known. Losing the selected network with no replacement records an offline
-state without rebind. A replacement or later online recovery requests both
-protocols independently; losing an unrelated network does not change the
+state without rebind. A replacement or later online recovery reports the
+change to the core: with one `networkChanged()` call when the loaded library
+has it (ABI >=1.20 and the capability), and otherwise by requesting both
+protocols independently. Losing an unrelated network does not change the
 carrier. Metadata updates on the same selected network do not request rebind.
 
 `XrayNetworkRebindResult` contains the session generation and an independent
-`Accepted(requests)` or `Failed(error)` for each protocol. Zero is normal for
+`Accepted(requests)` or `Failed(error)` for each protocol. With the one call
+the two outcomes come from it: `hysteria` carries its QUIC count, `wireGuard`
+its WireGuard count, and a failure of the call is the outcome of both. Zero is normal for
 idle/unconfigured outbounds, which remain lazy. Existing ABI/capability and
 closed-core guards are preserved. Acceptance is not evidence of a completed
 handshake or recovered TCP/UDP traffic. Callbacks should not throw or log
@@ -465,17 +499,30 @@ interface change, Android observation is opt-in and ignores metadata-only
 updates of the selected network.
 
 Version 1 changes no C ABI, wire format, fd ownership, defaults or coroutine
-dependencies. It retains endpoints; DNS/NAT64 refresh and protocols without
-rebind need a separate host restart policy. Unit and host JNI tests establish
+dependencies. It retains endpoints. Against a library before ABI 1.20,
+DNS/NAT64 refresh and protocols without rebind need a separate host restart
+policy; from ABI 1.20 the one call drops the cached DNS answers and retires
+the pooled connections of those protocols, so their next flow dials on the
+new network. Unit and host JNI tests establish
 event/lifecycle/request behavior, not physical Wi-Fi/cellular recovery. That
 requires a device campaign with active TCP/UDP, both transition directions,
 offline/recovery and rapid stop/restart, recording API level, configuration,
 actual binding/routing, request outcomes and independently measured traffic.
+The release campaigns have not run it on Android: their Samsung has no
+cellular data. A contributor's run, reported in
+[#89](https://github.com/aimalygin/xray-rust/issues/89) on 2026-11-13 from
+the first 0.10.0 candidate `9455450d` on a OnePlus 15 (Android 17, API 37), kept
+the same TCP and UDP flows through Wi-Fi to LTE and back for Hysteria2 and
+for WireGuard under Salamander; plain WireGuard (blocked on that network),
+offline/recovery, stop/restart, a host inside its own VPN and an explicit
+`setUnderlyingNetworks` list were not covered.
 
 To lower Hysteria concurrency, pass
 `hysteriaStreamLimits = XrayHysteriaStreamLimits(maxTcpStreams = 256, maxUdpSessions = 64)`
 to `XrayCore.create`. This requires ABI 1.10 plus `HysteriaStreamLimits` capability.
-The defaults are 1024/128, which are also the most; the least is 1. Limits are shared by
+The defaults are 1024/128, which are also the most; the least is 1.
+A new TCP stream past its limit fails; a new UDP session past its limit closes
+the least recently active one. Limits are shared by
 all inbounds using one outbound. TUN admission limits remain separate: choose
 an appropriate runtime profile for large simultaneous connection bursts.
 Higher concurrency can consume more memory; per-flow queues and the Xray wire
@@ -691,11 +738,14 @@ data out of backups:
   keep a generation until no core uses it and switch generations by creating a
   new core.
 
-Each load scans the whole referenced file once to index its codes and then
-decodes only the referenced entries; nothing is cached between loads. Parsing
-enforces per-entry budgets of 200,000 domains, 500,000 CIDRs and 32 MiB, a
-128 MiB file limit, and per-config budgets of 250,000 domain matchers and
-750,000 IP matchers. A code over a budget fails the load with a config error.
+Each load scans each referenced file (up to 128 MiB) once to index its codes
+without buffering whole entry bodies. Only selected entries are decoded;
+nothing is cached between loads. A selected entry larger than 32 MiB fails
+the load before the core allocates its body buffer. Larger unselected entries
+do not prevent other categories from loading. Parsing also limits each selected
+entry to 400,000 domains or 500,000 CIDRs and each config to 500,000 domain
+matchers and 750,000 IP matchers.
+
 For example, in the October 2026 runetfreedom `geosite.dat`, `ru-blocked-all`
 and `antifilter-download` (about 1.37 million domains each) exceed these
 limits, while `ru-blocked` (about 75,000 domains), `category-ru` and

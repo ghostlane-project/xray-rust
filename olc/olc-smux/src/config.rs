@@ -75,6 +75,20 @@ pub struct KeepAlive {
     pub timeout: Duration,
 }
 
+/// When a stream tells the peer how much of it was read: the peer has one
+/// window under way, and what was read is its to fill again only once it has
+/// heard of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowUpdates {
+    /// smux's own way (`smux/stream.go:277-297`): once half the window was
+    /// read, and no further read until the update is on the connection.
+    HalfWindow,
+    /// Port only: once this many bytes were read. No read waits for one: an
+    /// update that waits for its turn on the connection goes out with what was
+    /// read meanwhile, so a stream never has two of them waiting.
+    Every(usize),
+}
+
 /// A session's settings: smux's `Config` (`smux/mux.go:31-57`) plus the
 /// bounds this port adds for the memory it owns. The protocol version is
 /// always 2.
@@ -87,9 +101,10 @@ pub struct Config {
     pub max_frame_size: usize,
     /// `MaxReceiveBuffer`: the session token bucket, in payload bytes.
     pub max_receive_buffer: usize,
-    /// `MaxStreamBuffer`: the window this side announces in every UPD, and
-    /// twice the UPD threshold.
+    /// `MaxStreamBuffer`: the window this side announces in every UPD.
     pub max_stream_buffer: usize,
+    /// When a stream tells the peer how much of it was read.
+    pub window_updates: WindowUpdates,
     /// How many peer-opened streams wait for `accept_stream` before the
     /// session stops reading (`defaultAcceptBacklog`, `smux/session.go:37,142,440-445`).
     pub accept_backlog: usize,
@@ -149,9 +164,20 @@ impl Config {
     }
 
     /// The data session of the shipped client: [`Config::data`] with
-    /// [`HostClass::Constrained`], as on every phone.
+    /// [`HostClass::Constrained`], as on every phone, and a UPD for every
+    /// 64 KiB a stream has read. At smux's half of a window of 512 KiB the
+    /// peer's bursts and the updates for them came to wait for one another,
+    /// and one download had 256 KiB under way: 4.5 Mbit/s of 28 in a room
+    /// 470 ms away, 15 to 16 where the round trip is 190 ms. A download at the
+    /// full rate sends 53 of these frames a second and not 13. The most that
+    /// is held for a reader is what it was, but one that stops leaves nearer to
+    /// it, some 470 of its 512 KiB and not 390: nine downloads that stand still
+    /// fill the session's 4 MiB, where it took eleven.
     pub fn client_data(max_wire_payload: usize, control_plane: bool) -> Config {
-        Config::data(HostClass::Constrained, max_wire_payload, control_plane)
+        Config {
+            window_updates: WindowUpdates::Every(64 * 1024),
+            ..Config::data(HostClass::Constrained, max_wire_payload, control_plane)
+        }
     }
 
     /// The isolated control session (`ControlSmuxConfig`,
@@ -182,12 +208,21 @@ impl Config {
             max_frame_size,
             max_receive_buffer,
             max_stream_buffer,
+            window_updates: WindowUpdates::HalfWindow,
             accept_backlog: 1024,
             open_close_timeout: Duration::from_secs(30),
             max_stream_send_buffer: 2 * max_frame_size,
             max_send_buffer: 16 * max_frame_size,
             read_buffer_size: 16 * 1024,
             pool_retain_bytes: 256 * 1024,
+        }
+    }
+
+    /// How many bytes read since the last UPD send the next.
+    pub(crate) fn update_after(&self) -> usize {
+        match self.window_updates {
+            WindowUpdates::HalfWindow => self.max_stream_buffer / 2,
+            WindowUpdates::Every(bytes) => bytes,
         }
     }
 
@@ -226,6 +261,15 @@ impl Config {
         if self.max_stream_buffer > self.max_receive_buffer {
             return Err(Error::Config(
                 "max stream buffer must not be larger than max receive buffer",
+            ));
+        }
+        if self.window_updates == WindowUpdates::Every(0) {
+            return Err(Error::Config("window updates must be positive"));
+        }
+        // The peer would fill the window and wait for good.
+        if self.update_after() > self.max_stream_buffer {
+            return Err(Error::Config(
+                "window updates must not be larger than max stream buffer",
             ));
         }
         if self.accept_backlog == 0 {
@@ -273,6 +317,7 @@ mod tests {
         let dc = Config::client_data(DATACHANNEL_MAX_PAYLOAD, false);
         assert_eq!(dc.max_receive_buffer, 4 * 1024 * 1024);
         assert_eq!(dc.max_stream_buffer, 512 * 1024);
+        assert_eq!(dc.window_updates, WindowUpdates::Every(64 * 1024));
         assert_eq!(dc.max_frame_size, 12236);
         assert_eq!(
             dc.keep_alive,
@@ -283,6 +328,7 @@ mod tests {
         );
         let vp8 = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
         assert_eq!(vp8.max_frame_size, 32768);
+        assert_eq!(vp8.window_updates, WindowUpdates::Every(64 * 1024));
         assert_eq!(
             vp8.keep_alive.map(|k| k.timeout),
             Some(Duration::from_secs(120))
@@ -301,6 +347,7 @@ mod tests {
         let cfg = Config::data(HostClass::Server, VP8CHANNEL_MAX_PAYLOAD, true);
         assert_eq!(cfg.max_receive_buffer, 32 * 1024 * 1024);
         assert_eq!(cfg.max_stream_buffer, 4 * 1024 * 1024);
+        assert_eq!(cfg.window_updates, WindowUpdates::HalfWindow);
         cfg.verify().unwrap();
     }
 
@@ -310,6 +357,7 @@ mod tests {
         let cfg = Config::control(VP8CHANNEL_MAX_PAYLOAD);
         assert_eq!(cfg.max_receive_buffer, 256 * 1024);
         assert_eq!(cfg.max_stream_buffer, 32 * 1024);
+        assert_eq!(cfg.window_updates, WindowUpdates::HalfWindow);
         assert_eq!(cfg.keep_alive, None);
         assert_eq!(cfg.max_frame_size, 32768);
         assert_eq!(
@@ -326,6 +374,7 @@ mod tests {
         assert_eq!(cfg.max_frame_size, 32768);
         assert_eq!(cfg.max_receive_buffer, 4194304);
         assert_eq!(cfg.max_stream_buffer, 65536);
+        assert_eq!(cfg.window_updates, WindowUpdates::HalfWindow);
         assert_eq!(cfg.accept_backlog, 1024);
         assert_eq!(cfg.open_close_timeout, Duration::from_secs(30));
         cfg.verify().unwrap();
@@ -377,6 +426,14 @@ mod tests {
         assert_eq!(
             bad(&|c| c.max_stream_buffer = c.max_receive_buffer + 1),
             "max stream buffer must not be larger than max receive buffer"
+        );
+        assert_eq!(
+            bad(&|c| c.window_updates = WindowUpdates::Every(0)),
+            "window updates must be positive"
+        );
+        assert_eq!(
+            bad(&|c| c.window_updates = WindowUpdates::Every(c.max_stream_buffer + 1)),
+            "window updates must not be larger than max stream buffer"
         );
         let mut off = base.clone();
         off.keep_alive = None;

@@ -90,6 +90,36 @@ fn once_a_peer_is_confirmed_its_control_plane_is_the_only_one_taken() {
     assert_eq!(ch.read_control().as_deref(), Some(&b"hello"[..]));
 }
 
+/// A server whose call was rebuilt goes on under a new epoch, and there it
+/// says goodbye to the sessions it had. Refused as another's, that word left
+/// the client waiting out its whole liveness window. What lets it in is the
+/// silence of the peer that was bound.
+#[test]
+fn a_bound_peer_gone_silent_is_heard_under_its_next_epoch() {
+    let (mut ch, t0) = confirmed();
+    let (token, control) = (ch.token(), ch.control_epoch());
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut peer = Session::new(KcpConfig::vp8channel_constrained(), t0);
+    message::send(&mut peer, b"goodbye", t0).unwrap();
+    let packet = drain(&mut peer).remove(0);
+    let next = frame(token, OTHER | CONTROL_EPOCH_FLAG, control, &packet);
+    let sign = epoch_header(token, PEER, 0).to_vec();
+    // The peer is heard, if only by the sign of life it gives when idle.
+    for ms in [100, 900, 1800] {
+        assert!(matches!(
+            ch.handle_incoming_frame(&sign, at(ms)),
+            Inbound::DataKeepalive
+        ));
+        let got = ch.handle_incoming_frame(&next, at(ms + 899));
+        assert!(matches!(got, Inbound::ControlOtherPeer), "{got:?}");
+    }
+    assert!(ch.read_control().is_none());
+    // And then it is not.
+    let got = ch.handle_incoming_frame(&next, at(2801));
+    assert!(matches!(got, Inbound::Control), "{got:?}");
+    assert_eq!(ch.read_control().as_deref(), Some(&b"goodbye"[..]));
+}
+
 /// The data plane's messages are records of at most 32,820 bytes (the
 /// transport's cap is 61,440): one of that size comes through, the bound is
 /// at least twice the cap, and a prefix that asks for megabytes ends the plane

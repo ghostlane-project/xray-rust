@@ -834,6 +834,33 @@ Java_org_xrayrust_mobile_XrayCore_nativeRebindWireGuard(
   return static_cast<jlong>(accepted);
 } XRAY_JNI_CATCH_RETURN(env, 0)
 
+// {wireguard_accepted, quic_accepted}; zeros for a handle already closed.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeNetworkChanged(
+    JNIEnv *env, jobject, jlong handle) try {
+  uint64_t wireguard_accepted = 0;
+  uint64_t quic_accepted = 0;
+  NativeCore *native = core_from_handle(handle);
+  if (native != nullptr && native->core != nullptr) {
+    XrayError *error = nullptr;
+    const XrayStatus status = xray_core_network_changed(
+        native->core, &wireguard_accepted, &quic_accepted, &error);
+    if (!check_status(env, status, error)) {
+      return nullptr;
+    }
+  }
+  const jlong values[2] = {
+      static_cast<jlong>(wireguard_accepted),
+      static_cast<jlong>(quic_accepted),
+  };
+  jlongArray array = env->NewLongArray(2);
+  if (array == nullptr) {
+    return nullptr;
+  }
+  env->SetLongArrayRegion(array, 0, 2, values);
+  return array;
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_xrayrust_mobile_XrayCore_nativeSetTunAdmission(
     JNIEnv *env, jobject, jlong handle, jobject object, jint timeout_ms, jboolean fail_open) try {
@@ -887,6 +914,21 @@ Java_org_xrayrust_mobile_XrayCore_nativeSetTunMtu(
   XrayError *error = nullptr;
   const XrayStatus status =
       xray_core_set_tun_mtu(native->core, static_cast<uint32_t>(mtu), &error);
+  check_status(env, status, error);
+} XRAY_JNI_CATCH_VOID(env)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeSetRuntimeWorkerThreads(
+    JNIEnv *env, jobject, jlong handle, jint worker_threads) try {
+  NativeCore *native = core_from_handle(handle);
+  if (native == nullptr || native->core == nullptr) return;
+  if (worker_threads < 1 || worker_threads > 64) {
+    throw_illegal_argument(env, "runtime worker threads must be in 1..64");
+    return;
+  }
+  XrayError *error = nullptr;
+  const XrayStatus status = xray_core_set_runtime_worker_threads(
+      native->core, static_cast<uint32_t>(worker_threads), &error);
   check_status(env, status, error);
 } XRAY_JNI_CATCH_VOID(env)
 
@@ -1563,9 +1605,14 @@ Java_org_xrayrust_mobile_XrayCore_nativeStats(JNIEnv *env, jobject, jlong handle
       static_cast<jlong>(stats.udp_oversize_datagrams),
       static_cast<jlong>(stats.tun_fd_read_loop_exits),
       static_cast<jlong>(stats.tun_fd_write_loop_exits),
+      static_cast<jlong>(stats.tun_loop_turns),
+      static_cast<jlong>(stats.tun_stack_polls),
+      static_cast<jlong>(stats.tun_fd_read_calls),
+      static_cast<jlong>(stats.tun_fd_read_would_block),
+      static_cast<jlong>(stats.tun_fd_write_calls),
   };
   constexpr jsize value_count = sizeof(values) / sizeof(values[0]);
-  static_assert(value_count == 24, "keep NATIVE_TUN_STATS_VALUE_COUNT in XrayCore.kt in sync");
+  static_assert(value_count == 29, "keep NATIVE_TUN_STATS_VALUE_COUNT in XrayCore.kt in sync");
   jlongArray array = env->NewLongArray(value_count);
   if (array == nullptr) {
     return nullptr;

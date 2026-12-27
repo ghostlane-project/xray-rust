@@ -44,7 +44,7 @@ impl TrojanOutbound {
             )?,
             auth,
             level: settings.level,
-            mux: super::mux::Runtime::new(&config.mux, &config.stream.transport)?,
+            mux: super::mux::Runtime::new(&config.mux),
         })))
     }
 
@@ -53,10 +53,11 @@ impl TrojanOutbound {
             m.close();
         }
     }
-    /// Lets the Mux.Cool parents go; later flows dial new ones.
-    pub(super) fn reset(&self) {
+    /// The network changed: Mux.Cool and XUDP connections take no more
+    /// flows.
+    pub(super) fn network_changed(&self) {
         if let Some(m) = &self.0.mux {
-            m.reset();
+            m.retire();
         }
     }
     pub(super) async fn join(&self) {
@@ -64,6 +65,13 @@ impl TrojanOutbound {
             m.join().await;
         }
     }
+    /// Whether a UDP flow to `target` may share its session with the
+    /// client port's other destinations: every datagram names its own, but
+    /// a Mux.Cool child is opened for one.
+    pub(crate) fn udp_full_cone(&self, target: &Target) -> bool {
+        matches!(self.mux_pool(target), Ok(None))
+    }
+
     fn mux_pool(&self, target: &Target) -> Result<Option<&super::mux::Pool>, CoreError> {
         self.0.mux.as_ref().map_or(Ok(None), |m| m.pool(target))
     }
@@ -105,7 +113,7 @@ impl TrojanOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         if target.network == RoutingNetwork::Tcp {
@@ -121,7 +129,7 @@ impl TrojanOutbound {
     async fn open_parent(
         &self,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         self.open_direct(&super::mux::target(), candidates, download, dialer)
@@ -131,7 +139,7 @@ impl TrojanOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         let header = wire::encode_request_header(&self.0.auth, target)?;
@@ -186,7 +194,7 @@ struct Reader {
     closed: bool,
 }
 impl NativeUdpSession {
-    fn new(stream: BoxedTransportStream) -> Self {
+    pub(super) fn new(stream: BoxedTransportStream) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             writer: AsyncMutex::new(Some(writer)),

@@ -21,8 +21,10 @@
 #         it run the test that holds the room's checks to what they name
 #         and the one that holds the client's idle rule to a hub with its
 #         heartbeat off (S4 alone, the client drops the quiet socket and
-#         joins again; its cell is meant to fail, so it writes no report:
-#         the gate's directory holds the report of S0-S5 alone);
+#         joins again; its cell is meant to fail) and the one in which the
+#         server's call drops and is rebuilt, and the client must be back
+#         with it in 15 s; these two write no report: the gate's directory
+#         holds the report of S0-S5 alone;
 #   rust  the TestRustDion* tests (internal/engine/dion): the Rust client
 #         against the engine's own fake call, one guest: the identity, the
 #         join and the subscription to the sharer, the retry after a refusal,
@@ -38,7 +40,7 @@ set -euo pipefail
 
 OLC_CARRIER=dion
 OLC_GATE_TARGET=dionfake
-OLC_GATE_RUN='^(TestGateRustDionFake|TestGateRustDionFakeWithoutHeartbeat|TestDionRoomFailuresNameWhatARoomSawWrong)$'
+OLC_GATE_RUN='^(TestGateRustDionFake|TestGateRustDionFakeWithoutHeartbeat|TestGateRustDionFakeServerRejoins|TestDionRoomFailuresNameWhatARoomSawWrong)$'
 OLC_RUST_PKG=./internal/engine/dion
 OLC_RUST_RUN='^TestRustDion'
 OLC_GO_PKGS=(./internal/engine/dion ./internal/engine/dionfake)

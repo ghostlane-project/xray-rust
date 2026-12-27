@@ -11,16 +11,16 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::state::{flag, set_waker, Shared};
-use crate::Error;
+use crate::{Error, WindowUpdates};
 
 /// One multiplexed stream: Go's `*smux.Stream` (`smux/stream.go:35-79`).
 ///
 /// - Reading ([`AsyncRead`]) returns at most the rest of one received frame
 ///   per call, as Go's `Read` does (`smux/stream.go:155-176,260-308`), and
-///   sends the window update Go sends at the same points: on the first read,
-///   and whenever the bytes read since the last update reach half of
-///   [`Config::max_stream_buffer`](crate::Config::max_stream_buffer). As in
-///   Go, the next read waits until that update is written. End of stream
+///   sends a window update on the first read and whenever the bytes read since
+///   the last one reach what [`Config::window_updates`](crate::Config::window_updates) says: with
+///   [`WindowUpdates::HalfWindow`] that is where Go sends one, and as in Go the
+///   next read waits until it is written. End of stream
 ///   (`Ok(0)`) comes after the peer's FIN, after this stream was closed, or
 ///   after the connection's clean EOF.
 /// - Writing ([`AsyncWrite`]) cuts the data into frames exactly as Go's
@@ -137,7 +137,9 @@ impl Stream {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let idx = self.idx;
-        if st.slot(idx).has(flag::UPD_QUEUED | flag::UPD_FLIGHT) {
+        if self.shared.cfg.window_updates == WindowUpdates::HalfWindow
+            && st.slot(idx).has(flag::UPD_QUEUED | flag::UPD_FLIGHT)
+        {
             set_waker(&mut st.slot_mut(idx).read_waker, cx);
             return Poll::Pending;
         }
@@ -164,8 +166,11 @@ impl AsyncRead for Stream {
         let st = &mut *guard;
         let idx = this.idx;
         // Go's Read returns only after its window update is written
-        // (smux/stream.go:296-297,412-428); here the next read waits for it.
-        if st.slot(idx).has(flag::UPD_QUEUED | flag::UPD_FLIGHT) {
+        // (smux/stream.go:296-297,412-428); here the next read waits for it,
+        // unless the updates go their own way (`WindowUpdates::Every`).
+        if cfg.window_updates == WindowUpdates::HalfWindow
+            && st.slot(idx).has(flag::UPD_QUEUED | flag::UPD_FLIGHT)
+        {
             set_waker(&mut st.slot_mut(idx).read_waker, cx);
             return Poll::Pending;
         }
@@ -192,21 +197,16 @@ impl AsyncRead for Stream {
             s.clear(flag::READ_PARKED);
             s.rx_payload -= n as u32;
             // smux/stream.go:277-285: the first read, or half the buffer
-            // read since the last update, sends one.
+            // read since the last update (`WindowUpdates`), sends one.
             s.num_read = s.num_read.wrapping_add(n as u32);
             s.incr = s.incr.wrapping_add(n as u32);
-            let threshold = (cfg.max_stream_buffer / 2) as u32;
-            let mut notify = 0;
-            if s.incr >= threshold || s.num_read == n as u32 {
-                notify = s.num_read;
-                s.incr = 0;
-            }
+            let notify = s.incr >= cfg.update_after() as u32 || s.num_read == n as u32;
             let registered = s.has(flag::REGISTERED);
             st.return_tokens(n);
             // smux/stream.go:296-297; an update only while the peer can still
             // hear of this stream.
-            if notify > 0 && registered && !st.closed && st.write_err.is_none() {
-                st.queue_upd(idx, notify);
+            if notify && registered && !st.closed && st.write_err.is_none() {
+                st.queue_upd(idx);
             }
             return Poll::Ready(Ok(()));
         }

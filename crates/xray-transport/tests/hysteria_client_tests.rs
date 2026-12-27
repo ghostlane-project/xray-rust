@@ -1,16 +1,18 @@
 #[path = "hysteria/support.rs"]
 mod support;
 
-use std::future::pending;
+use std::future::{pending, poll_fn};
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::Response;
 use support::{AUTH, DEADLINE};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use xray_proxy::hysteria::{decode_tcp_request, decode_udp_message};
@@ -38,6 +40,8 @@ enum Mode {
     /// Answers every TCP request, then, once the client sends a byte, writes
     /// until the client stops the stream.
     Stream,
+    /// Accepts the TCP stream and never reads it.
+    Sink,
 }
 
 struct Mock {
@@ -63,6 +67,11 @@ impl Mock {
         // (`MaxIncomingStreams`); quinn's own default is 100.
         let mut transport = quinn::TransportConfig::default();
         transport.max_concurrent_bidi_streams(1024u32.into());
+        if matches!(mode, Mode::Sink) {
+            // Credit beyond any send window, so the client's own window is
+            // what stops its writes.
+            transport.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+        }
         server.transport_config(Arc::new(transport));
         let endpoint = quinn::Endpoint::server(server, support::localhost()).unwrap();
         let accepting = endpoint.clone();
@@ -124,6 +133,7 @@ impl Mock {
                     | Mode::HalfClose
                     | Mode::TcpRejected
                     | Mode::TcpMalformed
+                    | Mode::Sink
             ) {
                 let (mut send, mut recv) = connection.accept_bi().await.unwrap();
                 let mut wire = Vec::new();
@@ -143,6 +153,10 @@ impl Mock {
                 } else if matches!(mode, Mode::TcpRejected) {
                     send.write_all(b"\x07\x06secret\x00").await.unwrap();
                     send.finish().unwrap();
+                } else if matches!(mode, Mode::Sink) {
+                    send.write_all(b"\x00\x00\x00").await.unwrap();
+                    connection.closed().await;
+                    drop(recv);
                 } else if matches!(mode, Mode::TcpMalformed) {
                     send.write_all(b"\x00\x7f\xff").await.unwrap();
                     send.finish().unwrap();
@@ -224,7 +238,9 @@ async fn authentication_headers_fail_closed_and_do_not_expose_auth() {
 async fn auth_deadline_and_caller_cancellation_close_pending_connection() {
     let (mut server, tls) = Mock::start(Mode::AuthStall);
     let mut config = server.config();
-    config.limits.operation_timeout = Duration::from_millis(100);
+    // The handshake comes first, and with 100 ms a busy machine did not get
+    // past it: the server had no connection to see closed.
+    config.limits.operation_timeout = Duration::from_secs(1);
     assert_eq!(
         HysteriaClient::connect(config, &tls).await.err(),
         Some(HysteriaError::Timeout)
@@ -847,4 +863,36 @@ async fn hysteria_downloads_at_a_120ms_round_trip() {
             shown.join(", ")
         );
     }
+}
+
+/// An upload leaves at most the connection's send window unacknowledged in
+/// quinn's send buffer before its writes wait, and that window opens at
+/// 1 MiB (2 MiB before 0.12.0). The peer acknowledges nothing while this
+/// single-threaded runtime is busy writing, so the figure is quinn's own
+/// count of buffered bytes (the TCP request header included), not anything
+/// an allocator or the peer holds.
+#[tokio::test]
+async fn an_upload_buffers_at_most_the_send_window_floor() {
+    const KIB: usize = 1024;
+    let (server, tls) = Mock::start(Mode::Sink);
+    let client = HysteriaClient::connect(server.config(), &tls)
+        .await
+        .unwrap();
+    let mut stream = client.open_tcp(&target()).await.unwrap();
+    let chunk = vec![0x5a; 128 * 1024];
+    let mut written = 0;
+    poll_fn(|cx| loop {
+        match Pin::new(&mut stream).poll_write(cx, &chunk) {
+            Poll::Ready(Ok(count)) => written += count,
+            Poll::Ready(Err(error)) => panic!("upload failed: {error}"),
+            Poll::Pending => return Poll::Ready(()),
+        }
+    })
+    .await;
+    client.close();
+    // The TCP request header may still wait for its acknowledgement.
+    assert!(
+        (1024 * KIB - 4 * KIB..=1024 * KIB).contains(&written),
+        "the upload buffered {written} bytes"
+    );
 }

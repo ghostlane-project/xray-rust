@@ -200,9 +200,7 @@ pub(crate) async fn dial_tcp(t: &Target) -> io::Result<TcpStream> {
 /// [`dial_tcp`] along `route`.
 pub(crate) async fn dial_tcp_route(t: &Target, route: &Route<'_>) -> io::Result<TcpStream> {
     let host_port = host_port(t);
-    let tcp = crate::net::dial_tcp_route(&host_port, None, route).await?;
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+    crate::net::dial_tcp_route(&host_port, None, route).await
 }
 
 /// `t` as `host:port`, an IPv6 literal in brackets: what a dial's

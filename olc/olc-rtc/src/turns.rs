@@ -599,7 +599,6 @@ async fn run(
         Ok(tcp) => tcp,
         Err(e) => return ended(e.to_string()),
     };
-    let _ = tcp.set_nodelay(true);
     let mut conn = match Conn::start(host, format!("{host}:{}", server.port()), setup) {
         Ok(c) => c,
         Err(e) => return ended(e),

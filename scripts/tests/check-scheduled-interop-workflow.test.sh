@@ -253,11 +253,11 @@ expected_rc_interop="$(cat <<'EXPECTED'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.27.3"
           cache-dependency-path: Xray-core/go.sum
@@ -286,11 +286,11 @@ expected_scheduled_pinned="$(cat <<'EXPECTED'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: "1.27.3"
           cache-dependency-path: Xray-core/go.sum
@@ -334,7 +334,7 @@ expected_main_smoke="$(cat <<'EXPECTED'
           echo "revision=$revision" >>"$GITHUB_OUTPUT"
           printf 'Xray-core main revision: `%s`\n' "$revision" >>"$GITHUB_STEP_SUMMARY"
       - name: Install Go toolchain required by Xray-core main
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: Xray-core/go.mod
           cache-dependency-path: Xray-core/go.sum
@@ -380,10 +380,12 @@ expected_rust="$(cat <<'EXPECTED'
           bash scripts/tests/check-v05-performance.test.sh
           bash scripts/tests/check-v05-host-hardening.test.sh
           bash scripts/tests/check-mobile-device-evidence.test.sh
-          python3 -m unittest scripts.tests.test_v06_release_evidence scripts.tests.test_v06_stable_promotion scripts.tests.test_v07_release_evidence scripts.tests.test_v07_stable_promotion scripts.tests.test_v08_release_evidence scripts.tests.test_v09_release_evidence scripts.tests.test_v010_release_evidence
-          python3 -m unittest scripts.tests.test_v07_protocol_parity scripts.tests.test_v07_performance_processes scripts.tests.test_v08_protocol_comparison scripts.tests.test_v08_android_fixture scripts.tests.test_migration_benchmarks scripts.tests.test_migration_campaign scripts.tests.test_build_isolated_release scripts.tests.test_v010_performance
-          python3 -m unittest scripts.tests.test_candidate_ci scripts.tests.test_release_records
-          python3 -m unittest scripts.tests.test_v09_device_fixtures scripts.tests.test_v010_device_fixtures
+          python3 -m unittest scripts.tests.test_v06_release_evidence scripts.tests.test_v06_stable_promotion scripts.tests.test_v07_release_evidence scripts.tests.test_v07_stable_promotion scripts.tests.test_v08_release_evidence scripts.tests.test_v09_release_evidence scripts.tests.test_v010_release_evidence scripts.tests.test_v011_release_evidence scripts.tests.test_v012_release_evidence
+          python3 -m unittest scripts.tests.test_v07_protocol_parity scripts.tests.test_v07_performance_processes scripts.tests.test_v08_protocol_comparison scripts.tests.test_v08_android_fixture scripts.tests.test_migration_benchmarks scripts.tests.test_migration_campaign scripts.tests.test_build_isolated_release scripts.tests.test_v010_performance scripts.tests.test_v011_performance
+          python3 -m unittest scripts.tests.test_candidate_ci scripts.tests.test_release_records scripts.tests.test_changelog scripts.tests.test_perf_gate scripts.tests.test_perf_gate_memory scripts.tests.test_run_perf_gate
+          python3 -m unittest scripts.tests.test_report_code_size
+          python3 scripts/changelog.py check
+          python3 -m unittest scripts.tests.test_v09_device_fixtures scripts.tests.test_v010_device_fixtures scripts.tests.test_v011_device_fixtures scripts.tests.test_v012_tun_trials
           python3 scripts/publish-migration-benchmarks.py verify --report docs/benchmarks/results/2026-10-27-v26.10.21-migration
           python3 scripts/publish-migration-benchmarks.py verify --report docs/benchmarks/results/2026-10-30-perf-branch
           python3 scripts/tests/set-xray-ss2022-udp-pmtu.test.py

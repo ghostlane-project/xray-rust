@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="#licence"><img src="https://img.shields.io/badge/license-MPL--2.0-b5f23d?labelColor=07080d" alt="License: MPL-2.0"></a>
-  <a href="https://github.com/ghostlane-project/ghostlane"><img src="https://img.shields.io/badge/app-Ghostlane-b5f23d?labelColor=07080d&logo=github&logoColor=white" alt="The app: ghostlane-project/ghostlane"></a>
-  <a href="https://opencollective.com/ghostlane"><img src="https://img.shields.io/badge/funding-Open_Collective-b5f23d?labelColor=07080d&logo=opencollective&logoColor=white" alt="Funding: Open Collective"></a>
+  <a href="#licence"><img src="docs/badges/license-mpl-2.0.svg" alt="License: MPL-2.0"></a>
+  <a href="https://github.com/ghostlane-project/ghostlane"><img src="docs/badges/app-ghostlane.svg" alt="The app: ghostlane-project/ghostlane"></a>
+  <a href="https://opencollective.com/ghostlane"><img src="docs/badges/funding.svg" alt="Funding: Open Collective"></a>
 </p>
 
 <p align="center">
@@ -64,7 +64,7 @@ kept in [`docs/`](docs) with our additions: [status](docs/status.md),
 - [`olc/`](olc): the olcRTC client in Rust, ported from the Go engine
 - [`crates/ghostlane-core`](crates/ghostlane-core): the one library the apps link, with both engines
 - [`crates/ghostlane-runtime`](crates/ghostlane-runtime): the runtime, counting allocator and byte budget they share
-- [`crates/xray-ffi`](crates/xray-ffi): a [network reset](docs/ffi.md#network-reset) and a [log callback](docs/ffi.md#runtime-log-abi-119) in the C ABI
+- [`crates/xray-ffi`](crates/xray-ffi): a [network reset](docs/ffi.md#network-reset) and a [log callback](docs/ffi.md#runtime-log-abi-121) in the C ABI
 - `crates/xray-core-rs`, `xray-proxy`, `xray-config`: hev-socks5's [`FWD_UDP`](docs/xray-core-differences.md#socks-inbound-fwd_udp-hev-socks5), a [DNS forward rule](docs/config-compatibility.md#dns-outbound), a runtime log that follows the config
 - `crates/xray-transport`, [`vendor/`](vendor): one byte budget for the payload held in flight, HTTP/2 receive credit inside it
 - [`ghostlane-guards.yml`](.github/workflows/ghostlane-guards.yml): memory guards (size lints and release-profile size tests)

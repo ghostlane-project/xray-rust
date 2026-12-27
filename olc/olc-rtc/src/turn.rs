@@ -895,7 +895,6 @@ pub(crate) async fn stream(
             return;
         }
     };
-    let _ = tcp.set_nodelay(true);
     let (mut rd, mut wr) = tcp.into_split();
     let reader = async {
         let mut buf = vec![0u8; STREAM_READ];

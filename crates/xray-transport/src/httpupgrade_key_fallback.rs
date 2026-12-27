@@ -38,8 +38,8 @@
 //!
 //! The memory is process-wide, holds at most
 //! [`HTTPUPGRADE_KEY_MEMORY_CAPACITY`] lines (the oldest goes first), keeps no
-//! task or timer, and is emptied by `NetworkResets::reset`. A dial under way at
-//! the reset learnt its outcome on the old network, so it writes nothing. A
+//! task or timer, and is emptied by `NetworkChanges::retire_pooled`. A dial
+//! under way at the change learnt its outcome on the old network, so it writes nothing. A
 //! keyless first attempt that fails takes the line out of the memory.
 
 use std::{

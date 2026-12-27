@@ -103,6 +103,45 @@ The process is gone within two seconds of being told to stop: it closes what
 it holds, prints `ended`, and exits; if a half does not stop in time the
 process ends anyway.
 
+## Another network
+
+A computer changes networks under a running line: another Wi-Fi, a cable, a
+wake from sleep. Once a second the engine asks the system which address the
+line's sockets would leave from, by the interface of `bind` when the session
+names one; nothing is sent for it.
+
+- The address, or one the flows left from before it, is no longer the
+  computer's, or the computer slept: every flow is closed, so that the programs
+  behind them dial again at once, and the next ones are dialed anew. A network
+  that had IPv4 and shows IPv6 alone gets ten seconds to give it back.
+- The line would leave from another address while the old one is still there, or
+  the network went away and came back as it was: the flows are left alone, and
+  only the connections kept between flows and the cached DNS answers are let
+  go.
+
+Each of the two is one `log` line whose `source` is `engine`. The parent keeps
+one part: `bind` names an interface, so for another interface the session is
+started anew. A room is not watched: it finds a dead path by itself.
+
+## Another program in the way
+
+On Windows an antivirus, a filter or a program that sends others through a
+proxy can take over the connections of this one: it turns each back to itself
+on loopback. A socket bound by `bind` cannot go there, and the system refuses
+it with error 10049. The engine tells this from a peer it has no way to and
+dials once more with a socket that is not bound, which goes out through that
+program.
+
+The program then dials the peer itself, by the machine's routes. Where they
+lead another way than `bind` names, into the tunnel that ends in this engine,
+its connection would come back here without end. The engine does not dial then:
+the connection ends with "another program on this computer takes over the
+connections of ghostlane-engine".
+
+Either is said once in a `log` line, `source` `engine`: `level` `info` when
+the connections go through, `warning` when they do not, with the file to add to
+that program's exceptions.
+
 ## Events
 
 One JSON object per line on stdout. The `event` field names the kind, and

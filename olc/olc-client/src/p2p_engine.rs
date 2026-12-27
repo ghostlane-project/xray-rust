@@ -10,7 +10,6 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use olc_vp8channel::channel::Carrier;
 use olc_vp8channel::engine::{
@@ -87,13 +86,9 @@ fn engine_event(e: P2pEvent) -> EngineEvent {
 ///
 /// # Errors
 /// The URL or the hub.
-pub async fn connect(
-    url: &str,
-    host_ip: IpAddr,
-    frame_interval: Duration,
-) -> Result<Joined, P2pError> {
+pub async fn connect(url: &str, host_ip: IpAddr) -> Result<Joined, P2pError> {
     let (p2p_tx, mut p2p_rx) = mpsc::channel(EVENT_QUEUE);
-    let link = P2pLink::connect(url, host_ip, frame_interval, p2p_tx).await?;
+    let link = P2pLink::connect(url, host_ip, p2p_tx).await?;
     let (tx, events) = mpsc::channel(EVENT_QUEUE);
     tokio::spawn(async move {
         loop {

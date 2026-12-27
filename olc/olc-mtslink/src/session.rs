@@ -175,10 +175,10 @@ pub const AUDIO_PAYLOAD_TYPE: u8 = 111;
 /// How long the published stream keeps a sent packet for a resend: as long
 /// as the far reader can still take it back (its `reorderHold`).
 pub const RESEND_AGE: Duration = REORDER_HOLD;
-/// The newest packets the published stream keeps for a resend, at most:
-/// what the far reader holds behind a gap, and the one that fills it. pion's
-/// responder under the Go engine keeps 1024, 256 on the phone profile
-/// (`internal/engine/interceptors.go:19`), for no set time.
+/// The newest packets the published stream keeps for a resend, at most: the
+/// far reader's places behind a gap, and one. On a full lane that is the last
+/// 100 ms. pion's responder under the Go engine keeps 1024, 256 on the phone
+/// profile (`internal/engine/interceptors.go`), for no set time.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;
 /// The share of resends in what is sent past which str0m drops the queued
 /// ones: its default.
@@ -521,8 +521,6 @@ pub struct Settings {
     pub credentials: Credentials,
     /// The address the peer's socket binds and its host candidate names.
     pub host_ip: IpAddr,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
     /// What the join, the pin and the take-back say about their sender;
     /// `None` is what the Go client at the pin sends ([`Agent::Go`]).
     pub user_agent: Option<String>,
@@ -563,7 +561,6 @@ struct Media {
 pub struct Session {
     creds: Mutex<Credentials>,
     host_ip: IpAddr,
-    frame_ns: i64,
     user_agent: Option<String>,
     connect_wait: Duration,
     /// How long a first join may take ([`CONNECT_BOUND`]).
@@ -685,7 +682,6 @@ impl Session {
         let session = Arc::new(Self {
             creds: Mutex::new(settings.credentials),
             host_ip: settings.host_ip,
-            frame_ns: i64::try_from(settings.frame_interval.as_nanos()).unwrap_or(i64::MAX),
             user_agent: settings.user_agent,
             connect_wait: CONNECT_WAIT,
             connect_bound: CONNECT_BOUND,
@@ -1482,7 +1478,7 @@ impl Stream for Session {
         if !m.up {
             return true;
         }
-        let packets = m.packetizer.packetize(sample, self.frame_ns);
+        let packets = m.packetizer.frame(sample);
         let _ = line.write(
             peer,
             Instant::now(),
@@ -1565,8 +1561,6 @@ pub struct Join<'a> {
     /// The address ICE host candidates name; none takes the default
     /// route's.
     pub host_ip: Option<IpAddr>,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
     /// The most joins the run may start, rejoins included; 0 is no limit.
     pub max_joins: u32,
 }
@@ -1579,7 +1573,6 @@ impl std::fmt::Debug for Join<'_> {
             .field("name", &self.name)
             .field("default_ice", &self.default_ice)
             .field("host_ip", &self.host_ip)
-            .field("frame_interval", &self.frame_interval)
             .field("max_joins", &self.max_joins)
             .finish_non_exhaustive()
     }
@@ -1634,7 +1627,6 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
     let (session, events) = Session::new(Settings {
         credentials,
         host_ip,
-        frame_interval: j.frame_interval,
         user_agent: None,
         refresh,
         max_joins: j.max_joins,
@@ -1877,7 +1869,6 @@ mod tests {
         Settings {
             credentials,
             host_ip: LOOPBACK,
-            frame_interval: Duration::from_nanos(16_666_666),
             user_agent: None,
             refresh: None,
             max_joins: 0,
@@ -2681,7 +2672,6 @@ mod tests {
                 name: "guest",
                 default_ice: "tcp",
                 host_ip: Some(LOOPBACK),
-                frame_interval: Duration::from_millis(16),
                 max_joins: 0,
             }
         }
@@ -2733,7 +2723,6 @@ mod tests {
                 name: "guest",
                 default_ice: "tcp",
                 host_ip: Some(LOOPBACK),
-                frame_interval: Duration::from_nanos(16_666_666),
                 max_joins: 0,
             };
             let joined = join(asked).await.expect("join");
@@ -2787,7 +2776,6 @@ mod tests {
                 name: "guest",
                 default_ice: "udp",
                 host_ip: Some(LOOPBACK),
-                frame_interval: Duration::from_nanos(16_666_666),
                 max_joins: 0,
             })
             .await
@@ -3269,7 +3257,6 @@ mod tests {
                 name: "guest",
                 default_ice: "udp",
                 host_ip: Some(LOOPBACK),
-                frame_interval: Duration::from_nanos(16_666_666),
                 max_joins: 0,
             })
             .await;
@@ -3857,9 +3844,8 @@ mod tests {
             GENERATION_HELD,
             RESEND_HELD + 9 * crate::readers::READER_HELD
         );
-        // 7.06 MiB: the readers at olc-vp8channel's bound (was 9.06 MiB
-        // with two frame buffers counted per reader).
-        const { assert!(GENERATION_HELD <= 7300 << 10) };
+        // 7.68 MiB: the readers at olc-vp8channel's bound.
+        const { assert!(GENERATION_HELD <= 7900 << 10) };
         assert_eq!(TRACK_LINES, 18);
         assert!(std::mem::size_of::<Life>() <= 16);
     }

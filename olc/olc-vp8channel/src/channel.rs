@@ -35,17 +35,28 @@ use crate::wire::{
 use crate::writer::{SampleSink, Tick, Writer, DATAGRAM_QUEUE};
 
 /// `defaultFPS`.
-pub const DEFAULT_FPS: u32 = 30;
+pub const DEFAULT_FPS: u32 = 60;
 /// `defaultBatchSize`.
 pub const DEFAULT_BATCH_SIZE: usize = 64;
 /// `transport.MaxFPS`.
 pub const MAX_FPS: u32 = 240;
 /// `defaultPeerRestartGrace`.
 pub const DEFAULT_PEER_RESTART_GRACE: Duration = Duration::from_secs(6);
+/// How long the bound peer has said nothing when a control frame of another
+/// epoch is taken. An idle server gives a sign of life ten times a second.
+pub const PEER_SILENT: Duration = Duration::from_secs(1);
 /// `kcpSndWnd`, `kcpRcvWnd`: the server profile's windows.
 pub const KCP_WND: i32 = 4096;
 /// `kcpConstrainedSndWnd`, `kcpConstrainedRcvWnd`: the phone's.
-pub const KCP_CONSTRAINED_WND: i32 = 512;
+pub const KCP_CONSTRAINED_WND: i32 = 1024;
+/// `kcpOldPeerRcvWnd`: what a phone names for its data until the packets that
+/// come show a server with these lanes: as long as
+/// [`KCP_MTU`](crate::wire::KCP_MTU) and no longer.
+/// One from before them writes packets of 1400 bytes and has no rule for its
+/// window. It keeps under way all that it is named, and 1024 of those are 2.3 s
+/// in front of a phone's line of 5 Mbit/s. 512 are what it was named then,
+/// 400 ms of the 1290 packets a second it writes.
+pub const KCP_OLD_PEER_RCV_WND: i32 = 512;
 
 /// `vp8channel.Options` after `withDefaults`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +68,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// `withDefaults`: FPS 0 is 30, over 240 is 240; batch 0 is 64.
+    /// `withDefaults`: FPS 0 is 60, over 240 is 240; batch 0 is 64.
     #[must_use]
     pub fn with_defaults(fps: u32, batch_size: usize) -> Self {
         Self {
@@ -630,8 +641,16 @@ impl Channel {
             }
             // Once the handshake bound the peer, its control plane is the one
             // epoch the data plane's peer has: the headers are not signed, so
-            // another source is not taken.
-            if self.peer_confirmed && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG) {
+            // another source is not taken while the peer is heard. Once it is
+            // not, it may be a server whose call was rebuilt: it goes on under
+            // a new epoch, and the end of the sessions it had is said there
+            // (`readdressPeers`).
+            if self.peer_confirmed
+                && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG)
+                && self
+                    .last_peer_frame
+                    .is_some_and(|last| now.saturating_duration_since(last) < PEER_SILENT)
+            {
                 return Inbound::ControlOtherPeer;
             }
             deliver_kcp_payload(&mut self.control, payload, now, ns);

@@ -8,11 +8,15 @@ use std::time::{Duration, Instant};
 
 use crate::kcp::{
     itimediff, Segment, IKCP_CMD_ACK, IKCP_CMD_PUSH, IKCP_CMD_WASK, IKCP_CMD_WINS, IKCP_OVERHEAD,
+    IKCP_SN_OFFSET, IKCP_WND_RCV,
 };
 use crate::message::{self, Reader, SendError, MAX_MESSAGE};
 use crate::pool::BUF_CAP;
 use crate::session::{Config, Session};
 use crate::{FlushType, Kcp};
+
+/// A full segment of vp8channel's.
+const MSS: usize = Config::VP8CHANNEL_MTU as usize - IKCP_OVERHEAD;
 
 /// SplitMix64, seeded.
 struct Rng(u64);
@@ -206,11 +210,76 @@ fn sizes_stay_small() {
     );
 }
 
+/// The pushes of a full lane over a path that loses nothing, 25 ms each way,
+/// and how many of them went out again. The two ends write a frame every
+/// `frames` ms, as the clocks of two machines never agree: the wait for the
+/// next frame slides through a whole one and jumps back.
+fn pushes_of_a_full_lane(cfg: Config, frames: (u64, u64)) -> (usize, usize) {
+    const TICK: usize = 43; // packets a full sample carries
+    let ms = Duration::from_millis;
+    let start = Instant::now();
+    let (mut a, mut b) = (Session::new(cfg, start), Session::new(cfg, start));
+    // As a lane does: no wider than KCP takes the peer's window for until the
+    // peer has named it.
+    a.set_window_size(IKCP_WND_RCV as i32, 0);
+    let mut path: [VecDeque<(Instant, Vec<u8>)>; 2] = [VecDeque::new(), VecDeque::new()];
+    let mut due = [start; 2];
+    let (mut seen, mut pushed, mut again) = (std::collections::HashSet::new(), 0, 0);
+    let mut sink = [0u8; 4096];
+    for at in 0..4000u64 {
+        let now = start + ms(at);
+        for (i, (s, every)) in [(&mut a, frames.0), (&mut b, frames.1)]
+            .into_iter()
+            .enumerate()
+        {
+            while path[1 - i].front().is_some_and(|p| p.0 <= now) {
+                let (_, p) = path[1 - i].pop_front().unwrap();
+                s.input(&p, now);
+                s.set_window_size(cfg.snd_wnd, 0);
+                while s.read(&mut sink).is_some() {}
+            }
+            if now >= due[i] {
+                due[i] = now + ms(u64::from(s.update(now).max(1)));
+            }
+            if at % every != 0 {
+                continue;
+            }
+            for _ in 0..TICK {
+                let Some(p) = s.peek_output().map(<[u8]>::to_vec) else {
+                    break;
+                };
+                s.pop_output();
+                for seg in segments(&p).iter().filter(|seg| seg.cmd == IKCP_CMD_PUSH) {
+                    pushed += 1;
+                    again += usize::from(!seen.insert(seg.sn));
+                }
+                path[i].push_back((now + ms(25), p));
+            }
+            // The first end is asked for all the lane takes, two frames ahead.
+            while i == 0 && s.output_len() < 2 * TICK && s.writable() {
+                s.write(&[&[7u8; MSS]], now).unwrap();
+            }
+        }
+    }
+    (pushed, again)
+}
+
+#[test]
+fn a_path_that_loses_nothing_carries_nothing_twice() {
+    let cfg = Config::vp8channel(512, 512);
+    let (pushed, again) = pushes_of_a_full_lane(cfg, (17, 16));
+    assert!(pushed > 9000, "{pushed} segments in four seconds");
+    assert_eq!(again, 0, "of {pushed} segments");
+    // The interval the lanes had: a good part of them went out twice.
+    let (pushed, again) = pushes_of_a_full_lane(Config { interval: 5, ..cfg }, (17, 16));
+    assert!(again > pushed / 10, "{again} of {pushed} segments again");
+}
+
 #[test]
 fn vp8channel_settings_are_kcp_gos_after_its_clamps() {
     let s = Session::new(Config::vp8channel_constrained(), Instant::now());
     let k = s.kcp();
-    assert_eq!(k.interval, 10, "kcp-go clamps the engine's 5 ms to 10");
+    assert_eq!(k.interval, 100);
     assert_eq!(k.rx_minrto, 30);
     assert_eq!(k.rx_rto, 200);
     assert_eq!(k.nodelay, 1);
@@ -219,10 +288,10 @@ fn vp8channel_settings_are_kcp_gos_after_its_clamps() {
     assert_eq!(k.stream, 1);
     assert_eq!(
         (k.snd_wnd, k.rcv_wnd, k.rmt_wnd),
-        (512, 512, 32),
+        (1024, 1024, 32),
         "rmt_wnd starts at IKCP_WND_RCV"
     );
-    assert_eq!((k.mtu, k.mss), (1400, 1376));
+    assert_eq!((k.mtu, k.mss), (1136, 1112));
     assert_eq!(k.conv, 0xC0FF_EE01);
     let mut big = Config::vp8channel(4096, 4096);
     big.mtu = 9000;
@@ -242,16 +311,16 @@ fn a_write_is_cut_at_mss_and_flushed_at_once() {
     let segs: Vec<Seg> = pkts.iter().flat_map(|p| segments(p)).collect();
     assert_eq!(
         segs.iter().map(|s| s.len).collect::<Vec<_>>(),
-        vec![1376, 1376, 248]
+        vec![1112, 1112, 776]
     );
     assert!(segs
         .iter()
-        .all(|s| s.cmd == IKCP_CMD_PUSH && s.frg == 0 && s.wnd == 512 && s.una == 0));
+        .all(|s| s.cmd == IKCP_CMD_PUSH && s.frg == 0 && s.wnd == 1024 && s.una == 0));
     assert_eq!(segs.iter().map(|s| s.sn).collect::<Vec<_>>(), vec![0, 1, 2]);
-    // 1400-byte segments fill a packet each; the last one has its own.
+    // Full segments fill a packet each; the last one has its own.
     assert_eq!(
         pkts.iter().map(Vec::len).collect::<Vec<_>>(),
-        vec![1400, 1400, 272]
+        vec![1136, 1136, 800]
     );
 }
 
@@ -298,12 +367,12 @@ fn a_push_is_acked_at_once_with_its_ts_and_the_window() {
     let ack = &segments(&acks[0])[0];
     assert_eq!(
         (ack.cmd, ack.sn, ack.ts, ack.una, ack.wnd, ack.len),
-        (IKCP_CMD_ACK, 0, 7, 1, 511, 0)
+        (IKCP_CMD_ACK, 0, 7, 1, 1023, 0)
     );
-    // a takes the ACK: rtt 13 ms; srtt 13, rttvar 6, rto = 13 + max(10, 24) = 37.
+    // a takes the ACK: rtt 13 ms; srtt 13, rttvar 6, rto = 13 + max(100, 24) = 113.
     a.input(&acks[0], now + Duration::from_millis(20));
     assert_eq!(a.kcp().srtt(), 13);
-    assert_eq!(a.kcp().rto(), 37);
+    assert_eq!(a.kcp().rto(), 113);
     assert_eq!(a.kcp().queue_lens().1, 0);
 }
 
@@ -365,13 +434,36 @@ fn rto_backs_off_by_half_the_rto_in_nodelay_mode() {
     assert_eq!(&sends[..4], &[200, 500, 900, 1400]);
 }
 
+/// What is under way counts from the oldest segment not answered, whatever is
+/// answered behind it.
+#[test]
+fn what_is_under_way_counts_from_the_oldest_push() {
+    let start = u32::MAX - 1; // the numbers wrap
+    let mut k = Kcp::new(1);
+    (k.snd_una, k.snd_nxt) = (start, start);
+    k.wnd_size(32, 32);
+    k.nodelay(1, 10, 2, 1);
+    k.set_stream(true);
+    k.send(&[7; 5 * 1376]);
+    k.flush(FlushType::Full, 0, &mut |_| {});
+    assert_eq!(k.underway(), 5);
+    let answer = |k: &mut Kcp, sn: u32, una: u32| {
+        let mut ack = header_only(IKCP_CMD_ACK, una);
+        ack[IKCP_SN_OFFSET..IKCP_SN_OFFSET + 4].copy_from_slice(&sn.to_le_bytes());
+        k.input(&ack, true, false, 10, &mut |_| {});
+        k.underway()
+    };
+    assert_eq!(answer(&mut k, 1, start), 5, "behind three");
+    assert_eq!(answer(&mut k, 0, 1), 2);
+    assert_eq!(answer(&mut k, 2, 3), 0);
+}
 #[test]
 fn a_hole_is_fast_resent_after_two_later_acks() {
     let base = Instant::now();
     let at = |t: u64| base + Duration::from_millis(t);
     let mut a = Session::new(Config::vp8channel_constrained(), base);
     let mut b = Session::new(Config::vp8channel_constrained(), base);
-    a.write(&[&pattern(1376 * 4, 3)], at(0)).unwrap();
+    a.write(&[&pattern(MSS * 4, 3)], at(0)).unwrap();
     let pkts = drain(&mut a);
     assert_eq!(pkts.len(), 4);
     // Lose sn 0; deliver 1, 2, 3 at t=5: b acks each at once.
@@ -401,7 +493,7 @@ fn a_full_receiver_is_probed_after_500_ms_then_by_half_again() {
     let mut b = Session::new(cfg, base);
     let mut a = Session::new(Config::vp8channel_constrained(), base);
     // a fills b's window of 4; b never reads.
-    a.write(&[&pattern(1376 * 6, 1)], at(0)).unwrap();
+    a.write(&[&pattern(MSS * 6, 1)], at(0)).unwrap();
     let mut wask = Vec::new();
     let (mut na, mut nb) = (0, 0);
     for t in 0..3000u64 {
@@ -424,9 +516,9 @@ fn a_full_receiver_is_probed_after_500_ms_then_by_half_again() {
     assert!(wask.len() >= 3, "probes: {wask:?}");
     let gaps: Vec<u64> = wask.windows(2).map(|w| w[1] - w[0]).collect();
     // 500 to the first probe, then 750, 1125, ... (probe_wait += probe_wait/2),
-    // each on the 10 ms clock.
-    assert!((750..=760).contains(&gaps[0]), "gaps {gaps:?}");
-    assert!((1120..=1135).contains(&gaps[1]), "gaps {gaps:?}");
+    // each on the 100 ms clock.
+    assert!((750..=850).contains(&gaps[0]), "gaps {gaps:?}");
+    assert!((1120..=1225).contains(&gaps[1]), "gaps {gaps:?}");
     // b's answers are WINS segments.
     let mut b2 = Session::new(cfg, base);
     let mut p = vec![0u8; IKCP_OVERHEAD];
@@ -488,9 +580,9 @@ fn buffers_stay_within_the_windows() {
     );
     assert_eq!(got.len(), data.len());
     // send side: snd_wnd - 1 + one write of 8004 bytes (6 segments).
-    let send_bound = 512 - 1 + 6;
-    // receive side: rcv_queue <= 512 and rcv_buf < 512.
-    let recv_bound = 512 + 511;
+    let send_bound = 1024 - 1 + 6;
+    // receive side: rcv_queue <= 1024 and rcv_buf < 1024.
+    let recv_bound = 1024 + 1023;
     assert!(
         a.stats().peak_buffers <= send_bound,
         "sender peak {} buffers",
@@ -501,7 +593,7 @@ fn buffers_stay_within_the_windows() {
         "receiver peak {} buffers",
         b.stats().peak_buffers
     );
-    assert!(a.held_bytes() <= (send_bound + 64) * BUF_CAP + 2048 * 1400 + 1500);
+    assert!(a.held_bytes() <= (send_bound + 64) * BUF_CAP + 2048 * 1136 + 1500);
 }
 
 #[test]
@@ -510,7 +602,7 @@ fn the_output_backlog_drops_what_does_not_fit() {
     let mut cfg = Config::vp8channel_constrained();
     cfg.output_backlog = 2;
     let mut s = Session::new(cfg, now);
-    s.write(&[&pattern(1376 * 5, 0)], now).unwrap();
+    s.write(&[&pattern(MSS * 5, 0)], now).unwrap();
     assert_eq!(s.output_len(), 2);
     assert_eq!(s.stats().output_dropped, 3);
     assert_eq!(s.stats().output_peak, 2);

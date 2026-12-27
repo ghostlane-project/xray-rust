@@ -22,8 +22,9 @@ fn exit_cfg() -> Config {
     Config::data(HostClass::Server, VP8CHANNEL_MAX_PAYLOAD, true)
 }
 
+/// A phone's buffers with smux's own cadence.
 fn phone_cfg() -> Config {
-    Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true)
+    Config::data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true)
 }
 
 /// The UPDs a reader sends for `size` bytes arriving in whole `frame`s and
@@ -201,6 +202,48 @@ async fn w17_phone_buffers_hold_with_stalled_readers() {
     assert!(server.errors().is_empty(), "{:?}", server.errors());
     assert!(end.peak_rx_buffered <= 4 * MIB + FRAME, "{end:?}");
     eprintln!("W17 stalled={full:?} end={end:?}");
+}
+
+/// The shipped client says every 64 KiB what it has read, or later with more
+/// where the update waited for its turn. The Go server takes that as it takes
+/// smux's own updates: it stays inside the window, and a stream holds no more
+/// than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
+    let Some(peer) = go_peer() else { return };
+    const SIZE: usize = 5 * MIB;
+    let server = GoServer::start(&peer, &exit_cfg());
+    let tap = Tap::start(server.addr).await;
+    let cfg = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+    let (sess, d) = connect(tap.addr, cfg).await;
+    let peaks = script_window(&sess, 6, SIZE, Duration::from_millis(5))
+        .await
+        .unwrap();
+    let stats = sess.stats();
+    sess.close().unwrap();
+    let _ = d.await;
+    let trace = tap.finish().await;
+    assert!(server.errors().is_empty(), "{:?}", server.errors());
+    let per_stream = trace.per_stream(Dir::C2S);
+    assert_eq!(per_stream.len(), 6);
+    for (i, frames) in &per_stream {
+        let upds: Vec<_> = frames.iter().filter_map(|f| f.2).collect();
+        let mut said = 0;
+        for (consumed, window) in &upds {
+            assert_eq!(*window, 524288, "stream {i}");
+            assert!(
+                said == 0 || *consumed >= said + 65536,
+                "stream {i}: {said} and then {consumed}"
+            );
+            said = *consumed;
+        }
+        assert!(said + 65536 > SIZE as u32, "stream {i} ended at {said}");
+    }
+    assert!(trace.worst_excess <= 0, "excess {}", trace.worst_excess);
+    assert!(stats.peak_rx_buffered <= 4 * MIB + FRAME, "{stats:?}");
+    for (i, p) in peaks.iter().enumerate() {
+        assert!(*p <= 512 * KIB, "stream {i} held {p}");
+    }
 }
 
 /// W17, the control session (internal/runtime/runtime.go:206-217): 256 KiB

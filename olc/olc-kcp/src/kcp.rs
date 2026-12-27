@@ -991,7 +991,7 @@ impl Kcp {
     }
 
     /// `NoDelay` (`kcp.go:1097-1121`): the interval is clamped to 10..=5000
-    /// ms, so the engine's 5 becomes 10.
+    /// ms.
     pub fn nodelay(&mut self, nodelay: i32, interval: i32, resend: i32, nc: i32) -> i32 {
         if nodelay >= 0 {
             self.nodelay = nodelay as u32;
@@ -1063,6 +1063,12 @@ impl Kcp {
     #[must_use]
     pub fn rto(&self) -> u32 {
         self.rx_rto
+    }
+
+    /// How many segments are not answered yet, counted from the oldest.
+    #[must_use]
+    pub fn underway(&self) -> usize {
+        usize::try_from(itimediff(self.snd_nxt, self.snd_una)).unwrap_or(0)
     }
 
     /// The smoothed round trip (ms) (`GetSRTT`).

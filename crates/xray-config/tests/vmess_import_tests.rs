@@ -26,6 +26,41 @@ fn vmess_json_and_uri_dialects_preserve_credentials_and_transport() {
         assert!(!format!("{profile:?}").contains(ID));
     }
 }
+/// Old panels still write `aid=64` and `scy=none`; Xray-core v26.11.9 ignores
+/// alterId and reads every security but its two AEAD ciphers as auto, so the
+/// link imports and the JSON and link forms agree.
+#[test]
+fn vmess_links_take_legacy_alter_id_and_security_as_xray_core_reads_them() {
+    for (aid, scy) in [
+        (json!("64"), "none"),
+        (json!(1), "zero"),
+        (json!("0"), "AES-128-GCM"),
+    ] {
+        let mut source = link();
+        source["aid"] = aid.clone();
+        source["scy"] = json!(scy);
+        let json_link = format!("vmess://{}", STANDARD.encode(source.to_string()));
+        let uri = format!(
+            "vmess://{ID}@vmess.example:443?scy={scy}&aid={}",
+            aid.as_str().map_or_else(|| aid.to_string(), str::to_owned)
+        );
+        for text in [json_link, uri] {
+            let profile = import_profile(ProfileFormat::Vmess, &text, None, &[])
+                .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+            let parsed = xray_config::parse_xray_json(&profile.config_json).unwrap();
+            let xray_config::OutboundSettings::Vmess(vmess) = &parsed.config.outbounds[0].settings
+            else {
+                panic!("VMess")
+            };
+            let expected = if scy == "AES-128-GCM" {
+                "aes-128-gcm"
+            } else {
+                "auto"
+            };
+            assert_eq!(vmess.security, expected, "{text}");
+        }
+    }
+}
 #[test]
 fn vmess_links_take_a_text_id_as_xray_core_reads_it() {
     let mut source = link();
@@ -88,8 +123,8 @@ fn vmess_rejects_duplicate_aliases_legacy_auth_unsafe_tls_and_malformed_json() {
         ),
     ];
     for (k, v) in [
-        ("aid", json!(1)),
-        ("scy", json!("none")),
+        ("aid", json!("1.5")),
+        ("aid", json!(-1)),
         ("v", json!("1")),
         ("type", json!("http")),
         ("unknown", json!("synthetic-secret")),
@@ -160,4 +195,39 @@ fn vmess_json_grpc_mode_and_header_type_name_the_rejected_field() {
         root["outbounds"][0]["streamSettings"]["grpcSettings"]["multiMode"],
         true
     );
+}
+/// Panels such as V2Board write `fp` on every base64 JSON link, also with
+/// `tls` empty. v2rayN builds TLS settings only for `tls` or `reality`, so
+/// the TLS fields of a plain link are ignored rather than refused.
+#[test]
+fn vmess_json_ignores_tls_fields_without_tls() {
+    for security in ["", "none"] {
+        let mut source = link();
+        for (k, v) in [
+            ("port", "80"),
+            ("scy", "auto"),
+            ("tls", security),
+            ("sni", "tls.example"),
+            ("alpn", "h2,http/1.1"),
+            ("fp", "chrome"),
+        ] {
+            source[k] = json!(v);
+        }
+        let text = format!("vmess://{}", STANDARD.encode(source.to_string()));
+        let profile = import_profile(ProfileFormat::Vmess, &text, None, &[]).unwrap();
+        let root: Value = serde_json::from_str(&profile.config_json).unwrap();
+        let stream = &root["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["security"], "none");
+        assert!(stream.get("tlsSettings").is_none());
+        assert_eq!(stream["wsSettings"]["host"], "front.example");
+    }
+    let mut source = link();
+    source["fp"] = json!("chrome");
+    let text = format!("vmess://{}", STANDARD.encode(source.to_string()));
+    let profile = import_profile(ProfileFormat::Vmess, &text, None, &[]).unwrap();
+    let root: Value = serde_json::from_str(&profile.config_json).unwrap();
+    let tls = &root["outbounds"][0]["streamSettings"]["tlsSettings"];
+    assert_eq!(tls["serverName"], "tls.example");
+    assert_eq!(tls["fingerprint"], "chrome");
+    assert_eq!(tls["alpn"], json!(["http/1.1"]));
 }

@@ -8,7 +8,7 @@ source of truth for declarations and enum values.
 ## ABI version
 
 Call `xray_ffi_version_major()` and `xray_ffi_version_minor()` before creating a
-handle. The current ABI version is `1.19`. The checked-in Swift and JNI adapters
+handle. The current ABI version is `1.21`. The checked-in Swift and JNI adapters
 reject any major other than `1` and require minor `1` or newer. Their selector
 and health methods require the corresponding ABI 1.2 capability bits; their
 connection-management methods require the ABI 1.3 capability bit, and routing
@@ -30,10 +30,15 @@ Startup-probe preflight requires minor >=12 and `STARTUP_PROBE_PREFLIGHT` (bit 2
 A TUN MTU other than 1500 requires minor >=16 and `TUN_MTU` (bit 29).
 VLESS link import requires minor >=17, `PROFILE_IMPORT` and
 `VLESS_PROFILE_IMPORT` (bit 30); see the [format contract](vless-profile-import.md).
-The network reset requires minor >=18 and `CONNECTION_MANAGEMENT` (bit 14);
-no new bit marks it, as bit 31 does not fit the header's `int` enum.
-The [log callback](#runtime-log-abi-119) requires minor >=19; it has no
-capability bit.
+Setting the runtime's worker threads requires minor >=18 and
+`RUNTIME_WORKER_THREADS` (bit 31); see [runtime worker threads](#runtime-worker-threads).
+The TUN path counters at the end of `XrayTunStats` are filled from minor >=19;
+see [TUN path counters](#tun-path-counters).
+Reporting a network change with one call requires minor >=20 and
+`NETWORK_CHANGE` (bit 32); see [network changes](#network-changes).
+The network reset requires minor >=21 and `CONNECTION_MANAGEMENT` (bit 14); no
+new bit marks it. The [log callback](#runtime-log-abi-121) requires minor >=21;
+it has no capability bit.
 
 An incompatible function signature, enum representation, ownership rule, or
 required struct layout requires a major version change. Consumers should
@@ -48,7 +53,11 @@ size negotiation rule. It does not remove or reinterpret an older surface.
 surfaces present in the loaded library. Use the `XRAY_FFI_CAPABILITY_*` values
 from the header and preserve/ignore unknown bits. A capability bit is added in
 the same change as its optional API; it does not override major/minor
-compatibility checks.
+compatibility checks. Bits 0 to 30 are constants of the `XrayFfiCapability`
+enum. A C enum constant is an `int`, so bits from 31 on are 64-bit macros
+instead (`#define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL`,
+`#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL`), which Swift
+imports as `UInt64`.
 
 ## Offline profile import
 
@@ -64,6 +73,68 @@ option coverage or device acceptance.
 
 ## Recommended lifecycle
 
+### Network changes
+
+ABI 1.20 adds `xray_core_network_changed(handle, wireguard_accepted,
+quic_accepted, error)` and capability bit 32, `NETWORK_CHANGE`: the host's one
+report that the OS network changed, Wi-Fi to cellular or back. It makes the
+two rebind requests described below and returns their counts, so a host that
+calls it needs neither `xray_core_rebind_wireguard` nor
+`xray_core_rebind_hysteria`. The counts keep their meaning: requests accepted
+and coalesced, not sockets bound, paths validated or connections that survive.
+
+A rebind moves what can move, a QUIC connection or a WireGuard session. A TCP
+connection cannot, and one whose interface is gone reports nothing: kept for
+the next flow, it would be handed over and fail there after a timeout. So the
+call also retires everything the core keeps of the old network between flows:
+
+- Pooled connections: Mux.Cool and XUDP, gRPC, XHTTP over HTTP/1.1 and HTTP/2
+  (its xmux slots), an HTTP outbound's shared HTTP/2 connection, MASQUE
+  tunnels over HTTP/2, and an XDRIVE storage's HTTP/1.1 and HTTP/2
+  connections. One that carries no flow closes. One that carries flows takes
+  no new flow, keeps the ones it has until they end or fail on the dead
+  network, and then closes. A connection being dialed across the call is not
+  kept either: it serves the flow that asked for it and no other, and a gRPC
+  dial is abandoned for one on the new network.
+- The connections VLESS `testpre` opened ahead close, and none is opened until
+  the next flow asks, towards the addresses resolved for that flow.
+- Cached DNS answers for destinations and servers are dropped, name errors and
+  the stale answers of `serveStale` included; a lookup in flight across the
+  call still answers its caller and is not cached.
+- Persistent DNS connections: DNS over HTTPS and DNS over QUIC are dropped;
+  DNS over TCP and TLS is closed when the next query or the idle sweep finds
+  it, and no query is sent on a connection of the old network.
+
+No flow is closed, and nothing is dialed, probed or warmed up: when and
+whether to do that after a change is the host's decision. Not touched: FakeDNS
+mappings, the answers a WireGuard or MASQUE tunnel resolved through itself,
+routing, and the tunnels of a VLESS reverse bridge, which notice the loss as
+before. Routing includes the outbound already chosen for a flow and the `dns`
+outbound the TUN remembers for a client socket's queries: the socket's next
+query goes to the same outbound, on a connection opened after the call. A flow
+on a stream transport that was in progress ends on its own, by its idle
+timeout or when the dead socket reports.
+
+The call is nonblocking, needs no Tokio context, and is cheap to repeat for
+every path update: a second call finds nothing kept and coalesces its rebinds.
+Both outputs are required. A null handle or a null output returns
+`XRAY_STATUS_NULL_ARGUMENT`, with the output that was given set to zero.
+Unlike the rebind calls, a handle without a loaded configuration returns
+`XRAY_STATUS_OK` with zero counts rather than `XRAY_STATUS_CORE_NOT_LOADED`,
+and so does a core that is not started or was stopped: a network monitor
+outlives configurations, and a report with nothing to act on is not an error.
+Calls may run with data-path and snapshot operations but not with core
+lifecycle or free operations.
+
+Swift `XrayCore.networkChanged()` and Kotlin `XrayCore.networkChanged()`
+return `XrayNetworkChangeResult` (`wireGuardAccepted`, `quicAccepted`) and
+require minor >=20 and the capability. The Apple packet-tunnel runtime and
+Android's `XrayNetworkChangeCoordinator` make this one call when the loaded
+library has it, and the two rebind calls otherwise; their observation,
+coalescing and teardown are unchanged. Each pool, the DNS cache, a running
+core and both wrappers are tested on hosts; Wi-Fi/cellular transitions on a
+device are not yet recorded.
+
 ### WireGuard network changes
 
 ABI 1.6 adds `xray_core_rebind_wireguard(handle, accepted, error)` and Swift
@@ -78,7 +149,9 @@ unprotected socket. Calls may run with data-path/snapshot operations but not
 core lifecycle/free operations.
 
 The Apple packet-tunnel runtime observes `NWPathMonitor` changes, coalesces
-bursts for 500 ms, and requests rebinding when the path becomes usable. Stopping
+bursts for 500 ms, and reports the change when the path becomes usable: with
+`xray_core_network_changed` from ABI 1.20, with this call and the Hysteria
+one before it. Stopping
 that runtime cancels the monitor and fences queued callbacks. JNI/Android
 network callback wiring is not added by this Apple-specific increment.
 
@@ -126,39 +199,27 @@ usable-network selection, event coalescing and callback teardown; see the
 
 ### Network reset
 
-ABI 1.18 adds `xray_core_reset_network(handle, closed, error)` for a host whose
-device moved to another network, the case sing-box's `resetNetwork` serves. Without
-stopping the core or its listeners, it:
-
-- lets go of the connections kept for later flows: gRPC's HTTP/2 connection,
-  XHTTP's HTTP/1.1 and HTTP/2 slots, an HTTP proxy's shared HTTP/2
-  connection, Mux.Cool parents and VLESS `testpre` connections. A pooled
-  connection belongs to the reset generation its dial started in, so no flow
-  after the call is handed one dialed before it, even if the dial was still
-  under way;
-- makes the core's own DNS caches forget their answers, so the next lookup
-  asks on the new network; FakeDNS mappings are kept;
-- empties what the REALITY hello fallback remembers of servers, so the next
-  dial to each starts with its configured hello again, and a dial under way
-  at the call keeps nothing; this memory is the process's, so a reset of any
-  core empties it (see
-  [REALITY hello fallback](xray-core-differences.md#reality-hello-fallback));
-- moves QUIC carriers and WireGuard to fresh sockets, as
-  `xray_core_rebind_hysteria` and `xray_core_rebind_wireguard` do. XHTTP over
-  HTTP/3 is moved this way, not let go;
-- asks every relayed flow to close, as `xray_core_close_connection` asks one,
-  after the pools are reset, so an application that dials again at once gets
-  the new network.
+ABI 1.21 adds `xray_core_reset_network(handle, closed, error)` for a host whose
+device moved to another network and whose flows should not wait for their
+timeouts there, the case sing-box's `resetNetwork` serves. It does all that
+`xray_core_network_changed` does ([network changes](#network-changes)), and
+then asks every relayed flow to close, as `xray_core_close_connection` asks
+one: after the pools are retired, so an application that dials again at once
+gets the new network. The core and its listeners go on.
 
 The required `closed` count is the number of flows asked to close; a flow an
 earlier reset or `xray_core_close_connection` already asked, and that has not
-closed yet, is not counted again. The call
-is nonblocking, needs no Tokio context and is harmless when repeated, without
-traffic, before start or after stop (count 0). It is a shared call with the
-rebind calls' rules: it may overlap data-path and snapshot calls, but not
-load/start/stop/free. Not reset: the DNS outbound's pooled TCP sessions to
-its servers, which retry a stale session once and expire after 15 to 60 s idle
-by runtime profile, and MASQUE and XDRIVE storages over HTTP/2.
+closed yet, is not counted again. The call is nonblocking, needs no Tokio
+context and is harmless when repeated, without traffic, before start or after
+stop (count 0). It is a shared call with the rebind calls' rules: it may
+overlap data-path and snapshot calls, but not load/start/stop/free. A host
+that calls it needs no `xray_core_network_changed` beside it.
+
+Both calls also empty what the REALITY hello fallback and the HTTPUpgrade key
+fallback remember of servers, so the next dial to each starts with its
+configured hello again, and a dial under way at the call keeps nothing; this
+memory is the process's, so a report to any core empties it (see
+[REALITY hello fallback](xray-core-differences.md#reality-hello-fallback)).
 
 ### Hysteria concurrency limits
 
@@ -174,13 +235,49 @@ and probes using that node, not Xray JSON fields or a device-wide guarantee.
 All flows still share one lazy QUIC connection. Queue sizes, byte budgets,
 timeouts and wire protocol are unchanged; admitting more simultaneous flows
 can increase memory use. TUN and peer-advertised QUIC limits independently
-apply. Exhaustion fails the new flow without closing existing flows or opening
-extra carrier connections; closing a flow releases its slot.
+apply. A new TCP stream past its limit fails without closing existing flows or
+opening extra carrier connections. A new UDP session past its limit closes the
+least recently active session instead, and that flow ends as at its idle
+timeout: UDP has no close, so a flow whose client is done holds its session
+until the runtime's idle timeout, and refusing new sessions meanwhile stalled
+bursts of short exchanges. Closing a flow releases its slot.
 
 Swift and Kotlin constructors accept optional `XrayHysteriaStreamLimits`.
 Omission preserves the existing defaults. An explicit value
 requires ABI 1.10 and the new capability. Rust hosts set
 `TunRuntimeOptions.hysteria_stream_limits` using validated `HysteriaStreamLimits`.
+
+### Runtime worker threads
+
+Each handle runs its core on its own multi-threaded Tokio runtime, whatever the
+TUN runtime profile: by default with one worker thread on iOS, where the packet
+tunnel extension is held to about 50 MB, and elsewhere with the available
+parallelism, at most six. `XRAY_FFI_WORKER_THREADS`, read by `xray_core_new`,
+names another default. A library built with the `shared-runtime` feature runs
+every core on one runtime of the process: there the setter below answers every
+count with `XRAY_STATUS_RUNTIME_ERROR`, and the capability bit is not set.
+
+ABI 1.18 adds `xray_core_set_runtime_worker_threads(handle, worker_threads,
+error)` and capability bit 31, `RUNTIME_WORKER_THREADS`. Call it before config
+load with 1..=64 workers, or 0 to return to the default. A count that differs
+from the current one replaces the handle's still idle runtime; invalid values,
+a loaded handle and a runtime that cannot be built leave the previous runtime
+and settings in place. If the setter runs inside a Tokio context, the old
+idle runtime shuts down in the background. The setter returns with the new
+worker count in effect. The CLI runs 2 workers. A host may choose fewer workers
+to wake on a battery-bound device, but on Android the socket-protect callback
+runs inline on a runtime worker, so a burst of new outbound sockets can occupy
+every worker of a small runtime; measure throughput and CPU with protection in
+the path before lowering it.
+
+Swift `XrayCore` initializers take an optional `runtimeWorkerThreads: UInt32?`
+and Kotlin `XrayCore.create` an optional `runtimeWorkerThreads: Int?`. Omission
+keeps the default; an explicit value requires ABI 1.18 and the capability. The
+reference VPN integrations take the count from an override of
+`XrayPacketTunnelProvider.runtimeWorkerThreads()` or
+`XrayVpnService.runtimeWorkerThreads()`, read once per start and given to every
+core the start creates; a count outside 1..=64 fails the start before network
+settings are applied or the VPN interface is established.
 
 ### Core lifecycle
 
@@ -195,7 +292,8 @@ requires ABI 1.10 and the new capability. Rust hosts set
    - socket-protection callback;
    - direct TUN fd and its ownership;
    - TCP timing collection;
-   - TUN runtime profile.
+   - TUN runtime profile;
+   - runtime worker threads.
 5. Call `xray_core_load_config_json` exactly once successfully.
 6. Read `xray_core_config_warnings` and surface non-empty diagnostics.
 7. Optionally call `xray_core_preflight_startup_probe` before changing host network
@@ -210,7 +308,23 @@ requires ABI 1.10 and the new capability. Rust hosts set
 
 A handle does not support config replacement. Create a new handle for a new
 config or a fresh lifecycle. `xray_core_free(NULL)` is allowed and attempts to
-stop a live core before releasing it.
+stop a live core before releasing it. Once the core has stopped,
+`xray_core_free` shuts the handle's runtime down and waits for its threads,
+without a limit: when the call returns none of them is inside the
+socket-protect callback, and the host may release the callback's `user_data`.
+A system DNS lookup (`XRAY_DNS_BOOTSTRAP_MODE_SYSTEM`) cannot be cancelled, so
+it runs on a thread outside the runtime, at most 64 at once. One still in
+`getaddrinfo` is not waited for: it finishes by itself after the call returns
+and calls no host callback.
+
+Compiled geosite and geoip categories are cached for the whole process and
+shared by every handle whose config names them, so the next handle a host
+creates after a server switch reuses them. `xray_core_load_config_json`,
+`xray_core_replace_routing_policy_json` and `xray_core_free` end by releasing
+the categories no configuration references beyond a 4 MiB budget kept for
+the next handle, whether they succeed or fail, so between calls the unused
+categories stay within it. The cache has no C API of its own; see
+[geodata](config-compatibility.md#geodata) for what is cached and shared.
 
 ## Handles and errors
 
@@ -406,31 +520,48 @@ by the MTU; the adapters do this from `tunMtu`.
 
 What grows with the MTU:
 
-- each TUN TCP socket's receive buffer is `max(32 KiB, 4 × MSS)`, because
+- each TUN TCP socket's receive buffer is `max(32 KiB, 4 × MSS)` once the
+  client has sent data on it (it starts at `max(8 KiB, 2 × MSS)`), because
   Linux, Android and Darwin senders only put whole segments into the window.
   32 KiB already covers MTUs up to 8232; at 9000 it is 35 KiB, at most
   768 KiB more on the `Mobile` profile (256 flows) and 1.1 MiB on `MobilePlus`;
 - the DNS response cap (`MTU − 28` or `− 48`), still bounded by the client's
   EDNS size;
-- UDP datagrams the host may send. A connection-oriented UDP path carries less
-  than a jumbo MTU allows: VLESS UDP (length-prefixed or XUDP, since Xray
-  servers read a datagram into one 8 KiB buffer), Mux/XUDP and Trojan 8192
-  bytes, native VMess 8094, native Shadowsocks of either family 8192 bytes
-  including its framing (8153 for `aes-128-gcm` and 8142 for
-  `2022-blake3-aes-128-gcm` to an IPv4 address), and a WireGuard outbound its
-  own tunnel MTU less 28/48 (1392 at the default 1420, already below a
-  1500-byte TUN). A larger
-  datagram is dropped on its own, the flow stays up, `udp_oversize_datagrams`
-  counts it (Kotlin `XrayTunStats.udpOversizeDatagrams`, Swift
-  `udpOversizeDatagrams`), and the host gets an ICMP "fragmentation needed"
-  (IPv4) or "packet too big" (IPv6, path MTU >= 1280) carrying the path MTU.
-  Senders that set DF, such as QUIC stacks and sockets with PMTU discovery,
-  then shrink their datagrams. Others may fragment the next ones locally, and
-  the TUN stack does not reassemble IPv4 fragments, so those datagrams stay
-  lost, as before. SOCKS, Hysteria2 (which fragments) and freedom carry any
-  datagram of a 9000-byte TUN. Before ABI 1.16 such a
-  datagram ended the whole UDP flow, or, over length-prefixed VLESS, reached
-  the target split in two.
+- UDP datagrams the host may send. The outbound and any proxy hops may impose
+  smaller limits.
+
+Rust allows up to 8192 bytes of UDP payload for length-prefixed VLESS UDP,
+Mux/XUDP and Trojan, and 8094 bytes for native VMess. The 8192-byte limits for
+native Shadowsocks and SOCKS include their framing. For an IPv4 destination,
+that leaves 8153 bytes for `aes-128-gcm`, 8142 for
+`2022-blake3-aes-128-gcm` and 8182 for SOCKS. WireGuard and MASQUE subtract
+28 bytes for IPv4 or 48 for IPv6 from their tunnel MTU. WireGuard defaults to
+1420 bytes and MASQUE uses 1280. Direct freedom and native Hysteria2 add no
+smaller local payload limit within the TUN MTU. Hysteria2 fragments UDP over
+QUIC datagrams.
+
+Peer limits can differ by direction. In Go Xray v26.11.9, the native
+VLESS/VMess XUDP writer sends payloads up to 7526 bytes and the server's Mux
+reader accepts up to 8192 bytes. The Go Hysteria2 reader accepts up to 8192
+bytes after reassembly. Its writer drops messages exceeding 8192 bytes
+including the Hysteria2 header before fragmentation, which leaves up to 8169
+bytes of payload for `192.0.2.1:7777`.
+
+When a datagram exceeds the local UDP path limit, the core drops it, keeps
+the flow up and increments `udp_oversize_datagrams` (Kotlin
+`XrayTunStats.udpOversizeDatagrams`, Swift `udpOversizeDatagrams`). The host
+gets ICMP "fragmentation needed" (IPv4) or "packet too big" (IPv6, path MTU
+>= 1280) carrying the path MTU. Senders with PMTU discovery can shrink their
+datagrams. Others may fragment their next IPv4 datagrams locally, and the TUN
+stack drops those fragments. Before ABI 1.16, an oversize datagram could end
+the flow or reach the target split in two over length-prefixed VLESS UDP.
+
+When the inner UDP socket's send queue fills in WireGuard or MASQUE, the
+relay drops that datagram and keeps the flow open. TUN counts each drop in
+`udp_remote_write_errors` and excludes its bytes from
+`udp_remote_written_bytes`. TUN and SOCKS both exclude dropped bytes from
+outbound uplink totals. A successful write means the inner socket accepted
+the datagram. Delivery to the peer remains best effort.
 
 The inbound and outbound packet queues do not grow: they keep their packet
 depth and also hold at most `depth × 1500` bytes (at least one MTU), so a jumbo
@@ -559,7 +690,12 @@ idempotent only while that entry remains registered; callers should refresh the
 snapshot rather than retrying a disappeared ID. The current registry covers
 routed SOCKS TCP/UDP, HTTP TCP, and TUN TCP/UDP sessions. Each SOCKS UDP
 `(client, target)` flow owns a separate ID; closing the TCP `UDP ASSOCIATE`
-or `FWD_UDP` control connection still removes all of its child flows.
+or `FWD_UDP` control connection still removes all of its child flows. A UDP DNS query
+that the TUN routes to a `dns` outbound is an entry of its own while it is in
+flight, not a flow: every query opens and completes one connection of that
+outbound, with the query's and the answer's bytes, and closing it cancels the
+query. A DNS-over-TCP flow of the TUN and a query the TUN answers without a
+`dns` outbound have no entry.
 
 ## Threading
 
@@ -592,6 +728,18 @@ outbound sockets.
 
 `xray_tun_push_packet` copies one raw IP packet into the bounded inbound queue.
 
+What the host writes into the TUN, through `xray_tun_push_packet` or a
+[direct TUN descriptor](#direct-tun-file-descriptors), is taken to come from
+the host's own network stack, which computed its checksums. The core checks
+each IPv4 header checksum and each UDP checksum, but not the checksum of a TCP
+segment, as Xray-core's TUN inbound checks none
+([TUN checksums](xray-core-differences.md#tun-checksums)). IPv6 has no header
+checksum, so nothing of an IPv6 TCP segment is checked. A host that writes
+packets other devices sent it, such as tethering through the tunnel or a
+gateway for a network, relies on their link layer and its own stack to have
+checked them: a segment corrupted after that becomes stream data rather than
+being sent again.
+
 `xray_tun_poll_packet` is nonblocking:
 
 - `XRAY_STATUS_OK` returns one packet;
@@ -623,14 +771,42 @@ stats.struct_size = sizeof(stats);
 Within ABI major 1, `XrayTunStats` is append-only. The library accepts the
 original prefix ending with `tun_fd_write_batch_max_packets` (560 bytes on the
 supported 64-bit targets) and writes at most
-`min(stats.struct_size, sizeof(XrayTunStats))` bytes. The current layout is 592
-bytes on those targets (ABI 1.16 appended `udp_oversize_datagrams`); an older caller receives every field in its prefix and
+`min(stats.struct_size, sizeof(XrayTunStats))` bytes. The current layout is 632
+bytes on those targets (ABI 1.16 appended `udp_oversize_datagrams`, ABI 1.19
+the five TUN path counters); an older caller receives every field in its prefix and
 the allocation size in `struct_size` is preserved, so the same object remains
 safe to reuse. A future caller's unknown tail remains untouched. Buffers shorter
 than the original prefix are rejected with `XRAY_STATUS_BUFFER_TOO_SMALL`.
 
 This prefix rule applies only to append-only growth of `XrayTunStats`. Do not
 reuse a header from a different ABI major.
+
+### TUN path counters
+
+ABI 1.19 appends five counters of the TUN packet path, always on in release
+builds, so a phone can show how the path spends its turns without a debug
+build:
+
+| Field | Counts |
+| --- | --- |
+| `tun_loop_turns` | wakeups of the TUN runtime loop, the task that owns the packet stack |
+| `tun_stack_polls` | passes of the packet stack over its sockets |
+| `tun_fd_read_calls` | `read` calls of the [file-descriptor pump](#direct-tun-file-descriptors) |
+| `tun_fd_read_would_block` | those that found no packet (`EAGAIN`) |
+| `tun_fd_write_calls` | `write`/`writev` calls of the pump, `EAGAIN` included |
+
+They start at zero with the core and wrap modulo 2^64; subtract two snapshots
+(with wrapping arithmetic) for the counts in between. Ingress and egress
+packets were already counted: `inbound_packets` plus `inbound_dropped_packets`
+is what the host or the pump delivered, `outbound_packets` what the core
+queued for the TUN, and `tun_fd_write_batch_packets` what the pump wrote.
+Packets per loop turn, reads per packet and stack polls per turn follow from
+these. The fd counters stay zero on the packet-pump backend. Each task gathers
+its counts locally and adds them to the shared counters once per turn (the fd
+read counts when the pump returns its next packet), so a snapshot can lag by
+one turn. Kotlin `XrayTunStats` and Swift `XrayTunStatsSnapshot` carry them as
+`tunLoopTurns`, `tunStackPolls`, `tunFdReadCalls`, `tunFdReadWouldBlock` and
+`tunFdWriteCalls`.
 
 ## Direct TUN file descriptors
 
@@ -657,6 +833,13 @@ format and close policy without closing it.
 
 The fd bridge starts and stops with the core. Do not simultaneously run a host
 packet pump against the same TUN interface.
+
+When the core's inbound queue is full, by bytes or by packets, the fd bridge
+stops reading the descriptor until the core has taken a packet, so further
+packets wait in the kernel's TUN queue instead of being dropped; only a packet
+longer than the MTU is dropped. Packets a host pushes with
+`xray_tun_push_packet` keep the old rule: a full queue drops the packet,
+counts it in `inbound_dropped_packets` and returns `XRAY_STATUS_TUN_ERROR`.
 
 ## Socket protection
 
@@ -723,7 +906,7 @@ TCP does not call the policy again; enabled UDP uses a bounded tuple lookup.
 There are no per-packet host/JNI calls. `XrayTunAdmissionOptions` exposes the same
 optional policy in Kotlin and Swift.
 
-## Runtime log (ABI 1.19)
+## Runtime log (ABI 1.21)
 
 The runtime log is off until the host asks for it before config load, with
 `xray_core_set_file_logging` (files in a directory) or

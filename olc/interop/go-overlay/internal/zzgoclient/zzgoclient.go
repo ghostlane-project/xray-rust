@@ -26,7 +26,7 @@ import (
 
 const (
 	// ProfilePhone is the constrained buffer profile, a phone's
-	// (hostprofile.UseConstrainedBuffers): KCP windows of 512 segments, smux
+	// (hostprofile.UseConstrainedBuffers): KCP windows of 1024 segments, smux
 	// 4 MiB and 512 KiB, the short queues. The Rust client has no other.
 	ProfilePhone = "phone"
 	// ProfileServer is the profile a process has when nothing chose one:

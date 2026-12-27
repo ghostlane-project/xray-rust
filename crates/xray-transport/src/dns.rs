@@ -15,10 +15,21 @@ use tokio::sync::{watch, Notify};
 use tokio::time;
 use xray_routing::{DnsHostTarget, DnsIpFilter, DomainHostIndex, DomainMatcherSet};
 
+use crate::dns_pool::{
+    exchange_pooled, DnsConnectionKey, DnsConnectionPool, DnsConnectionRoute, DnsExchangeFailure,
+    DnsPooledConnection, DnsPooledExchange, DNS_HTTPS_IDLE_TIMEOUT, DNS_HTTPS_READ_IDLE,
+    DNS_QUIC_IDLE_TIMEOUT, MAX_POOLED_DNS_CONNECTIONS,
+};
+use crate::stream::xhttp::{connect_h2_with_keepalive, H2Client, H2Error};
 use crate::{
     canonicalize_socket_addr, connect_tcp_happy_eyeballs, BoxedTransportStream,
-    HappyEyeballsConfig, RouteFamilies, RouteProbe, SocketHandle, SocketProtector, TlsClientConfig,
-    TlsConnector, TransportError,
+    HappyEyeballsConfig, NetworkChanges, RouteFamilies, RouteProbe, SocketHandle, SocketProtector,
+    TlsClientConfig, TlsConnector, TransportError,
+};
+
+mod fake_split;
+pub use fake_split::{
+    FakeAddressSource, FakeDnsPolicy, FakeDnsSplit, FakeIpv4Error, FakeSplitDnsResolver,
 };
 
 /// A DNS lookup result containing every usable address and its remaining TTL.
@@ -226,7 +237,7 @@ impl DnsResolver for SystemDnsResolver {
     }
 
     async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
-        let addrs = tokio::net::lookup_host((domain, port))
+        let addrs = system_lookup(domain, port)
             .await
             .map_err(|source| TransportError::Dns {
                 domain: domain.to_owned(),
@@ -238,6 +249,58 @@ impl DnsResolver for SystemDnsResolver {
     }
 }
 
+/// System lookups in flight at once. Each holds a thread until `getaddrinfo`
+/// returns, which nothing can hurry, so the rest wait their turn.
+const MAX_SYSTEM_LOOKUPS: usize = 64;
+
+static SYSTEM_LOOKUPS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_SYSTEM_LOOKUPS);
+
+/// Asks the platform resolver for `domain`, on a thread of its own.
+///
+/// `getaddrinfo` cannot be cancelled. `tokio::net::lookup_host` runs it on
+/// the runtime's blocking pool, and a runtime that is dropped waits for that
+/// pool: a lookup against a network that had gone away kept `xray_core_free`
+/// from returning until the lookup gave up. That wait has to stay as it is,
+/// without a limit, because it is what tells a host that no thread of the
+/// core is inside its socket-protect callback any more. So the lookup leaves
+/// the runtime instead. Its caller may stop waiting at any time; the thread
+/// then ends by itself, having touched nothing of the core.
+async fn system_lookup(domain: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    // As `lookup_host` does, an address needs no lookup.
+    if let Ok(ip) = domain.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let domain = domain.to_owned();
+    on_lookup_thread(move || {
+        std::net::ToSocketAddrs::to_socket_addrs(&(domain.as_str(), port))
+            .map(Iterator::collect::<Vec<_>>)
+    })
+    .await?
+}
+
+/// Runs `lookup` on a thread no runtime waits for and returns what it
+/// answers. At most [`MAX_SYSTEM_LOOKUPS`] such threads live at once.
+async fn on_lookup_thread<T: Send + 'static>(
+    lookup: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let permit = SYSTEM_LOOKUPS
+        .acquire()
+        .await
+        .map_err(|_| io::Error::other("system DNS lookups are closed"))?;
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("xray-system-dns".to_owned())
+        .spawn(move || {
+            // Nobody may be waiting any more.
+            let _ = answer.send(lookup());
+            drop(permit);
+        })?;
+    answered
+        .await
+        .map_err(|_| io::Error::other("the system DNS lookup ended without an answer"))
+}
+
 const DNS_DEFAULT_TTL: Duration = Duration::from_secs(300);
 const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(30);
 const DNS_STATIC_HOST_TTL: Duration = Duration::from_secs(10);
@@ -247,6 +310,12 @@ const MAX_DNS_HTTPS_RESPONSE_SIZE: usize = u16::MAX as usize;
 const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOCAL_TCP_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const MAX_DNS_ALIAS_DEPTH: usize = 8;
+/// Servers a parallel lookup asks at once; each that settles lets the next
+/// in plan order start. Eight, the server bound before it rose to 32, keeps
+/// a lookup's exchanges (two per server under `UseIP`) within what the
+/// smallest runtime profile admits at once, eight places and four waiters
+/// for each, where 32 servers would ask 64 exchanges of one lookup.
+const MAX_PARALLEL_DNS_SERVER_LOOKUPS: usize = 8;
 
 /// TTL cache over another resolver. Proxy clients open a new outbound
 /// connection per session; resolving the (usually single) server domain on
@@ -259,7 +328,7 @@ pub struct CachingDnsResolver {
     stale_ttl: Option<Duration>,
     state: Arc<Mutex<DnsCacheState>>,
     refresh_shutdown: watch::Sender<()>,
-    network_resets: Option<crate::NetworkResets>,
+    network_changes: Option<NetworkChanges>,
 }
 
 #[derive(Default)]
@@ -267,7 +336,7 @@ struct DnsCacheState {
     resolved: HashMap<(String, u16, DnsQueryStrategy), CachedDnsOutcome>,
     in_flight: HashMap<(String, u16, DnsQueryStrategy), Arc<InFlightDnsLookup>>,
     access_sequence: u64,
-    /// The network generation the entries were looked up in.
+    /// The network generation the answers and lookups belong to.
     network_generation: u64,
 }
 
@@ -502,7 +571,7 @@ impl CachingDnsResolver {
             stale_ttl: None,
             state: Arc::new(Mutex::new(DnsCacheState::default())),
             refresh_shutdown: watch::channel(()).0,
-            network_resets: None,
+            network_changes: None,
         }
     }
 
@@ -515,7 +584,7 @@ impl CachingDnsResolver {
             stale_ttl: None,
             state: Arc::new(Mutex::new(DnsCacheState::default())),
             refresh_shutdown: watch::channel(()).0,
-            network_resets: None,
+            network_changes: None,
         }
     }
 
@@ -532,20 +601,23 @@ impl CachingDnsResolver {
             stale_ttl: (!stale_ttl.is_zero()).then_some(stale_ttl),
             state: Arc::new(Mutex::new(DnsCacheState::default())),
             refresh_shutdown: watch::channel(()).0,
-            network_resets: None,
+            network_changes: None,
         }
     }
 
-    /// Forgets every answer, and every lookup in flight, when `resets`
-    /// starts a new generation: the next lookup asks again, on the network
-    /// the host has now. A lookup that was in flight still answers its own
-    /// callers but is not kept.
-    pub fn with_network_resets(mut self, resets: &crate::NetworkResets) -> Self {
+    /// Forgets every answer, the negative ones and the stale ones too, once
+    /// `changes` end the generation they were cached in: an address of the
+    /// network the host has left, a NAT64 one for instance, or a failure
+    /// cached while it had none, would otherwise be served for the rest of
+    /// its TTL. The next lookup of a name asks again. A lookup in flight
+    /// across the change still answers the callers that wait for it and is
+    /// not kept.
+    pub fn following_network_changes(mut self, changes: &NetworkChanges) -> Self {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .network_generation = resets.generation();
-        self.network_resets = Some(resets.clone());
+            .network_generation = changes.pooled_generation();
+        self.network_changes = Some(changes.clone());
         self
     }
 
@@ -649,12 +721,12 @@ impl DnsResolver for CachingDnsResolver {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(generation) = self
-                    .network_resets
+                    .network_changes
                     .as_ref()
-                    .map(crate::NetworkResets::generation)
+                    .map(NetworkChanges::pooled_generation)
                     .filter(|generation| *generation != state.network_generation)
                 {
-                    // A leader no longer in `in_flight` does not store.
+                    // A leader that is no longer listed does not store.
                     state.network_generation = generation;
                     state.resolved.clear();
                     state.in_flight.clear();
@@ -750,7 +822,7 @@ impl DnsResolver for CachingDnsResolver {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NameServer {
     Socket(SocketAddr),
     Domain { domain: String, port: u16 },
@@ -831,8 +903,34 @@ pub enum DnsQueryTransportKind {
     Tls,
     /// DNS over HTTPS with RFC 8484 POST messages.
     Https,
+    /// Xray's DNS POST over explicit cleartext HTTP/2.
+    H2c,
     /// DNS over QUIC with one RFC 9250 stream per query.
     Quic,
+    /// No wire at all: the query is answered from the platform resolver, as
+    /// Xray-core's `localhost` name server answers. See
+    /// [`exchange_system_dns_query`].
+    System,
+}
+
+impl DnsQueryTransportKind {
+    /// Only an explicit h2c query can skip TLS. Failure to construct a TLS
+    /// connector must never downgrade an HTTPS request to cleartext.
+    pub fn http2_tls_connector(
+        self,
+        connector: &Result<Arc<TlsConnector>, String>,
+    ) -> io::Result<Option<&TlsConnector>> {
+        match self {
+            Self::H2c => Ok(None),
+            Self::Https => connector.as_deref().map(Some).map_err(|message| {
+                io::Error::other(format!("DNS TLS connector unavailable: {message}"))
+            }),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an HTTP/2 DNS transport",
+            )),
+        }
+    }
 }
 
 /// Determines whether a DNS exchange enters the routing layer.
@@ -854,7 +952,7 @@ pub enum DnsQueryDispatch {
 pub struct DnsQueryMetadata<'a> {
     pub inbound_tag: Option<&'a str>,
     pub dispatch: DnsQueryDispatch,
-    /// HTTP path and optional query for an HTTPS exchange.
+    /// HTTP path and optional query for an HTTP/2 DNS exchange.
     pub https_path: Option<&'a str>,
 }
 
@@ -877,7 +975,7 @@ impl<'a> DnsQueryMetadata<'a> {
         }
     }
 
-    /// Attaches the request path used by a DNS-over-HTTPS exchange.
+    /// Attaches the request path used by an HTTP/2 DNS exchange.
     pub const fn with_https_path(mut self, https_path: &'a str) -> Self {
         self.https_path = Some(https_path);
         self
@@ -901,8 +999,16 @@ pub enum NameServerTransport {
     HttpsRouted,
     /// Start immediately with local DNS over HTTPS.
     HttpsLocal,
+    /// Routed DNS over cleartext HTTP/2.
+    H2cRouted,
+    /// Local DNS over cleartext HTTP/2.
+    H2cLocal,
     /// Start immediately with local DNS over QUIC.
     QuicLocal,
+    /// Xray-core's `localhost`: ask the platform resolver the core
+    /// bootstraps with, bypassing configured routing. The policy's server is
+    /// a placeholder that is never dialed.
+    System,
 }
 
 /// Exchanges already encoded DNS messages with a configured name server.
@@ -928,6 +1034,9 @@ struct DirectDnsQueryTransport {
     bootstrap_resolver: Arc<dyn DnsResolver>,
     socket_protector: Option<Arc<dyn SocketProtector>>,
     tls_connector: Result<Arc<TlsConnector>, String>,
+    /// This transport has no network change signal: its connections go by
+    /// their idle timeouts and by the errors of the queries sent on them.
+    connections: DnsConnectionPools,
 }
 
 impl DirectDnsQueryTransport {
@@ -941,6 +1050,7 @@ impl DirectDnsQueryTransport {
             tls_connector: TlsConnector::system()
                 .map(Arc::new)
                 .map_err(|error| error.to_string()),
+            connections: DnsConnectionPools::new(NetworkChanges::default()),
         }
     }
 
@@ -974,8 +1084,12 @@ impl DnsQueryTransport for DirectDnsQueryTransport {
         metadata: DnsQueryMetadata<'_>,
         query: &[u8],
     ) -> io::Result<Vec<u8>> {
+        if transport == DnsQueryTransportKind::System {
+            return exchange_system_dns_query(self.bootstrap_resolver.as_ref(), query).await;
+        }
         let server_addrs = self.server_addrs(server).await?;
         match transport {
+            DnsQueryTransportKind::System => unreachable!("answered above"),
             DnsQueryTransportKind::Udp => {
                 exchange_direct_udp(server_addrs[0], query, self.socket_protector.as_deref()).await
             }
@@ -1000,17 +1114,16 @@ impl DnsQueryTransport for DirectDnsQueryTransport {
                 )
                 .await
             }
-            DnsQueryTransportKind::Https => {
+            DnsQueryTransportKind::Https | DnsQueryTransportKind::H2c => {
                 let https_path = metadata.https_path.ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "DNS-over-HTTPS exchange is missing its request path",
+                        "HTTP/2 DNS exchange is missing its request path",
                     )
                 })?;
-                let connector = self.tls_connector.as_deref().map_err(|message| {
-                    io::Error::other(format!("DNS TLS connector unavailable: {message}"))
-                })?;
-                exchange_direct_https_candidates(
+                let connector = transport.http2_tls_connector(&self.tls_connector)?;
+                exchange_direct_http2_candidates(
+                    &self.connections,
                     server,
                     &server_addrs,
                     https_path,
@@ -1031,6 +1144,7 @@ impl DnsQueryTransport for DirectDnsQueryTransport {
                     io::Error::other(format!("DNS TLS connector unavailable: {message}"))
                 })?;
                 exchange_dns_quic_candidates(
+                    &self.connections,
                     server,
                     &server_addrs,
                     query,
@@ -1043,8 +1157,138 @@ impl DnsQueryTransport for DirectDnsQueryTransport {
     }
 }
 
-/// Exchanges one DNS message over the first usable protected QUIC candidate.
+/// The HTTP/2 and QUIC connections one DNS transport keeps
+/// between queries: one per server and route, dropped when it fails a query,
+/// closes, sits idle or outlives an OS network change. Dropping the pools
+/// closes every connection no query is still using.
+pub struct DnsConnectionPools {
+    https: DnsConnectionPool<H2Client>,
+    // The same server and route can appear under both schemes. Never let a
+    // request for authenticated DNS reuse a cleartext connection or vice versa.
+    h2c: DnsConnectionPool<H2Client>,
+    quic: DnsConnectionPool<DoqConnection>,
+}
+
+impl DnsConnectionPools {
+    /// Pools whose connections are dropped, not moved, when `network_changes`
+    /// report a change: the next query dials on the new network.
+    pub fn new(network_changes: NetworkChanges) -> Self {
+        Self::with_idle_timeouts(
+            network_changes,
+            DNS_HTTPS_IDLE_TIMEOUT,
+            DNS_QUIC_IDLE_TIMEOUT,
+        )
+    }
+
+    fn with_idle_timeouts(
+        network_changes: NetworkChanges,
+        https_idle_timeout: Duration,
+        quic_idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            https: DnsConnectionPool::new(
+                network_changes.clone(),
+                https_idle_timeout,
+                MAX_POOLED_DNS_CONNECTIONS,
+            ),
+            h2c: DnsConnectionPool::new(
+                network_changes.clone(),
+                https_idle_timeout,
+                MAX_POOLED_DNS_CONNECTIONS,
+            ),
+            quic: DnsConnectionPool::new(
+                network_changes,
+                quic_idle_timeout,
+                MAX_POOLED_DNS_CONNECTIONS,
+            ),
+        }
+    }
+
+    /// How many DNS-over-HTTPS connections are kept right now.
+    pub fn https_connections(&self) -> usize {
+        self.https.len()
+    }
+
+    /// How many DNS-over-QUIC connections are kept right now.
+    pub fn quic_connections(&self) -> usize {
+        self.quic.len()
+    }
+}
+
+impl DnsPooledConnection for H2Client {
+    fn is_live(&self) -> bool {
+        H2Client::is_live(self)
+    }
+}
+
+/// One DNS-over-QUIC connection and the endpoint that owns its socket. QUIC
+/// closes it with `DOQ_NO_ERROR` when the last clone is dropped.
+#[derive(Clone)]
+struct DoqConnection {
+    connection: quinn::Connection,
+    _endpoint: quinn::Endpoint,
+}
+
+impl DnsPooledConnection for DoqConnection {
+    fn is_live(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+struct DnsQuicExchange<'a> {
+    server_addrs: &'a [SocketAddr],
+    connect: crate::stream::H3ConnectConfig,
+    query: &'a [u8],
+}
+
+#[async_trait]
+impl DnsPooledExchange for DnsQuicExchange<'_> {
+    type Connection = DoqConnection;
+
+    fn query(&self) -> &[u8] {
+        self.query
+    }
+
+    async fn dial(&self, failed: &[SocketAddr]) -> io::Result<(DoqConnection, Option<SocketAddr>)> {
+        let mut last_error = None;
+        for remote_addr in self.server_addrs.iter().copied() {
+            if failed.contains(&remote_addr) {
+                continue;
+            }
+            let config = crate::stream::H3ConnectConfig {
+                remote_addr,
+                ..self.connect.clone()
+            };
+            match crate::stream::connect_quic_transport(config, b"doq").await {
+                Ok((endpoint, connection, _, _)) => {
+                    return Ok((
+                        DoqConnection {
+                            connection,
+                            _endpoint: endpoint,
+                        },
+                        Some(remote_addr),
+                    ));
+                }
+                Err(error) => last_error = Some(io::Error::other(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "DNS-over-QUIC server has no usable address",
+            )
+        }))
+    }
+
+    async fn exchange(&self, connection: &DoqConnection) -> Result<Vec<u8>, DnsExchangeFailure> {
+        exchange_dns_quic_stream(&connection.connection, self.query).await
+    }
+}
+
+/// Exchanges one DNS message on its own stream of the QUIC connection kept
+/// for `server`, dialing the first usable protected candidate when none is.
 pub async fn exchange_dns_quic_candidates(
+    pools: &DnsConnectionPools,
     server: &NameServer,
     server_addrs: &[SocketAddr],
     query: &[u8],
@@ -1061,91 +1305,182 @@ pub async fn exchange_dns_quic_candidates(
     let tls_config = tls_connector
         .quic_client_config_for(&tls, b"doq")
         .map_err(io::Error::other)?;
-    let server_name = tls.server_name;
-    let mut last_error = None;
-    for remote_addr in server_addrs.iter().copied() {
-        let config = crate::stream::H3ConnectConfig {
-            remote_addr,
-            server_name: server_name.clone(),
-            tls_config: Arc::clone(&tls_config),
-            socket_protector: socket_protector.clone(),
-            quic: crate::stream::H3QuicConfig::default(),
+    let exchange = DnsQuicExchange {
+        server_addrs,
+        connect: crate::stream::H3ConnectConfig {
+            // Replaced by each candidate in turn.
+            remote_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            server_name: tls.server_name,
+            tls_config,
+            socket_protector,
+            quic: crate::stream::H3QuicConfig {
+                max_idle_timeout: DNS_QUIC_IDLE_TIMEOUT,
+                ..crate::stream::H3QuicConfig::default()
+            },
             realm: None,
+            // A network change drops the connection; see `DnsConnectionPools`.
             network_changes: None,
-        };
-        let (endpoint, connection, _, _) =
-            match crate::stream::connect_quic_transport(config, b"doq").await {
-                Ok(connected) => connected,
-                Err(error) => {
-                    last_error = Some(io::Error::other(error));
-                    continue;
-                }
-            };
-        let result = exchange_dns_quic_stream(&connection, query).await;
-        let code = quinn::VarInt::from_u32(0);
-        connection.close(code, b"DNS-over-QUIC exchange complete");
-        endpoint.close(code, b"DNS-over-QUIC exchange complete");
-        match result {
-            Ok(response) => return Ok(response),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "DNS-over-QUIC server has no usable address",
-        )
-    }))
+        },
+        query,
+    };
+    let key = DnsConnectionKey {
+        server: server.clone(),
+        route: DnsConnectionRoute::Local,
+    };
+    exchange_pooled(&pools.quic, &key, &exchange).await
 }
 
 async fn exchange_dns_quic_stream(
     connection: &quinn::Connection,
     query: &[u8],
-) -> io::Result<Vec<u8>> {
-    let (mut send, mut recv) = connection.open_bi().await.map_err(io::Error::other)?;
-    send.write_u16(u16::try_from(query.len()).map_err(|_| {
-        io::Error::new(
+) -> Result<Vec<u8>, DnsExchangeFailure> {
+    let query_len = u16::try_from(query.len()).map_err(|_| {
+        DnsExchangeFailure::rejected(io::Error::new(
             io::ErrorKind::InvalidInput,
             "DNS-over-QUIC query is too large",
-        )
-    })?)
-    .await?;
-    send.write_all(query).await?;
-    send.finish().map_err(io::Error::other)?;
-
-    let response_len = usize::from(recv.read_u16().await?);
+        ))
+    })?;
+    // Until the response length arrives the server has answered nothing.
+    let mut recv = async {
+        let (mut send, mut recv) = connection.open_bi().await.map_err(io::Error::other)?;
+        send.write_u16(query_len).await?;
+        send.write_all(query).await?;
+        send.finish().map_err(io::Error::other)?;
+        Ok::<_, io::Error>((recv.read_u16().await?, recv))
+    }
+    .await
+    .map_err(DnsExchangeFailure::unanswered)?;
+    let response_len = usize::from(recv.0);
     if response_len == 0 {
-        return Err(io::Error::new(
+        return Err(DnsExchangeFailure::rejected(io::Error::new(
             io::ErrorKind::InvalidData,
             "DNS-over-QUIC response is empty",
-        ));
+        )));
     }
     let mut response = vec![0; response_len];
-    recv.read_exact(&mut response)
+    recv.1
+        .read_exact(&mut response)
         .await
-        .map_err(io::Error::other)?;
-    let trailing = recv.read_to_end(0).await.map_err(io::Error::other)?;
+        .map_err(|error| DnsExchangeFailure::rejected(io::Error::other(error)))?;
+    let trailing = recv
+        .1
+        .read_to_end(0)
+        .await
+        .map_err(|error| DnsExchangeFailure::rejected(io::Error::other(error)))?;
     debug_assert!(trailing.is_empty());
     Ok(response)
 }
 
-/// Exchanges one RFC 8484 POST over an already authenticated HTTP/2 stream.
+/// Opens the HTTP/2 stream to a DNS server over TCP. HTTPS requires TLS
+/// offering `h2`. Only an explicit h2c endpoint uses a plain stream.
+#[async_trait]
+pub trait DnsHttpsDialer: Send + Sync {
+    /// A cleartext dialer must opt into the separate h2c pool.
+    fn is_h2c(&self) -> bool {
+        false
+    }
+
+    /// Dials the server, passing over the `failed` addresses. The address
+    /// reached is `None` when the dialer cannot tell, as through a proxy;
+    /// such a connection is not replaced by another candidate when its first
+    /// query fails.
+    async fn dial(
+        &self,
+        failed: &[SocketAddr],
+    ) -> io::Result<(BoxedTransportStream, Option<SocketAddr>)>;
+}
+
+struct DnsHttpsExchange<'a> {
+    dialer: &'a dyn DnsHttpsDialer,
+    server: &'a NameServer,
+    https_path: &'a str,
+    query: &'a [u8],
+}
+
+#[async_trait]
+impl DnsPooledExchange for DnsHttpsExchange<'_> {
+    type Connection = H2Client;
+
+    fn query(&self) -> &[u8] {
+        self.query
+    }
+
+    async fn dial(&self, failed: &[SocketAddr]) -> io::Result<(H2Client, Option<SocketAddr>)> {
+        let mut failed = failed.to_vec();
+        loop {
+            let (stream, peer) = self.dialer.dial(&failed).await?;
+            match connect_h2_with_keepalive(stream, Some(DNS_HTTPS_READ_IDLE)).await {
+                Ok(client) => return Ok((client, peer)),
+                Err(error) => match peer {
+                    Some(peer) => failed.push(peer),
+                    None => return Err(io::Error::other(error)),
+                },
+            }
+        }
+    }
+
+    async fn exchange(&self, client: &H2Client) -> Result<Vec<u8>, DnsExchangeFailure> {
+        exchange_dns_https_request(client, self.server, self.https_path, self.query).await
+    }
+}
+
+/// Exchanges one RFC 8484 POST as a stream of the HTTP/2 connection kept for
+/// `key`, dialing it with `dialer` when none is.
+pub async fn exchange_dns_https_pooled(
+    pools: &DnsConnectionPools,
+    key: &DnsConnectionKey,
+    dialer: &dyn DnsHttpsDialer,
+    https_path: &str,
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
+    let exchange = DnsHttpsExchange {
+        dialer,
+        server: &key.server,
+        https_path,
+        query,
+    };
+    let pool = if dialer.is_h2c() {
+        &pools.h2c
+    } else {
+        &pools.https
+    };
+    exchange_pooled(pool, key, &exchange).await
+}
+
+/// Exchanges one RFC 8484 POST over an already authenticated stream, on an
+/// HTTP/2 connection of its own.
 pub async fn exchange_dns_https_h2(
     stream: BoxedTransportStream,
     server: &NameServer,
     https_path: &str,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
+    let client = crate::stream::connect_h2(stream)
+        .await
+        .map_err(io::Error::other)?;
+    exchange_dns_https_request(&client, server, https_path, query)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+async fn exchange_dns_https_request(
+    client: &H2Client,
+    server: &NameServer,
+    https_path: &str,
+    query: &[u8],
+) -> Result<Vec<u8>, DnsExchangeFailure> {
+    let invalid = |message: &'static str| {
+        DnsExchangeFailure::rejected(io::Error::new(io::ErrorKind::InvalidInput, message))
+    };
     if query.len() > usize::from(u16::MAX) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "DNS-over-HTTPS query is too large",
-        ));
+        return Err(invalid("DNS-over-HTTPS query is too large"));
     }
     let authority = dns_https_authority(server);
+    // Xray-core's NewDoHNameServer sets the request scheme to https even
+    // for h2c. Only the dial and connection pool differ.
     let uri = format!("https://{authority}{https_path}")
         .parse::<http::Uri>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS-over-HTTPS URI"))?;
+        .map_err(|_| invalid("invalid DNS-over-HTTPS URI"))?;
     let request = Request::builder()
         .method(Method::POST)
         .uri(uri)
@@ -1153,38 +1488,40 @@ pub async fn exchange_dns_https_h2(
         .header(header::ACCEPT, "application/dns-message")
         .header(header::CONTENT_LENGTH, query.len())
         .body(())
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid DNS-over-HTTPS request",
-            )
-        })?;
-    let client = crate::stream::connect_h2(stream)
-        .await
-        .map_err(io::Error::other)?;
+        .map_err(|_| invalid("invalid DNS-over-HTTPS request"))?;
     let body = client
         .send_fixed(request, Bytes::copy_from_slice(query))
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|error| {
+            // A status is an answer; anything else failed before one came.
+            let answered = matches!(error, H2Error::UnexpectedStatus { .. });
+            let error = io::Error::other(error);
+            if answered {
+                DnsExchangeFailure::rejected(error)
+            } else {
+                DnsExchangeFailure::unanswered(error)
+            }
+        })?;
     let content_type = body
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     if content_type != Some("application/dns-message") {
-        return Err(io::Error::new(
+        return Err(DnsExchangeFailure::rejected(io::Error::new(
             io::ErrorKind::InvalidData,
             "DNS-over-HTTPS response has an invalid content type",
-        ));
+        )));
     }
     let mut response = Vec::new();
     body.take((MAX_DNS_HTTPS_RESPONSE_SIZE + 1) as u64)
         .read_to_end(&mut response)
-        .await?;
+        .await
+        .map_err(DnsExchangeFailure::rejected)?;
     if response.len() > MAX_DNS_HTTPS_RESPONSE_SIZE {
-        return Err(io::Error::new(
+        return Err(DnsExchangeFailure::rejected(io::Error::new(
             io::ErrorKind::InvalidData,
             "DNS-over-HTTPS response is too large",
-        ));
+        )));
     }
     Ok(response)
 }
@@ -1266,7 +1603,57 @@ pub struct CompiledNameServerPolicies {
     pattern_bytes: usize,
 }
 
+/// How many servers a phone's SRV or TXT lookup asks at most. They are asked
+/// in turn, four seconds each, before every dial of an outbound with an
+/// `addressPortStrategy`, and `dns.servers` takes up to 32 entries: asking
+/// them all would hold a dial for minutes when none answers.
+const MAX_RECORD_SERVERS: usize = 8;
+
 impl CompiledNameServerPolicies {
+    /// The servers in configured order, as SRV and TXT lookups ask them,
+    /// outside routing. Skip routed-only TLS, routed h2c, HTTP/2 servers
+    /// without a request path and `localhost`. Take the first eight usable
+    /// servers.
+    pub fn record_servers(&self) -> Vec<crate::RecordServer> {
+        self.policies
+            .iter()
+            .filter_map(|policy| {
+                let transport = match policy.transport {
+                    NameServerTransport::Classic => DnsQueryTransportKind::Udp,
+                    NameServerTransport::TcpRouted | NameServerTransport::TcpLocal => {
+                        DnsQueryTransportKind::Tcp
+                    }
+                    NameServerTransport::HttpsRouted | NameServerTransport::HttpsLocal
+                        if policy.https_path.is_some() =>
+                    {
+                        DnsQueryTransportKind::Https
+                    }
+                    // Bootstrap cannot enter routing. Only an explicit local
+                    // endpoint permits sending cleartext HTTP/2 directly.
+                    NameServerTransport::H2cLocal if policy.https_path.is_some() => {
+                        DnsQueryTransportKind::H2c
+                    }
+                    NameServerTransport::QuicLocal => DnsQueryTransportKind::Quic,
+                    // `localhost` asks the platform resolver, which answers
+                    // addresses only.
+                    NameServerTransport::System
+                    | NameServerTransport::TlsRouted
+                    | NameServerTransport::HttpsRouted
+                    | NameServerTransport::HttpsLocal
+                    | NameServerTransport::H2cRouted
+                    | NameServerTransport::H2cLocal => return None,
+                };
+                Some(crate::RecordServer {
+                    server: policy.server.clone(),
+                    transport,
+                    tag: policy.tag.clone(),
+                    https_path: policy.https_path.clone(),
+                })
+            })
+            .take(MAX_RECORD_SERVERS)
+            .collect()
+    }
+
     pub fn new(policies: Vec<NameServerPolicy>) -> Self {
         let mut matcher_count = 0;
         let mut pattern_bytes = 0;
@@ -1341,7 +1728,7 @@ impl CompiledNameServerPolicies {
         self.policies.get(index).map(|policy| policy.transport)
     }
 
-    /// Returns the HTTP path and optional query for a selected HTTPS policy.
+    /// Returns the HTTP path and optional query for a selected HTTP/2 DNS policy.
     pub fn https_path(&self, index: usize) -> Option<&str> {
         self.policies
             .get(index)
@@ -1707,12 +2094,14 @@ impl ConfiguredDnsResolver {
         )
     }
 
-    /// Xray-core's `parallelQuery`: every server of the plan is asked at
-    /// once. The plan's adjacent servers with the same policy id race as one
-    /// group, and groups settle in plan order: a group's answer is that of
-    /// its first member, in plan order, to have answered with addresses, and
-    /// a group whose members all failed passes the lookup on. The rest of the
-    /// lookups are dropped once an answer is found.
+    /// Xray-core's `parallelQuery`: the servers of the plan are asked at
+    /// once, at most [`MAX_PARALLEL_DNS_SERVER_LOOKUPS`] at a time, the next
+    /// in plan order starting as each one settles. The plan's adjacent
+    /// servers with the same policy id race as one group, and groups settle
+    /// in plan order: a group's answer is that of its first member, in plan
+    /// order, to have answered with addresses, and a group whose members all
+    /// failed passes the lookup on. The rest of the lookups are dropped once
+    /// an answer is found.
     async fn query_configured_servers_parallel(
         &self,
         domain: &str,
@@ -1724,7 +2113,7 @@ impl ConfiguredDnsResolver {
             .filter_map(|&index| self.name_servers.get(index))
             .collect();
         let mut outcomes: Vec<Option<ServerLookup>> = Vec::with_capacity(plan.len());
-        let mut lookups = FuturesUnordered::new();
+        let mut queued = Vec::with_capacity(plan.len());
         let mut saw_compatible_server = false;
         let mut saw_incompatible_server = false;
         for (position, name_server) in plan.iter().copied().enumerate() {
@@ -1739,13 +2128,27 @@ impl ConfiguredDnsResolver {
             }
             saw_compatible_server = true;
             outcomes.push(None);
-            lookups.push(async move {
+            queued.push(position);
+        }
+        // Lookups start in plan order, so the ones in flight are always the
+        // earliest unsettled: the group being settled never waits on a
+        // lookup that has not started.
+        let plan_ref = &plan;
+        let lookup = move |position: usize| {
+            let name_server = plan_ref[position];
+            async move {
                 let outcome = self
                     .query_server_lookup(name_server, domain, query_strategy)
                     .await;
                 (position, outcome)
-            });
-        }
+            }
+        };
+        let mut queued = queued.into_iter();
+        let mut lookups: FuturesUnordered<_> = queued
+            .by_ref()
+            .take(MAX_PARALLEL_DNS_SERVER_LOOKUPS)
+            .map(lookup)
+            .collect();
 
         let mut group_start = 0;
         while group_start < plan.len() {
@@ -1767,6 +2170,7 @@ impl ConfiguredDnsResolver {
                 break;
             };
             outcomes[position] = Some(outcome);
+            lookups.extend(queued.next().map(lookup));
         }
 
         if !saw_compatible_server && saw_incompatible_server {
@@ -1864,35 +2268,49 @@ impl ConfiguredDnsResolver {
                 DnsQueryTransportKind::Tls,
                 DnsQueryMetadata::new(name_server.tag.as_deref()),
             ),
-            NameServerTransport::HttpsRouted => (
-                DnsQueryTransportKind::Https,
-                DnsQueryMetadata::new(name_server.tag.as_deref()).with_https_path(
-                    name_server.https_path.as_deref().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "DNS-over-HTTPS policy is missing its request path",
-                        )
-                    })?,
-                ),
-            ),
-            NameServerTransport::HttpsLocal => (
-                DnsQueryTransportKind::Https,
-                DnsQueryMetadata::local(name_server.tag.as_deref()).with_https_path(
-                    name_server.https_path.as_deref().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "DNS-over-HTTPS policy is missing its request path",
-                        )
-                    })?,
-                ),
-            ),
+            NameServerTransport::HttpsRouted
+            | NameServerTransport::HttpsLocal
+            | NameServerTransport::H2cRouted
+            | NameServerTransport::H2cLocal => {
+                let path = name_server.https_path.as_deref().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "HTTP/2 DNS policy is missing its request path",
+                    )
+                })?;
+                let tag = name_server.tag.as_deref();
+                let metadata = if matches!(
+                    name_server.transport,
+                    NameServerTransport::HttpsLocal | NameServerTransport::H2cLocal
+                ) {
+                    DnsQueryMetadata::local(tag)
+                } else {
+                    DnsQueryMetadata::new(tag)
+                };
+                let kind = if matches!(
+                    name_server.transport,
+                    NameServerTransport::H2cRouted | NameServerTransport::H2cLocal
+                ) {
+                    DnsQueryTransportKind::H2c
+                } else {
+                    DnsQueryTransportKind::Https
+                };
+                (kind, metadata.with_https_path(path))
+            }
             NameServerTransport::QuicLocal => (
                 DnsQueryTransportKind::Quic,
                 DnsQueryMetadata::local(name_server.tag.as_deref()),
             ),
+            NameServerTransport::System => (
+                DnsQueryTransportKind::System,
+                DnsQueryMetadata::local(name_server.tag.as_deref()),
+            ),
         };
         // Xray-core draws DoH padding once per lookup, for both families.
-        let padding = if transport == DnsQueryTransportKind::Https {
+        let padding = if matches!(
+            transport,
+            DnsQueryTransportKind::Https | DnsQueryTransportKind::H2c
+        ) {
             rand::thread_rng().gen_range(DOH_PADDING_MIN..DOH_PADDING_END)
         } else {
             0
@@ -1972,7 +2390,14 @@ impl ConfiguredDnsResolver {
             metadata,
             edns,
         } = server_query;
-        let query = build_dns_query(domain, record_type, edns)?;
+        // Xray's h2c name server uses DoHNameServer.newReqID. The HTTP/2
+        // stream pairs each response with its query. Raw TUN messages keep
+        // the transaction ID chosen by the application.
+        let query = if initial_transport == DnsQueryTransportKind::H2c {
+            build_dns_query_with_id(domain, record_type, 0, edns)?
+        } else {
+            build_dns_query(domain, record_type, edns)?
+        };
         let response = time::timeout_at(
             deadline,
             self.query_transport
@@ -2017,11 +2442,12 @@ impl ConfiguredDnsResolver {
         }
     }
 
-    async fn resolve_configured(
+    async fn resolve_configured<P: ServerPlan>(
         &self,
         domain: &str,
         port: u16,
         query_strategy: DnsQueryStrategy,
+        plan: &P,
     ) -> ConfiguredLookupResult {
         let mut current_domain = normalize_dns_name(domain).unwrap_or_else(|| domain.to_owned());
         let mut ttl_cap = None;
@@ -2079,22 +2505,7 @@ impl ConfiguredDnsResolver {
             }
 
             let started_at = Instant::now();
-            let server_plan = self.name_servers.select_indices(
-                &current_domain,
-                self.disable_fallback,
-                self.disable_fallback_if_match,
-            );
-            let result = if self.parallel_query {
-                self.query_configured_servers_parallel(
-                    &current_domain,
-                    &server_plan,
-                    query_strategy,
-                )
-                .await
-            } else {
-                self.query_configured_servers(&current_domain, &server_plan, query_strategy)
-                    .await
-            };
+            let result = plan.query(self, &current_domain, query_strategy).await;
             ttl_cap = age_ttl_cap(ttl_cap, started_at.elapsed());
             match result {
                 ConfiguredServersResult::Answer(answer) => {
@@ -2288,11 +2699,12 @@ fn merge_configured_family_results<const N: usize>(
 }
 
 impl ConfiguredDnsResolver {
-    async fn resolve_all_for_strategy(
+    async fn resolve_all_for_strategy<P: ServerPlan>(
         &self,
         domain: &str,
         port: u16,
         requested_strategy: DnsQueryStrategy,
+        plan: &P,
     ) -> Result<DnsLookup, TransportError> {
         let Some(query_strategy) = self.query_strategy.intersect(requested_strategy) else {
             return Err(TransportError::DnsNoData(domain.to_owned(), port));
@@ -2309,7 +2721,10 @@ impl ConfiguredDnsResolver {
             query_strategy
         };
         let resolution = async {
-            match self.resolve_configured(domain, port, query_strategy).await {
+            match self
+                .resolve_configured(domain, port, query_strategy, plan)
+                .await
+            {
                 ConfiguredLookupResult::Resolved(lookup) => Ok(lookup),
                 ConfiguredLookupResult::Fallback { domain, ttl_cap } => {
                     let started_at = Instant::now();
@@ -2384,7 +2799,7 @@ impl DnsResolver for ConfiguredDnsResolver {
     }
 
     async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
-        self.resolve_all_for_strategy(domain, port, DnsQueryStrategy::UseIp)
+        self.resolve_all_for_strategy(domain, port, DnsQueryStrategy::UseIp, &ConfiguredPlan)
             .await
     }
 
@@ -2394,7 +2809,47 @@ impl DnsResolver for ConfiguredDnsResolver {
         port: u16,
         strategy: DnsQueryStrategy,
     ) -> Result<DnsLookup, TransportError> {
-        self.resolve_all_for_strategy(domain, port, strategy).await
+        self.resolve_all_for_strategy(domain, port, strategy, &ConfiguredPlan)
+            .await
+    }
+}
+
+/// How a lookup picks and asks its servers once `dns.hosts` is done with
+/// the name: Xray-core's plan over the configured servers, or, with a
+/// `fakedns` that fakes some names, the plan that counts it too.
+trait ServerPlan: Sync {
+    fn query<'a>(
+        &'a self,
+        resolver: &'a ConfiguredDnsResolver,
+        domain: &'a str,
+        query_strategy: DnsQueryStrategy,
+    ) -> impl std::future::Future<Output = ConfiguredServersResult> + Send + 'a;
+}
+
+/// Xray-core's plan over the configured servers.
+struct ConfiguredPlan;
+
+impl ServerPlan for ConfiguredPlan {
+    async fn query(
+        &self,
+        resolver: &ConfiguredDnsResolver,
+        domain: &str,
+        query_strategy: DnsQueryStrategy,
+    ) -> ConfiguredServersResult {
+        let server_plan = resolver.name_servers.select_indices(
+            domain,
+            resolver.disable_fallback,
+            resolver.disable_fallback_if_match,
+        );
+        if resolver.parallel_query {
+            resolver
+                .query_configured_servers_parallel(domain, &server_plan, query_strategy)
+                .await
+        } else {
+            resolver
+                .query_configured_servers(domain, &server_plan, query_strategy)
+                .await
+        }
     }
 }
 
@@ -2588,45 +3043,81 @@ async fn exchange_direct_tls_candidates(
     }))
 }
 
-async fn exchange_direct_https_candidates(
+async fn exchange_direct_http2_candidates(
+    pools: &DnsConnectionPools,
     server: &NameServer,
     server_addrs: &[SocketAddr],
     https_path: &str,
     query: &[u8],
     socket_protector: Option<&dyn SocketProtector>,
-    tls_connector: &TlsConnector,
+    tls_connector: Option<&TlsConnector>,
 ) -> io::Result<Vec<u8>> {
-    let tls = dns_https_tls_client_config(server);
-    let mut remaining = server_addrs.to_vec();
-    let mut last_error = None;
-    while !remaining.is_empty() {
-        let (stream, peer_addr) =
-            match open_direct_tcp_candidates_with_peer(&remaining, socket_protector).await {
-                Ok(connected) => connected,
-                Err(error) => {
-                    last_error = Some(error);
-                    break;
-                }
-            };
-        remaining.retain(|candidate| canonicalize_socket_addr(*candidate) != peer_addr);
-        let stream = match tls_connector.connect_stream(stream, &tls).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                last_error = Some(io::Error::other(error));
-                continue;
-            }
-        };
-        match exchange_dns_https_h2(stream, server, https_path, query).await {
-            Ok(response) => return Ok(response),
-            Err(error) => last_error = Some(error),
-        }
+    let dialer = DirectDnsHttp2Dialer {
+        server,
+        server_addrs,
+        socket_protector,
+        tls_connector,
+    };
+    let key = DnsConnectionKey {
+        server: server.clone(),
+        route: DnsConnectionRoute::Local,
+    };
+    exchange_dns_https_pooled(pools, &key, &dialer, https_path, query).await
+}
+
+struct DirectDnsHttp2Dialer<'a> {
+    server: &'a NameServer,
+    server_addrs: &'a [SocketAddr],
+    socket_protector: Option<&'a dyn SocketProtector>,
+    tls_connector: Option<&'a TlsConnector>,
+}
+
+#[async_trait]
+impl DnsHttpsDialer for DirectDnsHttp2Dialer<'_> {
+    fn is_h2c(&self) -> bool {
+        self.tls_connector.is_none()
     }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "DNS-over-HTTPS server has no usable address",
-        )
-    }))
+
+    async fn dial(
+        &self,
+        failed: &[SocketAddr],
+    ) -> io::Result<(BoxedTransportStream, Option<SocketAddr>)> {
+        let tls = self
+            .tls_connector
+            .map(|c| (c, dns_https_tls_client_config(self.server)));
+        let mut remaining: Vec<SocketAddr> = self
+            .server_addrs
+            .iter()
+            .copied()
+            .filter(|candidate| !failed.contains(&canonicalize_socket_addr(*candidate)))
+            .collect();
+        let mut last_error = None;
+        while !remaining.is_empty() {
+            let (stream, peer_addr) =
+                match open_direct_tcp_candidates_with_peer(&remaining, self.socket_protector).await
+                {
+                    Ok(connected) => connected,
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                };
+            remaining.retain(|candidate| canonicalize_socket_addr(*candidate) != peer_addr);
+            let Some((connector, config)) = &tls else {
+                return Ok((stream, Some(peer_addr)));
+            };
+            match connector.connect_stream(stream, config).await {
+                Ok(stream) => return Ok((stream, Some(peer_addr))),
+                Err(error) => last_error = Some(io::Error::other(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HTTP/2 DNS server has no usable address",
+            )
+        }))
+    }
 }
 
 fn dns_tls_client_config(server: &NameServer) -> TlsClientConfig {
@@ -2815,12 +3306,119 @@ fn build_dns_query_with_id(
     Ok(query)
 }
 
+/// Answers one encoded query from `resolver`, as Xray-core's `localhost`
+/// name server answers from the system resolver.
+///
+/// `resolver` is the core's bootstrap resolver: `dns.hosts`, then the
+/// platform resolver, or nothing more under a static-only bootstrap. An A or
+/// AAAA question of class IN is looked up for that family. Any other
+/// question fails, as does the root name: the platform resolver answers
+/// addresses only, and a NOERROR without records would end a DNS proxy's
+/// walk over its upstreams, so the next server gets the question instead.
+/// The response repeats the question, keeps the query's RD bit and sets RA,
+/// and gives every address the lookup's remaining TTL, or Xray-core's
+/// 300-second `dns.DefaultTTL` when the platform reports none, as
+/// `getaddrinfo` never does. An answer found to be
+/// empty is NOERROR without records; a lookup that fails, including one that
+/// finds no address at all, is an error, so a resolver moves on to its next
+/// server, as Xray-core's moves on when its local lookup fails.
+pub async fn exchange_system_dns_query(
+    resolver: &dyn DnsResolver,
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
+    const RCODE_NXDOMAIN: u16 = 3;
+    if query.len() < 12 {
+        return Err(invalid_dns_response("dns query is shorter than its header"));
+    }
+    let flags = read_u16(query, 2)?;
+    if flags & 0x8000 != 0 || flags & 0x7800 != 0 {
+        return Err(invalid_dns_response(
+            "system DNS answers standard queries only",
+        ));
+    }
+    if read_u16(query, 4)? != 1 {
+        return Err(invalid_dns_response("dns query must have one question"));
+    }
+    let mut question_end = 12;
+    let (name, record_type, record_class) = read_dns_question(query, &mut question_end)?;
+    let domain = name.trim_end_matches('.');
+    let strategy = match (record_class, record_type) {
+        (1, code) if code == DnsRecordType::A.code() && !domain.is_empty() => {
+            DnsQueryStrategy::UseIpv4
+        }
+        (1, code) if code == DnsRecordType::Aaaa.code() && !domain.is_empty() => {
+            DnsQueryStrategy::UseIpv6
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "system DNS answers A and AAAA questions for a name only",
+            ))
+        }
+    };
+    let (rcode, addresses, ttl) = match resolver
+        .resolve_all_with_strategy(domain, 0, strategy)
+        .await
+    {
+        Ok(lookup) => {
+            let ttl = lookup.ttl().map_or(DNS_DEFAULT_TTL.as_secs(), |ttl| {
+                ttl.as_secs() + u64::from(ttl.subsec_nanos() != 0)
+            });
+            let want_ipv4 = strategy == DnsQueryStrategy::UseIpv4;
+            let addresses: Vec<IpAddr> = lookup
+                .ips()
+                .map(|address| address.to_canonical())
+                .filter(|address| address.is_ipv4() == want_ipv4)
+                .collect();
+            (0, addresses, u32::try_from(ttl).unwrap_or(u32::MAX))
+        }
+        Err(TransportError::DnsNoData(_, _)) => (0, Vec::new(), 0),
+        Err(TransportError::DnsNameError(_, _)) => (RCODE_NXDOMAIN, Vec::new(), 0),
+        Err(TransportError::DnsRcode(_, _, rcode)) => (u16::from(rcode & 0x0f), Vec::new(), 0),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let answer_count = u16::try_from(addresses.len())
+        .map_err(|_| invalid_dns_response("system DNS answer has too many addresses"))?;
+    let mut response = Vec::with_capacity(question_end + addresses.len() * 28);
+    response.extend_from_slice(&query[0..2]);
+    response.extend_from_slice(&(0x8000 | (flags & 0x0100) | 0x0080 | rcode).to_be_bytes());
+    response.extend_from_slice(&1_u16.to_be_bytes());
+    response.extend_from_slice(&answer_count.to_be_bytes());
+    response.extend_from_slice(&0_u16.to_be_bytes());
+    response.extend_from_slice(&0_u16.to_be_bytes());
+    response.extend_from_slice(&query[12..question_end]);
+    for address in addresses {
+        // A pointer to the question's name at offset 12.
+        response.extend_from_slice(&[0xc0, 0x0c]);
+        response.extend_from_slice(&record_type.to_be_bytes());
+        response.extend_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&ttl.to_be_bytes());
+        match address {
+            IpAddr::V4(address) => {
+                response.extend_from_slice(&4_u16.to_be_bytes());
+                response.extend_from_slice(&address.octets());
+            }
+            IpAddr::V6(address) => {
+                response.extend_from_slice(&16_u16.to_be_bytes());
+                response.extend_from_slice(&address.octets());
+            }
+        }
+    }
+    Ok(response)
+}
+
 /// Returns whether a DNS response belongs to the supplied query.
 ///
 /// UDP transports use this envelope check to discard stale or unrelated
 /// datagrams from the selected upstream without turning them into resolver
 /// fallback. Full answer and RCODE validation remains the resolver's job.
 pub fn dns_response_matches_query(query: &[u8], response: &[u8]) -> bool {
+    let mut offset = 12;
+    dns_response_header_matches(query, response)
+        && matching_dns_question(query, response, &mut offset).is_ok()
+}
+
+fn dns_response_header_matches(query: &[u8], response: &[u8]) -> bool {
     if query.len() < 12 || response.len() < 12 || query[0..2] != response[0..2] {
         return false;
     }
@@ -2830,21 +3428,84 @@ pub fn dns_response_matches_query(query: &[u8], response: &[u8]) -> bool {
     let Ok(response_flags) = read_u16(response, 2) else {
         return false;
     };
-    if query_flags & 0x8000 != 0
-        || response_flags & 0x8000 == 0
-        || query_flags & 0x7800 != response_flags & 0x7800
-    {
-        return false;
-    }
+    query_flags & 0x8000 == 0
+        && response_flags & 0x8000 != 0
+        && query_flags & 0x7800 == response_flags & 0x7800
+}
 
-    let Ok(expected_question) = parse_dns_question(query) else {
-        return false;
-    };
-    if read_u16(response, 4).ok() != Some(1) {
-        return false;
+fn matching_dns_question(
+    query: &[u8],
+    response: &[u8],
+    offset: &mut usize,
+) -> io::Result<(u16, u16)> {
+    let question = parse_dns_question(query)?;
+    if read_u16(response, 4)? != 1 || question != read_dns_question(response, offset)? {
+        return Err(invalid_dns_response("DNS response question does not match"));
+    }
+    Ok((question.1, question.2))
+}
+
+/// Whether this reply can end a race between two pooled DNS exchanges.
+/// A correlated server error or truncated reply can still be returned when
+/// neither exchange gives a complete answer.
+pub(crate) fn racing_dns_response_is_final(query: &[u8], response: &[u8]) -> io::Result<bool> {
+    if !dns_response_header_matches(query, response) {
+        return Err(invalid_dns_response(
+            "DNS response does not match its query",
+        ));
+    }
+    // Raw clients can send opcodes or question sections the configured
+    // lookup codecs do not interpret. Preserve those exchanges as opaque.
+    if read_u16(query, 2)? & 0x7800 != 0 || read_u16(query, 4)? != 1 {
+        return Ok(true);
     }
     let mut offset = 12;
-    read_dns_question(response, &mut offset).is_ok_and(|question| question == expected_question)
+    let (qtype, class) = matching_dns_question(query, response, &mut offset)?;
+    let flags = read_u16(response, 2)?;
+    let rcode = flags & 0x000f;
+    if flags & 0x0200 != 0 {
+        return Ok(false);
+    }
+    // Negative replies can carry SOA records. Even when the lookup codec
+    // needs no RDATA, the declared sections must fit the DNS message.
+    let mut has_aaaa_answer = false;
+    for count_offset in [6, 8, 10] {
+        for _ in 0..read_u16(response, count_offset)? {
+            read_dns_name(response, &mut offset)?;
+            if count_offset == 6 && qtype == 28 {
+                has_aaaa_answer |=
+                    read_u16(response, offset)? == 28 && read_u16(response, offset + 2)? == 1;
+            }
+            let length = usize::from(read_u16(response, offset + 8)?);
+            offset += 10 + length;
+            if offset > response.len() {
+                return Err(invalid_dns_response("truncated DNS record"));
+            }
+        }
+    }
+    if offset != response.len() {
+        return Err(invalid_dns_response("unexpected data after DNS records"));
+    }
+    if rcode != 0 {
+        return Ok(rcode == 3);
+    }
+    match (class, qtype) {
+        (1, 1) => {
+            parse_dns_response(query, response, DnsRecordType::A)?;
+        }
+        (1, 28) => {
+            // The address parser ignores IPv4-mapped AAAA records. A reply
+            // containing only those records must not beat a usable IPv6
+            // answer. A genuine NODATA reply still completes immediately.
+            let parsed = parse_dns_response(query, response, DnsRecordType::Aaaa)?;
+            if has_aaaa_answer && matches!(parsed, ParsedDnsResponse::NoData) {
+                return Ok(false);
+            }
+        }
+        (1, 16 | 33) => crate::system_records::validate_answer_records(response, qtype)?,
+        _ => {}
+    }
+    Ok(true)
 }
 
 fn parse_dns_response(
@@ -3108,16 +3769,28 @@ pub(crate) fn read_dns_name(packet: &[u8], offset: &mut usize) -> io::Result<Str
     read_dns_name_limited(packet, offset, packet.len())
 }
 
+/// The longest name, its labels each with a dot after it, that Go's
+/// `dnsmessage` reads, as RFC 1035 bounds a name to 255 octets on the wire.
+/// A longer one fails the whole message here, where Xray-core's DNS client
+/// keeps the answers it read before the record that carries it.
+const DNS_NAME_MAX: usize = 254;
+
+/// The most compression pointers one name follows, as in Go's `dnsmessage`.
+/// Labels need no count of their own: `DNS_NAME_MAX` ends them first.
+const DNS_NAME_MAX_POINTERS: usize = 10;
+
 fn read_dns_name_limited(packet: &[u8], offset: &mut usize, limit: usize) -> io::Result<String> {
     if limit > packet.len() || *offset > limit {
         return Err(invalid_dns_response("invalid dns name limit"));
     }
 
     let mut labels = Vec::new();
+    let mut name_len = 0;
+    let mut pointers = 0;
     let mut cursor = *offset;
     let mut jumped = false;
 
-    for _ in 0..32 {
+    loop {
         if !jumped && cursor >= limit {
             return Err(invalid_dns_response("truncated dns name"));
         }
@@ -3132,6 +3805,12 @@ fn read_dns_name_limited(packet: &[u8], offset: &mut usize, limit: usize) -> io:
             let Some(&next) = packet.get(cursor + 1) else {
                 return Err(invalid_dns_response("truncated dns name pointer"));
             };
+            // Pointers that only lead to one another add no label, so
+            // nothing else would end their loop.
+            pointers += 1;
+            if pointers > DNS_NAME_MAX_POINTERS {
+                return Err(invalid_dns_response("too many dns name pointers"));
+            }
             if !jumped {
                 *offset = cursor + 2;
             }
@@ -3162,13 +3841,18 @@ fn read_dns_name_limited(packet: &[u8], offset: &mut usize, limit: usize) -> io:
         if label_end > packet.len() {
             return Err(invalid_dns_response("truncated dns label"));
         }
+        // This bounds the labels too, as each adds two octets or more.
+        // Without it a name could take as many labels as the message holds,
+        // and every record of a 64 KB answer could point at it and copy it.
+        name_len += label_len + 1;
+        if name_len > DNS_NAME_MAX {
+            return Err(invalid_dns_response("dns name exceeds 255 octets"));
+        }
         let label = std::str::from_utf8(&packet[cursor..label_end])
             .map_err(|_| invalid_dns_response("dns label is not utf-8"))?;
         labels.push(label.to_ascii_lowercase());
         cursor = label_end;
     }
-
-    Err(invalid_dns_response("dns name pointer loop"))
 }
 
 pub(crate) fn read_u16(packet: &[u8], offset: usize) -> io::Result<u16> {
@@ -3187,6 +3871,50 @@ fn read_u32(packet: &[u8], offset: usize) -> io::Result<u32> {
 
 fn invalid_dns_response(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Feeds `data` to the resolver's response checks as a reply to an A or
+/// AAAA query. With the selector's second bit set the reply takes the
+/// query's ID and question, so the answer section is reached on every run.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_response(data: &[u8]) {
+    let Some((&selector, response)) = data.split_first() else {
+        return;
+    };
+    let record_type = if selector & 1 == 0 {
+        DnsRecordType::A
+    } else {
+        DnsRecordType::Aaaa
+    };
+    let id = u16::from_be_bytes([
+        response.first().copied().unwrap_or_default(),
+        response.get(1).copied().unwrap_or_default(),
+    ]);
+    let edns = if selector & 4 != 0 {
+        edns_opt_record(None, DOH_PADDING_MIN)
+    } else {
+        None
+    };
+    let Ok(query) = build_dns_query_with_id("origin.example", record_type, id, edns.as_deref())
+    else {
+        return;
+    };
+    let _ = dns_response_matches_query(&query, response);
+    let _ = parse_dns_response(&query, response, record_type);
+
+    if selector & 2 != 0 && response.len() >= 4 {
+        // The query's ID and question around the fuzzed flags, counts and
+        // records: what an on-path forger that saw the query sends.
+        let question_end = query.len() - edns.as_ref().map_or(0, Vec::len);
+        let mut forged = query[..2].to_vec();
+        forged.extend_from_slice(&[response[2] | 0x80, response[3]]);
+        forged.extend_from_slice(&1_u16.to_be_bytes());
+        forged.extend_from_slice(response.get(4..10).unwrap_or(&[0, 1, 0, 0, 0, 0]));
+        forged.extend_from_slice(&query[12..question_end]);
+        forged.extend_from_slice(response.get(10..).unwrap_or_default());
+        let _ = dns_response_matches_query(&query, &forged);
+        let _ = parse_dns_response(&query, &forged, record_type);
+    }
 }
 
 #[cfg(test)]
@@ -3212,18 +3940,63 @@ mod tests {
     };
 
     use super::{
-        build_dns_query_with_id, edns_opt_record, exchange_direct_https_candidates,
+        build_dns_query_with_id, edns_opt_record, exchange_direct_http2_candidates,
         exchange_direct_tls_candidates, exchange_dns_https_h2, exchange_dns_quic_candidates,
         parse_dns_response, query_udp_dns_server, select_name_server_indices, CachingDnsResolver,
         CompiledNameServerPolicies, ConfiguredDnsAddresses, ConfiguredDnsAnswer,
-        ConfiguredDnsResolver, DnsHostTarget, DnsLookup, DnsQueryDispatch, DnsQueryMetadata,
-        DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind, DnsRecordType, DnsResolver,
-        NameServer, NameServerPolicy, NameServerTransport, SystemRouteDnsResolver,
-        DNS_CACHE_MAX_ENTRIES,
+        ConfiguredDnsResolver, DnsConnectionPools, DnsHostTarget, DnsLookup, DnsQueryDispatch,
+        DnsQueryMetadata, DnsQueryStrategy, DnsQueryTransport, DnsQueryTransportKind,
+        DnsRecordType, DnsResolver, NameServer, NameServerPolicy, NameServerTransport,
+        SystemRouteDnsResolver, DNS_CACHE_MAX_ENTRIES,
     };
     use crate::{
-        RouteFamilies, RouteProbe, SocketHandle, SocketProtector, TlsConnector, TransportError,
+        NetworkChanges, RouteFamilies, RouteProbe, SocketHandle, SocketProtector, TlsConnector,
+        TransportError,
     };
+
+    mod fake_split;
+
+    /// `getaddrinfo` cannot be cancelled, and a runtime waits for its
+    /// blocking pool when it is dropped: a lookup there held `xray_core_free`
+    /// until it gave up. On its own thread it holds nothing.
+    #[test]
+    fn a_system_lookup_in_flight_does_not_hold_its_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let lookup = runtime.spawn(super::on_lookup_thread(move || {
+            entered.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(30));
+        }));
+        has_entered.recv().unwrap();
+
+        let start = std::time::Instant::now();
+        drop(runtime);
+        let elapsed = start.elapsed();
+
+        let _ = release.send(());
+        drop(lookup);
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_system_lookup_of_an_address_asks_nobody() {
+        assert_eq!(
+            super::system_lookup("192.0.2.7", 443).await.unwrap(),
+            [SocketAddr::from(([192, 0, 2, 7], 443))]
+        );
+        assert_eq!(
+            super::system_lookup("2001:db8::7", 53).await.unwrap(),
+            [SocketAddr::new(
+                IpAddr::V6("2001:db8::7".parse().unwrap()),
+                53
+            )]
+        );
+    }
 
     #[test]
     fn build_dns_query_uses_injected_transaction_id() {
@@ -3680,7 +4453,8 @@ mod tests {
             dns_response.clone(),
         ));
 
-        let actual = exchange_direct_https_candidates(
+        let actual = exchange_direct_http2_candidates(
+            &DnsConnectionPools::new(NetworkChanges::default()),
             &NameServer::Domain {
                 domain: server_name.to_owned(),
                 port: 443,
@@ -3689,7 +4463,7 @@ mod tests {
             "/dns-query",
             &query,
             None,
-            &connector,
+            Some(&connector),
         )
         .await
         .expect("DNS-over-HTTPS should advance to the healthy bootstrap candidate");
@@ -3697,6 +4471,383 @@ mod tests {
         assert_eq!(actual, dns_response);
         broken.await.unwrap();
         healthy.await.unwrap();
+    }
+
+    const POOL_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Serves DNS over HTTPS on every connection it accepts and counts them.
+    /// The connection and request numbered by `hang_up` gets no answer: the
+    /// server drops that whole connection instead.
+    async fn spawn_counting_doh_server(
+        tls: Arc<rustls::ServerConfig>,
+        dns_response: Vec<u8>,
+        hang_up: Option<(usize, usize)>,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let number = counter.fetch_add(1, Ordering::Relaxed);
+                let tls = Arc::clone(&tls);
+                let dns_response = dns_response.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(stream).await
+                    else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    let mut requests = 0;
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        if hang_up == Some((number, requests)) {
+                            return;
+                        }
+                        requests += 1;
+                        let dns_response = dns_response.clone();
+                        tokio::spawn(async move {
+                            let mut body = request.into_body();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            let response = Response::builder()
+                                .status(200)
+                                .header(header::CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(response, false) {
+                                let _ = send.send_data(Bytes::from(dns_response), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        (address, accepted)
+    }
+
+    struct DohPoolFixture {
+        server: NameServer,
+        address: SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        connector: TlsConnector,
+        query: Vec<u8>,
+        dns_response: Vec<u8>,
+    }
+
+    impl DohPoolFixture {
+        async fn new(hang_up: Option<(usize, usize)>) -> Self {
+            let server_name = "resolver.example";
+            let query = build_dns_query_with_id("pooled.example", DnsRecordType::A, 0xD050, None)
+                .expect("test query should encode");
+            let dns_response = build_test_a_response(&query, Ipv4Addr::new(192, 0, 2, 50));
+            let (server_tls, connector) = test_tls_pair(server_name, &[b"h2"]);
+            let (address, accepted) =
+                spawn_counting_doh_server(server_tls, dns_response.clone(), hang_up).await;
+            Self {
+                server: NameServer::Domain {
+                    domain: server_name.to_owned(),
+                    port: 443,
+                },
+                address,
+                accepted,
+                connector,
+                query,
+                dns_response,
+            }
+        }
+
+        async fn exchange(&self, pools: &DnsConnectionPools) {
+            let actual = tokio::time::timeout(
+                POOL_TEST_TIMEOUT,
+                exchange_direct_http2_candidates(
+                    pools,
+                    &self.server,
+                    &[self.address],
+                    "/dns-query",
+                    &self.query,
+                    None,
+                    Some(&self.connector),
+                ),
+            )
+            .await
+            .expect("DNS-over-HTTPS exchange should not stall")
+            .expect("DNS-over-HTTPS exchange should succeed");
+            assert_eq!(actual, self.dns_response);
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_h2c_posts_without_tls_and_cannot_supply_an_https_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = NameServer::Socket(listener.local_addr().unwrap());
+        let query = build_dns_query_with_id("clear.example", DnsRecordType::A, 42, None).unwrap();
+        let response = build_test_a_response(&query, Ipv4Addr::new(192, 0, 2, 7));
+        let expected_query = query.clone();
+        let answer = Bytes::from(response.clone());
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (req, mut respond) = connection.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move { while connection.accept().await.is_some() {} });
+            assert_eq!(req.method(), Method::POST);
+            assert_eq!(req.uri().scheme_str(), Some("https"));
+            assert_eq!(
+                req.uri().path_and_query().unwrap().as_str(),
+                "/dns-query?x=3"
+            );
+            assert_eq!(
+                req.headers()[header::CONTENT_TYPE],
+                "application/dns-message"
+            );
+            let mut body = req.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                received.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(received, expected_query);
+            let headers = Response::builder()
+                .header(header::CONTENT_TYPE, "application/dns-message")
+                .body(())
+                .unwrap();
+            respond
+                .send_response(headers, false)
+                .unwrap()
+                .send_data(answer, true)
+                .unwrap();
+            // The HTTPS request to this very address must open its own TCP
+            // socket and start TLS, even though the plain connection is live.
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 0x16);
+            driver.abort();
+        });
+        tokio::time::timeout(POOL_TEST_TIMEOUT, async {
+            let mut direct = super::DirectDnsQueryTransport::new(Arc::new(RejectingResolver), None);
+            let metadata = DnsQueryMetadata::local(None).with_https_path("/dns-query?x=3");
+            let received = direct
+                .exchange(&server, DnsQueryTransportKind::H2c, metadata, &query)
+                .await
+                .unwrap();
+            assert_eq!(received, response);
+            assert_eq!(direct.connections.https_connections(), 0);
+            assert_eq!(direct.connections.h2c.len(), 1);
+            assert!(direct
+                .exchange(&server, DnsQueryTransportKind::Https, metadata, &query)
+                .await
+                .is_err());
+            task.await.unwrap();
+            direct.tls_connector = Err("test connector unavailable".into());
+            let err = direct
+                .exchange(&server, DnsQueryTransportKind::Https, metadata, &query)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("test connector unavailable"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_over_https_queries_share_one_connection() {
+        let fixture = DohPoolFixture::new(None).await;
+        let pools = DnsConnectionPools::new(NetworkChanges::default());
+
+        fixture.exchange(&pools).await;
+        fixture.exchange(&pools).await;
+        tokio::join!(
+            fixture.exchange(&pools),
+            fixture.exchange(&pools),
+            fixture.exchange(&pools)
+        );
+
+        assert_eq!(fixture.accepted(), 1);
+        assert_eq!(pools.https_connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_over_https_first_queries_at_once_open_one_connection() {
+        let fixture = DohPoolFixture::new(None).await;
+        let pools = DnsConnectionPools::new(NetworkChanges::default());
+
+        tokio::join!(
+            fixture.exchange(&pools),
+            fixture.exchange(&pools),
+            fixture.exchange(&pools),
+            fixture.exchange(&pools)
+        );
+
+        assert_eq!(fixture.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_over_https_idle_connection_is_closed_and_reopened() {
+        let fixture = DohPoolFixture::new(None).await;
+        let pools = DnsConnectionPools::with_idle_timeouts(
+            NetworkChanges::default(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        );
+
+        fixture.exchange(&pools).await;
+        tokio::time::timeout(POOL_TEST_TIMEOUT, async {
+            while pools.https_connections() != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the idle connection should leave the pool unasked");
+        fixture.exchange(&pools).await;
+
+        assert_eq!(fixture.accepted(), 2);
+    }
+
+    #[tokio::test]
+    async fn dns_over_https_query_dropped_by_a_reused_connection_goes_on_a_fresh_one() {
+        // The first connection answers one query and hangs up on the next.
+        let fixture = DohPoolFixture::new(Some((0, 1))).await;
+        let pools = DnsConnectionPools::new(NetworkChanges::default());
+
+        fixture.exchange(&pools).await;
+        assert_eq!(fixture.accepted(), 1);
+        fixture.exchange(&pools).await;
+
+        assert_eq!(fixture.accepted(), 2);
+        assert_eq!(pools.https_connections(), 1);
+    }
+
+    #[tokio::test]
+    async fn dns_over_https_connection_does_not_outlive_a_network_change() {
+        let fixture = DohPoolFixture::new(None).await;
+        let network_changes = NetworkChanges::default();
+        let pools = DnsConnectionPools::new(network_changes.clone());
+
+        fixture.exchange(&pools).await;
+        network_changes.notify();
+        fixture.exchange(&pools).await;
+        fixture.exchange(&pools).await;
+
+        assert_eq!(fixture.accepted(), 2);
+    }
+
+    /// Serves DNS over QUIC on every connection it accepts and counts them.
+    /// With `close_after_answer` a connection is closed after one answer.
+    fn spawn_counting_doq_server(
+        server_config: quinn::ServerConfig,
+        dns_response: Vec<u8>,
+        close_after_answer: bool,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
+        let endpoint =
+            quinn::Endpoint::server(server_config, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let dns_response = dns_response.clone();
+                tokio::spawn(async move {
+                    let Ok(connection) = incoming.await else {
+                        return;
+                    };
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        let Ok(query_len) = recv.read_u16().await else {
+                            return;
+                        };
+                        let mut query = vec![0; usize::from(query_len)];
+                        if recv.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        let response_len = u16::try_from(dns_response.len()).unwrap();
+                        let _ = send.write_u16(response_len).await;
+                        let _ = send.write_all(&dns_response).await;
+                        let _ = send.finish();
+                        if close_after_answer {
+                            let _ = send.stopped().await;
+                            connection.close(quinn::VarInt::from_u32(0), b"done");
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (address, accepted)
+    }
+
+    #[tokio::test]
+    async fn dns_over_quic_queries_share_one_connection_until_it_closes_or_the_network_changes() {
+        let server_name = "resolver.example";
+        let server = NameServer::Domain {
+            domain: server_name.to_owned(),
+            port: 853,
+        };
+        let query = build_dns_query_with_id("pooled.example", DnsRecordType::A, 0xD051, None)
+            .expect("test query should encode");
+        let dns_response = build_test_a_response(&query, Ipv4Addr::new(192, 0, 2, 51));
+        let (server_config, connector) = test_doq_pair(server_name);
+        let (address, accepted) =
+            spawn_counting_doq_server(server_config.clone(), dns_response.clone(), false);
+        let (closing_address, closing_accepted) =
+            spawn_counting_doq_server(server_config, dns_response.clone(), true);
+        let network_changes = NetworkChanges::default();
+        let pools = DnsConnectionPools::new(network_changes.clone());
+        let exchange = |address: SocketAddr| {
+            let (pools, server, query, connector) = (&pools, &server, &query, &connector);
+            let expected = dns_response.clone();
+            async move {
+                let actual = tokio::time::timeout(
+                    POOL_TEST_TIMEOUT,
+                    exchange_dns_quic_candidates(pools, server, &[address], query, None, connector),
+                )
+                .await
+                .expect("DNS-over-QUIC exchange should not stall")
+                .expect("DNS-over-QUIC exchange should succeed");
+                assert_eq!(actual, expected);
+            }
+        };
+
+        exchange(address).await;
+        exchange(address).await;
+        tokio::join!(exchange(address), exchange(address), exchange(address));
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(pools.quic_connections(), 1);
+
+        network_changes.notify();
+        exchange(address).await;
+        exchange(address).await;
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+        // A server that closes its connection after an answer gets a new one
+        // for the next query, whether the close is seen before the query or
+        // fails it.
+        let closing_pools = DnsConnectionPools::new(NetworkChanges::default());
+        for expected_connections in 1..=3 {
+            let actual = tokio::time::timeout(
+                POOL_TEST_TIMEOUT,
+                exchange_dns_quic_candidates(
+                    &closing_pools,
+                    &server,
+                    &[closing_address],
+                    &query,
+                    None,
+                    &connector,
+                ),
+            )
+            .await
+            .expect("DNS-over-QUIC exchange should not stall")
+            .expect("DNS-over-QUIC exchange should succeed");
+            assert_eq!(actual, dns_response);
+            assert_eq!(
+                closing_accepted.load(Ordering::Relaxed),
+                expected_connections
+            );
+        }
     }
 
     #[tokio::test]
@@ -3736,6 +4887,7 @@ mod tests {
         });
 
         let actual = exchange_dns_quic_candidates(
+            &DnsConnectionPools::new(NetworkChanges::default()),
             &NameServer::Domain {
                 domain: server_name.to_owned(),
                 port: server_addr.port(),
@@ -3798,6 +4950,7 @@ mod tests {
         });
 
         let actual = exchange_dns_quic_candidates(
+            &DnsConnectionPools::new(NetworkChanges::default()),
             &NameServer::Domain {
                 domain: server_name.to_owned(),
                 port: 853,
@@ -3854,7 +5007,10 @@ mod tests {
                 DnsQueryTransportKind::Quic => {
                     Ok(build_test_a_response(query, Ipv4Addr::new(192, 0, 2, 49)))
                 }
-                DnsQueryTransportKind::Udp | DnsQueryTransportKind::Tcp => {
+                DnsQueryTransportKind::Udp
+                | DnsQueryTransportKind::Tcp
+                | DnsQueryTransportKind::H2c
+                | DnsQueryTransportKind::System => {
                     panic!("encrypted DNS fault matrix must not downgrade to plaintext")
                 }
             }
@@ -4155,6 +5311,141 @@ mod tests {
                 },
             ))
         );
+    }
+
+    #[test]
+    fn dns_names_past_255_octets_do_not_parse() {
+        let wire_name = |last: usize| {
+            let mut name = Vec::new();
+            for length in [63, 63, 63, last] {
+                name.push(length as u8);
+                name.extend(std::iter::repeat_n(b'a', length));
+            }
+            name.push(0);
+            name
+        };
+        let longest = wire_name(61);
+        assert_eq!(longest.len(), 255);
+        let mut offset = 0;
+        assert_eq!(
+            super::read_dns_name(&longest, &mut offset).unwrap().len(),
+            253
+        );
+        assert_eq!(offset, 255);
+        assert!(super::read_dns_name(&wire_name(62), &mut 0).is_err());
+
+        // A forged answer whose records all point at one ~2 KB owner name:
+        // each would keep its own copy, some 8 MB for a 64 KB answer.
+        let query = build_dns_query_with_id("origin.example", DnsRecordType::A, 0xA181, None)
+            .expect("build query");
+        let answer = |owner: &[u8]| {
+            let mut record = owner.to_vec();
+            record.extend_from_slice(&1_u16.to_be_bytes());
+            record.extend_from_slice(&1_u16.to_be_bytes());
+            record.extend_from_slice(&60_u32.to_be_bytes());
+            record.extend_from_slice(&4_u16.to_be_bytes());
+            record.extend_from_slice(&[192, 0, 2, 87]);
+            record
+        };
+        let mut response = build_test_address_response(&query, &[]);
+        let long_owner = response.len();
+        let mut owner = Vec::new();
+        for _ in 0..30 {
+            owner.push(63);
+            owner.extend_from_slice(&[b'a'; 63]);
+        }
+        owner.push(0);
+        response.extend(answer(&owner));
+        let pointer = 0xC000 | u16::try_from(long_owner).unwrap();
+        let mut count = 1_u16;
+        while response.len() + 16 <= usize::from(u16::MAX) {
+            response.extend(answer(&pointer.to_be_bytes()));
+            count += 1;
+        }
+        response[6..8].copy_from_slice(&count.to_be_bytes());
+
+        let error = parse_dns_response(&query, &response, DnsRecordType::A).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "dns name exceeds 255 octets");
+    }
+
+    #[test]
+    fn dns_name_length_spans_compression_pointers() {
+        // A 129-octet suffix first, then a name of two inline labels and a
+        // pointer to that suffix: neither part reaches 255 octets, but the
+        // name they spell takes 255 or 256.
+        let label = |packet: &mut Vec<u8>, length: usize| {
+            packet.push(length as u8);
+            packet.extend(std::iter::repeat_n(b'b', length));
+        };
+        let packet = |last: usize| {
+            let mut packet = Vec::new();
+            label(&mut packet, 63);
+            label(&mut packet, 63);
+            packet.push(0);
+            let start = packet.len();
+            label(&mut packet, 63);
+            label(&mut packet, last);
+            packet.extend_from_slice(&[0xC0, 0x00]);
+            (packet, start)
+        };
+
+        let (longest, start) = packet(61);
+        // The suffix and the inline labels, without the pointer.
+        assert_eq!((start, longest.len() - 2), (129, 255));
+        let mut offset = start;
+        assert_eq!(
+            super::read_dns_name(&longest, &mut offset).unwrap().len(),
+            253
+        );
+        assert_eq!(offset, longest.len());
+
+        let (too_long, mut start) = packet(62);
+        assert_eq!(super::read_dns_name(&too_long, &mut 0).unwrap().len(), 127);
+        let error = super::read_dns_name(&too_long, &mut start).unwrap_err();
+        assert_eq!(error.to_string(), "dns name exceeds 255 octets");
+    }
+
+    #[test]
+    fn dns_names_count_pointer_jumps_not_labels() {
+        // Forty labels in 161 octets, inline and behind a pointer. An IPv6
+        // reverse name has 34.
+        let mut packet = Vec::new();
+        for _ in 0..40 {
+            packet.extend_from_slice(&[3, b'a', b'b', b'c']);
+        }
+        packet.push(0);
+        let compressed = packet.len();
+        packet.extend_from_slice(&[0xC0, 0x00]);
+        for (start, end) in [(0, compressed), (compressed, packet.len())] {
+            let mut offset = start;
+            let name = super::read_dns_name(&packet, &mut offset).unwrap();
+            assert_eq!(name.split('.').count(), 40);
+            assert!(name.split('.').all(|label| label == "abc"));
+            assert_eq!(offset, end);
+        }
+
+        // A chain of ten pointers to the root name reads, as in Go's
+        // `dnsmessage`; an eleventh pointer is refused.
+        let mut chain = vec![0];
+        let mut pointers = Vec::new();
+        for _ in 0..11 {
+            let target = pointers.last().copied().unwrap_or(0_u16);
+            pointers.push(u16::try_from(chain.len()).unwrap());
+            chain.extend_from_slice(&(0xC000 | target).to_be_bytes());
+        }
+        let mut offset = usize::from(pointers[9]);
+        assert_eq!(super::read_dns_name(&chain, &mut offset).unwrap(), "");
+        assert_eq!(offset, usize::from(pointers[9]) + 2);
+        let error = super::read_dns_name(&chain, &mut usize::from(pointers[10])).unwrap_err();
+        assert_eq!(error.to_string(), "too many dns name pointers");
+
+        // A pointer to itself, and a label with a pointer back to it.
+        for looped in [&[0xC0, 0x00][..], &[1, b'a', 0xC0, 0x00]] {
+            let error = super::read_dns_name(looped, &mut 0).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "too many dns name pointers");
+        }
     }
 
     #[test]
@@ -4511,8 +5802,13 @@ mod tests {
             let mut policy =
                 NameServerPolicy::new(NameServer::Socket(SocketAddr::from((address, 53))));
             policy.transport = transport;
-            policy.https_path =
-                (transport == NameServerTransport::HttpsLocal).then(|| "/dns-query".to_owned());
+            policy.https_path = matches!(
+                transport,
+                NameServerTransport::HttpsLocal
+                    | NameServerTransport::H2cRouted
+                    | NameServerTransport::H2cLocal
+            )
+            .then(|| "/dns-query".to_owned());
             policy.client_ip = client_ip.map(|ip| ip.parse().unwrap());
             policy.skip_fallback = false;
             policy
@@ -4531,6 +5827,14 @@ mod tests {
                 None,
             ),
             (
+                policy([192, 0, 2, 5], NameServerTransport::H2cRouted, None),
+                None,
+            ),
+            (
+                policy([192, 0, 2, 6], NameServerTransport::H2cLocal, None),
+                None,
+            ),
+            (
                 policy([192, 0, 2, 3], NameServerTransport::HttpsLocal, None),
                 None,
             ),
@@ -4544,7 +5848,11 @@ mod tests {
             ),
         ] {
             transport.queries.lock().unwrap().clear();
-            let https = server.transport == NameServerTransport::HttpsLocal;
+            let http2 = server.https_path.is_some();
+            let cleartext = matches!(
+                server.transport,
+                NameServerTransport::H2cLocal | NameServerTransport::H2cRouted
+            );
             let resolver = ConfiguredDnsResolver::new(
                 DomainHostIndex::default(),
                 Vec::new(),
@@ -4556,11 +5864,17 @@ mod tests {
 
             let queries = transport.queries.lock().unwrap().clone();
             assert_eq!(queries.len(), 2, "one query per family");
+            if cleartext {
+                for (kind, query) in &queries {
+                    assert_eq!(*kind, DnsQueryTransportKind::H2c);
+                    assert_eq!(&query[..2], &[0, 0]);
+                }
+            }
             let records: Vec<_> = queries
                 .iter()
                 .map(|(_, query)| opt_record(query).map(<[u8]>::to_vec))
                 .collect();
-            let padding = if https {
+            let padding = if http2 {
                 // A and AAAA carry the same record, padding drawn once.
                 assert_eq!(records[0], records[1]);
                 let record = records[0].as_deref().expect("DoH always pads");
@@ -4618,6 +5932,18 @@ mod tests {
         script: HashMap<u8, Scripted>,
         barrier: Option<Arc<Barrier>>,
         asked: Mutex<Vec<u8>>,
+        /// Exchanges under way now, and the most there have been at once.
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    /// Counts an exchange in flight until dropped.
+    struct InFlight<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[async_trait::async_trait]
@@ -4634,6 +5960,13 @@ mod tests {
             };
             let octet = address.ip().octets()[3];
             self.asked.lock().unwrap().push(octet);
+            let now = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            let _in_flight = InFlight(&self.in_flight);
             if let Some(barrier) = &self.barrier {
                 barrier.wait().await;
             }
@@ -4667,6 +6000,8 @@ mod tests {
                 .collect(),
             barrier: barrier.map(|count| Arc::new(Barrier::new(count))),
             asked: Mutex::new(Vec::new()),
+            in_flight: Default::default(),
+            peak: Default::default(),
         });
         let policies = servers
             .iter()
@@ -4720,6 +6055,59 @@ mod tests {
         let mut asked = transport.asked.lock().unwrap().clone();
         asked.sort_unstable();
         assert_eq!(asked, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn parallel_query_asks_at_most_eight_servers_at_a_time() {
+        // Twelve servers, each in a group of its own, the first eleven
+        // failing: every one is asked, never more than eight at once, and
+        // the last one's answer still wins.
+        let mut servers: Vec<(u8, u32, Scripted)> = (1..=11)
+            .map(|octet| {
+                (
+                    octet,
+                    u32::from(octet),
+                    Scripted::Error(Duration::from_millis(20)),
+                )
+            })
+            .collect();
+        servers.push((
+            12,
+            12,
+            Scripted::Address(FAST, Ipv4Addr::new(192, 0, 2, 112)),
+        ));
+        let (resolver, transport) = parallel_resolver(&servers, None);
+        assert_eq!(
+            answer_of(&resolver).await.unwrap(),
+            IpAddr::from([192, 0, 2, 112])
+        );
+        let mut asked = transport.asked.lock().unwrap().clone();
+        asked.sort_unstable();
+        assert_eq!(asked, (1..=12).collect::<Vec<u8>>());
+        assert_eq!(
+            transport.peak.load(std::sync::atomic::Ordering::SeqCst),
+            super::MAX_PARALLEL_DNS_SERVER_LOOKUPS
+        );
+
+        // One group of twelve: the first answer wins even when its member
+        // could start only after others settled.
+        let mut servers: Vec<(u8, u32, Scripted)> = (1..=11)
+            .map(|octet| (octet, 1, Scripted::Error(Duration::from_millis(20))))
+            .collect();
+        servers.push((
+            12,
+            1,
+            Scripted::Address(FAST, Ipv4Addr::new(192, 0, 2, 112)),
+        ));
+        let (resolver, transport) = parallel_resolver(&servers, None);
+        assert_eq!(
+            answer_of(&resolver).await.unwrap(),
+            IpAddr::from([192, 0, 2, 112])
+        );
+        assert_eq!(
+            transport.peak.load(std::sync::atomic::Ordering::SeqCst),
+            super::MAX_PARALLEL_DNS_SERVER_LOOKUPS
+        );
     }
 
     #[tokio::test]
@@ -5893,46 +7281,6 @@ mod tests {
         assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
     }
 
-    /// An answer from before a network reset is not served after it, and a
-    /// lookup in flight across the reset answers its caller without being
-    /// kept; a cache that follows no resets keeps its answers.
-    #[tokio::test]
-    async fn caching_dns_forgets_answers_from_before_a_network_reset() {
-        let inner = Arc::new(DelayedCountingResolver {
-            calls: AtomicUsize::new(0),
-            result: Some(SocketAddr::from(([192, 0, 2, 63], 0))),
-        });
-        let resets = crate::NetworkResets::default();
-        let resolver =
-            Arc::new(CachingDnsResolver::new(inner.clone()).with_network_resets(&resets));
-        let unfollowing = CachingDnsResolver::new(inner.clone());
-
-        resolver.resolve("reset.example", 443).await.unwrap();
-        unfollowing.resolve("kept.example", 443).await.unwrap();
-        resolver.resolve("reset.example", 443).await.unwrap();
-        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
-
-        resets.reset();
-        resolver.resolve("reset.example", 443).await.unwrap();
-        unfollowing.resolve("kept.example", 443).await.unwrap();
-        assert_eq!(inner.calls.load(Ordering::Relaxed), 3);
-
-        let in_flight = tokio::spawn({
-            let resolver = Arc::clone(&resolver);
-            async move { resolver.resolve("flight.example", 443).await }
-        });
-        while inner.calls.load(Ordering::Relaxed) < 4 {
-            tokio::task::yield_now().await;
-        }
-        resets.reset();
-        assert_eq!(
-            in_flight.await.unwrap().unwrap(),
-            SocketAddr::from(([192, 0, 2, 63], 443))
-        );
-        resolver.resolve("flight.example", 443).await.unwrap();
-        assert_eq!(inner.calls.load(Ordering::Relaxed), 5);
-    }
-
     #[tokio::test]
     async fn caching_dns_evicts_only_the_least_recently_used_live_entry() {
         let inner = Arc::new(ImmediateCountingResolver {
@@ -6055,6 +7403,158 @@ mod tests {
         assert!(resolver.resolve("unavailable.example", 443).await.is_err());
 
         assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// Answers with the address of the network the host is on now, or
+    /// with a name error while it has none, and can hold its first answer.
+    struct MovingNetworkResolver {
+        calls: AtomicUsize,
+        octet: std::sync::atomic::AtomicU8,
+        missing: std::sync::atomic::AtomicBool,
+        ttl: Duration,
+        hold_first: bool,
+        release_first: Notify,
+    }
+
+    impl MovingNetworkResolver {
+        fn new(ttl: Duration, hold_first: bool) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                octet: std::sync::atomic::AtomicU8::new(10),
+                missing: std::sync::atomic::AtomicBool::new(false),
+                ttl,
+                hold_first,
+                release_first: Notify::new(),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DnsResolver for MovingNetworkResolver {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            self.resolve_all(domain, port)
+                .await?
+                .first_socket_addr(domain, port)
+        }
+
+        async fn resolve_all(&self, domain: &str, port: u16) -> Result<DnsLookup, TransportError> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed);
+            let octet = self.octet.load(Ordering::Relaxed);
+            let missing = self.missing.load(Ordering::Relaxed);
+            if call == 0 && self.hold_first {
+                self.release_first.notified().await;
+            }
+            if missing {
+                return Err(TransportError::DnsNameError(domain.to_owned(), port));
+            }
+            Ok(DnsLookup::single(
+                SocketAddr::from(([192, 0, 2, octet], port)),
+                Some(self.ttl),
+            ))
+        }
+    }
+
+    /// A network change forgets what the cache answered on the network the
+    /// host has left, the name errors included; a QUIC socket move alone
+    /// forgets nothing.
+    #[tokio::test]
+    async fn caching_dns_forgets_positive_and_negative_answers_on_a_network_change() {
+        let inner = MovingNetworkResolver::new(Duration::from_secs(300), false);
+        let changes = crate::NetworkChanges::default();
+        let resolver = CachingDnsResolver::new(inner.clone()).following_network_changes(&changes);
+        let old = SocketAddr::from(([192, 0, 2, 10], 443));
+        let new = SocketAddr::from(([192, 0, 2, 20], 443));
+
+        assert_eq!(resolver.resolve("moved.example", 443).await.unwrap(), old);
+        inner.missing.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(matches!(
+                resolver.resolve("offline.example", 443).await,
+                Err(TransportError::DnsNameError(..))
+            ));
+        }
+        inner.missing.store(false, Ordering::Relaxed);
+        inner.octet.store(20, Ordering::Relaxed);
+        changes.notify();
+        assert_eq!(resolver.resolve("moved.example", 443).await.unwrap(), old);
+        assert!(resolver.resolve("offline.example", 443).await.is_err());
+        assert_eq!(inner.calls(), 2);
+
+        changes.retire_pooled();
+        assert_eq!(resolver.resolve("moved.example", 443).await.unwrap(), new);
+        assert_eq!(resolver.resolve("offline.example", 443).await.unwrap(), new);
+        assert_eq!(inner.calls(), 4);
+        // What the new network answered is cached as before.
+        assert_eq!(resolver.resolve("moved.example", 443).await.unwrap(), new);
+        assert_eq!(resolver.resolve("offline.example", 443).await.unwrap(), new);
+        assert_eq!(inner.calls(), 4);
+
+        // A change with nothing new to forget costs one comparison.
+        changes.retire_pooled();
+        changes.retire_pooled();
+        assert_eq!(resolver.resolve("moved.example", 443).await.unwrap(), new);
+        assert_eq!(inner.calls(), 5);
+    }
+
+    /// An answer past its TTL is served stale while it is refreshed, but
+    /// not across a network change: the caller waits for the new network's.
+    #[tokio::test]
+    async fn caching_dns_serves_no_stale_answer_across_a_network_change() {
+        let inner = MovingNetworkResolver::new(Duration::from_millis(20), false);
+        let changes = crate::NetworkChanges::default();
+        let resolver = CachingDnsResolver::with_stale_ttl(inner.clone(), Duration::from_secs(60))
+            .following_network_changes(&changes);
+        let old = SocketAddr::from(([192, 0, 2, 10], 443));
+        let new = SocketAddr::from(([192, 0, 2, 20], 443));
+
+        assert_eq!(resolver.resolve("stale.example", 443).await.unwrap(), old);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        inner.octet.store(20, Ordering::Relaxed);
+        changes.retire_pooled();
+        assert_eq!(resolver.resolve("stale.example", 443).await.unwrap(), new);
+        assert_eq!(inner.calls(), 2);
+    }
+
+    /// A lookup in flight across a network change answers its own caller
+    /// and is not kept: the next caller asks again, and that answer stays.
+    #[tokio::test]
+    async fn caching_dns_keeps_no_lookup_that_ran_across_a_network_change() {
+        let inner = MovingNetworkResolver::new(Duration::from_secs(300), true);
+        let changes = crate::NetworkChanges::default();
+        let resolver =
+            Arc::new(CachingDnsResolver::new(inner.clone()).following_network_changes(&changes));
+        let old = SocketAddr::from(([192, 0, 2, 10], 443));
+        let new = SocketAddr::from(([192, 0, 2, 20], 443));
+
+        let across = tokio::spawn({
+            let resolver = Arc::clone(&resolver);
+            async move { resolver.resolve("slow.example", 443).await }
+        });
+        while inner.calls() < 1 {
+            tokio::task::yield_now().await;
+        }
+        inner.octet.store(20, Ordering::Relaxed);
+        changes.retire_pooled();
+
+        // Not a waiter of the lookup that began on the old network.
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                resolver.resolve("slow.example", 443)
+            )
+            .await
+            .expect("a lookup after the change waited for one before it")
+            .unwrap(),
+            new
+        );
+        inner.release_first.notify_one();
+        assert_eq!(across.await.unwrap().unwrap(), old);
+        assert_eq!(resolver.resolve("slow.example", 443).await.unwrap(), new);
+        assert_eq!(inner.calls(), 2);
     }
 
     struct RefreshingDnsResolver {
@@ -6342,7 +7842,9 @@ mod tests {
                 DnsQueryTransportKind::Tcp
                 | DnsQueryTransportKind::Tls
                 | DnsQueryTransportKind::Https
-                | DnsQueryTransportKind::Quic => {
+                | DnsQueryTransportKind::H2c
+                | DnsQueryTransportKind::Quic
+                | DnsQueryTransportKind::System => {
                     Ok(build_test_a_response(query, Ipv4Addr::new(192, 0, 2, 25)))
                 }
             }
@@ -7705,7 +9207,9 @@ mod tests {
                 DnsQueryTransportKind::Tcp
                 | DnsQueryTransportKind::Tls
                 | DnsQueryTransportKind::Https
-                | DnsQueryTransportKind::Quic => {
+                | DnsQueryTransportKind::H2c
+                | DnsQueryTransportKind::Quic
+                | DnsQueryTransportKind::System => {
                     Ok(build_test_a_response(query, Ipv4Addr::new(192, 0, 2, 66)))
                 }
             }

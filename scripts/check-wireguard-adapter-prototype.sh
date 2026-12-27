@@ -30,6 +30,10 @@ patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
 patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
   < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch"
 patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
+  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-windows-msgsize.patch"
+patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
+  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-tai64n-base.patch"
+patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
   < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-windows-build.patch"
 patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
   < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch"

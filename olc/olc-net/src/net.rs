@@ -7,7 +7,8 @@
 //! own traffic never loops into the tunnel it carries. A protector that
 //! refuses a socket fails the dial with Go's words. A protector installed
 //! with [`set_peer_protector`] is told, beside the socket, the address a TCP
-//! socket dials ([`protect_to`]); one installed with [`set_protector`] is
+//! socket dials ([`protect_to`]), and is asked when the system refused such a
+//! dial ([`PeerProtector::refused`]); one installed with [`set_protector`] is
 //! handed every socket as before.
 //!
 //! Names are looked up by the [`crate::resolver`] ring when one is set, else
@@ -48,33 +49,62 @@ fn handle(socket: &impl std::os::windows::io::AsRawSocket) -> RawFd {
 /// (`protect.SetProtector`).
 pub type Protector = Arc<dyn Fn(RawFd) -> bool + Send + Sync>;
 
-/// A [`Protector`] that is also told where the socket goes: the address a
-/// TCP socket dials, `None` where the engine does not know it (a UDP socket,
-/// bound before its peers are known).
-pub type PeerProtector = Arc<dyn Fn(RawFd, Option<SocketAddr>) -> bool + Send + Sync>;
+/// A [`Protector`] that is also told where the socket goes.
+pub trait PeerProtector: Send + Sync {
+    /// Decides whether `fd` may be used; `false` refuses it. `peer` is the
+    /// address a TCP socket dials, `None` where the engine does not know it
+    /// (a UDP socket, bound before its peers are known).
+    fn allows(&self, fd: RawFd, peer: Option<SocketAddr>) -> bool;
 
-static PROTECTOR: RwLock<Option<PeerProtector>> = RwLock::new(None);
+    /// Asked when the system refused to connect a TCP socket this protector
+    /// allowed for `peer`. `Ok`: the dial is made once more, with a socket
+    /// this protector is not handed. `Err`: the dial ends with this error, by
+    /// default `refusal`, the system's own.
+    ///
+    /// # Errors
+    /// The one the dial ends with.
+    fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+        let _ = peer;
+        Err(refusal)
+    }
+}
+
+/// A [`Protector`] in the place of one that is told the peer.
+struct Untold(Protector);
+
+impl PeerProtector for Untold {
+    fn allows(&self, fd: RawFd, _peer: Option<SocketAddr>) -> bool {
+        (self.0)(fd)
+    }
+}
+
+static PROTECTOR: RwLock<Option<Arc<dyn PeerProtector>>> = RwLock::new(None);
 
 /// Go's dial timeout for the engine's own connections (`defaultDialTimeout`).
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Installs the protector; `None` removes it.
 pub fn set_protector(p: Option<Protector>) {
-    set_peer_protector(p.map(|p| -> PeerProtector { Arc::new(move |fd, _peer| p(fd)) }));
+    set_peer_protector(p.map(|p| -> Arc<dyn PeerProtector> { Arc::new(Untold(p)) }));
 }
 
 /// Installs a protector that is told the peer; `None` removes it. It takes
 /// the place of one installed with [`set_protector`].
-pub fn set_peer_protector(p: Option<PeerProtector>) {
+pub fn set_peer_protector(p: Option<Arc<dyn PeerProtector>>) {
     *PROTECTOR.write().unwrap_or_else(PoisonError::into_inner) = p;
+}
+
+/// The protector in force, if there is one.
+fn installed() -> Option<Arc<dyn PeerProtector>> {
+    PROTECTOR
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Whether a protector is installed (`protect.HasProtector`).
 pub fn has_protector() -> bool {
-    PROTECTOR
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some()
+    installed().is_some()
 }
 
 /// Runs the protector on a socket, if there is one.
@@ -94,12 +124,8 @@ pub fn protect_to(fd: RawFd, peer: SocketAddr) -> io::Result<()> {
 }
 
 fn protect_peer(fd: RawFd, peer: Option<SocketAddr>) -> io::Result<()> {
-    let p = PROTECTOR
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    match p {
-        Some(p) if !p(fd, peer) => Err(io::Error::new(
+    match installed() {
+        Some(p) if !p.allows(fd, peer) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "protect: socket protector rejected the socket",
         )),
@@ -115,30 +141,39 @@ pub async fn dial_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     dial_tcp_with(addr, None).await
 }
 
-/// A protected TCP socket for `addr`'s family; `send_buffer`, when given,
-/// bounds what the kernel holds unsent (`SO_SNDBUF`), set before the dial so
-/// autotuning never grows it.
-fn tcp_socket(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpSocket> {
+/// A TCP socket for `addr`'s family; `send_buffer`, when given, bounds what
+/// the kernel holds unsent (`SO_SNDBUF`), set before the dial so autotuning
+/// never grows it.
+fn free_tcp_socket(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpSocket> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    protect_to(handle(&socket), addr)?;
     if let Some(n) = send_buffer {
         socket.set_send_buffer_size(n)?;
     }
     Ok(socket)
 }
 
-/// [`dial_tcp`] with the kernel's send buffer bounded to `send_buffer`.
-///
-/// # Errors
-/// As [`dial_tcp`], or the socket option's.
-pub async fn dial_tcp_with(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpStream> {
-    let socket = tcp_socket(addr, send_buffer)?;
+/// [`free_tcp_socket`], protected.
+fn tcp_socket(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpSocket> {
+    let socket = free_tcp_socket(addr, send_buffer)?;
+    protect_to(handle(&socket), addr)?;
+    Ok(socket)
+}
+
+/// Connects `socket` within [`DIAL_TIMEOUT`]. The connection sends what it is
+/// given at once, as every one of Go's does (`TCP_NODELAY`): left to itself
+/// the system keeps a small packet back until the one before it is
+/// acknowledged.
+async fn connect(socket: TcpSocket, addr: SocketAddr) -> io::Result<TcpStream> {
     match tokio::time::timeout(DIAL_TIMEOUT, socket.connect(addr)).await {
-        Ok(r) => r,
+        Ok(stream) => {
+            let stream = stream?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("dial tcp {addr}: i/o timeout"),
@@ -146,11 +181,28 @@ pub async fn dial_tcp_with(addr: SocketAddr, send_buffer: Option<u32>) -> io::Re
     }
 }
 
+/// [`dial_tcp`] with the kernel's send buffer bounded to `send_buffer`.
+///
+/// # Errors
+/// As [`dial_tcp`], or the socket option's.
+pub async fn dial_tcp_with(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpStream> {
+    let refusal = match connect(tcp_socket(addr, send_buffer)?, addr).await {
+        Err(refusal) => refusal,
+        stream => return stream,
+    };
+    match installed() {
+        Some(protector) => protector.refused(addr, refusal)?,
+        None => return Err(refusal),
+    }
+    connect(free_tcp_socket(addr, send_buffer)?, addr).await
+}
+
 /// Dials `host:port` (a name or a literal) over TCP: every address the
 /// lookup gives, in order, until one answers.
 ///
 /// # Errors
-/// The last dial's error, or the lookup's.
+/// The last dial's error, or the lookup's. That there is no way to an address
+/// does not take the place of another one's error.
 pub async fn dial_tcp_host(host_port: &str) -> io::Result<TcpStream> {
     dial_tcp_host_with(host_port, None).await
 }
@@ -320,20 +372,38 @@ pub async fn dial_tcp_route(
     if let Some(known) = route.known {
         known.order(host_port, &mut addrs);
     }
-    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
+    let mut why = None;
     for ip in addrs {
         if let Some(dialling) = route.dialling {
             *dialling.lock().unwrap_or_else(PoisonError::into_inner) = Some(ip);
         }
         match dial_tcp_with(SocketAddr::new(ip, port), send_buffer).await {
             Ok(s) => return Ok(s),
-            Err(e) => last = e,
+            Err(e) => why = Some(telling(why, e)),
         }
     }
     if let Some(known) = route.known {
         known.forget(host_port);
     }
-    Err(last)
+    Err(why.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"))
+    }))
+}
+
+/// Which error to tell of a host whose addresses all failed: the last one. But
+/// that there is no way to an address (an IPv6 one where there is no IPv6)
+/// does not hide what was wrong with another.
+fn telling(before: Option<io::Error>, last: io::Error) -> io::Error {
+    let no_way = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable
+        )
+    };
+    match before {
+        Some(before) if no_way(&last) && !no_way(&before) => before,
+        _ => last,
+    }
 }
 
 /// A UDP socket bound to the unspecified address of `family`'s kind,
@@ -425,6 +495,18 @@ mod tests {
         assert!(known.is_empty());
     }
 
+    /// Whatever dials: the signalling's sockets, a media relay's and a direct
+    /// connection's all come from here.
+    #[tokio::test]
+    async fn a_dialled_connection_keeps_no_small_packet_back() {
+        let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = there.local_addr().unwrap();
+        for buffer in [None, Some(64 * 1024)] {
+            let conn = dial_tcp_with(addr, buffer).await.unwrap();
+            assert!(conn.nodelay().unwrap(), "send buffer {buffer:?}");
+        }
+    }
+
     use std::sync::Mutex;
 
     use super::*;
@@ -464,6 +546,23 @@ mod tests {
         assert!(got >= 512 * 1024, "{got}");
         let small = tcp_socket(addr, Some(64 * 1024)).unwrap();
         assert!(small.send_buffer_size().unwrap() < got);
+    }
+
+    #[test]
+    fn no_way_to_one_address_does_not_hide_what_was_wrong_with_another() {
+        use io::ErrorKind::{
+            AddrNotAvailable, ConnectionRefused, NetworkUnreachable, Other, TimedOut,
+        };
+        for (first, second, told) in [
+            (TimedOut, NetworkUnreachable, TimedOut),
+            (Other, AddrNotAvailable, Other),
+            (NetworkUnreachable, ConnectionRefused, ConnectionRefused),
+            (TimedOut, ConnectionRefused, ConnectionRefused),
+            (AddrNotAvailable, NetworkUnreachable, NetworkUnreachable),
+        ] {
+            let why = telling(Some(telling(None, first.into())), second.into());
+            assert_eq!(why.kind(), told, "{first:?}, then {second:?}");
+        }
     }
 
     #[test]

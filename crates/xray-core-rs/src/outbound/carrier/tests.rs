@@ -393,6 +393,7 @@ fn xdns_reaches_mkcp_and_xhttp_h3_and_not_xhttp_h2() {
             label_limit: 63,
             types: vec![16, 1],
             edns0: 1232,
+            alphabet: None,
         }],
         resolvers: vec![
             xray_transport::xdns::XdnsResolver::Udp(vec!["1.1.1.1:53".parse().unwrap()]),
@@ -538,4 +539,229 @@ fn xicmp_reaches_mkcp_and_xhttp_h3_and_needs_an_address_to_send_to() {
     assert!(build_transport_layer(&bare.stream, &server, 443, &transport, VLESS_PATHS).is_err());
     let literal = TargetAddr::Ip("192.0.2.9".parse().unwrap());
     assert!(build_transport_layer(&bare.stream, &literal, 443, &transport, VLESS_PATHS).is_ok());
+}
+
+/// A server name with an IPv6 and an IPv4 address, or only the IPv6 one.
+struct ServerNames {
+    ipv4: bool,
+}
+
+const SERVER_V4: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 41)),
+    443,
+);
+const SERVER_V6: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 41)),
+    443,
+);
+
+#[async_trait::async_trait]
+impl DnsResolver for ServerNames {
+    async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        Err(TransportError::NoResolvedAddress(domain.to_owned(), port))
+    }
+
+    async fn resolve_all(
+        &self,
+        _domain: &str,
+        _port: u16,
+    ) -> Result<xray_transport::DnsLookup, TransportError> {
+        let addresses = if self.ipv4 {
+            vec![SERVER_V6, SERVER_V4]
+        } else {
+            vec![SERVER_V6]
+        };
+        Ok(xray_transport::DnsLookup::new(addresses, None))
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_server_resolves_with_its_domain_strategy() {
+    let dialer = TransportDialer::system().unwrap();
+    let dual = ServerNames { ipv4: true };
+    let v6_only = ServerNames { ipv4: false };
+    let tls = json!({"serverName": "server.example"});
+    for (strategy, resolver, expected) in [
+        ("AsIs", &dual, Some(vec![SERVER_V6, SERVER_V4])),
+        ("UseIPv4", &dual, Some(vec![SERVER_V4])),
+        ("UseIPv6", &dual, Some(vec![SERVER_V6])),
+        ("UseIPv4v6", &dual, Some(vec![SERVER_V4])),
+        ("UseIPv6v4", &v6_only, Some(vec![SERVER_V6])),
+        // `Use` falls back to every address, `Force` fails the dial.
+        ("UseIPv4", &v6_only, Some(vec![SERVER_V6])),
+        ("ForceIPv4", &v6_only, None),
+    ] {
+        let outbound = vless(json!({"security": "tls", "tlsSettings": tls,
+            "sockopt": {"domainStrategy": strategy}}));
+        let built = super::super::build_vless_tcp_outbound(&outbound).unwrap();
+        let candidates = built
+            .payload
+            .carrier
+            .resolve_server(resolver, &dialer)
+            .await;
+        match expected {
+            Some(expected) => assert_eq!(candidates.unwrap(), expected, "{strategy}"),
+            None => assert!(candidates.is_err(), "{strategy}"),
+        }
+    }
+
+    // An XHTTP download leg resolves with the strategy of its own sockopt.
+    let outbound = vless(
+        json!({"network": "xhttp", "security": "tls", "tlsSettings": tls,
+        "xhttpSettings": {"downloadSettings": {"address": "down.example", "port": 443,
+            "network": "xhttp", "security": "tls", "tlsSettings": tls,
+            "sockopt": {"domainStrategy": "ForceIPv6"}}}}),
+    );
+    let built = super::super::build_vless_tcp_outbound(&outbound).unwrap();
+    let carrier = &built.payload.carrier;
+    assert_eq!(
+        carrier.resolve_server(&dual, &dialer).await.unwrap(),
+        [SERVER_V6, SERVER_V4]
+    );
+    assert_eq!(
+        carrier
+            .resolve_download(&dual, &dialer)
+            .await
+            .unwrap()
+            .candidates,
+        [SERVER_V6]
+    );
+}
+
+#[tokio::test]
+async fn xdrive_storage_resolves_its_fronting_address_with_domain_strategy() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+    use xray_transport::{DnsLookup, DnsQueryStrategy};
+
+    struct StorageNames {
+        address: SocketAddr,
+        queries: Mutex<Vec<DnsQueryStrategy>>,
+    }
+
+    #[async_trait]
+    impl DnsResolver for StorageNames {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            panic!("unexpected unrestricted lookup of {domain}:{port}");
+        }
+
+        async fn resolve_all_with_strategy(
+            &self,
+            domain: &str,
+            port: u16,
+            strategy: DnsQueryStrategy,
+        ) -> Result<DnsLookup, TransportError> {
+            assert_eq!(domain, "front.example");
+            assert_eq!(port, self.address.port());
+            self.queries.lock().unwrap().push(strategy);
+            match strategy {
+                DnsQueryStrategy::UseIpv6 => Ok(DnsLookup::new([], None)),
+                DnsQueryStrategy::UseIpv4 => Ok(DnsLookup::single(self.address, None)),
+                DnsQueryStrategy::UseIp => panic!("unexpected dual-stack lookup"),
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resolver = Arc::new(StorageNames {
+        address: listener.local_addr().unwrap(),
+        queries: Mutex::default(),
+    });
+    let config = json!({"outbounds": [{"protocol": "vless",
+        "settings": {"address": "outer.example", "port": 443,
+            "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+            "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"},
+        "mux": {"enabled": true},
+        "streamSettings": {
+            "network": "xdrive",
+            "address": "front.example",
+            "port": resolver.address.port(),
+            "sockopt": {"domainStrategy": "ForceIPv6v4"},
+            "xdriveSettings": {"service": "s3", "remoteFolder": "folder",
+                "secrets": ["AKID", "secret"], "s3": {
+                    "endpoint": "http://storage.example", "bucket": "bucket", "pathStyle": true}}
+        }
+    }]});
+    let config = xray_config::parse_xray_json(&config.to_string())
+        .unwrap()
+        .config;
+    let outbound = super::super::build_vless_tcp_outbound(&config.outbounds[0]).unwrap();
+    let dialer = TransportDialer::system()
+        .unwrap()
+        .with_realm_resolver(resolver.clone());
+    let carrier = &outbound.payload.carrier;
+    let candidates = carrier
+        .resolve_server(resolver.as_ref(), &dialer)
+        .await
+        .unwrap();
+    assert!(candidates.is_empty());
+
+    let serve = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("PUT /bucket/folder/"), "{line}");
+        let mut host = None;
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("host") {
+                    host = Some(value.trim().to_owned());
+                }
+            }
+        }
+        assert_eq!(host.as_deref(), Some("storage.example"));
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let download = ResolvedDownload::default();
+    let (stream, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(carrier.open(&candidates, &download, &dialer), serve)
+    })
+    .await
+    .unwrap();
+    drop(stream.unwrap());
+    assert_eq!(
+        *resolver.queries.lock().unwrap(),
+        [DnsQueryStrategy::UseIpv6, DnsQueryStrategy::UseIpv4],
+    );
+}
+
+#[test]
+fn an_http_header_wraps_the_raw_carrier_and_keeps_vision_off_it() {
+    let header = json!({"header": {"type": "http", "request": {"path": ["/v"]}}});
+    let stream = json!({"security": "tls", "tlsSettings": {"serverName": "server.example"},
+        "tcpSettings": header});
+    let built = super::super::build_vless_tcp_outbound(&vless(stream.clone())).unwrap();
+    let TransportLayer::RawHttpHeader(config) = &built.payload.carrier.transport_layer else {
+        panic!("expected the HTTP header layer");
+    };
+    assert_eq!(config.paths, ["/v"]);
+    assert_eq!(config.method, "GET");
+    // Without configured headers, Xray-core's browser headers go out.
+    assert_eq!(
+        config.headers,
+        xray_transport::stream::RawHttpHeaderConfig::default_headers()
+    );
+
+    // Vision needs the TLS connection itself, which the header now hides,
+    // as Xray-core's header connection hides it: the dial refuses it.
+    let mut outbound = vless(stream);
+    let xray_config::OutboundSettings::Vless(settings) = &mut outbound.settings else {
+        unreachable!()
+    };
+    settings.users[0].flow = Some("xtls-rprx-vision".to_owned());
+    let built = super::super::build_vless_tcp_outbound(&outbound).unwrap();
+    assert!(matches!(
+        super::super::validate_outbound_flow(&built),
+        Err(CoreError::UnsupportedOutboundFlow)
+    ));
 }

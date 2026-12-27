@@ -38,6 +38,9 @@ pub struct XdnsDomain {
     pub types: Vec<u16>,
     /// The UDP size an OPT record advertises, or 0 for none.
     pub edns0: u16,
+    /// The base32 alphabet of the names, in lower case; `None` for the usual
+    /// one.
+    pub alphabet: Option<[u8; 32]>,
 }
 
 /// A resolver and the addresses it was resolved to.
@@ -80,6 +83,7 @@ impl XdnsConfig {
                     domain.label_limit,
                     types,
                     domain.edns0,
+                    domain.alphabet,
                 )
             })
             .collect()
@@ -96,6 +100,32 @@ impl XdnsConfig {
         }
         Ok(())
     }
+}
+
+/// A resolver's answer as the client reads it, under a domain that takes
+/// every record type and one that takes TXT alone.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_response(data: &[u8]) {
+    use domain::{Domain, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT};
+    use std::sync::OnceLock;
+
+    static DOMAINS: OnceLock<Vec<Domain>> = OnceLock::new();
+    let domains = DOMAINS.get_or_init(|| {
+        vec![
+            Domain::new(
+                "t.example.com",
+                255,
+                63,
+                &[TYPE_A, TYPE_AAAA, TYPE_CNAME],
+                0,
+                None,
+            )
+            .expect("valid xdns domain"),
+            Domain::new("x.example", 255, 63, &[TYPE_TXT], 1232, None).expect("valid xdns domain"),
+        ]
+    });
+    let _ = message::read(data, domains);
+    let _ = message::unframe(data);
 }
 
 #[cfg(test)]

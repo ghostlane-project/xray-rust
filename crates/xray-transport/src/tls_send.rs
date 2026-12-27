@@ -14,9 +14,11 @@
 //! in a lab run.
 //!
 //! So a TLS client session takes a write only once the records of the
-//! writes before it have all gone to the carrier, and takes it whole. The
-//! rule keeps the queue to one write, so the session's own limit is lifted
-//! ([`take_writes_whole`]): it only cut a write larger than 64 KiB in two,
+//! writes before it have all gone to the carrier, and takes it whole
+//! (`ClientTlsStream`'s `poll_write_with`, in `tls_stream`; both kinds of
+//! session the core makes are one, and none is a `TransportStream` without
+//! the rule). The rule keeps the queue to one write, so the session's own
+//! limit is lifted: it only cut a write larger than 64 KiB in two,
 //! and the first 64 KiB then sat in both places while the rest waited. A
 //! relay writes up to 128 KiB at once by default on a desktop, and on a
 //! phone with a `bufferSize` of 128 or more.
@@ -60,143 +62,6 @@
 //! write meets a queue now, so under backpressure those odd-sized records
 //! are gone from the wire.
 
-use std::io::{self, IoSlice};
-use std::pin::Pin;
-use std::task::{ready, Context, Poll};
-
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_rustls::client::TlsStream;
-
-use crate::{BoxedTransportStream, TransportStream};
-
-/// Lets `session` take any write whole: [`poll_write`] keeps its queue to
-/// the one write it took last, which its writer sized (module docs).
-pub(crate) fn take_writes_whole(session: &mut rustls::ClientConnection) {
-    session.set_buffer_limit(None);
-}
-
-/// `Ready` once `session` has handed its carrier every record it queued,
-/// and so may take a write. The session's flush writes them, and flushes
-/// the carrier after.
-pub(crate) fn poll_records_gone<S>(
-    session: &mut TlsStream<S>,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if session.get_ref().1.wants_write() {
-        Pin::new(session).poll_flush(cx)
-    } else {
-        Poll::Ready(Ok(()))
-    }
-}
-
-/// `poll_write` on `session`, once [`poll_records_gone`].
-pub(crate) fn poll_write<S>(
-    session: &mut TlsStream<S>,
-    cx: &mut Context<'_>,
-    input: &[u8],
-) -> Poll<io::Result<usize>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if !input.is_empty() {
-        ready!(poll_records_gone(session, cx))?;
-    }
-    Pin::new(session).poll_write(cx, input)
-}
-
-/// `poll_write_vectored` on `session`, once [`poll_records_gone`].
-pub(crate) fn poll_write_vectored<S>(
-    session: &mut TlsStream<S>,
-    cx: &mut Context<'_>,
-    inputs: &[IoSlice<'_>],
-) -> Poll<io::Result<usize>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if inputs.iter().any(|input| !input.is_empty()) {
-        ready!(poll_records_gone(session, cx))?;
-    }
-    Pin::new(session).poll_write_vectored(cx, inputs)
-}
-
-/// TLS that Vision never unwraps: the session under an HTTP-based stream
-/// transport, where Vision requires VLESS encryption and its Direct command
-/// removes only that layer, and the sessions `TlsConnector` dials for DNS
-/// and probes. Direct I/O therefore stays inside the session. The raw
-/// transport's TLS, which Vision does unwrap, is a `PenetratingTlsStream`.
-/// Both take a write only once their records have gone, and take it whole
-/// (module docs). No bare tokio-rustls client stream is a
-/// `TransportStream`, so nothing boxes a session without the rule.
-pub(crate) struct TlsClientStream(TlsStream<BoxedTransportStream>);
-
-impl TlsClientStream {
-    pub(crate) fn new(mut session: TlsStream<BoxedTransportStream>) -> Self {
-        take_writes_whole(session.get_mut().1);
-        Self(session)
-    }
-}
-
-impl AsyncRead for TlsClientStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_read(cx, output)
-    }
-}
-
-impl AsyncWrite for TlsClientStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        poll_write(&mut self.get_mut().0, cx, input)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        inputs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        poll_write_vectored(&mut self.get_mut().0, cx, inputs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
-    }
-}
-
-impl TransportStream for TlsClientStream {
-    fn poll_read_direct(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(self, cx, output)
-    }
-
-    fn poll_write_direct(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(self, cx, input)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{self, IoSlice};
@@ -238,8 +103,8 @@ mod tests {
         allowance: usize,
         /// What the carrier took since `record_wire`.
         wire: Option<Vec<u8>>,
-        /// The length of each write the carrier took. tokio-rustls hands it
-        /// a record a write, as the carrier does not gather.
+        /// The length of each write the carrier took. The session hands
+        /// it a record a write, as the carrier does not gather.
         writes: Vec<usize>,
     }
 

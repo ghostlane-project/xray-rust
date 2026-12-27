@@ -193,11 +193,13 @@ struct Up {
 }
 
 impl Up {
-    /// Resolves when a half ends on its own.
+    /// Resolves when a half ends on its own. A line never does: it is
+    /// watched meanwhile for the computer's moves to another network.
     async fn ended(&mut self) -> Failure {
-        match self.room.as_mut() {
-            Some(room) => room.ended().await,
-            None => std::future::pending().await,
+        match (self.room.as_mut(), &self.core) {
+            (Some(room), _) => room.ended().await,
+            (None, Some(line)) => match line.follow_network().await {},
+            (None, None) => std::future::pending().await,
         }
     }
 

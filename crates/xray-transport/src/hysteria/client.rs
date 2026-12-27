@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::quic_congestion::ControllerSwitch;
 use crate::stream::{
     configure_quic_datagram_socket, connect_quic_transport_with_datagrams, H3ConnectConfig,
-    H3Error, H3QuicConfig, QuicSendWindow, QUIC_INITIAL_SEND_WINDOW, QUIC_MAX_SEND_WINDOW,
+    H3Error, H3QuicConfig, QuicSendWindow, QUIC_MAX_SEND_WINDOW, QUIC_SEND_WINDOW_FLOOR,
 };
 use crate::{memory_class, MemoryClass, TlsClientConfig, TlsConnector, TransportError};
 
@@ -65,7 +65,7 @@ pub struct HysteriaWindows {
     pub stream_receive: u64,
     /// Receive credit per connection, shared by its streams.
     pub connection_receive: u64,
-    /// The most the send window grows to, from 2 MiB toward twice the
+    /// The most the send window grows to, from 1 MiB toward twice the
     /// congestion window: [`HysteriaLimits::max_send_window`].
     pub max_send: u64,
 }
@@ -103,7 +103,9 @@ impl HysteriaWindows {
 /// by their number.
 pub const HYSTERIA_MAX_TCP_STREAMS: usize = 1024;
 /// The most UDP sessions of one connection, and the default. Each may hold one
-/// partial datagram, which this number bounds.
+/// partial datagram, which this number bounds. A full set closes its least
+/// recently active session; a flow that is done keeps its session until the
+/// runtime's idle timeout, so the cap must exceed the flows waiting on a reply.
 pub const HYSTERIA_MAX_UDP_SESSIONS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +119,8 @@ pub struct HysteriaLimits {
     pub udp_payload_bytes: usize,
     pub fragment_timeout: Duration,
     pub operation_timeout: Duration,
-    /// The most the send window grows to, from 2 MiB toward twice the
-    /// congestion window: 2 MiB to 10 MB. The default is a
+    /// The most the send window grows to, from 1 MiB toward twice the
+    /// congestion window: 1 MiB to 10 MB. The default is a
     /// [`MemoryClass::Standard`] host's 10 MB ([`HysteriaWindows::max_send`]).
     pub max_send_window: u64,
 }
@@ -151,7 +153,7 @@ impl HysteriaLimits {
             || self.fragment_timeout > Duration::from_secs(30)
             || self.operation_timeout.is_zero()
             || self.operation_timeout > Duration::from_secs(60)
-            || !(QUIC_INITIAL_SEND_WINDOW..=QUIC_MAX_SEND_WINDOW).contains(&self.max_send_window)
+            || !(QUIC_SEND_WINDOW_FLOOR..=QUIC_MAX_SEND_WINDOW).contains(&self.max_send_window)
         {
             return Err(HysteriaError::Configuration);
         }
@@ -323,10 +325,10 @@ pub(super) struct Shared {
 impl Shared {
     // Called only after another MiB has been written, never from an idle timer.
     // Keep local queues small, but allow high-BDP paths to use the previous cap.
-    pub(super) fn grow_send_window(&self) {
+    pub(super) fn track_send_window(&self) {
         let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(connection) = guard.as_ref() {
-            self.send_window.grow(connection);
+            self.send_window.track(connection);
         }
     }
 
@@ -407,7 +409,8 @@ impl Shared {
         }
         let endpoint = endpoint.as_ref().ok_or(HysteriaError::Closed)?;
         // On the captured runtime. Quinn retains at most the current and
-        // previous carrier until an authenticated packet arrives on the new one.
+        // previous carrier, the previous one until a few seconds after an
+        // authenticated packet arrives on the new one.
         let result = if self.carrier.enabled() {
             let wire_peer = self.carrier.next_hop_peer(
                 logical_peer,
@@ -559,7 +562,7 @@ impl HysteriaClient {
             }
             _ => HysteriaError::Connect,
         })?;
-        connection.set_send_window(QUIC_INITIAL_SEND_WINDOW);
+        connection.set_send_window(QUIC_SEND_WINDOW_FLOOR);
         let mut pending = Connecting {
             endpoint: Some(endpoint),
             connection,
@@ -714,6 +717,11 @@ impl HysteriaClient {
     pub fn send_window_ceiling(&self) -> u64 {
         self.shared.send_window.ceiling()
     }
+    /// UDP sessions closed so that a new one could open at
+    /// `max_udp_sessions`.
+    pub fn evicted_udp_sessions(&self) -> u64 {
+        self.shared.udp.evicted()
+    }
     /// The congestion controller the connection runs now: `new-reno`,
     /// `quinn-bbr`, `xray-bbr-<profile>` or `brutal`. For diagnostics and
     /// tests.
@@ -809,7 +817,7 @@ mod tests {
             };
             assert_eq!(limits.validate(), Ok(()));
         }
-        for max_send_window in [2 * MIB - 1, 10_000_001] {
+        for max_send_window in [MIB - 1, 10_000_001] {
             let limits = HysteriaLimits {
                 max_send_window,
                 ..limits

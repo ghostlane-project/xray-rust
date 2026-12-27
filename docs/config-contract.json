@@ -12,6 +12,7 @@
       "fields": [
         "serverName",
         "fingerprint",
+        "password",
         "publicKey",
         "shortId",
         "spiderX",
@@ -42,10 +43,10 @@
         "address",
         "port"
       ],
-      "semantics": "Requires address, port 1..65535 and explicit XHTTP method/network. A separate bounded stream is parsed with paths remapped to downloadSettings; recursive downloads, stream-one and chaining are unsupported."
+      "semantics": "Requires address, port 1..65535 and explicit XHTTP method/network. A separate bounded stream is parsed with paths remapped to downloadSettings; recursive downloads and stream-one remain unsupported. `downloadSettings.sockopt.dialerProxy` is parsed as the download leg's independent proxy target (inert under upload `penetrate: true`) and its transport-layer chain is validated by the core graph; domainStrategy and addressPortStrategy cannot be combined with it yet."
     }
   ],
-  "coreVersion": "0.10.0",
+  "coreVersion": "0.12.0",
   "documentation": "docs/config-tooling.md",
   "examples": {
     "dns-routing": {
@@ -537,7 +538,7 @@
         "settings"
       ],
       "id": "BALANCER_STRATEGY",
-      "notes": "random, roundRobin, leastPing and leastLoad only; settings are interpreted according to the selected strategy."
+      "notes": "random, roundRobin, leastPing and leastLoad only; settings for random, roundRobin and leastPing must be an object or null and are ignored, while leastLoad interprets them."
     },
     {
       "context": "$.outbounds[].settings (loopback)",
@@ -566,6 +567,28 @@
       "notes": "type is required and case-insensitive: none, http (Xray's fixed HTTP 403 reply) or custom. custom sends customResponseData, standard padded base64 of at most 65,535 bytes; absent or null sends nothing. Other types ignore it. Null, empty and unknown responses fail closed, matching Xray."
     },
     {
+      "context": "$.burstObservatory",
+      "fields": [
+        "subjectSelector",
+        "pingConfig"
+      ],
+      "id": "BURST_OBSERVATORY",
+      "notes": "pingConfig is required, as in Xray-core. With observatory also present that one drives selection, as in Xray-core, and this one is validated and not run."
+    },
+    {
+      "context": "$.burstObservatory.pingConfig",
+      "fields": [
+        "destination",
+        "connectivity",
+        "interval",
+        "sampling",
+        "timeout",
+        "httpMethod"
+      ],
+      "id": "BURST_PING_CONFIG",
+      "notes": "Xray-core's defaults: destination https://connectivitycheck.gstatic.com/generate_204, interval 1m (a shorter nonzero one becomes 10s), sampling 10, timeout 5s, httpMethod HEAD. Bounded for phones with a warning: interval at most 24h, sampling at most 100, timeout at most 60s. httpMethod must be an HTTP token."
+    },
+    {
       "context": "$.dns",
       "fields": [
         "fakeIp",
@@ -582,7 +605,7 @@
         "enableParallelQuery"
       ],
       "id": "DNS",
-      "notes": "At most eight servers. clientIp is an IP address every server without its own sends as the EDNS client subnet (/24 for IPv4, /96 for IPv6), as Xray-core sends it. enableParallelQuery asks every selected server at once; adjacent servers with the same policy race as a group, groups settling in order. Managed selection, cache/fallback policy and IPv4 fake IP only. hosts keys are domain rules as Xray-core reads them, plain text being the whole name; a \"#N\" value answers with DNS RCODE N from 0 to 15. Hosts and server URL semantics require the executable validator."
+      "notes": "At most 32 servers; the TUN DNS proxy forwards to the first eight distinct ones. clientIp is an IP address every server without its own sends as the EDNS client subnet (/24 for IPv4, /96 for IPv6), as Xray-core sends it. enableParallelQuery asks the selected servers at once, at most eight at a time in selection order; adjacent servers with the same policy race as a group, groups settling in order. Managed selection, cache/fallback policy and IPv4 fake IP only. hosts keys are domain rules as Xray-core reads them, plain text being the whole name; a \"#N\" value answers with DNS RCODE N from 0 to 15. Hosts and server URL semantics require the executable validator."
     },
     {
       "context": "$.outbounds[].settings (dns)",
@@ -634,7 +657,16 @@
         "clientIp"
       ],
       "id": "DNS_SERVER",
-      "notes": "expectedIPs is an alias of expectIPs. clientIp replaces dns.clientIp for this server. domains takes an array or a comma-separated string of domain rules as Xray-core reads them, plain text being a substring. URL, address/port, query-family and domain/IP-filter combinations are checked by the parser."
+      "notes": "expectedIPs is an alias of expectIPs. clientIp replaces dns.clientIp for this server. address localhost, in any case, asks the core's bootstrap resolver (dns.hosts, then the platform resolver) instead of the wire, with Xray-core's local domain rules added to domains; its port is ignored. address fakedns is Xray-core's FakeDNS client, handing out addresses from the root fakeDns pools. A plain first fakedns (no domains, skipFallback, IP filters or queryStrategy other than UseIP) enables dns.fakeIp when no real server has domains or uses localhost. Matching fakedns entries still apply their family and IP filters before fallback. An A query gets an empty answer if all selected clients reject IPv4 or the pool address. In other configurations each fakedns stays in its place: a name whose plan reaches it gets a fake IPv4 address, after the servers ahead of it fail, internal lookups skip it, and an AAAA query it would answer is answered empty. Such a fakedns fails beside dns.fakeIp or enableParallelQuery, without another server, or without an IPv4 pool. domains takes an array or a comma-separated string of domain rules as Xray-core reads them, plain text being a substring. URL, address/port, query-family and domain/IP-filter combinations are checked by the parser."
+    },
+    {
+      "context": "$.fakeDns; $.fakeDns[]",
+      "fields": [
+        "ipPool",
+        "poolSize"
+      ],
+      "id": "FAKE_DNS_POOL",
+      "notes": "Xray-core's FakeDNS pools, one object or an array; fakedns is the same key. Used only while dns.servers has a fakedns entry, with a 60-second TTL: the first IPv4 pool, with poolSize (absent or 0: up to 65535) within its usable addresses. IPv6 pools are ignored with a warning, as fake addresses are IPv4 only. Without fakeDns, fakedns takes Xray-core's 198.18.0.0/15. dns.fakeIp, when set, wins."
     },
     {
       "context": "$.dns.fakeIp",
@@ -728,13 +760,14 @@
         "redirect",
         "userLevel",
         "proxyProtocol",
+        "firewall",
         "finalRules",
         "ipsBlocked",
         "noises",
         "noise"
       ],
       "id": "FREEDOM_SETTINGS",
-      "notes": "domainStrategy, or targetStrategy when nonempty, is deprecated and migrates to sockopt.domainStrategy, as in Xray-core. redirect is host:port as Go's SplitHostPort reads it; it replaces the destination address unless the host is empty, 0.0.0.0 or ::, and the port unless it is 0. userLevel selects the policy level of freedom's idle timer. proxyProtocol 1 or 2 writes that PROXY protocol header first; other values are ignored. finalRules are checked in order against each address freedom connects or sends to, and are ignored when freedom dials through dialerProxy. ipsBlocked is removed and ignored with a warning. noises, deprecated as in Xray-core, sends up to 16 datagrams before each UDP flow's first; the removed noise object is refused. Only the bounded tlshello fragment option is supported; other freedom settings fail closed."
+      "notes": "domainStrategy, or targetStrategy when nonempty, is deprecated and migrates to sockopt.domainStrategy, as in Xray-core. redirect is host:port as Go's SplitHostPort reads it; it replaces the destination address unless the host is empty, 0.0.0.0 or ::, and the port unless it is 0. userLevel selects the policy level of freedom's idle timer. proxyProtocol 1 or 2 writes that PROXY protocol header first; other values are ignored. firewall rules are checked in order against each address freedom connects or sends to, and are ignored when freedom dials through dialerProxy; finalRules is its older name, warned about, and is not read when firewall is present, even empty. ipsBlocked is removed and ignored with a warning. noises, deprecated as in Xray-core, sends up to 16 datagrams before each UDP flow's first; the removed noise object is refused. Only the bounded tlshello fragment option is supported; other freedom settings fail closed."
     },
     {
       "context": "$.outbounds[].settings.noises[] (freedom)",
@@ -748,7 +781,7 @@
       "notes": "type is rand, str, hex or base64, case-sensitively. packet is trimmed, and gives at most 4096 bytes: a length or range of random bytes for rand; the text itself for str; hex digits; or base64 in either alphabet, padding optional. delay is milliseconds, a number or range up to 1000. applyTo is ip (or all, or empty), ipv4 or ipv6, ignoring case."
     },
     {
-      "context": "$.outbounds[].settings.finalRules[] (freedom)",
+      "context": "$.outbounds[].settings.firewall[]; $.outbounds[].settings.finalRules[] (freedom)",
       "fields": [
         "action",
         "network",
@@ -756,10 +789,20 @@
         "ip",
         "delay",
         "logLevel",
+        "reply",
         "blockDelay"
       ],
       "id": "FREEDOM_FINAL_RULE",
-      "notes": "action is allow or block, case-insensitive. network is a comma-separated string or array; names other than tcp and udp match nothing, and absent or empty matches every network. port and ip read as in routing rules, and ip may also be a comma-separated string. delay is seconds, an integer or min-max, defaulting to 30-90; blockDelay is its deprecated name, warned about, and wins over delay. logLevel is none, debug, info (the default), warning or error, case-insensitive, and is checked but writes no log here. delay, blockDelay and a nonempty logLevel belong to block rules only."
+      "notes": "action is allow or block, case-insensitive. network is a comma-separated string or array; names other than tcp and udp match nothing, and absent or empty matches every network. port and ip read as in routing rules, and ip may also be a comma-separated string. delay is seconds, an integer or min-max, defaulting to 30-90; blockDelay is its deprecated name, warned about, and wins over delay. logLevel is none, debug, info (the default), warning or error, case-insensitive, and is checked but writes no log here. reply is what a blocked TCP connection answers before it is held. delay, blockDelay, reply and a nonempty logLevel belong to block rules only."
+    },
+    {
+      "context": "$.outbounds[].settings.firewall[].reply; $.outbounds[].settings.finalRules[].reply (freedom)",
+      "fields": [
+        "type",
+        "customResponseData"
+      ],
+      "id": "FREEDOM_FIREWALL_REPLY",
+      "notes": "type is none (or empty), http (Xray's fixed HTTP 403 reply) or custom, case-insensitive. custom sends customResponseData, standard padded base64."
     },
     {
       "context": "streamSettings.finalmask.tcp[]",
@@ -768,7 +811,15 @@
         "settings"
       ],
       "id": "TCP_MASK_ENTRY",
-      "notes": "At most one fragment, one header-custom and one sudoku or xmc mask, plus filter masks anywhere: the fragment first when it and header-custom are both set, and sudoku or xmc last but for filters; type is case-insensitive."
+      "notes": "At most one fragment, one header-custom, one sudoku or xmc and one proxy-protocol mask, plus filter masks anywhere: the fragment first when it and header-custom are both set, sudoku or xmc after them, and proxy-protocol last; type is case-insensitive."
+    },
+    {
+      "context": "streamSettings.finalmask.tcp[].settings (proxy-protocol)",
+      "fields": [
+        "version"
+      ],
+      "id": "PROXY_PROTOCOL_MASK",
+      "notes": "The last TCP mask but for filters: its header is the first thing on every TCP connection, beneath the other masks. version is 1 or 2, 2 when absent, null or 0. The header names the client the connection is for; a connection for no client or for many (Mux.Cool, testpre, gRPC) names its own address, and a UDP flow's connection none. Proxy outbounds over a TCP transport without a split XHTTP download, MASQUE over HTTP/2 and raw freedom; not UDP."
     },
     {
       "context": "streamSettings.finalmask.tcp[].settings (header-custom)",
@@ -829,10 +880,11 @@
         "lenLimit",
         "labelLimit",
         "types",
-        "edns0"
+        "edns0",
+        "alphabet"
       ],
       "id": "XDNS_DOMAIN",
-      "notes": "names are the domains, each its own entry. lenLimit (0 reads 255) bounds a query's name and labelLimit (0 reads 63) its data labels; together they must leave 17 bytes per query. types are A (1), CNAME (5), TXT (16) or AAAA (28), one drawn per packet, TXT when empty; Xray-core refuses another only at dial, here it is refused. edns0 is 0 or 512 to 4096, the UDP size an OPT record advertises. A name with an empty label or one longer than 63 bytes is refused, where Xray-core's client panics at the first query."
+      "notes": "names are the domains, each its own entry. lenLimit (0 reads 255) bounds a query's name and labelLimit (0 reads 63) its data labels; together they must leave 17 bytes per query. types are A (1), CNAME (5), TXT (16) or AAAA (28), one drawn per packet, TXT when empty; Xray-core refuses another only at dial, here it is refused. edns0 is 0 or 512 to 4096, the UDP size an OPT record advertises. A label outside ASCII goes out in Punycode, without case folding, and dots at either end are dropped; a name with an empty label or one longer than 63 bytes is refused. alphabet is the 32 different ASCII letters or digits the data is written in, in any case; empty is a-z2-7."
     },
     {
       "context": "streamSettings.finalmask.udp[].settings.resolvers[] (xdns)",
@@ -1087,7 +1139,7 @@
         "streamSettings"
       ],
       "id": "TPROXY_INBOUND",
-      "notes": "Linux transparent TCP/UDP interception only. Xray's protocol name tunnel is an alias. Firewall and policy routes remain operator-owned; no host network mutation."
+      "notes": "Xray's protocol name tunnel is an alias. With settings.followRedirect true: Linux transparent TCP/UDP interception (TPROXY) only, firewall and policy routes operator-owned, no host network mutation. Without it: a forwarder on one port sending every flow to settings.address and settings.port, listening on loopback unless settings.allowUnauthenticatedLan is true."
     },
     {
       "context": "$.inbounds[].settings (dokodemo-door)",
@@ -1098,7 +1150,26 @@
         "userLevel"
       ],
       "id": "TPROXY_SETTINGS",
-      "notes": "followRedirect must be true; network tcp/udp/tcp,udp (default tcp). Destination rewriting and REDIRECT mode are unsupported."
+      "notes": "The TPROXY form: followRedirect is true; network tcp/udp/tcp,udp (default tcp). Destination rewriting and REDIRECT mode (followRedirect without sockopt.tproxy=tproxy) are unsupported."
+    },
+    {
+      "context": "$.inbounds[].settings (dokodemo-door forwarder)",
+      "fields": [
+        "address",
+        "port",
+        "rewriteAddress",
+        "rewritePort",
+        "network",
+        "allowedNetwork",
+        "portMap",
+        "followRedirect",
+        "userLevel",
+        "allowUnauthenticatedLan",
+        "udp",
+        "allowTransparent"
+      ],
+      "id": "FORWARD_SETTINGS",
+      "notes": "Read as Xray-core v26.11.9 reads it, with followRedirect absent, null or false. address (an IP or a domain; rewriteAddress unless address is non-null) and port (a 0..65535 integer; rewritePort unless port is nonzero) are where every flow goes; an absent address is the loopback address of the family the flow arrived on, a zero port the inbound's own. network tcp, udp or both (allowedNetwork when null; default tcp). portMap's entry for the inbound's port replaces the destination host and/or port with its host:port value's nonempty parts; any other key, which could only match on another listening port, is refused, as port ranges are. udp and allowTransparent, which Xray-core does not read, are type-checked and ignored with a warning. allowUnauthenticatedLan, this core's own, permits a listener beyond loopback."
     },
     {
       "context": "$.inbounds[].streamSettings (dokodemo-door)",
@@ -1109,6 +1180,16 @@
       ],
       "id": "TPROXY_STREAM",
       "notes": "Only raw/tcp with none security."
+    },
+    {
+      "context": "$.inbounds[].streamSettings (dokodemo-door forwarder)",
+      "fields": [
+        "network",
+        "security",
+        "sockopt"
+      ],
+      "id": "FORWARD_STREAM",
+      "notes": "Only raw/tcp with none security; sockopt takes no field, and tproxy needs the TPROXY form."
     },
     {
       "context": "$.inbounds[].streamSettings.sockopt (dokodemo-door)",
@@ -1152,7 +1233,19 @@
         "value"
       ],
       "id": "LEAST_LOAD_COST",
-      "notes": "Literal substring costs only; regexp=true is unsupported."
+      "notes": "Literal substrings or regexps matched against the outbound tag; the first matching cost decides. A positive value is at most 1000; absent, null or non-positive selects Xray's automatic weight from the first decimal number in the matched text, or 1 when none parses. Invalid regexps fail closed."
+    },
+    {
+      "context": "$.outbounds[].settings.multiplex (vless, vmess)",
+      "fields": [
+        "maxInnerConns",
+        "xudpMaxInnerConns",
+        "maxReuseTimes",
+        "xudpMaxReuseTimes",
+        "xudpProxyUDP443"
+      ],
+      "id": "MULTIPLEX",
+      "notes": "Mux.Cool pools as Xray-core v26.12.22 has them. maxInnerConns and xudpMaxInnerConns, 0 to 32767, are the TCP and UDP connections one carrier holds at once, taken as they are; 0 turns that pool off, and UDP then rides the TCP pool. maxReuseTimes and xudpMaxReuseTimes are how many a carrier takes over its life, 0 meaning 1024 and none more than 65535. xudpProxyUDP443: reject (default), allow, skip. VLESS Vision refuses maxInnerConns, because its server takes only UDP there; XHTTP takes it with a warning. A pool runs up to four carriers, or as many as 512 connections need."
     },
     {
       "context": "$.outbounds[].mux",
@@ -1163,7 +1256,7 @@
         "xudpProxyUDP443"
       ],
       "id": "MUX",
-      "notes": "Enabled Mux supports VLESS, Trojan, Shadowsocks (2022 and AEAD) and VMess. Both concurrencies are int16. TCP concurrency 0 to 128 becomes 128, as in Xray-core v26.11.9, a larger one stays; negative disables TCP. XHTTP and VLESS Vision require negative TCP concurrency because the pinned server accepts only UDP children there. XUDP concurrency 0 shares TCP, negative uses native UDP, positive is taken as it is. UDP/443: reject (default), allow, skip. Each pool opens children on four parents with 1024 lifetime children each; exhausted parents finish their children, up to 16 parents in all."
+      "notes": "The setting multiplex replaced. Xray-core v26.12.22 ignores it with a warning; here it still works on VLESS and VMess unless settings.multiplex is present, and is ignored with a warning elsewhere, Trojan and Shadowsocks included, whose servers no longer take Mux. Both concurrencies are int16. TCP concurrency 0 to 128 becomes 128, as in Xray-core v26.11.9, a larger one stays; negative disables TCP. XHTTP and VLESS Vision require negative TCP concurrency because their servers accept only UDP children there, XHTTP's since v26.12.22 excepted. XUDP concurrency 0 shares TCP, negative uses native UDP, positive is taken as it is. UDP/443: reject (default), allow, skip. A carrier takes 1024 connections over its life."
     },
     {
       "context": "$.observatory",
@@ -1232,7 +1325,7 @@
         "transportLayer"
       ],
       "id": "PROXY",
-      "notes": "Legacy form with migration warning; prefer sockopt.dialerProxy. Requires nonempty tag and transportLayer=true. REALITY chains fail parsing; cycles and additional carrier constraints are validated by core compilation."
+      "notes": "Legacy form with migration warning; prefer sockopt.dialerProxy. Requires nonempty tag and transportLayer=true. Cycles and additional carrier constraints are validated by core compilation."
     },
     {
       "context": "streamSettings.finalmask.quicParams",
@@ -1276,7 +1369,29 @@
         "response"
       ],
       "id": "RAW_HEADER",
-      "notes": "type may be absent, empty or none; request and response are ignored."
+      "notes": "type may be absent, empty, none or http. With none request and response are ignored. http is Xray-core's HTTP header obfuscation on the raw transport (rawSettings wins over tcpSettings): every connection sends a request head before its first bytes, above TLS or REALITY when set, and drops the response head, at most 8192 bytes, before its first read. Vision cannot ride on it. Freedom and DNS outbounds, which dial without it, refuse it."
+    },
+    {
+      "context": "tcpSettings.header.request; rawSettings.header.request (http)",
+      "fields": [
+        "version",
+        "method",
+        "path",
+        "headers"
+      ],
+      "id": "RAW_HTTP_REQUEST",
+      "notes": "version (default 1.1) and method (default GET) are strings; path is a StringList, one entry drawn per connection, / by default; headers maps names to StringLists, one value drawn per connection and sent sorted by name. Without headers Xray-core's Chrome browser headers go out, Host drawn from www.baidu.com and www.bing.com. A null value, an empty name, or a carriage return or line feed anywhere fails."
+    },
+    {
+      "context": "tcpSettings.header.response; rawSettings.header.response (http)",
+      "fields": [
+        "version",
+        "status",
+        "reason",
+        "headers"
+      ],
+      "id": "RAW_HTTP_RESPONSE",
+      "notes": "The server's response, which the client skips whatever it holds: checked as Xray-core builds it and otherwise unused."
     },
     {
       "context": "$",
@@ -1286,24 +1401,33 @@
         "outbounds",
         "routing",
         "observatory",
+        "burstObservatory",
         "dns",
         "policy",
         "reverse",
         "remarks",
-        "meta"
+        "meta",
+        "stats",
+        "api",
+        "metrics",
+        "version",
+        "geodata",
+        "fakeDns",
+        "fakedns"
       ],
       "id": "ROOT",
-      "notes": "log is read as LOG describes, for the embedding's runtime log. reverse, the legacy reverse proxy with bridges and portals, is refused unless null, with Xray-core v26.10.31's message: it removed the feature for the VLESS reverse proxy (an outbound's reverse). remarks (a string) and meta (an object) are subscription labels, such as Remnawave's, which Xray-core does not read; they are type-checked and ignored. Missing/non-array inbounds and outbounds currently normalize to empty lists. Non-object JSON roots also normalize to an empty model. Parse success alone does not establish runtime usability."
+      "notes": "log is read as LOG describes, for the embedding's runtime log. fakeDns (or fakedns, Go reading keys case-insensitively) holds Xray-core's FakeDNS pools, used while a dns server is fakedns. stats, api, metrics, version and geodata are Xray-core apps with no runtime here: an object is accepted with a warning and ignored, any other value but null fails, as Go's decoding does; version's min and max are strings. geodata never downloads files. reverse, the legacy reverse proxy with bridges and portals, is refused unless null, with Xray-core v26.10.31's message: it removed the feature for the VLESS reverse proxy (an outbound's reverse). remarks (a string) and meta (an object) are subscription labels, such as Remnawave's, which Xray-core does not read; they are type-checked and ignored. Missing/non-array inbounds and outbounds currently normalize to empty lists. Non-object JSON roots also normalize to an empty model. Parse success alone does not establish runtime usability."
     },
     {
       "context": "$.routing",
       "fields": [
         "domainStrategy",
         "rules",
-        "balancers"
+        "balancers",
+        "domainMatcher"
       ],
       "id": "ROUTING",
-      "notes": "AsIs, IPIfNonMatch and IPOnDemand. Ordered field rules and bounded balancers only."
+      "notes": "AsIs, IPIfNonMatch and IPOnDemand. domainMatcher, which Xray-core v26.10.31 does not read, is accepted with a warning. Ordered field rules and bounded balancers only."
     },
     {
       "context": "$.routing.rules[]",
@@ -1368,10 +1492,11 @@
         "customSockopt",
         "addressPortStrategy",
         "happyEyeballs",
-        "trustedXForwardedFor"
+        "trustedXForwardedFor",
+        "tcpNoDelay"
       ],
       "id": "SOCKOPT",
-      "notes": "Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and other outbounds accept only AsIs."
+      "notes": "tcpNoDelay, which Xray-core v26.10.31 does not read, is accepted with a warning: every TCP socket has TCP_NODELAY. Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP and Hysteria resolve a domain server with it through the bootstrap resolver (not beside dialerProxy or proxySettings); other outbounds accept only AsIs."
     },
     {
       "context": "streamSettings.sockopt.customSockopt[]",
@@ -1482,10 +1607,18 @@
         "alpn",
         "pinnedPeerCertSha256",
         "verifyPeerCertByName",
-        "enableSessionResumption"
+        "enableSessionResumption",
+        "minVersion",
+        "maxVersion",
+        "cipherSuites",
+        "curvePreferences",
+        "disableSystemRoot",
+        "useSystemCA",
+        "show",
+        "echConfigList"
       ],
       "id": "TLS",
-      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
+      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
     },
     {
       "context": "$.outbounds[].settings (wireguard)",
@@ -1500,7 +1633,7 @@
         "remoteDNS"
       ],
       "id": "WIREGUARD",
-      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. Nonzero reserved bytes and chaining are unsupported."
+      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. Chaining is unsupported."
     },
     {
       "context": "$.outbounds[].settings.peers[] (wireguard)",
@@ -1522,7 +1655,7 @@
         "remoteDNS"
       ],
       "id": "MASQUE",
-      "notes": "A nonempty address and a nonzero port, as Xray-core requires. remoteDNS takes up to 8 IP addresses, scoped IPv6 ones refused; absent, null or empty means Cloudflare's 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111 and 2606:4700:4700::1001. Destination domains resolve through the tunnel with the servers of the families the tunnel has an address of, IPv6 first when it has one. Requires network masque, security tls and no chaining or Mux; every TCP and UDP flow rides a CONNECT-IP tunnel through a userspace TCP/IP stack of MTU 1280, 16 TCP and 512 UDP flows a tunnel."
+      "notes": "A nonempty address and a nonzero port, as Xray-core requires. remoteDNS takes up to 8 IP addresses, scoped IPv6 ones refused; absent, null or empty means Cloudflare's 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111 and 2606:4700:4700::1001. Destination domains resolve through the tunnel with the servers of the families the tunnel has an address of, IPv6 first when it has one. Requires network masque, security tls and no chaining or Mux; every TCP and UDP flow rides a CONNECT-IP tunnel through a userspace TCP/IP stack of MTU 1280: per tunnel 512 UDP flows and the runtime profile's TCP flows (32 LowMemory, 64 Mobile, 128 Desktop), a TCP flow past them waiting up to three seconds for a place."
     },
     {
       "context": "streamSettings.masqueSettings",
@@ -1568,10 +1701,13 @@
         "cwndMultiplier",
         "maxSendingWindow",
         "header",
-        "seed"
+        "seed",
+        "congestion",
+        "readBufferSize",
+        "writeBufferSize"
       ],
       "id": "KCP_SETTINGS",
-      "notes": "Absent or null keeps the defaults (mtu 1350, tti 50, uplinkCapacity 5, downlinkCapacity 20, cwndMultiplier 1, maxSendingWindow 2 MiB); null fields keep theirs. mtu 21..=8192, tti 10..=1000, cwndMultiplier at least 1, maxSendingWindow at least mtu. header and seed are ignored, as by Xray-core v26: mkcp-legacy masks replace them."
+      "notes": "Absent or null keeps the defaults (mtu 1350, tti 50, uplinkCapacity 5, downlinkCapacity 20, cwndMultiplier 1, maxSendingWindow 2 MiB); null fields keep theirs. mtu 21..=8192, tti 10..=1000, cwndMultiplier at least 1, maxSendingWindow at least mtu. header and seed are ignored, as by Xray-core v26: mkcp-legacy masks replace them. congestion, readBufferSize and writeBufferSize, which v26 no longer reads, are accepted with a warning."
     },
     {
       "context": "streamSettings.hysteriaSettings",
@@ -1580,7 +1716,7 @@
         "auth"
       ],
       "id": "HYSTERIA_TRANSPORT",
-      "notes": "Version 2 and bounded authentication; stock QUIC TLS/h3, default bounded BBR configuration. FinalMask Salamander, UDP noise and udpHop are supported. Other QUIC/socket overrides, fingerprints and bandwidth overrides are rejected."
+      "notes": "Version 2 and bounded authentication; stock QUIC TLS/h3, default bounded BBR configuration. FinalMask Salamander, UDP noise and udpHop are supported. A tlsSettings fingerprint is ignored with a warning, as Xray-core ignores it. Other QUIC/socket overrides and bandwidth overrides are rejected."
     },
     {
       "context": "streamSettings.finalmask.quicParams.udpHop",
@@ -1644,10 +1780,11 @@
         "alterId",
         "level",
         "email",
+        "multiplex",
         "vnext"
       ],
       "id": "VMESS",
-      "notes": "AEAD only. A non-null address is the simplified form, the server and its one user in these fields, and vnext is not read, as in Xray-core; otherwise exactly one vnext entry with one user. id is a UUID, or 1 to 30 bytes of text that name one as Xray-core's uuid.ParseString does. auto/aes-128-gcm/chacha20-poly1305; nonzero alterId rejected."
+      "notes": "AEAD only. A non-null address is the simplified form, the server and its one user in these fields, and vnext is not read, as in Xray-core; otherwise exactly one vnext entry with one user. id is a UUID, or 1 to 30 bytes of text that name one as Xray-core's uuid.ParseString does. security aes-128-gcm or chacha20-poly1305, ignoring case; every other string, none and zero included, is auto, as in Xray-core v26.11.9. alterId is ignored, as in Xray-core."
     },
     {
       "context": "$.outbounds[].settings.vnext[0] (vmess)",
@@ -1670,7 +1807,7 @@
         "email"
       ],
       "id": "VMESS_USER",
-      "notes": "UUID, supported AEAD body cipher, zero/absent alterId; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
+      "notes": "UUID; security and alterId as in the simplified form; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
     },
     {
       "context": "$.outbounds[].settings (trojan)",
@@ -1713,6 +1850,7 @@
         "reverse",
         "testpre",
         "testseed",
+        "multiplex",
         "vnext"
       ],
       "id": "VLESS",

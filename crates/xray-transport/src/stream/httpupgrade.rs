@@ -20,9 +20,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
-use super::http_headers::escape_decoded_path;
+use super::http_headers::{escape_decoded_path, write_upgrade_request};
 use super::{apply_masquerade, serialize_request, HeaderMap};
 use crate::httpupgrade_key_fallback::Refusal;
 use crate::{BoxedTransportStream, TransportError, TransportStream};
@@ -114,8 +114,7 @@ pub(crate) async fn upgrade_attempt(
         &config.host,
         &headers,
     );
-    stream
-        .write_all(&request)
+    write_upgrade_request(&mut stream, &request)
         .await
         .map_err(TransportError::Tcp)?;
 

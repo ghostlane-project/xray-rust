@@ -34,14 +34,13 @@ use std::task::{ready, Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::tcp::WriteHalf;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 use xray_transport::memory_budget::ByteBudget;
 use xray_transport::{BoxedTransportStream, RawRead};
 
 use super::relay_buffer::{RelayBuffer, PROCESS_POOL};
 use super::{
-    copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayTimeouts,
-    MAX_COPY_BUFFER_SIZE, MIN_COPY_BUFFER_SIZE,
+    copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
+    RelayTimeouts, MAX_COPY_BUFFER_SIZE, MIN_COPY_BUFFER_SIZE,
 };
 use crate::connection::ConnectionTraffic;
 
@@ -95,26 +94,23 @@ pub(crate) async fn copy_bidirectional_with_splice(
 ) -> io::Result<(u64, u64)> {
     let (mut inbound_read, mut inbound_write) = inbound.split();
     let outbound = SharedStream(Mutex::new(outbound));
-    let (activity_tx, activity_rx) = mpsc::channel(1);
-    let upload_activity = activity_tx.clone();
-    let upload = async {
-        copy_direction_with_counter(
-            &mut inbound_read,
-            &mut WriteSide(&outbound),
-            upload_activity,
-            buffer_size,
-            Some(&traffic.uplink_bytes),
-        )
-        .await
-    };
-    let download = copy_download(
+    let activity = RelayActivity::default();
+    let mut upload_write = WriteSide(&outbound);
+    let upload = std::pin::pin!(copy_direction_with_counter(
+        &mut inbound_read,
+        &mut upload_write,
+        &activity,
+        buffer_size,
+        Some(&traffic.uplink_bytes),
+    ));
+    let download = std::pin::pin!(copy_download(
         &outbound,
         &mut inbound_write,
-        activity_tx,
+        &activity,
         buffer_size,
         &traffic.downlink_bytes,
-    );
-    relay_until_done_or_idle(upload, download, activity_rx, timeouts).await
+    ));
+    relay_until_done_or_idle(upload, download, &activity, timeouts).await
 }
 
 /// The outbound stream, which both directions of the one relay task use.
@@ -940,10 +936,10 @@ mod tests {
         let result = {
             let (_read, mut write) = inbound.split();
             let counter = AtomicU64::default();
-            let (activity, _quiet) = mpsc::channel(1);
+            let activity = RelayActivity::default();
             tokio::time::timeout(
                 Duration::from_secs(10),
-                copy_download(&outbound, &mut write, activity, 128 * 1024, &counter),
+                copy_download(&outbound, &mut write, &activity, 128 * 1024, &counter),
             )
             .await
             .expect("the download ends")

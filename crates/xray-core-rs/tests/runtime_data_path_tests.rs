@@ -53,9 +53,9 @@ use xray_config::{
     VlessOutboundSettings, VlessUser,
 };
 use xray_core_rs::{
-    ConnectionState, Core, CoreError, DnsBootstrapMode, OutboundAccounting, OutboundRouter,
-    RuntimeLogConfig, RuntimeLogger, TcpOutbound, TunMtu, TunRuntimeOptions, TunRuntimeProfile,
-    VlessTcpOutbound,
+    ConnectionState, Core, CoreError, DnsBootstrapMode, FakeIpStore, OutboundAccounting,
+    OutboundRouter, RuntimeLogConfig, RuntimeLogger, TcpOutbound, TunMtu, TunRuntimeOptions,
+    TunRuntimeProfile, VlessTcpOutbound,
 };
 use xray_proxy::inbound::{
     encode_socks5_udp_datagram, parse_socks5_udp_datagram, SocksAccount, SocksInboundAuth,
@@ -71,6 +71,7 @@ use xray_transport::{
 };
 use xray_tun::{TunEndpoint, TunError, TunStats};
 
+mod loopback_ports;
 #[path = "runtime_data_path_tests/tun_admission.rs"]
 mod tun_admission;
 
@@ -78,8 +79,12 @@ mod tun_admission;
 mod access_log;
 #[path = "runtime_data_path_tests/blackhole.rs"]
 mod blackhole;
+#[path = "runtime_data_path_tests/chain_udp_dns.rs"]
+mod chain_udp_dns;
 #[path = "runtime_data_path_tests/dns_use_system.rs"]
 mod dns_use_system;
+#[path = "runtime_data_path_tests/fake_dns_split.rs"]
+mod fake_dns_split;
 #[path = "runtime_data_path_tests/finalmask_filter.rs"]
 mod finalmask_filter;
 #[path = "runtime_data_path_tests/freedom_domain_strategy.rs"]
@@ -94,6 +99,10 @@ mod http_inbound;
 mod loopback_outbound;
 #[path = "runtime_data_path_tests/masque_tun.rs"]
 mod masque_tun;
+#[path = "runtime_data_path_tests/network_change.rs"]
+mod network_change;
+#[path = "runtime_data_path_tests/proxy_protocol.rs"]
+mod proxy_protocol;
 #[path = "runtime_data_path_tests/routing_attributes.rs"]
 mod routing_attributes;
 #[path = "runtime_data_path_tests/routing_origin.rs"]
@@ -157,6 +166,7 @@ fn vless_outbound(security: StreamSecurity, server: TargetAddr, port: u16) -> Ou
         tag: Some("proxy".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport: StreamTransport::Raw,
             security,
@@ -170,6 +180,7 @@ fn vless_outbound(security: StreamSecurity, server: TargetAddr, port: u16) -> Ou
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -196,6 +207,7 @@ fn freedom_outbound() -> OutboundConfig {
         tag: Some("direct".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -209,6 +221,7 @@ fn freedom_outbound() -> OutboundConfig {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -223,6 +236,7 @@ fn dns_outbound(settings: DnsOutboundSettings) -> OutboundConfig {
         tag: Some("dns-out".to_owned()),
         proxy_settings: None,
         stream: StreamSettings {
+            tcp_proxy_protocol: None,
             network: Network::Tcp,
             transport: StreamTransport::Raw,
             security: StreamSecurity::None,
@@ -236,6 +250,7 @@ fn dns_outbound(settings: DnsOutboundSettings) -> OutboundConfig {
             udp_realm: None,
             udp_xicmp: None,
             udp_salamander: None,
+            raw_http_header: None,
             udp_sudoku: None,
             udp_noise: None,
             socket_options: None,
@@ -278,6 +293,7 @@ fn config_with_outbound(outbound: OutboundConfig) -> CoreConfig {
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -503,6 +519,7 @@ fn runtime_config_with_freedom_outbound() -> CoreConfig {
         default_outbound_tag: Some("direct".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -515,6 +532,13 @@ fn runtime_socks_config_with_level_0_policy(policy: PolicyLevelConfig) -> CoreCo
         system: Default::default(),
     };
     config
+}
+
+/// A store of its own for a core this binary starts with fake IP. The tests
+/// share one process, and through the process-wide store a core would adopt
+/// the fake-IP mappings another test's core left.
+fn own_fake_ip_store() -> FakeIpStore {
+    FakeIpStore::new()
 }
 
 /// Fake IP allocation starts at a random point of the pool, so a test can
@@ -543,6 +567,7 @@ fn runtime_tun_config_with_freedom_outbound() -> CoreConfig {
         default_outbound_tag: Some("direct".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -603,6 +628,7 @@ fn runtime_listener_config_with_dns_outbound(
             ..RoutingConfig::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: DnsConfig::default(),
         policy: PolicyConfig::default(),
     }
@@ -644,6 +670,7 @@ fn runtime_tun_config_with_routed_freedom_outbound(unused_proxy_port: u16) -> Co
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -681,6 +708,27 @@ fn runtime_tun_config_with_fake_ip_route_only_http_sniffing(unused_proxy_port: u
         pool_size: 32_768,
         ttl: 60,
     });
+    config.dns.hosts = DomainHostIndex::from_iter([(
+        DomainMatcher::Full("routed.example".to_owned()),
+        DnsHostTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+    )]);
+    config
+}
+
+/// HTTP sniffing on TUN with only `routed.example` routed to the freedom
+/// outbound, which reaches it at the loopback address; the default outbound
+/// is a dead proxy.
+fn runtime_tun_config_with_http_sniffing(unused_proxy_port: u16, route_only: bool) -> CoreConfig {
+    let mut config = runtime_tun_config_with_routed_freedom_outbound(unused_proxy_port);
+    config.inbounds[0].sniffing = Some(InboundSniffingConfig {
+        enabled: true,
+        dest_override: vec![SniffingDestination::Http],
+        metadata_only: false,
+        route_only,
+        ..Default::default()
+    });
+    config.routing.rules[0].domain_matchers =
+        Some(compile_domain_matchers(&[DomainMatcher::Full("routed.example".to_owned())]).unwrap());
     config.dns.hosts = DomainHostIndex::from_iter([(
         DomainMatcher::Full("routed.example".to_owned()),
         DnsHostTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -817,6 +865,7 @@ fn runtime_tun_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig {
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -841,6 +890,7 @@ fn runtime_socks_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig 
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -894,6 +944,7 @@ fn runtime_tun_config_with_tls_vision_vless_domain_server(
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -924,6 +975,7 @@ fn runtime_tun_config_with_reality_vision_vless_server(port: u16) -> CoreConfig 
         default_outbound_tag: Some("proxy".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -977,6 +1029,7 @@ fn runtime_config_with_routed_freedom_outbound(unused_proxy_port: u16) -> CoreCo
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1021,6 +1074,7 @@ fn runtime_config_with_domain_routed_freedom_outbound(unused_proxy_port: u16) ->
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1093,6 +1147,7 @@ fn runtime_config_with_ip_routed_freedom_outbound(unused_proxy_port: u16) -> Cor
             ..Default::default()
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1141,6 +1196,7 @@ fn runtime_config_with_ip_if_non_match_routed_freedom_outbound(
             domain_strategy: RoutingDomainStrategy::IpIfNonMatch,
         },
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1165,6 +1221,7 @@ fn runtime_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig {
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1189,6 +1246,7 @@ fn runtime_http_config_with_vless_server(vless_addr: SocketAddr) -> CoreConfig {
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1213,6 +1271,7 @@ fn runtime_config_with_vless_domain_server(domain: &str, port: u16) -> CoreConfi
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1248,6 +1307,7 @@ fn runtime_config_with_tls_vless_domain_server(
         default_outbound_tag: None,
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     }
@@ -1381,6 +1441,7 @@ fn selects_default_outbound_tag_when_present() {
         default_outbound_tag: Some("proxy".to_owned()),
         routing: RoutingConfig::default(),
         observatory: None,
+        burst_observatory: None,
         dns: Default::default(),
         policy: Default::default(),
     };
@@ -2885,6 +2946,24 @@ async fn tun_tcp_timings_stay_zero_when_collection_disabled() {
 }
 
 #[tokio::test]
+async fn tun_path_counters_count_loop_turns_and_stack_polls() {
+    let stats = timeout(
+        Duration::from_secs(2),
+        run_tun_tcp_freedom_echo_scenario_with_options(TunRuntimeOptions::default()),
+    )
+    .await
+    .unwrap();
+
+    // The SYN, the handshake ACK and the payload each wake the loop, and each
+    // reaches a stack poll; the packets here bypass any fd pump.
+    assert!(stats.inbound_packets >= 3, "{stats:?}");
+    assert!(stats.tun_loop_turns >= 3, "{stats:?}");
+    assert!(stats.tun_stack_polls >= 3, "{stats:?}");
+    assert_eq!(stats.tun_fd_read_calls, 0);
+    assert_eq!(stats.tun_fd_write_calls, 0);
+}
+
+#[tokio::test]
 async fn tun_tcp_timings_record_when_collection_enabled() {
     let stats = timeout(
         Duration::from_secs(2),
@@ -3012,6 +3091,48 @@ async fn tun_replies_to_ipv6_icmp_echo_request() {
     timeout(Duration::from_secs(2), run_tun_icmpv6_echo_scenario())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn tun_icmpv6_parameter_problem_points_to_the_quoted_next_header() {
+    let mut core = Core::new(runtime_tun_config_with_freedom_outbound()).unwrap();
+    core.start().await.unwrap();
+
+    let source = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+    let destination = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+    // An unsupported Fragment header, an experimental protocol directly
+    // after IPv6, and that same protocol after Hop-by-Hop with PadN.
+    for (next_header, payload, expected_offset) in [
+        (44, [17, 0, 0, 1, 0, 0, 0, 1, 0xc0, 0, 0, 7, 0, 16, 0, 1], 6),
+        (253, [0xab; 16], 6),
+        (0, [253, 0, 1, 4, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8], 40),
+    ] {
+        let mut original = vec![0u8; 40];
+        original[0] = 0x60;
+        original[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        original[6] = next_header;
+        original[7] = 64;
+        original[8..24].copy_from_slice(&source.octets());
+        original[24..40].copy_from_slice(&destination.octets());
+        original.extend_from_slice(&payload);
+        let original = Bytes::from(original);
+        core.tun().push_inbound(original.clone()).await.unwrap();
+
+        let reply = poll_tun_outbound_until(core.tun(), |p| {
+            p.len() >= 48 && p[6] == ICMPV6_PROTOCOL && p[40] == 4
+        })
+        .await;
+        let icmp = &reply[40..];
+        assert_eq!(icmp[1], 1);
+        assert_eq!(
+            ipv6_transport_checksum(destination, source, ICMPV6_PROTOCOL, icmp),
+            0
+        );
+        let offset = u32::from_be_bytes(icmp[4..8].try_into().unwrap()) as usize;
+        assert_eq!(offset, expected_offset);
+        assert_eq!(&icmp[8..], original.as_ref());
+    }
+    core.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -3388,6 +3509,64 @@ async fn tun_dns_proxy_forwards_udp_wire_response_from_local_anchor() {
         .unwrap();
 }
 
+/// Xray-core's `localhost` server answers addresses only. Another question
+/// must reach the next upstream, not end the proxy's walk with an empty
+/// NOERROR from the platform resolver.
+#[tokio::test]
+async fn tun_dns_proxy_asks_the_next_upstream_what_localhost_cannot_answer() {
+    timeout(Duration::from_secs(2), async {
+        // The trailing bytes tell the upstream's answer from an empty one.
+        let (upstream, upstream_handle) = spawn_udp_dns_responder(4).await;
+        let mut config = runtime_tun_config_with_freedom_outbound();
+        config.dns.servers = vec![
+            tagged_dns_server_with_transport(
+                DnsServerEndpoint::Domain {
+                    domain: "localhost".to_owned(),
+                    port: 53,
+                },
+                "dns-local",
+                xray_config::DnsServerTransport::System,
+            ),
+            DnsServerConfig::Ip(upstream),
+        ];
+        let mut core = Core::new(config).unwrap();
+        core.start().await.unwrap();
+
+        let client_addr = Ipv4Addr::new(10, 10, 0, 2);
+        let anchor = Ipv4Addr::new(198, 18, 0, 1);
+        let client_port = 53_033;
+        // SRV, which the platform resolver cannot answer.
+        let query = build_dns_query(0x2233, "_sip._udp.proxy.example", 33, 1);
+        let mut expected = query.clone();
+        expected[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+        expected.extend_from_slice(&[0x5a; 4]);
+        core.tun()
+            .push_inbound(Bytes::from(ipv4_udp_packet(
+                client_addr,
+                client_port,
+                anchor,
+                53,
+                &query,
+            )))
+            .await
+            .unwrap();
+
+        let reply = poll_tun_outbound_until(core.tun(), |packet| {
+            ipv4_udp_payload(packet) == Some(expected.as_slice())
+        })
+        .await;
+        assert_ipv4_udp_packet(&reply, anchor, 53, client_addr, client_port, &expected);
+
+        core.stop().await.unwrap();
+        timeout(Duration::from_secs(1), upstream_handle)
+            .await
+            .unwrap()
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn tun_tcp_in_pool_unmapped_route_only_dials_the_sniffed_http_host() {
     timeout(
@@ -3396,6 +3575,21 @@ async fn tun_tcp_in_pool_unmapped_route_only_dials_the_sniffed_http_host() {
     )
     .await
     .unwrap();
+}
+
+/// An app that connects to an address it looked up itself, by its own DoH
+/// or from a cache, is routed by the host it names, as Xray-core routes it,
+/// and dials that address under `routeOnly` or the host without it.
+#[tokio::test]
+async fn tun_tcp_to_an_ip_address_routes_by_the_sniffed_http_host() {
+    for route_only in [true, false] {
+        timeout(
+            Duration::from_secs(3),
+            run_tun_tcp_ip_address_http_sniffing_scenario(route_only),
+        )
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4156,8 +4350,10 @@ async fn tun_udp_client_reaches_echo_target_through_vless_udp_outbound() {
 
 #[tokio::test]
 async fn tun_vless_xudp_drops_an_oversize_first_datagram_and_opens_with_the_next() {
+    const PAYLOAD: &[u8] = &[0xa5; 8192];
+
     timeout(Duration::from_secs(2), async {
-        let (vless_addr, vless_handle) = spawn_fake_vless_xudp_server().await;
+        let (vless_addr, vless_handle) = spawn_fake_vless_xudp_server_for_payload(PAYLOAD).await;
         let echo_port = allocate_unused_loopback_port();
         let mut core = Core::with_tun_runtime_options(
             runtime_tun_config_with_vless_server(vless_addr),
@@ -4188,14 +4384,10 @@ async fn tun_vless_xudp_drops_an_oversize_first_datagram_and_opens_with_the_next
         assert_eq!((icmp[20], icmp[21]), (3, 4));
         assert_eq!(icmp[26..28], (8192u16 + 28).to_be_bytes());
 
-        core.tun()
-            .push_inbound(datagram(b"hello tun vless xudp"))
-            .await
-            .unwrap();
-        poll_tun_outbound_until(core.tun(), |packet| {
-            ipv4_udp_payload(packet).is_some_and(|payload| payload == b"hello tun vless xudp")
-        })
-        .await;
+        core.tun().push_inbound(datagram(PAYLOAD)).await.unwrap();
+        let reply =
+            poll_tun_outbound_until(core.tun(), |packet| ipv4_udp_payload(packet).is_some()).await;
+        assert_eq!(ipv4_udp_payload(&reply), Some(PAYLOAD));
         let stats = core.tun().stats().await;
         assert_eq!(stats.udp_oversize_datagrams, 1);
         assert_eq!(stats.udp_remote_write_errors, 0);
@@ -4234,6 +4426,16 @@ async fn tun_regular_vision_udp443_is_rejected_with_icmp() {
     timeout(
         Duration::from_secs(2),
         run_tun_regular_vision_udp443_rejection_scenario(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tun_regular_vision_udp443_is_rejected_beside_a_full_cone_leg() {
+    timeout(
+        Duration::from_secs(2),
+        run_tun_regular_vision_udp443_beside_a_leg_scenario(),
     )
     .await
     .unwrap();
@@ -5907,7 +6109,8 @@ async fn run_tun_tcp_in_pool_unmapped_route_only_http_sniffing_scenario() {
     let mut core = Core::new(runtime_tun_config_with_fake_ip_route_only_http_sniffing(
         allocate_unused_loopback_port(),
     ))
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let mut client = TunTcpClient::new();
@@ -5933,9 +6136,40 @@ async fn run_tun_tcp_in_pool_unmapped_route_only_http_sniffing_scenario() {
         .unwrap();
 }
 
+async fn run_tun_tcp_ip_address_http_sniffing_scenario(route_only: bool) {
+    let (echo_addr, echo_handle) = spawn_echo_server().await;
+    let mut core = Core::new(runtime_tun_config_with_http_sniffing(
+        allocate_unused_loopback_port(),
+        route_only,
+    ))
+    .unwrap();
+    core.start().await.unwrap();
+
+    let mut client = TunTcpClient::new();
+    client.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, echo_addr.port())));
+    pump_tun_until(&mut client, core.tun(), TunTcpClient::may_send).await;
+    let request = b"GET / HTTP/1.1\r\nHost: routed.example\r\n\r\n";
+    client.send_payload(request);
+    let mut received = Vec::new();
+    pump_tun_until(&mut client, core.tun(), |client| {
+        received.extend_from_slice(&client.recv_available());
+        received.len() >= request.len()
+    })
+    .await;
+    assert_eq!(received, request);
+
+    core.stop().await.unwrap();
+    timeout(Duration::from_secs(1), echo_handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn run_tun_in_pool_unmapped_quic_sniffing_to_dns_outbound_scenario() {
     let mut core =
-        Core::new(runtime_tun_config_with_fake_ip_quic_sniffing_routed_to_dns_outbound()).unwrap();
+        Core::new(runtime_tun_config_with_fake_ip_quic_sniffing_routed_to_dns_outbound())
+            .unwrap()
+            .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -5971,7 +6205,8 @@ async fn run_tun_fake_dns_udp_domain_routing_scenario() {
             addr: echo_addr,
         }),
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -6100,7 +6335,8 @@ async fn run_tun_fake_dns_static_only_udp_freedom_scenario() {
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let fake_ip = request_tun_fake_ip(&core, 53_020, "mobile-udp.example").await;
@@ -6154,7 +6390,8 @@ async fn run_tun_fake_dns_static_only_ipv6_udp_freedom_scenario() {
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let fake_ip = request_tun_fake_ip(&core, 53_024, "mobile-udp-v6.example").await;
@@ -6208,7 +6445,8 @@ async fn run_tun_fake_dns_static_only_tcp_freedom_scenario() {
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let fake_ip = request_tun_fake_ip(&core, 53_021, "mobile-tcp.example").await;
@@ -6260,7 +6498,8 @@ async fn run_tun_fake_dns_domain_upstream_vless_scenario() {
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let fake_ip = request_tun_fake_ip(&core, 53_022, "www.example.com").await;
@@ -6325,7 +6564,8 @@ async fn run_tun_fake_dns_static_only_vless_remote_resolution_scenario() {
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let fake_ip = request_tun_fake_ip(&core, 53_023, domain).await;
@@ -6389,7 +6629,9 @@ async fn request_tun_fake_ip(core: &Core, client_port: u16, domain: &str) -> Ipv
 async fn run_tun_fake_dns_https_nodata_scenario() {
     let unused_proxy_port = allocate_unused_loopback_port();
     let config = runtime_tun_config_with_fake_ip_domain_routed_freedom_outbound(unused_proxy_port);
-    let mut core = Core::new(config).unwrap();
+    let mut core = Core::new(config)
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -6427,7 +6669,9 @@ async fn run_tun_fake_dns_full_pool_fail_closed_scenario() {
     let fake_ip = config.dns.fake_ip.as_mut().unwrap();
     fake_ip.ipv4_pool = IpCidr::new(IpAddr::V4(Ipv4Addr::new(198, 19, 0, 1)), 32).unwrap();
     fake_ip.pool_size = 1;
-    let mut core = Core::new(config).unwrap();
+    let mut core = Core::new(config)
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -7182,7 +7426,9 @@ async fn run_core_wide_fake_dns_socks_to_http_scenario() {
         DomainMatcher::Full(domain.to_owned()),
         DnsHostTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     );
-    let mut core = Core::new(config).unwrap();
+    let mut core = Core::new(config)
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let mut dns_client = TcpStream::connect(core.inbound_addr(Some("socks-in")).unwrap())
@@ -7303,7 +7549,8 @@ async fn run_tun_dns_outbound_fake_ip_domain_scenario(strategy: RoutingDomainStr
             addr: upstream,
         }),
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
     let fake_ip = request_tun_fake_ip(&core, 53_056, domain).await;
     core.tun()
@@ -7383,7 +7630,8 @@ async fn run_tun_dns_outbound_tcp_fake_ip_domain_scenario(strategy: RoutingDomai
             addr: upstream,
         }),
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
     let fake_ip = request_tun_fake_ip(&core, 53_058, domain).await;
     let mut client = TunTcpClient::new();
@@ -7720,6 +7968,108 @@ async fn run_tun_dns_proxy_udp_scenario() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Both sides of the TUN DNS proxy must use the same HTTP/2 upstream. The
+/// default outbound refuses connections. Only the routed server's tag can
+/// reach freedom, while the local server must bypass the default entirely.
+#[tokio::test]
+async fn tun_dns_proxy_h2c_forwards_udp_and_tcp_on_one_connection() {
+    for (scheme, tag) in [("h2c", "via-route"), ("h2c+local", "local")] {
+        timeout(Duration::from_secs(8), run_tun_h2c_scenario(scheme, tag))
+            .await
+            .unwrap_or_else(|_| panic!("TUN DNS over {scheme} timed out"));
+    }
+}
+
+async fn run_tun_h2c_scenario(scheme: &str, tag: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = serde_json::json!({
+        "inbounds": [{"protocol": "tun", "tag": "tun-in"}],
+        "outbounds": [
+            {"tag": "blocked", "protocol": "blackhole"},
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["via-route"], "outboundTag": "direct"}]},
+        "dns": {"servers": [{"address": format!("{scheme}://{addr}/dns-query?source=tun"), "tag": tag}]}
+    });
+    let config = parse_xray_json(&config.to_string()).unwrap().config;
+    let mut core = Core::new(config).unwrap();
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut h2 = h2::server::handshake(stream).await.unwrap();
+        let mut requests = 0;
+        while let Some(Ok((request, mut respond))) = h2.accept().await {
+            assert_eq!(request.method(), http::Method::POST);
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                "/dns-query?source=tun"
+            );
+            assert_eq!(
+                request.uri().authority().unwrap().as_str(),
+                addr.to_string()
+            );
+            let mut body = request.into_body();
+            let mut query = Vec::new();
+            loop {
+                tokio::select! {
+                    next = body.data() => match next {
+                        None => break,
+                        Some(bytes) => query.extend_from_slice(&bytes.unwrap()),
+                    },
+                    _ = h2.accept() => panic!("DNS request ended before its body"),
+                }
+            }
+            requests += 1;
+            assert_eq!(query, build_dns_query(requests, "clear.example", 65, 1));
+            query[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            let response = http::Response::builder()
+                .header("content-type", "application/dns-message")
+                .body(())
+                .unwrap();
+            respond
+                .send_response(response, false)
+                .unwrap()
+                .send_data(Bytes::from(query), true)
+                .unwrap();
+        }
+        requests
+    });
+    core.start().await.unwrap();
+    let anchor = Ipv4Addr::new(198, 18, 0, 1);
+    let host = Ipv4Addr::new(10, 10, 0, 2);
+    let mut query = build_dns_query(1, "clear.example", 65, 1);
+    core.tun()
+        .push_inbound(Bytes::from(ipv4_udp_packet(
+            host, 53011, anchor, 53, &query,
+        )))
+        .await
+        .unwrap();
+    query[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+    let reply = poll_tun_outbound_until(core.tun(), |packet| {
+        ipv4_udp_payload(packet) == Some(query.as_slice())
+    })
+    .await;
+    assert_ipv4_udp_packet(&reply, anchor, 53, host, 53011, &query);
+    let mut client = TunTcpClient::new();
+    client.connect(SocketAddr::from((anchor, 53)));
+    pump_tun_until(&mut client, core.tun(), TunTcpClient::may_send).await;
+    let query = build_dns_query(2, "clear.example", 65, 1);
+    let mut frame = (query.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&query);
+    client.send_payload(&frame);
+    let mut received = Vec::new();
+    pump_tun_until(&mut client, core.tun(), |client| {
+        received.extend_from_slice(&client.recv_available());
+        received.len() >= frame.len()
+    })
+    .await;
+    frame[4..6].copy_from_slice(&0x8180_u16.to_be_bytes());
+    assert_eq!(received, frame);
+    core.stop().await.unwrap();
+    drop(core);
+    assert_eq!(upstream.await.unwrap(), 2);
 }
 
 async fn run_tun_dns_proxy_udp_to_local_tcp_scenario() {
@@ -8078,6 +8428,44 @@ async fn send_tun_dns_udp_query(
     .await;
     assert_ipv4_udp_packet(&reply, anchor, 53, client_addr, client_port, expected);
     ipv4_udp_payload(&reply).unwrap().to_vec()
+}
+
+#[tokio::test]
+async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
+    let config = r#"{
+        "inbounds":[{"protocol":"tun","tag":"tun-in"}],
+        "outbounds":[
+            {"protocol":"blackhole","tag":"block"},
+            {"protocol":"dns","tag":"dns-out","settings":{"rules":[{"action":"return","rCode":3}]}}
+        ],
+        "routing":{"rules":[{"port":53,"outboundTag":"dns-out"}]}
+    }"#;
+    let mut core = Core::new(parse_xray_json(config).unwrap().config).unwrap();
+    core.start().await.unwrap();
+
+    let client = Ipv4Addr::new(10, 10, 0, 2);
+    let anchor = Ipv4Addr::new(198, 18, 0, 1);
+    // Removing the DNS rule also clears the router's DNS prefilter. The
+    // existing socket must still reach dns-out (NXDOMAIN). A new socket
+    // reaches the unconfigured local DNS anchor (SERVFAIL).
+    for (id, port, rcode) in [(1, 49_371, 3), (2, 49_371, 3), (3, 49_372, 2)] {
+        if id == 2 {
+            core.replace_routing_policy(Default::default()).unwrap();
+        }
+        let query = build_dns_a_query(id, "policy.example");
+        core.tun()
+            .push_inbound(Bytes::from(ipv4_udp_packet(
+                client, port, anchor, 53, &query,
+            )))
+            .await
+            .unwrap();
+        let reply = poll_tun_outbound_until(core.tun(), |p| ipv4_udp_payload(p).is_some()).await;
+        let payload = ipv4_udp_payload(&reply).unwrap();
+        assert_ipv4_udp_packet(&reply, anchor, 53, client, port, payload);
+        assert_eq!(payload[..2], id.to_be_bytes());
+        assert_eq!(payload[3] & 15, rcode, "query {id}");
+    }
+    core.stop().await.unwrap();
 }
 
 async fn run_tun_dns_proxy_udp_to_routed_tcp_scenario() {
@@ -9899,7 +10287,9 @@ async fn run_tun_fake_dns_tcp_scenario(dns_destination: Ipv4Addr) {
         pool_size: 32_768,
         ttl: 60,
     });
-    let mut core = Core::new(config).unwrap();
+    let mut core = Core::new(config)
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let dns_endpoint = SocketAddr::from((dns_destination, 53));
@@ -9988,7 +10378,8 @@ async fn run_tun_fake_dns_udp_resolved_ip_routed_freedom_scenario(strategy: Rout
             ..TunRuntimeOptions::default()
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
 
     let client_addr = Ipv4Addr::new(10, 10, 0, 2);
@@ -10236,6 +10627,47 @@ async fn run_tun_regular_vision_udp443_rejection_scenario() {
     core.stop().await.unwrap();
 }
 
+/// The same port first sends to another port, which Vision carries over
+/// XUDP: that destination becomes the port's full-cone leg, and UDP/443
+/// from the port is still refused on its own.
+async fn run_tun_regular_vision_udp443_beside_a_leg_scenario() {
+    let (client_config, _server_config) = tls_test_configs();
+    let vless_addr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        allocate_unused_loopback_port(),
+    );
+    let resolver = StaticDnsResolver {
+        domain: "vless.test",
+        addr: vless_addr,
+    };
+    let config = runtime_tun_config_with_tls_vision_vless_domain_server(
+        "vless.test",
+        vless_addr.port(),
+        "vless.test",
+    );
+    let dialer =
+        TransportDialer::with_tls_connector(TlsConnector::with_pinned_client_config(client_config));
+    let mut core = Core::with_runtime_dependencies_and_tun_options(
+        config,
+        Arc::new(resolver),
+        Arc::new(dialer),
+        TunRuntimeOptions::default(),
+    )
+    .unwrap();
+    core.start().await.unwrap();
+
+    let client_addr = Ipv4Addr::new(10, 10, 0, 2);
+    for port in [5000, 443] {
+        let request = ipv4_udp_packet(client_addr, 49156, Ipv4Addr::LOCALHOST, port, b"hello");
+        core.tun().push_inbound(Bytes::from(request)).await.unwrap();
+    }
+    let reply = poll_tun_outbound_until(core.tun(), is_ipv4_icmp_port_unreachable).await;
+    assert_eq!(&reply[16..20], &client_addr.octets());
+    let stats = core.tun().stats().await;
+    assert_eq!(stats.udp_vision_udp443_rejections, 1);
+    core.stop().await.unwrap();
+}
+
 async fn run_tun_regular_vision_udp443_rejection_storm_scenario() {
     const FLOW_COUNT: usize = 256;
 
@@ -10451,7 +10883,9 @@ async fn run_socks_mapped_fake_ip_http_sniffing_precedence_scenario() {
         domain: mapped_domain,
         addr: echo_addr,
     };
-    let mut core = Core::with_dns_resolver(config, Arc::new(resolver)).unwrap();
+    let mut core = Core::with_dns_resolver(config, Arc::new(resolver))
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
     let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
 
@@ -10502,7 +10936,9 @@ async fn run_socks_in_pool_unmapped_route_only_http_sniffing_scenario() {
         DomainMatcher::Full("routed.example".to_owned()),
         DnsHostTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     )]);
-    let mut core = Core::new(config).unwrap();
+    let mut core = Core::new(config)
+        .unwrap()
+        .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
     let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
 

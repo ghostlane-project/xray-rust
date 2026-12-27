@@ -1,4 +1,5 @@
 use crate::client::{Stop, IP_PACKET_QUEUE};
+use ghostlane_atomic64::AtomicU64;
 use gotatun::{
     packet::{Ip, Packet, PacketBufPool},
     tun::{IpRecv, IpSend, MtuWatcher},
@@ -21,6 +22,62 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard closed")
 }
 
+/// The device's outgoing path from one end to the other, for a stopping
+/// client to wait until it is empty: the inner packets [`IpRx`] handed to the
+/// device, and the data datagrams [`Udp`] sent, one for each. A packet the
+/// device drops leaves the second count short for good; the wait has a
+/// deadline for that.
+#[derive(Default)]
+pub(crate) struct Outgoing {
+    /// Inner packets handed to the device, added once per batch.
+    taken: AtomicU64,
+    /// Data datagrams that carry a packet, added once per datagram.
+    sent: AtomicU64,
+    /// `taken` is final: the stack's channel is closed and empty.
+    drained: AtomicBool,
+    /// A stopping client waits on `wake`: only then does a send ring it.
+    waiting: AtomicBool,
+    wake: Notify,
+}
+impl Outgoing {
+    /// The datagram that WireGuard's transport data message with `len`
+    /// bytes is: longer than an empty keepalive (32 bytes), so it carries
+    /// an inner packet.
+    fn carries_packet(datagram: &[u8]) -> bool {
+        datagram.first() == Some(&4) && datagram.len() > 32
+    }
+    fn sent_one(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        if self.waiting.load(Ordering::Relaxed) {
+            self.wake.notify_waiters();
+        }
+    }
+    /// What was handed to the device and not sent yet; `None` while the
+    /// stack may still hand over more.
+    fn in_flight(&self) -> Option<u64> {
+        self.drained.load(Ordering::Acquire).then(|| {
+            self.taken
+                .load(Ordering::Acquire)
+                .saturating_sub(self.sent.load(Ordering::Acquire))
+        })
+    }
+    /// Waits until the stack's channel is closed and empty and every packet
+    /// handed to the device has left as a datagram. A wake the relaxed flag
+    /// misses costs at most the 2 ms of the look again.
+    pub(crate) async fn flushed(&self) {
+        self.waiting.store(true, Ordering::Release);
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight() == Some(0) {
+                return;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(2), notified).await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Factory {
     pub(crate) ipv4: bool,
@@ -31,6 +88,9 @@ pub(crate) struct Factory {
     pub(crate) carrier: watch::Sender<Option<Arc<Sockets>>>,
     /// `finalmask.udp`, which takes one socket to the one peer.
     pub(crate) masks: Option<Masks>,
+    /// Xray-core's `reserved`: bytes 1..3 of every datagram sent.
+    pub(crate) reserved: Option<[u8; 3]>,
+    pub(crate) outgoing: Arc<Outgoing>,
 }
 /// A published carrier: a socket per enabled family, or one socket under
 /// `finalmask.udp` to the one peer.
@@ -53,6 +113,8 @@ pub(crate) struct Udp {
     receiving: Option<Arc<Sockets>>,
     previous: Option<(Arc<Sockets>, tokio::time::Instant)>,
     stop: Stop,
+    reserved: Option<[u8; 3]>,
+    outgoing: Arc<Outgoing>,
 }
 impl Factory {
     /// Publish a complete, protected socket set in one step. The engine and its
@@ -150,6 +212,8 @@ impl UdpTransportFactory for Factory {
             receiving: None,
             previous: None,
             stop: self.stop.clone(),
+            reserved: self.reserved,
+            outgoing: self.outgoing.clone(),
         };
         Ok((udp.clone(), udp))
     }
@@ -163,6 +227,26 @@ impl UdpSend for Udp {
         16
     }
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
+        // A transport data message with an inner IP packet in it.
+        let carries = Outgoing::carries_packet(&packet);
+        let result = self.send_datagram(packet, destination).await;
+        if carries {
+            // Sent or failed, it has left the device's path.
+            self.outgoing.sent_one();
+        }
+        result
+    }
+}
+impl Udp {
+    async fn send_datagram(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
+        // Xray-core's `bind.Send` writes `reserved` over bytes 1..3 of every
+        // datagram longer than three bytes, inside any mask, after the engine
+        // computed mac1 over the zeros.
+        if let Some(reserved) = self.reserved {
+            if let Some(bytes) = packet.get_mut(1..4) {
+                bytes.copy_from_slice(&reserved);
+            }
+        }
         // The ready path must retain Tokio's cooperative scheduling budget.
         // Register a cancellation waiter only when sending actually blocks.
         tokio::task::consume_budget().await;
@@ -214,6 +298,26 @@ impl UdpSend for Udp {
         }
     }
 }
+/// How long a carrier that failed to receive is left alone before it is read
+/// again: as long as wireguard-go waits.
+const RECEIVE_RETRY: std::time::Duration = std::time::Duration::from_millis(333);
+
+impl Udp {
+    /// Waits until a carrier whose receive failed can be read again; fails when
+    /// the tunnel has ended, and for no other reason. The engine takes an error
+    /// for the tunnel's end and never reads a carrier after it, not even the
+    /// one a change of network opens.
+    async fn read_again(&self, error: &io::Error) -> io::Result<()> {
+        if xray_transport::concerns_one_datagram(error) {
+            return Ok(());
+        }
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(closed()),
+            _ = tokio::time::sleep(RECEIVE_RETRY) => Ok(()),
+        }
+    }
+}
+
 impl UdpRecv for Udp {
     type RecvManyBuf = ();
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
@@ -278,10 +382,19 @@ impl UdpRecv for Udp {
                         }
                     }
                     std::task::Poll::Pending
-                }) => break result?,
+                }) => match result {
+                    Ok(received) => break received,
+                    Err(error) => self.read_again(&error).await?,
+                },
             }
         };
         packet.truncate(n);
+        // Xray-core's bind clears bytes 1..3 of every datagram longer than
+        // three bytes, `reserved` set or not, before WireGuard reads it: a
+        // peer may echo its client id there, and mac1 covers those bytes.
+        if let Some(bytes) = packet.get_mut(1..4) {
+            bytes.fill(0);
+        }
         Ok((packet, source))
     }
 }
@@ -295,6 +408,7 @@ pub(crate) struct IpRx {
     pub(crate) mtu: u16,
     pub(crate) stop: Stop,
     pub(crate) wake: Arc<Notify>,
+    pub(crate) outgoing: Arc<Outgoing>,
 }
 impl IpSend for IpTx {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
@@ -317,8 +431,14 @@ impl IpRecv for IpRx {
             count = self.rx.recv_many(&mut self.batch, IP_PACKET_QUEUE) => count,
         };
         if count == 0 {
+            // The stack closed its channel, and all it sent is handed over.
+            self.outgoing.drained.store(true, Ordering::Release);
+            self.outgoing.wake.notify_waiters();
             return Err(closed());
         }
+        self.outgoing
+            .taken
+            .fetch_add(count as u64, Ordering::Release);
         // One notification exposes all newly freed channel slots to the stack.
         self.wake.notify_one();
         Ok(self.batch.drain(..))
@@ -351,6 +471,7 @@ mod batch_tests {
                 mtu: 1420,
                 stop: Stop::new(),
                 wake: Arc::new(Notify::new()),
+                outgoing: Arc::default(),
             },
         )
     }
@@ -430,6 +551,8 @@ mod udp_ready_send_tests {
             receiving: None,
             previous: None,
             stop: Stop::new(),
+            reserved: None,
+            outgoing: Arc::default(),
         };
         (carrier, udp, local)
     }
@@ -475,6 +598,50 @@ mod udp_ready_send_tests {
         .await
         .unwrap();
     }
+    /// Xray-core's `bind`: `reserved` over bytes 1..3 of each datagram
+    /// longer than three bytes sent, and those bytes cleared on each one
+    /// received, `reserved` set or not. Without `reserved` a datagram leaves
+    /// exactly as the engine made it.
+    #[tokio::test]
+    async fn reserved_bytes_are_written_on_send_and_cleared_on_receive() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+            let mut bytes = [0; 64];
+            let data = [4, 0, 0, 0, 0xaa, 0xbb, 0xcc];
+            for (reserved, short, long) in [
+                (None, [1, 0, 0], data),
+                (Some([7, 8, 9]), [1, 0, 0], [4, 7, 8, 9, 0xaa, 0xbb, 0xcc]),
+            ] {
+                let (_carrier, mut udp, local) = sender().await;
+                udp.reserved = reserved;
+                for (sent, expected) in [
+                    (&data[..], &long[..]),
+                    (&data[..4], &long[..4]),
+                    (&short[..], &short[..]),
+                ] {
+                    udp.send_to(packet(sent), peer_addr).await.unwrap();
+                    let (n, _) = peer.recv_from(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes[..n], expected, "{reserved:?}");
+                }
+                let mut pool = PacketBufPool::new(1);
+                for (echoed, expected) in [
+                    (&[2, 9, 9, 9, 0xaa][..], &[2, 0, 0, 0, 0xaa][..]),
+                    (&[4, 9, 9, 9][..], &[4, 0, 0, 0][..]),
+                    (&[4, 9, 9][..], &[4, 9, 9][..]),
+                ] {
+                    peer.send_to(echoed, local.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    let (received, source) = udp.recv_from(&mut pool).await.unwrap();
+                    assert_eq!(&received[..], expected, "{reserved:?}");
+                    assert_eq!(source, peer_addr);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn continuously_ready_send_yields_to_other_tasks() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -494,5 +661,130 @@ mod udp_ready_send_tests {
             "ready UDP sends must honor the cooperative budget"
         );
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod udp_receive_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A carrier as the engine reads it, its IPv4 socket, and where that is reached.
+    async fn bound() -> (Factory, Udp, Arc<UdpSocket>, SocketAddr) {
+        let mut factory = Factory {
+            ipv4: true,
+            ipv6: false,
+            protector: None,
+            protection_failed: Arc::new(AtomicBool::new(false)),
+            stop: Stop::new(),
+            carrier: watch::channel(None).0,
+            masks: None,
+            reserved: None,
+            outgoing: Arc::default(),
+        };
+        let (_, receive) = factory
+            .bind(&UdpTransportFactoryParams {
+                addr: None,
+                port: 0,
+                #[cfg(target_os = "linux")]
+                fwmark: None,
+            })
+            .await
+            .unwrap();
+        let socket = match &**factory.carrier.borrow().as_ref().unwrap() {
+            Sockets::Plain([Some(socket), None]) => Arc::clone(socket),
+            _ => panic!("one IPv4 socket"),
+        };
+        let reached = (Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()).into();
+        (factory, receive, socket, reached)
+    }
+
+    /// An address of this machine whose port is closed: its system refuses what comes.
+    /// Not of the loopback address the other tests take ports of, where there is another.
+    async fn closed_port() -> SocketAddr {
+        let host = if cfg!(target_vendor = "apple") {
+            "127.0.0.1"
+        } else {
+            "127.0.0.2"
+        };
+        let socket = UdpSocket::bind((host, 0)).await.unwrap();
+        socket.local_addr().unwrap()
+    }
+
+    /// Reads until `wanted` comes, past no more than one other datagram. Its
+    /// bytes 1..3 come cleared, as the carrier clears those of every datagram.
+    async fn until(receive: &mut Udp, wanted: &[u8]) {
+        let mut wanted = wanted.to_vec();
+        wanted[1..4].fill(0);
+        let mut pool = PacketBufPool::new(1);
+        for _ in 0..2 {
+            let (packet, _) =
+                tokio::time::timeout(Duration::from_secs(5), receive.recv_from(&mut pool))
+                    .await
+                    .expect("nothing was received")
+                    .expect("the carrier ended");
+            if packet[..] == wanted[..] {
+                return;
+            }
+        }
+        panic!("the datagram did not come");
+    }
+
+    /// A server that restarts: its system refuses what comes meanwhile.
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_end_the_carrier() {
+        let (_factory, mut receive, socket, reached) = bound().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket
+            .send_to(b"request", closed_port().await)
+            .await
+            .unwrap();
+        server.send_to(b"reply", reached).await.unwrap();
+        until(&mut receive, b"reply").await;
+        // Every system reports it to a socket that has a peer; Windows also to one that has none.
+        #[cfg(unix)]
+        {
+            socket.connect(closed_port().await).await.unwrap();
+            socket.send(b"request").await.unwrap();
+            let mut pool = PacketBufPool::new(1);
+            let waited =
+                tokio::time::timeout(Duration::from_millis(100), receive.recv_from(&mut pool));
+            assert!(waited.await.is_err(), "the refusal was said to the engine");
+            socket.connect(server.local_addr().unwrap()).await.unwrap();
+            server
+                .send_to(b"another", socket.local_addr().unwrap())
+                .await
+                .unwrap();
+            until(&mut receive, b"another").await;
+        }
+    }
+
+    /// Windows reports it, other systems cut it to the buffer.
+    #[tokio::test]
+    async fn a_datagram_larger_than_the_buffer_does_not_end_the_carrier() {
+        let (_factory, mut receive, _socket, reached) = bound().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        server.send_to(&[1; 6000], reached).await.unwrap();
+        server.send_to(b"reply", reached).await.unwrap();
+        until(&mut receive, b"reply").await;
+    }
+
+    #[tokio::test]
+    async fn a_carrier_that_fails_is_read_again_until_the_tunnel_ends() {
+        let (factory, receive, _socket, _reached) = bound().await;
+        let started = Instant::now();
+        receive
+            .read_again(&io::ErrorKind::NetworkDown.into())
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= RECEIVE_RETRY,
+            "a socket that fails for good would spin"
+        );
+        factory.stop.close();
+        let started = Instant::now();
+        let ended = receive.read_again(&io::ErrorKind::NetworkDown.into()).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < RECEIVE_RETRY);
     }
 }

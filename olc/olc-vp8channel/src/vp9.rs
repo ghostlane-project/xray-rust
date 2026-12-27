@@ -11,7 +11,13 @@
 //! vp9Head (68) ‖ zero padding (keyframes, to 1400) ‖ token, src, dst, crc ‖ KCP bytes ‖ u16 BE len(head + padding)
 //! ```
 
-use crate::wire::{EPOCH_HDR_LEN, TOKEN_OFF, VP8_KEEPALIVE};
+use std::ops::Range;
+
+use crate::alone::{append_address_entry, shares, ADDRESS_ENTRY_LEN, ADDRESS_LEN};
+use crate::wire::{
+    parse_epoch_header, DATAGRAM_BATCH_MAGIC, EPOCH_HDR_LEN, KCP_BATCH_MAGIC, TOKEN_OFF,
+    VP8_KEEPALIVE,
+};
 
 /// `vp9Head`: a libvpx keyframe of a black 320x180 picture.
 pub const VP9_HEAD: [u8; 68] = [
@@ -60,6 +66,36 @@ pub fn dress(dst: &mut Vec<u8>, frame: &[u8], keyframe: bool) {
     #[allow(clippy::cast_possible_truncation)]
     let head = (VP9_HEAD.len() + pad) as u16;
     dst.extend_from_slice(&head.to_be_bytes());
+}
+
+/// `vp9Batch`: where the batch of a dressed sample is; empty, at its end, for
+/// a sample without one.
+fn batch(sample: &[u8]) -> Range<usize> {
+    let Some((body, head)) = sample.split_last_chunk::<TRAILER_LEN>() else {
+        return sample.len()..sample.len();
+    };
+    let start = usize::from(u16::from_be_bytes(*head)) + ADDRESS_LEN;
+    start.min(body.len())..body.len()
+}
+
+/// `vp9First`: the transport's view of a frame's first share, which ends
+/// before the trailer that says where the epoch header is: it is in front of
+/// the batch. `None` for one that holds none.
+pub(crate) fn first_share(share: &[u8]) -> Option<&[u8]> {
+    [KCP_BATCH_MAGIC, DATAGRAM_BATCH_MAGIC]
+        .iter()
+        .find_map(|magic| {
+            let at = share.windows(magic.len()).position(|w| w == magic)?;
+            let frame = &share[at.checked_sub(EPOCH_HDR_LEN)?..];
+            parse_epoch_header(frame).map(|_| frame)
+        })
+}
+
+/// `vp9InBatch`: a share without the sample's trailer, which the last one ends
+/// with.
+pub(crate) fn in_batch(share: &[u8], last: bool) -> &[u8] {
+    let trailer = if last { TRAILER_LEN } else { 0 };
+    &share[..share.len().saturating_sub(trailer)]
 }
 
 /// `vp9Undress`: the transport's view of a VP9 sample (the epoch header
@@ -114,29 +150,31 @@ impl Payloader {
         }
         let id = self.picture_id;
         self.picture_id = (self.picture_id + 1) & 0x7fff;
-        let mut packets = Vec::with_capacity(sample.len() / mtu + 1);
-        let mut rest = sample;
-        let mut first = true;
-        while !rest.is_empty() {
-            let hdr_len = DESCRIPTOR_LEN + if first { STRUCTURE_LEN } else { 0 };
-            let n = rest.len().min(mtu - hdr_len);
-            let mut pkt = vec![0u8; hdr_len];
-            pkt.reserve(n);
-            pkt[0] = FLAG_PICTURE_ID | FLAG_FLEXIBLE | FLAG_NOT_REF;
-            pkt[1..3].copy_from_slice(&(LONG_PICTURE_ID | id).to_be_bytes());
-            if first {
+        let batch = batch(sample);
+        let address = batch.start.saturating_sub(ADDRESS_LEN)..batch.start;
+        let rest = mtu - DESCRIPTOR_LEN;
+        let (ends, alone) = shares(sample, batch, rest - STRUCTURE_LEN, rest);
+        let mut packets = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for end in ends {
+            let around = DESCRIPTOR_LEN + STRUCTURE_LEN.max(ADDRESS_ENTRY_LEN);
+            let mut pkt = Vec::with_capacity(around + end - start);
+            pkt.push(FLAG_PICTURE_ID | FLAG_FLEXIBLE | FLAG_NOT_REF);
+            pkt.extend_from_slice(&(LONG_PICTURE_ID | id).to_be_bytes());
+            if start == 0 {
                 pkt[0] |= FLAG_BEGIN | FLAG_STRUCTURE;
-                pkt[3] = ONE_LAYER_SIZED;
-                pkt[4..6].copy_from_slice(&HEAD_WIDTH.to_be_bytes());
-                pkt[6..8].copy_from_slice(&HEAD_HEIGHT.to_be_bytes());
+                pkt.push(ONE_LAYER_SIZED);
+                pkt.extend_from_slice(&HEAD_WIDTH.to_be_bytes());
+                pkt.extend_from_slice(&HEAD_HEIGHT.to_be_bytes());
+            } else if alone {
+                append_address_entry(&mut pkt, &sample[address.clone()]);
             }
-            if n == rest.len() {
+            if end == sample.len() {
                 pkt[0] |= FLAG_END;
             }
-            pkt.extend_from_slice(&rest[..n]);
+            pkt.extend_from_slice(&sample[start..end]);
             packets.push(pkt);
-            rest = &rest[n..];
-            first = false;
+            start = end;
         }
         packets
     }

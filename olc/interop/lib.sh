@@ -8,7 +8,7 @@
 # are built only with the olcrtc_interop tag. olc_guard proves after every step
 # that no engine file was changed and that nothing but the overlay was added.
 
-OLC_PIN=41e5de0913b99c1a9cdda5cf482e974104e131a7
+OLC_PIN=f48fbe08d8dc01925486b93e048097c7b95a6f03
 OLC_REPO=https://github.com/ghostlane-project/olcrtc
 OLC_MODULE=github.com/openlibrecommunity/olcrtc
 OLC_GO_TAGS=olcrtc_interop
@@ -202,7 +202,7 @@ def main():
         if cfg.get(field):
             room.setdefault("socks", {})[name] = cfg[field]
     if cfg.get("vp8_fps") or cfg.get("vp8_batch"):
-        room["vp8"] = {"fps": cfg.get("vp8_fps") or 30, "batch": cfg.get("vp8_batch") or 64}
+        room["vp8"] = {"fps": cfg.get("vp8_fps") or 60, "batch": cfg.get("vp8_batch") or 64}
     # The namespace leg: the fake's sockets stay on this host's loopback,
     # the engine's leave by the named interface. Only the tests set these.
     host = os.environ.get("OLC_ENGINE_HOST")

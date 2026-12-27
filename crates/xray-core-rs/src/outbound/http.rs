@@ -43,9 +43,9 @@ struct SharedHttp2 {
     client: Option<Http2ConnectClient>,
     /// Set when the core stops: no connection is kept from then on.
     closed: bool,
-    /// Counts [`HttpOutbound::reset`]s, so a connection dialed before one
-    /// is not kept.
-    resets: u64,
+    /// Network changes seen so far: a connection dialed before the latest
+    /// one is not kept.
+    epoch: u64,
 }
 
 impl HttpOutbound {
@@ -98,21 +98,13 @@ impl HttpOutbound {
         shared.client = None;
     }
 
-    /// Lets the shared HTTP/2 connection close once its tunnels end, as a
-    /// network reset asks; unlike [`Self::close`], the next new connection
-    /// is kept again. One dialed before the reset is not.
-    pub(crate) fn reset(&self) {
+    /// The network changed: new tunnels no longer share the HTTP/2
+    /// connection made before it, which closes once its tunnels end, nor
+    /// one being dialed across the change.
+    pub(crate) fn network_changed(&self) {
         let mut shared = self.0.http2.lock().unwrap_or_else(PoisonError::into_inner);
-        shared.resets = shared.resets.wrapping_add(1);
+        shared.epoch = shared.epoch.wrapping_add(1);
         shared.client = None;
-    }
-
-    fn http2_resets(&self) -> u64 {
-        self.0
-            .http2
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .resets
     }
 
     /// Whether a custom header names the connection's source, which then has
@@ -158,7 +150,7 @@ impl HttpOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
         source: Option<SocketAddr>,
     ) -> Result<BoxedTransportStream, CoreError> {
@@ -267,13 +259,18 @@ impl HttpOutbound {
         target: &Target,
         source: Option<SocketAddr>,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
-        let resets = self.http2_resets();
+        let epoch = self
+            .0
+            .http2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch;
         let mut stream = self.0.carrier.open(candidates, download, dialer).await?;
         if self.negotiated_http2(stream.negotiated_alpn())? {
-            return self.connect_http2(stream, target, source, resets).await;
+            return self.connect_http2(stream, target, source, epoch).await;
         }
         stream.release_record_alignment();
         let early = http_connect(&mut stream, request).await?;
@@ -307,15 +304,14 @@ impl HttpOutbound {
 
     /// Opens HTTP/2 on a new connection and the tunnel on it, then keeps the
     /// connection for the tunnels that follow, as Xray-core caches it once its
-    /// first tunnel opened.
-    ///
-    /// `resets` is the count of resets when the connection's dial started.
+    /// first tunnel opened. `epoch` is the network epoch the connection was
+    /// dialed under: after a change it serves this tunnel and is not kept.
     async fn connect_http2(
         &self,
         stream: BoxedTransportStream,
         target: &Target,
         source: Option<SocketAddr>,
-        resets: u64,
+        epoch: u64,
     ) -> Result<BoxedTransportStream, CoreError> {
         let request = self.http2_request(target, source)?;
         let client = Http2ConnectClient::handshake(stream)
@@ -326,7 +322,7 @@ impl HttpOutbound {
             .await
             .map_err(http2_error)?;
         let mut shared = self.0.http2.lock().unwrap_or_else(PoisonError::into_inner);
-        if !shared.closed && shared.resets == resets {
+        if !shared.closed && shared.epoch == epoch {
             shared.client = Some(client);
         }
         Ok(tunnel)
@@ -479,35 +475,78 @@ mod close_tests {
         assert!(closed.0.http2.lock().unwrap().client.is_none());
     }
 
-    /// A network reset lets the shared connection go and keeps the next one;
-    /// a connection dialed before the reset is not kept.
+    /// A network change lets go of the shared HTTP/2 connection, keeps the
+    /// tunnel that runs on it, and does not keep a connection whose dial
+    /// began before the change.
     #[tokio::test]
-    async fn a_reset_outbound_drops_its_connection_and_keeps_the_next() {
+    async fn a_network_change_drops_the_shared_connection_and_the_one_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let target = Target::new(
             RoutingTargetAddr::Domain("example.com".to_owned()),
             443,
             RoutingNetwork::Tcp,
         );
+        let epoch = |outbound: &HttpOutbound| outbound.0.http2.lock().unwrap().epoch;
+        let shared = |outbound: &HttpOutbound| outbound.0.http2.lock().unwrap().client.is_some();
         let outbound = outbound();
-        let _first = outbound
-            .connect_http2(accepting_proxy(), &target, None, outbound.http2_resets())
+        let before = epoch(&outbound);
+        let mut tunnel = outbound
+            .connect_http2(echoing_proxy(), &target, None, before)
             .await
             .unwrap();
-        assert!(outbound.0.http2.lock().unwrap().client.is_some());
+        assert!(shared(&outbound));
 
-        let dialed_before = outbound.http2_resets();
-        outbound.reset();
-        assert!(outbound.0.http2.lock().unwrap().client.is_none());
-        let _late = outbound
-            .connect_http2(accepting_proxy(), &target, None, dialed_before)
-            .await
-            .unwrap();
-        assert!(outbound.0.http2.lock().unwrap().client.is_none());
+        outbound.network_changed();
+        assert!(!shared(&outbound));
+        assert!(outbound.reuse_http2(&target, None).await.unwrap().is_none());
+        // The tunnel of the old network is not closed under its flow.
+        tunnel.write_all(b"ping").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut echoed = [0; 4];
+        tunnel.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
 
-        let _next = outbound
-            .connect_http2(accepting_proxy(), &target, None, outbound.http2_resets())
+        // A dial that began before the change gives its flow a tunnel and
+        // the outbound nothing to share.
+        let _in_flight = outbound
+            .connect_http2(accepting_proxy(), &target, None, before)
             .await
             .unwrap();
-        assert!(outbound.0.http2.lock().unwrap().client.is_some());
+        assert!(!shared(&outbound));
+
+        // On the new network the outbound shares again; repeats are harmless.
+        let _kept = outbound
+            .connect_http2(accepting_proxy(), &target, None, epoch(&outbound))
+            .await
+            .unwrap();
+        assert!(shared(&outbound));
+        assert!(outbound.reuse_http2(&target, None).await.unwrap().is_some());
+        for _ in 0..3 {
+            outbound.network_changed();
+        }
+        assert!(!shared(&outbound));
+    }
+
+    /// An HTTP/2 proxy whose tunnels return what they are sent.
+    fn echoing_proxy() -> BoxedTransportStream {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                let mut send = respond
+                    .send_response(::http::Response::new(()), false)
+                    .unwrap();
+                tokio::spawn(async move {
+                    let mut body = request.into_body();
+                    while let Some(Ok(data)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(data.len());
+                        if send.send_data(data, false).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Box::new(client)
     }
 }

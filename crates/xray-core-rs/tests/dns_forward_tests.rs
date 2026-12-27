@@ -57,6 +57,38 @@ async fn txt_and_srv_come_back_through_the_line() {
     );
 }
 
+/// The outbound a forward rule names may dial through another one: a query
+/// over UDP goes as UDP in it, as in an outbound that dials by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_through_a_chained_outbound_is_answered() {
+    let line = LineServer::spawn(Mode::Answer).await;
+    let mut config = global_config(line.addr);
+    config["outbounds"][0]["streamSettings"] = json!({"sockopt": {"dialerProxy": "hop"}});
+    config["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"tag": "hop", "protocol": "freedom"}));
+    let (mut core, socks) = start(&config, TunRuntimeProfile::Mobile).await;
+
+    let over_udp = udp_dns(socks, &query(0x1603, "example.org", QTYPE_TXT), WAIT)
+        .await
+        .expect("TXT over UDP answered");
+    let over_tcp = tcp_dns(socks, &query(0x1604, "example.org", QTYPE_TXT), WAIT)
+        .await
+        .expect("TXT over TCP answered");
+    core.stop().await.unwrap();
+
+    assert_eq!(Answer::parse(&over_udp).txt(), Some(VIA_LINE));
+    assert_eq!(Answer::parse(&over_tcp).txt(), Some(VIA_LINE));
+    assert_eq!(
+        line.seen(),
+        vec![
+            ("1.1.1.1:53".to_owned(), "udp"),
+            ("1.1.1.1:53".to_owned(), "tcp"),
+        ]
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn addresses_stay_fake_and_https_stays_refused() {
     let line = LineServer::spawn(Mode::Answer).await;

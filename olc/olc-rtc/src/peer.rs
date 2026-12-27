@@ -695,9 +695,6 @@ impl Peer {
             let Some(sh) = sh.upgrade() else { return };
             match dialled {
                 Ok(stream) => {
-                    // Go's default for a TCP connection: packets go as
-                    // they are written.
-                    let _ = stream.set_nodelay(true);
                     // Queued and out of the count in one step: see
                     // `Shared::tcp_dialing`.
                     let mut ready = lock(&sh.tcp_ready);
@@ -1593,8 +1590,9 @@ struct ReadCounts {
 /// stamped as it is read and put in `queue`, the driver's; at a full queue
 /// it is dropped and counted (pion's agent buffer does the same at its
 /// limit). Errors a UDP socket reports for an earlier send (a refused or
-/// reset port) and interruptions are skipped, as the driver skipped them;
-/// any other ends the peer. Ends when the driver lets go of the queue.
+/// reset port) or for a datagram larger than the buffer, and interruptions are
+/// skipped, as the driver skipped them; any other ends the peer. Ends when the
+/// driver lets go of the queue.
 async fn read_socket(sock: Arc<UdpSocket>, counts: Arc<ReadCounts>, queue: mpsc::Sender<Read>) {
     let mut buf = vec![0u8; RECV_BUF];
     loop {
@@ -1619,7 +1617,7 @@ async fn read_socket(sock: Arc<UdpSocket>, counts: Arc<ReadCounts>, queue: mpsc:
                         | io::ErrorKind::ConnectionReset
                         | io::ErrorKind::Interrupted
                         | io::ErrorKind::WouldBlock
-                ) =>
+                ) || of_one_datagram(&e) =>
             {
                 continue
             }
@@ -1639,6 +1637,13 @@ async fn read_socket(sock: Arc<UdpSocket>, counts: Arc<ReadCounts>, queue: mpsc:
             Err(mpsc::error::TrySendError::Closed(_)) => return,
         }
     }
+}
+
+/// What Windows alone reports to a receive, and has no [`io::ErrorKind`] for: a
+/// datagram larger than the buffer (`WSAEMSGSIZE`), which other systems cut to
+/// it, and one sent earlier whose time to live ran out (`WSAENETRESET`).
+fn of_one_datagram(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(10040 | 10052))
 }
 
 /// Asks the kernel for [`SOCKET_RECV_BUFFER`] on `sock` and returns what
@@ -2779,6 +2784,8 @@ mod tests {
             let noise = strays(a.local_addr());
             reads(&a, 10).await;
             noise.abort();
+            // The reader counts a datagram before the driver sees it.
+            turn_the_driver(&a.sh);
             assert_eq!(
                 a.sh.udp_fed.load(Ordering::Relaxed),
                 0,
@@ -2791,8 +2798,18 @@ mod tests {
             let noise = strays(u.local_addr());
             reads(&u, 10).await;
             noise.abort();
-            let fed = u.sh.udp_fed.load(Ordering::Relaxed);
-            assert!(fed >= 10, "a UDP peer was fed {fed} of 10");
+            let fed = || u.sh.udp_fed.load(Ordering::Relaxed);
+            let wait = async {
+                while fed() < 10 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .is_err()
+            {
+                panic!("a UDP peer was fed {} of 10 in 5 s", fed());
+            }
             u.close();
         })
         .await;
@@ -3406,6 +3423,34 @@ mod tests {
                 .expect("the reader outlived its queue")
                 .unwrap();
             assert_eq!(Arc::strong_count(&sock), 1);
+        })
+        .await;
+    }
+
+    /// Windows hands both to the next receive: the refusal of a datagram sent
+    /// earlier, and one that came and was larger than the buffer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reader_goes_past_a_refused_and_an_oversized_datagram() {
+        bounded(async {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let to = sock.local_addr().unwrap();
+            let (queue, mut taken) = mpsc::channel(4);
+            tokio::spawn(read_socket(Arc::clone(&sock), Arc::default(), queue));
+            let closed = {
+                let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                gone.local_addr().unwrap()
+            };
+            sock.send_to(&[1; 3], closed).await.unwrap();
+            let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            out.send_to(&[2; RECV_BUF + 1], to).unwrap();
+            out.send_to(&[3; 3], to).unwrap();
+            loop {
+                match taken.recv().await {
+                    Some(Read::Datagram { data, .. }) if data == [3; 3] => break,
+                    Some(Read::Datagram { data, .. }) => assert_eq!(data, [2; RECV_BUF]),
+                    ended => panic!("the reader ended: {ended:?}"),
+                }
+            }
         })
         .await;
     }

@@ -72,8 +72,12 @@ endpoint address for authenticated peer identity when checking decrypted sources
 Endpoint bootstrap DNS stays outside the tunnel, under the selected core resolver
 and protected-socket policy. Target DNS follows the outbound's tunnel/routing
 contract. Do not import v26.9.8-only `remoteDNS` or `dialerProxy` options. Standard
-WireGuard is the initial protocol: Xray reserved-byte extensions and nonstandard
-obfuscation are separate explicitly rejected options until implemented and tested.
+WireGuard was the initial protocol. Xray's `reserved` bytes are supported since
+0.12.0: the adapter writes them over bytes 1..3 of each datagram at its own UDP
+boundary (`crates/xray-wireguard/src/io.rs`) and clears those bytes on each
+datagram received, so the GotaTun engine and fork are unchanged; see
+[reserved bytes](config-compatibility.md#wireguard-reserved-bytes).
+Nonstandard obfuscation beyond the UDP masks stays an explicitly rejected option.
 
 The runtime has real TCP/UDP coverage against pinned Xray and
 [direct official wireguard-go](v07-native-wireguard-interop.md). Both gates cover
@@ -166,14 +170,22 @@ families, the two 32-packet inner queues, one bounded 32-packet IP batch,
 in-flight operations and the handshake backlog have headroom inside 248 data
 reservations. The IP reader drains already available packets into a reused vector
 and notifies newly available capacity once per batch; it never waits to fill a
-batch. Each TCP application bridge has 64 KiB per direction (2 MiB maximum across
-16 admitted flows), separate from the TCP socket buffers below. A decrypted
-packet no longer holds the peer/device locks while waiting for inner delivery.
-TCP uses Reno with 1 MiB send and receive backing buffers per admitted flow
-(32 MiB maximum across the existing 16 TCP slots). These are storage capacity
-bounds, separate from sampled process RSS. New flows start with a 64 KiB receive
-advertisement. The adapter divides a 1 MiB receive allowance among bulk-active
-flows and a 1 MiB transmit allowance among flows with queued data. Idle open
+batch. Each TCP application bridge holds 64 KiB per direction at most, separate
+from the TCP socket buffers below. A decrypted packet no longer holds the peer/device
+locks while waiting for inner delivery. TCP uses Reno with send and receive
+backing buffers per admitted flow. The runtime profile sets how many flows are
+admitted and how large their buffers are
+([flow limits](config-compatibility.md#wireguard-flow-limits)): 32 flows of
+256 KiB each way (16 MiB) on `LowMemory`, 64 of 256 KiB (32 MiB, and 8 MiB of
+bridges) on the phone profiles, 128 of 1 MiB (256 MiB) on the desktop ones.
+Flows past the limit wait up to three seconds for a place in a bounded queue
+instead of being refused at once; the adapter admitted 16 flows of 1 MiB
+through 0.10.0. These are storage capacity bounds, separate from sampled
+process RSS: since 0.12.0 a flow holds its send buffer and its bridge's memory
+only while bytes pass through them, and of its receive buffer the pages data
+has reached. New flows start with a 64 KiB receive advertisement. The
+adapter divides a 1 MiB receive allowance among bulk-active flows and a
+1 MiB transmit allowance among flows with queued data. Idle open
 connections do not divide a transferring flow's allowance. Newly active flows
 receive bounded initial credit; a one-second receive activity grace interval
 avoids reallocating the window between every small read.
@@ -196,6 +208,12 @@ repeated acknowledgement after lost ACKs. Round-robin socket egress prevents
 bounded packet queues from starving later flows. Negotiated TCP timestamps let
 peers measure RTT during retransmission; tests also cover peers without timestamps.
 SACK reports retained ranges and assembler overflow sends duplicate ACK feedback.
+A socket keeps 32 out-of-order ranges, where smoltcp's default is four, and drops
+what a burst loss leaves beyond them. It remembers how far its peer has sent, so a
+segment that refills a gap it had to forget is acknowledged at once, like one that
+fills a gap it holds data behind (RFC 5681, section 4.2); without that each such
+segment waited for the 10 ms delayed ACK, and a peer that resends one segment per
+ACK, as Xray-core's MASQUE server does, refilled the gap at one segment per delay.
 A flight that loses several segments is repaired without the retransmission
 timer: each ACK that stops short of the flight resends the next missing segment
 (NewReno, RFC 6582), and the peer's SACK blocks show a loss that duplicate ACKs
@@ -205,9 +223,10 @@ second of RFC 6298 for it; there is no tail loss probe.
 The MASQUE outbound runs the same stack with the same settings and one more: its
 timer fires 200 ms past the round trip, as Linux's does. WireGuard can take that
 setting once it is measured on a real network; smoltcp does not undo a timeout
-that turns out spurious. Both are settings of this stack's own sockets. The
-sockets that terminate the TUN link in `xray-core-rs` ask for neither and treat a
-loss as before.
+that turns out spurious. The recovery, the timer and the ACK without delay are
+settings of this stack's own sockets. The sockets that terminate the TUN link in
+`xray-core-rs` ask for none of them and treat a loss as before; the 32 ranges are
+a build setting of smoltcp, and they keep as many.
 The handshake backlog is divided among configured peers, so an unreachable peer
 cannot starve a healthy peer's first UDP packet. Tests saturate one, two and seven
 unreachable peers without losing the healthy peer's response.

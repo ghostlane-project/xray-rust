@@ -1,4 +1,4 @@
-# str0m 0.25.0: eleven patches for the olcRTC engine
+# str0m 0.25.0: twelve patches for the olcRTC engine
 
 1. A NACK is answered when no RTX is negotiated.
 2. Video RED is a payload type of its own.
@@ -11,13 +11,14 @@
 9. A transport-wide feedback starts where the last one ended.
 10. RTCP can go as pion's interceptors send it.
 11. A new timestamp base on one SSRC is not jitter.
+12. The answer to a NACK is taken up to a thousand packets late.
 
 Source: the complete unchanged-version crates.io `str0m` **0.25.0** archive,
 SHA256 `357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f`.
 Upstream licenses and the published lockfile remain intact. `XRAY-PATCH.diff`
 reconstructs the local source from that archive with zero fuzz. Run
 `scripts/check-vendored-sources.sh` to verify the archive, exact reconstruction,
-and the crate's library tests and the integration tests of the eleven patches
+and the crate's library tests and the integration tests of the twelve patches
 from an isolated copy. The olcRTC
 engine (`olc/olc-rtc`) uses it through the workspace's `[patch.crates-io]`.
 
@@ -391,3 +392,29 @@ from this one and the jitter keeps its value.
 at a steady pace, then 20 more a billion timestamps away at the same pace;
 the jitter stays 0. Before the patch it was about 1.8 * 10^7 (an RFC 3550 jitter
 in RTP units).
+
+## The answer to a NACK is taken up to a thousand packets late
+
+Upstream remembers the last 100 packets of a receive stream
+(`streams/register_nack.rs`, `MAX_MISORDER`). A packet with more than that
+behind it is refused as a duplicate, on its own SSRC and on the RTX one, and
+is not asked for again. That is meant as a bound on reordering, and it is also
+how long the answer to a NACK has to arrive: the request goes out up to 33 ms
+after the gap (`NACK_MIN_INTERVAL`), the answer comes a round trip later, and
+by then a stream of 28 Mbit/s, about 3,000 packets a second, is 100 packets
+further after 34 ms. At such a rate every repair the relay sent was dropped on
+arrival. The reader above it holds a gap open for 300 ms, 900 packets at that
+rate.
+
+The patch, `streams/register_nack.rs`: the window is 1,000 packets. The
+buffer of the packets' states starts with its old 101 entries and grows, as a
+gap has more packets behind it, up to 1,001 (24 KB), so a stream without such
+a gap holds what it did. Everything else goes by the window and stays: a
+request is repeated five times at most, a round trip apart.
+
+`streams/register_nack.rs` tests: `the_answer_to_a_nack_is_taken_behind_a_thousand_packets`
+(a packet 900 late is new, is asked for again until it comes, and one behind
+the window is refused as before) and
+`a_stream_without_a_long_gap_holds_the_small_buffer`.
+`nack_window_reuse_clears_retry_state` is upstream's, with the buffer's new
+length.

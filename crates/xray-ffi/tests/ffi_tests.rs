@@ -91,6 +91,73 @@ fn ffi_wireguard_rebind_validates_outputs_and_keeps_idle_outbounds_lazy() {
     }
 }
 
+/// The one call for a changed network checks its outputs like the rebinds do,
+/// and unlike them is a no-op on a handle without a config: a network monitor
+/// outlives configs. On a core with nothing live it reports nothing moved, as
+/// often as it is called and in every lifecycle state.
+#[test]
+fn ffi_network_change_validates_outputs_and_is_a_no_op_without_live_state() {
+    use xray_ffi::xray_core_network_changed;
+    unsafe {
+        let mut error = std::ptr::null_mut();
+        let (mut wireguard, mut quic) = (99, 99);
+        assert_eq!(
+            xray_core_network_changed(std::ptr::null_mut(), &mut wireguard, &mut quic, &mut error),
+            XrayStatus::NullArgument
+        );
+        assert_eq!((wireguard, quic), (0, 0));
+        xray_error_free(error);
+        error = std::ptr::null_mut();
+
+        let handle = xray_core_new(&mut error);
+        (wireguard, quic) = (99, 99);
+        assert_eq!(
+            xray_core_network_changed(handle, std::ptr::null_mut(), &mut quic, &mut error),
+            XrayStatus::NullArgument
+        );
+        assert_eq!(quic, 0);
+        xray_error_free(error);
+        error = std::ptr::null_mut();
+        assert_eq!(
+            xray_core_network_changed(handle, &mut wireguard, std::ptr::null_mut(), &mut error),
+            XrayStatus::NullArgument
+        );
+        assert_eq!(wireguard, 0);
+        xray_error_free(error);
+        error = std::ptr::null_mut();
+
+        let report = |when: &str| {
+            let (mut wireguard, mut quic) = (99, 99);
+            let mut error = std::ptr::null_mut();
+            assert_eq!(
+                xray_core_network_changed(handle, &mut wireguard, &mut quic, &mut error),
+                XrayStatus::Ok,
+                "{when}"
+            );
+            assert!(error.is_null(), "{when}");
+            assert_eq!((wireguard, quic), (0, 0), "{when}");
+        };
+        report("before a config is loaded");
+        let config = CString::new(client_config_with_ephemeral_socks_port()).unwrap();
+        assert_eq!(
+            xray_core_load_config_json(handle, config.as_ptr(), &mut error),
+            XrayStatus::Ok
+        );
+        for _ in 0..3 {
+            report("loaded");
+        }
+        assert_eq!(xray_core_start(handle, &mut error), XrayStatus::Ok);
+        for _ in 0..64 {
+            report("running");
+        }
+        assert_eq!(xray_core_stop(handle, &mut error), XrayStatus::Ok);
+        for _ in 0..3 {
+            report("stopped");
+        }
+        xray_core_free(handle);
+    }
+}
+
 #[test]
 fn ffi_hysteria_rebind_validates_outputs_and_keeps_idle_outbounds_lazy() {
     use xray_ffi::xray_core_rebind_hysteria;
@@ -737,8 +804,16 @@ fn ffi_reports_exact_current_capabilities() {
         | xray_ffi::XRAY_FFI_CAPABILITY_HTTP_PROFILE_IMPORT
         | xray_ffi::XRAY_FFI_CAPABILITY_OUTBOUND_PROBE_CANCEL
         | xray_ffi::XRAY_FFI_CAPABILITY_TUN_MTU
-        | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT;
+        | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
+        | xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE
+        // On the process's one runtime no handle has a count to set.
+        | if cfg!(feature = "shared-runtime") {
+            0
+        } else {
+            xray_ffi::XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS
+        };
 
+    assert_eq!(xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE, 1 << 32);
     assert_eq!(XRAY_FFI_CAPABILITIES, expected);
     assert_eq!(xray_ffi_capabilities(), expected);
     assert_eq!(xray_ffi_capabilities() & (1 << 63), 0);
@@ -1068,6 +1143,21 @@ fn ffi_atomically_replaces_routing_policy_and_preserves_failed_revision() {
     let retained = read_snapshot_json(core, xray_core_routing_policy_snapshot_json, &mut err);
     assert_eq!(retained["revision"], 1);
 
+    // Comments are stripped as in a whole configuration, scope check included.
+    let commented = CString::new(
+        "# policy\n{\"routing\": { // as Xray-core reads it\n \"domainStrategy\": \"AsIs\", /* none */ \"rules\": []}}",
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { xray_core_replace_routing_policy_json(core, commented.as_ptr(), &mut err) },
+        XrayStatus::Ok,
+        "{}",
+        error_message(err)
+    );
+    let commented = read_snapshot_json(core, xray_core_routing_policy_snapshot_json, &mut err);
+    assert_eq!(commented["revision"], 2);
+    assert_eq!(commented["domainStrategy"], "asIs");
+
     assert_eq!(unsafe { xray_core_stop(core, &mut err) }, XrayStatus::Ok);
     unsafe { xray_core_free(core) };
 }
@@ -1143,7 +1233,6 @@ fn ffi_connection_and_accounting_snapshots_have_stable_empty_schema() {
 
 #[test]
 fn ffi_connection_snapshot_close_and_accounting_control_live_socks_flow() {
-    let inbound_port = reserve_loopback_port();
     let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
     let echo_thread = thread::spawn(move || {
@@ -1159,30 +1248,7 @@ fn ffi_connection_snapshot_close_and_accounting_control_live_socks_flow() {
     });
 
     let mut err = std::ptr::null_mut();
-    let core = unsafe { xray_core_new(&mut err) };
-    let raw = CString::new(format!(
-        r#"{{
-          "inbounds": [{{
-            "tag": "socks-in",
-            "protocol": "socks",
-            "listen": "127.0.0.1",
-            "port": {inbound_port},
-            "settings": {{ "udp": false }}
-          }}],
-          "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
-        }}"#
-    ))
-    .unwrap();
-    assert_eq!(
-        unsafe { xray_core_load_config_json(core, raw.as_ptr(), &mut err) },
-        XrayStatus::Ok
-    );
-    assert_eq!(
-        unsafe { xray_core_start(core, &mut err) },
-        XrayStatus::Ok,
-        "start error: {}",
-        error_message(err)
-    );
+    let (core, inbound_port) = start_core_on_fresh_port(socks_direct_config);
 
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, inbound_port)).unwrap();
     client
@@ -1520,6 +1586,32 @@ fn ffi_reset_network_interleaves_with_start_and_stop_under_a_host_gate() {
         resetter.join().unwrap();
     }
     assert!(resets.load(Ordering::Acquire) >= 3 * 3 * 4);
+}
+
+#[test]
+fn ffi_test_start_moves_to_a_fresh_port_when_another_socket_took_it() {
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let mut ports =
+        std::iter::once(taken_port).chain(std::iter::repeat_with(reserve_loopback_port));
+    let mut tried = Vec::new();
+    let (core, port) = start_core_on_ports(
+        || {
+            let port = ports.next().unwrap();
+            tried.push(port);
+            port
+        },
+        socks_direct_config,
+    );
+    assert_eq!(tried[0], taken_port);
+    assert_eq!(tried.last(), Some(&port));
+    assert_ne!(port, taken_port);
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+
+    let mut err = std::ptr::null_mut();
+    assert_eq!(unsafe { xray_core_stop(core, &mut err) }, XrayStatus::Ok);
+    unsafe { xray_core_free(core) };
+    drop(taken);
 }
 
 #[test]
@@ -2905,6 +2997,45 @@ fn ffi_fd_tun_darwin_utun_bridges_icmp_echo_reply() {
 }
 
 #[test]
+fn ffi_tun_push_packet_drops_on_a_full_queue_and_never_waits() {
+    // The host's thread must not block in the core: a full inbound queue is a
+    // drop, counted and reported, as before the fd pump learned to wait.
+    let mut err = std::ptr::null_mut();
+    let core = loaded_core(&mut err);
+    let core_addr = core as usize;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let core = core_addr as *mut xray_ffi::XrayCoreHandle;
+        let packet = [0x45, 0, 0, 20];
+        let mut err = std::ptr::null_mut();
+        // The default profile's inbound queue holds 1024 packets; nothing
+        // drains it because the core was not started.
+        let statuses: Vec<XrayStatus> = (0..1025)
+            .map(|_| unsafe { xray_tun_push_packet(core, packet.as_ptr(), packet.len(), &mut err) })
+            .collect();
+        unsafe { xray_error_free(err) };
+        done.send(statuses).unwrap();
+    });
+    let statuses = finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("xray_tun_push_packet returned instead of waiting");
+    assert!(statuses[..1024]
+        .iter()
+        .all(|status| *status == XrayStatus::Ok));
+    assert_eq!(statuses[1024], XrayStatus::TunError);
+
+    let mut stats = XrayTunStats::default();
+    let status = unsafe { xray_tun_stats(core, &mut stats, &mut err) };
+    assert_eq!(status, XrayStatus::Ok);
+    assert_eq!(stats.inbound_packets, 1024);
+    assert_eq!(stats.inbound_dropped_packets, 1);
+    assert_eq!(stats.dropped_packets, 1);
+    unsafe {
+        xray_core_free(core);
+    }
+}
+
+#[test]
 fn ffi_tun_push_packet_updates_stats() {
     let mut err = std::ptr::null_mut();
     let core = loaded_core(&mut err);
@@ -2966,6 +3097,12 @@ fn ffi_tun_push_packet_updates_stats() {
     assert_eq!(stats.tun_fd_write_loop_exits, 0);
     assert_eq!(stats.tun_fd_transient_io_errors, 0);
     assert_eq!(stats.udp_oversize_datagrams, 0);
+    // A loaded core that was not started runs no TUN loop and no fd pump.
+    assert_eq!(stats.tun_loop_turns, 0);
+    assert_eq!(stats.tun_stack_polls, 0);
+    assert_eq!(stats.tun_fd_read_calls, 0);
+    assert_eq!(stats.tun_fd_read_would_block, 0);
+    assert_eq!(stats.tun_fd_write_calls, 0);
 
     unsafe {
         xray_core_free(core);
@@ -2999,12 +3136,13 @@ fn ffi_tun_stats_accepts_legacy_v1_prefix_without_overwriting_tail() {
         legacy_size,
         std::mem::offset_of!(XrayTunStats, tun_fd_read_loop_exits)
     );
-    // Three TUN-fd counters, then `udp_oversize_datagrams` (ABI 1.16).
-    assert_eq!(current_size, legacy_size + 4 * std::mem::size_of::<u64>());
+    // Three TUN-fd counters, `udp_oversize_datagrams` (ABI 1.16), then five
+    // TUN path counters (ABI 1.19).
+    assert_eq!(current_size, legacy_size + 9 * std::mem::size_of::<u64>());
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(legacy_size, 560);
-        assert_eq!(current_size, 592);
+        assert_eq!(current_size, 632);
     }
 
     let mut guarded = GuardedLegacyXrayTunStats {
@@ -4344,6 +4482,84 @@ fn reserve_loopback_port() -> u16 {
         .port()
 }
 
+/// Starts of a core whose inbound port another socket took, each on a fresh
+/// port. A test picks the port by binding it and lets go for the core to
+/// bind; a parallel test's socket can take it in between ("address already in
+/// use").
+const INBOUND_PORT_ATTEMPTS: usize = 5;
+
+/// A core loaded with `config(port)` and started, and that port, a loopback
+/// port from [`reserve_loopback_port`]. When the start fails because another
+/// socket took the port, the core is freed and a new one started on a fresh
+/// port, up to [`INBOUND_PORT_ATTEMPTS`] times. Any other error fails at once.
+fn start_core_on_fresh_port(
+    config: impl Fn(u16) -> String,
+) -> (*mut xray_ffi::XrayCoreHandle, u16) {
+    start_core_on_ports(reserve_loopback_port, config)
+}
+
+/// [`start_core_on_fresh_port`] on the ports `next_port` gives.
+fn start_core_on_ports(
+    mut next_port: impl FnMut() -> u16,
+    config: impl Fn(u16) -> String,
+) -> (*mut xray_ffi::XrayCoreHandle, u16) {
+    // The bind error as the OS words it: "Address already in use (os error
+    // 98)" on Linux, 48 on macOS.
+    let addr_in_use = std::io::Error::from_raw_os_error(libc::EADDRINUSE).to_string();
+    for attempt in 1..=INBOUND_PORT_ATTEMPTS {
+        let port = next_port();
+        let mut err = std::ptr::null_mut();
+        let core = unsafe { xray_core_new(&mut err) };
+        assert!(!core.is_null(), "new error: {}", error_message(err));
+        let raw = CString::new(config(port)).unwrap();
+        assert_eq!(
+            unsafe { xray_core_load_config_json(core, raw.as_ptr(), &mut err) },
+            XrayStatus::Ok,
+            "load error: {}",
+            error_message(err)
+        );
+        let status = unsafe { xray_core_start(core, &mut err) };
+        if status == XrayStatus::Ok {
+            return (core, port);
+        }
+        let message = error_message(err);
+        unsafe {
+            xray_error_free(err);
+            xray_core_free(core);
+        }
+        assert!(
+            status == XrayStatus::RuntimeError && message.contains(&addr_in_use),
+            "start error ({status:?}): {message}"
+        );
+        assert!(
+            attempt < INBOUND_PORT_ATTEMPTS,
+            "the inbound port was taken on all {INBOUND_PORT_ATTEMPTS} starts; last: {message}"
+        );
+        eprintln!(
+            "the core lost port {port} to another socket; starting it again on a fresh port \
+             ({attempt} of {INBOUND_PORT_ATTEMPTS})"
+        );
+    }
+    unreachable!("the last start returns or panics")
+}
+
+/// A SOCKS inbound `socks-in` on loopback `port`, TCP only, to a freedom
+/// outbound `direct`.
+fn socks_direct_config(port: u16) -> String {
+    format!(
+        r#"{{
+          "inbounds": [{{
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": "127.0.0.1",
+            "port": {port},
+            "settings": {{ "udp": false }}
+          }}],
+          "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+        }}"#
+    )
+}
+
 fn minimal_geosite_data() -> Vec<u8> {
     let code = b"TEST";
     let domain = b"example.test";
@@ -4479,22 +4695,40 @@ fn read_snapshot_json(
         "snapshot size error: {}",
         error_message(*error)
     );
-    let mut buffer = vec![0 as libc::c_char; required + 1];
-    let mut written = 0;
-    assert_eq!(
-        unsafe { snapshot(core, buffer.as_mut_ptr(), buffer.len(), &mut written, error,) },
-        XrayStatus::Ok,
-        "snapshot read error: {}",
-        error_message(*error)
-    );
-    assert_eq!(written, required);
-    serde_json::from_slice(
-        &buffer[..written]
-            .iter()
-            .map(|byte| byte.to_ne_bytes()[0])
-            .collect::<Vec<_>>(),
-    )
-    .expect("valid snapshot JSON")
+    // A running core's snapshot can grow between the call that sizes it and
+    // the call that reads it, a counter gaining a digit: the refusal reports
+    // the size to come back with, as it does to a host.
+    for _ in 0..64 {
+        let mut buffer = vec![0 as libc::c_char; required + 1];
+        let mut written = 0;
+        let status =
+            unsafe { snapshot(core, buffer.as_mut_ptr(), buffer.len(), &mut written, error) };
+        if status == XrayStatus::BufferTooSmall {
+            assert!(written > required, "refused {required} bytes for {written}");
+            unsafe { xray_error_free(*error) };
+            *error = std::ptr::null_mut();
+            required = written;
+            continue;
+        }
+        assert_eq!(
+            status,
+            XrayStatus::Ok,
+            "snapshot read error: {}",
+            error_message(*error)
+        );
+        assert!(
+            written <= required,
+            "{written} bytes in room for {required}"
+        );
+        return serde_json::from_slice(
+            &buffer[..written]
+                .iter()
+                .map(|byte| byte.to_ne_bytes()[0])
+                .collect::<Vec<_>>(),
+        )
+        .expect("valid snapshot JSON");
+    }
+    panic!("snapshot kept growing past {required} bytes");
 }
 
 fn config_with_wildcard_listen_warning() -> String {

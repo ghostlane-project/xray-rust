@@ -42,9 +42,9 @@
 //! - output queue: `<= B` packets of at most `mtu` bytes;
 //! - the read buffer: `max(1500, largest segment)`.
 //!
-//! vp8channel's phone profile (W = R = 512, writes of at most 4 + 61,440
-//! bytes, M = 45, B = 2048, mtu 1400): `(556 + 1023) × 1476` = 2.33 MB of
-//! segments and 2.87 MB of output queue at the worst. Go's are the same
+//! vp8channel's phone profile (W = R = 1024, writes of at most 4 + 61,440
+//! bytes, M = 56, B = 2048, mtu 1136): `(1079 + 2047) × 1476` = 4.61 MB of
+//! segments and 2.33 MB of output queue at the worst. Go's are the same
 //! counts (its buffers are 1500 bytes). The windows are what the peer reads
 //! (`wnd` in every segment), so they stay Go's; see [`Session::stats`] for
 //! what a run actually held.
@@ -100,22 +100,42 @@ pub struct Config {
 impl Config {
     /// vp8channel's `kcpConvID` (`vp8channel/kcp.go:59`).
     pub const VP8CHANNEL_CONV: u32 = 0xC0FF_EE01;
-    /// vp8channel's `kcpMTU` (`vp8channel/kcp.go:66`): mss 1376.
-    pub const VP8CHANNEL_MTU: i32 = 1400;
+    /// vp8channel's `kcpMTU` (`vp8channel/kcp.go`): mss 1112, so that an RTP
+    /// packet takes one KCP packet whole and can be read by itself.
+    pub const VP8CHANNEL_MTU: i32 = 1136;
 
-    /// What `startKCPAcks` sets (`vp8channel/kcp.go:155-179`):
-    /// `SetNoDelay(1, 5, 2, 1)` (the 5 ms becomes 10), the windows given,
-    /// MTU 1400, stream mode, ACK no-delay, no write delay.
+    /// vp8channel's `kcpInterval` (`vp8channel/kcp.go`), ms: the least KCP adds
+    /// to the smoothed round trip before it takes a segment for lost.
     ///
-    /// The windows are the host profile's (`vp8channel/kcp.go:17-36,76-106`):
-    /// the phone (constrained) profile is 512/512, a server's 4096/4096,
+    /// A lane writes and answers once a frame, 17 to 33 ms apart, so on a path
+    /// that loses nothing an answer is routinely two frames later than the one
+    /// before it, while the variance of a full lane's round trips goes to zero
+    /// and leaves the interval alone to cover that. At kcp-go's least, 10 ms,
+    /// the timer fired on segments that were on their way, and 28% of what a
+    /// full lane carried went out a second time. What pays for it is what only
+    /// the timer brings back, the last segments of a burst and one whose
+    /// repeat was lost too: they come up to 90 ms later.
+    ///
+    /// The interval is also the longest KCP goes without looking at its
+    /// queues. A write and an acknowledgement flush at once, and a timeout due
+    /// sooner is looked at when it is due, so what is left to that is a window
+    /// that opens: the sender's own, once, when the peer has named its first,
+    /// and the peer's after it was full.
+    pub const VP8CHANNEL_INTERVAL: i32 = 100;
+
+    /// What `startKCPAcks` sets (`vp8channel/kcp.go`):
+    /// `SetNoDelay(1, kcpInterval, 2, 1)`, the windows given,
+    /// [`Self::VP8CHANNEL_MTU`], stream mode, ACK no-delay, no write delay.
+    ///
+    /// The windows are the host profile's (`vp8channel/kcp.go`): the phone
+    /// (constrained) profile is 1024/1024, a server's 4096/4096,
     /// and a paced writer's send window 512.
     #[must_use]
     pub fn vp8channel(snd_wnd: i32, rcv_wnd: i32) -> Self {
         Self {
             conv: Self::VP8CHANNEL_CONV,
             nodelay: 1,
-            interval: 5,
+            interval: Self::VP8CHANNEL_INTERVAL,
             resend: 2,
             nc: 1,
             snd_wnd,
@@ -131,7 +151,7 @@ impl Config {
     /// The phone profile (`kcpConstrainedSndWnd`, `kcpConstrainedRcvWnd`).
     #[must_use]
     pub fn vp8channel_constrained() -> Self {
-        Self::vp8channel(512, 512)
+        Self::vp8channel(1024, 1024)
     }
 }
 

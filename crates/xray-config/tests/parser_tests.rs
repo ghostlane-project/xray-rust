@@ -72,6 +72,96 @@ fn parses_reality_mldsa65_verify_key() {
     assert_eq!(reality.mldsa65_verify.as_deref(), Some(&[0x5a; 1952][..]));
 }
 
+fn reality_settings_of(raw: &str) -> xray_config::RealitySettings {
+    let parsed = parse_xray_json(raw).expect("config should parse");
+    let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
+        panic!("expected reality security");
+    };
+    reality.clone()
+}
+
+#[test]
+fn reality_password_carries_the_public_key_like_xray_core() {
+    let password = base64url_no_padding(&[7; 32]);
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "{password}", "shortId": "02030405""#
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [7; 32]);
+}
+
+#[test]
+fn reality_password_wins_over_public_key_and_empty_password_falls_back() {
+    let password = base64url_no_padding(&[7; 32]);
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "{password}", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [7; 32]);
+
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [1; 32]);
+}
+
+#[test]
+fn rejects_invalid_reality_password_with_its_own_path() {
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "AQE", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_parse_error_path(
+        &raw,
+        "$.outbounds[0].streamSettings.realitySettings.password",
+    );
+}
+
+#[test]
+fn rejects_reality_without_password_or_public_key() {
+    let raw = vless_raw_with_reality_settings(
+        r#""serverName": "server.example", "fingerprint": "chrome", "password": "", "shortId": """#,
+    );
+    assert_parse_error_path(
+        &raw,
+        "$.outbounds[0].streamSettings.realitySettings.publicKey",
+    );
+}
+
+#[test]
+fn reality_absent_or_null_short_id_is_the_empty_one_like_xray_core() {
+    for short_id in ["", r#", "shortId": null"#, r#", "shortId": """#] {
+        let raw = vless_raw_with_reality_settings(&format!(
+            r#""serverName": "server.example", "fingerprint": "chrome",
+               "publicKey": "{}"{short_id}"#,
+            valid_public_key()
+        ));
+        assert!(
+            reality_settings_of(&raw).short_id.as_slice().is_empty(),
+            "{short_id}"
+        );
+    }
+}
+
+#[test]
+fn rejects_non_string_or_oversized_reality_short_id() {
+    for short_id in ["1", r#""010203040506070809""#, r#""0g""#] {
+        let raw = vless_raw_with_reality_settings(&format!(
+            r#""serverName": "server.example", "fingerprint": "chrome",
+               "publicKey": "{}", "shortId": {short_id}"#,
+            valid_public_key()
+        ));
+        assert_parse_error_path(
+            &raw,
+            "$.outbounds[0].streamSettings.realitySettings.shortId",
+        );
+    }
+}
+
 #[test]
 fn rejects_invalid_reality_mldsa65_verify_length_with_path() {
     let mldsa65_verify = base64url_no_padding(&[0x5a; 1951]);
@@ -210,7 +300,6 @@ fn unsupported_modern_tls_fields_fail_closed_on_apple_xhttp_shape() {
     .unwrap();
 
     for (key, value) in [
-        ("echConfigList", "unsupported-ech"),
         ("disableSystemRoot", "unsupported-root-policy"),
         ("certificates", "unsupported-custom-trust"),
         ("pinnedPeerCertChainSha256", "unsupported-chain-pin"),
@@ -258,6 +347,65 @@ fn parses_tun_inbound_without_port_as_packet_boundary_inbound() {
 
     assert_eq!(parsed.config.inbounds[0].port, 0);
     assert!(parsed.diagnostics.is_empty());
+}
+
+fn socks_inbound_with_port(port: &str) -> String {
+    format!(
+        r#"{{
+        "inbounds": [{{ "tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": {port} }}],
+        "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+    }}"#
+    )
+}
+
+/// Xray-core's inbound `port` is a `PortList`: a numeric string such as
+/// `"1080"` names that port, trimmed, as a number does.
+#[test]
+fn inbound_port_takes_a_numeric_string_like_xray_core() {
+    for (port, expected) in [
+        (r#""1080""#, 1080),
+        (r#"" 1080 ""#, 1080),
+        (r#""1080,""#, 1080),
+        (r#""65535""#, 65535),
+        ("1080", 1080),
+    ] {
+        let parsed = parse_xray_json(&socks_inbound_with_port(port))
+            .unwrap_or_else(|error| panic!("{port}: {error:?}"));
+        assert_eq!(parsed.config.inbounds[0].port, expected, "{port}");
+    }
+}
+
+/// One inbound listens on one port here: lists, ranges and `env:` stay
+/// refused, as does a string Go would not read as a port.
+#[test]
+fn rejects_inbound_port_lists_ranges_env_and_malformed_strings() {
+    for (port, message) in [
+        (r#""1080,1081""#, "port lists are unsupported"),
+        (r#""1080-1090""#, "ranges"),
+        (r#""env:PORT""#, "ranges"),
+        (r#""""#, "port lists are unsupported"),
+        (r#""65536""#, "invalid inbound port"),
+        (r#""01080""#, "invalid inbound port"),
+        (r#""+1080""#, "invalid inbound port"),
+        (r#""1080.0""#, "invalid inbound port"),
+    ] {
+        let error = parse_xray_json(&socks_inbound_with_port(port)).unwrap_err();
+        let diagnostic = error
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(
+            diagnostic.path.as_deref(),
+            Some("$.inbounds[0].port"),
+            "{port}"
+        );
+        assert!(
+            diagnostic.message.contains(message),
+            "{port}: {}",
+            diagnostic.message
+        );
+    }
 }
 
 #[test]
@@ -1268,9 +1416,40 @@ fn parses_ip_on_demand_routing_domain_strategy() {
     );
 }
 
+/// Xray-core's `getDomainStrategy` lowercases the name and reads anything
+/// unknown as AsIs; the parser warns about the unknown one.
 #[test]
-fn rejects_unknown_routing_domain_strategy_with_path() {
-    let raw = raw_with_routing(r#""domainStrategy": "IPAlways""#);
+fn routing_domain_strategy_ignores_case_and_reads_unknown_as_as_is() {
+    for (strategy, expected, warns) in [
+        (
+            r#""ipifnonmatch""#,
+            RoutingDomainStrategy::IpIfNonMatch,
+            false,
+        ),
+        (r#""IpOnDemand""#, RoutingDomainStrategy::IpOnDemand, false),
+        (r#""ASIS""#, RoutingDomainStrategy::AsIs, false),
+        (r#""""#, RoutingDomainStrategy::AsIs, false),
+        ("null", RoutingDomainStrategy::AsIs, false),
+        (r#""IPAlways""#, RoutingDomainStrategy::AsIs, true),
+        (r#""UseIPv4""#, RoutingDomainStrategy::AsIs, true),
+    ] {
+        let raw = raw_with_routing(&format!(r#""domainStrategy": {strategy}"#));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{strategy}: {error:?}"));
+        assert_eq!(
+            parsed.config.routing.domain_strategy, expected,
+            "{strategy}"
+        );
+        let warned = parsed.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == DiagnosticSeverity::Warning
+                && diagnostic.path.as_deref() == Some("$.routing.domainStrategy")
+        });
+        assert_eq!(warned, warns, "{strategy}");
+    }
+}
+
+#[test]
+fn rejects_non_string_routing_domain_strategy_with_path() {
+    let raw = raw_with_routing(r#""domainStrategy": 1"#);
 
     assert_parse_error_path(&raw, "$.routing.domainStrategy");
 }
@@ -1568,6 +1747,77 @@ fn a_geosite_selection_without_domains_matches_nothing() {
     // `ext-site:` spells `ext:`.
     let ext_site = &parsed.config.routing.rules[1];
     assert!(ext_site.matches_domain(Some("api.example.com")));
+}
+
+/// Large geosite categories fit one configuration: an ad list beside a
+/// country list, the sizes Loyalsoldier's `category-ads-all` and `cn` were
+/// reported at, and what a host writes for one routing step, up to 300,000
+/// names in one entry. Lists this long are held as hashes and charged to the
+/// budget for those; shorter ones are kept as text, and past that budget the
+/// next reference is refused.
+#[test]
+fn large_geosite_categories_fit_the_domain_matcher_budget() {
+    let asset_dir = unique_temp_dir("geosite-large-entry");
+    let entry = |code: &str, name: &str, domains: usize| TestGeoSite {
+        code: code.to_owned(),
+        domain: (0..domains)
+            .map(|index| site_domain(3, &format!("{name}{index}.example"), &[]))
+            .collect(),
+    };
+    write_geosite_dat(
+        &asset_dir,
+        "geosite.dat",
+        &[
+            entry("ADS", "ads", 203_233),
+            entry("CN", "cn", 110_258),
+            entry("ONE-STEP", "step", 300_000),
+            entry("MIDDLE", "middle", 62_501),
+        ],
+    );
+
+    let raw = raw_with_routing(
+        r#""rules": [{"domain": ["geosite:ads"], "outboundTag": "proxy"},
+                     {"domain": ["geosite:cn"], "outboundTag": "proxy"}]"#,
+    );
+    let parsed = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+        .expect("both categories should load");
+    let ads = &parsed.config.routing.rules[0];
+    assert!(ads.matches_domain(Some("ads203232.example")));
+    assert!(!ads.matches_domain(Some("ads203233.example")));
+    let cn = &parsed.config.routing.rules[1];
+    assert!(cn.matches_domain(Some("cn110257.example")));
+    assert!(!cn.matches_domain(Some("ads0.example")));
+
+    let raw =
+        raw_with_routing(r#""rules": [{"domain": ["geosite:one-step"], "outboundTag": "proxy"}]"#);
+    let parsed = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+        .expect("the names of one routing step should load");
+    assert!(parsed.config.routing.rules[0].matches_domain(Some("step299999.example")));
+
+    let raw = raw_with_routing(
+        r#""rules": [{"domain": ["geosite:ads"], "outboundTag": "proxy"},
+                     {"domain": ["geosite:cn"], "outboundTag": "proxy"},
+                     {"domain": ["geosite:one-step"], "outboundTag": "proxy"}]"#,
+    );
+    parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+        .expect("more hashed names than the budget for text holds");
+
+    // 62,501 names are kept as text, and eight references to them are one
+    // name each past the 500,000.
+    let rules = [r#"{"domain": ["geosite:middle"], "outboundTag": "proxy"}"#; 8].join(",");
+    let raw = raw_with_routing(&format!(r#""rules": [{rules}]"#));
+    let error = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+        .expect_err("a name past the budget should be refused");
+    assert_eq!(
+        error.diagnostics[0].path.as_deref(),
+        Some("$.routing.rules[7].domain[0]")
+    );
+    let message = &error.diagnostics[0].message;
+    assert!(
+        message.contains("requires at least 62501 domain matchers, but only 62493 slots remain"),
+        "{message}"
+    );
+    let _ = fs::remove_dir_all(&asset_dir);
 }
 
 #[test]
@@ -1930,6 +2180,23 @@ fn parses_xray_routing_balancer_and_balancer_rule_target() {
     );
 }
 
+/// `selector` is Xray-core's `StringList`, so one string is split at commas.
+#[test]
+fn routing_balancer_selector_string_splits_at_commas_like_xray_core() {
+    let balancer = |selector: &str| {
+        let raw = raw_with_routing(&format!(
+            r#""balancers": [{{ "tag": "automatic", "selector": {selector} }}],
+            "rules": [{{ "type": "field", "network": "tcp", "balancerTag": "automatic" }}]"#
+        ));
+        parse_xray_json(&raw).map(|parsed| parsed.config.routing.balancers[0].selectors.clone())
+    };
+    assert_eq!(balancer(r#""pro,dir""#).unwrap(), vec!["pro", "dir"]);
+    assert_eq!(balancer(r#"["pro", "dir"]"#).unwrap(), vec!["pro", "dir"]);
+    for rejected in ["null", "[]", "1", "[1]"] {
+        assert!(balancer(rejected).is_err(), "{rejected}");
+    }
+}
+
 #[test]
 fn routing_balancer_defaults_to_random_and_accepts_empty_prefix() {
     let raw = raw_with_routing(r#""balancers": [{ "tag": "all", "selector": [""] }]"#);
@@ -1976,6 +2243,103 @@ fn parses_least_ping_routing_balancer_strategy() {
 }
 
 #[test]
+fn balancer_strategy_settings_outside_least_load_are_ignored_objects_or_null() {
+    for (kind, expected) in [
+        ("random", xray_config::RoutingBalancerStrategy::Random),
+        (
+            "roundRobin",
+            xray_config::RoutingBalancerStrategy::RoundRobin,
+        ),
+        ("leastPing", xray_config::RoutingBalancerStrategy::LeastPing),
+    ] {
+        for settings in [
+            "null",
+            "{}",
+            r#"{"unknownField":{"nested":[1,true]}}"#,
+            r#"{"expected":999,"maxRTT":"bad","costs":"not-array"}"#,
+        ] {
+            let raw = raw_with_routing(&format!(
+                r#""balancers": [{{
+                  "tag": "automatic",
+                  "selector": ["proxy"],
+                  "strategy": {{ "type": "{kind}", "settings": {settings} }}
+                }}]"#
+            ));
+            let parsed = parse_xray_json(&raw)
+                .unwrap_or_else(|error| panic!("{kind} {settings}: {error:?}"));
+            assert_eq!(
+                parsed.config.routing.balancers[0].strategy, expected,
+                "{kind} {settings}"
+            );
+        }
+        for settings in [
+            "[]",
+            r#""text""#,
+            r#""""#,
+            "1",
+            "3.5",
+            "-1",
+            "true",
+            "false",
+        ] {
+            let raw = raw_with_routing(&format!(
+                r#""balancers": [{{
+                  "tag": "automatic",
+                  "selector": ["proxy"],
+                  "strategy": {{ "type": "{kind}", "settings": {settings} }}
+                }}]"#
+            ));
+            let error = parse_xray_json(&raw).unwrap_err();
+            let diagnostic = error
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+                .unwrap();
+            assert_eq!(
+                diagnostic.path.as_deref(),
+                Some("$.routing.balancers[0].strategy.settings"),
+                "{kind} {settings}"
+            );
+        }
+    }
+
+    for strategy in [
+        r#"{ "settings": { "anything": true } }"#,
+        r#"{ "type": null, "settings": null }"#,
+    ] {
+        let raw = raw_with_routing(&format!(
+            r#""balancers": [{{
+              "tag": "automatic",
+              "selector": ["proxy"],
+              "strategy": {strategy}
+            }}]"#
+        ));
+        let parsed = parse_xray_json(&raw).expect("default random settings should parse");
+        assert_eq!(
+            parsed.config.routing.balancers[0].strategy,
+            xray_config::RoutingBalancerStrategy::Random,
+            "{strategy}"
+        );
+    }
+
+    let two_balancers = raw_with_routing(
+        r#""balancers": [
+          {
+            "tag": "first",
+            "selector": ["proxy"],
+            "strategy": { "type": "random", "settings": { "ignored": true } }
+          },
+          {
+            "tag": "second",
+            "selector": ["proxy"],
+            "strategy": { "type": "leastPing", "settings": [] }
+          }
+        ]"#,
+    );
+    assert_parse_error_path(&two_balancers, "$.routing.balancers[1].strategy.settings");
+}
+
+#[test]
 fn parses_bounded_least_load_routing_balancer_strategy() {
     let raw = raw_with_routing(
         r#""balancers": [{
@@ -2011,12 +2375,15 @@ fn parses_bounded_least_load_routing_balancer_strategy() {
         settings.baselines,
         vec![Duration::from_millis(20), Duration::from_millis(100)]
     );
-    assert_eq!(settings.costs[0].tag_substring, "premium");
-    assert_eq!(settings.costs[0].value_millionths, 2_500_000);
+    assert_eq!(
+        settings.costs[0].pattern,
+        xray_config::RoutingLeastLoadCostPattern::Substring("premium".to_owned())
+    );
+    assert_eq!(settings.costs[0].value_millionths, Some(2_500_000));
 }
 
 #[test]
-fn least_load_defaults_are_bounded_and_regex_costs_fail_closed() {
+fn least_load_accepts_regex_and_automatic_costs_and_rejects_invalid_ones() {
     let defaults = raw_with_routing(
         r#""balancers": [{
           "tag": "automatic",
@@ -2049,14 +2416,86 @@ fn least_load_defaults_are_bounded_and_regex_costs_fail_closed() {
           "strategy": {
             "type": "leastLoad",
             "settings": {
-              "costs": [{ "regexp": true, "match": "proxy-.*", "value": 1 }]
+              "costs": [{
+                "regexp": true,
+                "match": "proxy-([0-9]+)",
+                "value": 2.5
+              }]
+            }
+          }
+        }]"#,
+    );
+    let parsed = parse_xray_json(&regex_cost).expect("regexp cost should parse");
+    let xray_config::RoutingBalancerStrategy::LeastLoad(settings) =
+        &parsed.config.routing.balancers[0].strategy
+    else {
+        panic!("expected leastLoad strategy");
+    };
+    assert_eq!(
+        settings.costs[0].pattern,
+        xray_config::RoutingLeastLoadCostPattern::Regex(
+            xray_config::RegexMatcher::new("proxy-([0-9]+)").unwrap()
+        )
+    );
+    assert_eq!(settings.costs[0].value_millionths, Some(2_500_000));
+
+    for automatic in [
+        r#"{"regexp": true, "match": "proxy-[0-9]+"}"#,
+        r#"{"match": "proxy", "value": null}"#,
+        r#"{"match": "proxy", "value": 0}"#,
+        r#"{"match": "proxy", "value": -1}"#,
+    ] {
+        let raw = raw_with_routing(&format!(
+            r#""balancers": [{{
+              "tag": "automatic",
+              "selector": ["proxy"],
+              "strategy": {{
+                "type": "leastLoad",
+                "settings": {{"costs": [{automatic}]}}
+              }}
+            }}]"#
+        ));
+        let parsed = parse_xray_json(&raw).expect("automatic cost should parse");
+        let xray_config::RoutingBalancerStrategy::LeastLoad(settings) =
+            &parsed.config.routing.balancers[0].strategy
+        else {
+            panic!("expected leastLoad strategy");
+        };
+        assert_eq!(settings.costs[0].value_millionths, None, "{automatic}");
+    }
+
+    let invalid_regex = raw_with_routing(
+        r#""balancers": [{
+          "tag": "automatic",
+          "selector": ["proxy"],
+          "strategy": {
+            "type": "leastLoad",
+            "settings": {
+              "costs": [{ "regexp": true, "match": "proxy-(", "value": 1 }]
             }
           }
         }]"#,
     );
     assert_parse_error_path(
-        &regex_cost,
-        "$.routing.balancers[0].strategy.settings.costs[0].regexp",
+        &invalid_regex,
+        "$.routing.balancers[0].strategy.settings.costs[0].match",
+    );
+
+    let too_large = raw_with_routing(
+        r#""balancers": [{
+          "tag": "automatic",
+          "selector": ["proxy"],
+          "strategy": {
+            "type": "leastLoad",
+            "settings": {
+              "costs": [{ "match": "proxy", "value": 1000.1 }]
+            }
+          }
+        }]"#,
+    );
+    assert_parse_error_path(
+        &too_large,
+        "$.routing.balancers[0].strategy.settings.costs[0].value",
     );
 }
 
@@ -2196,6 +2635,21 @@ fn accepts_disabled_mux_with_concurrency() {
     let raw = raw_with_outbound_extra(r#""mux": { "enabled": false, "concurrency": 8 }"#);
 
     parse_xray_json(&raw).expect("config should parse");
+}
+
+#[test]
+fn settings_multiplex_parses_exact_values() {
+    let raw = raw_with_outbound_extra(
+        r#""settings": {"address":"127.0.0.1","port":443,"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"none","multiplex":{"maxInnerConns":4,"xudpMaxInnerConns":8,"maxReuseTimes":32,"xudpMaxReuseTimes":64,"xudpProxyUDP443":"allow"}}"#,
+    );
+    let config = parse_xray_json(&raw).expect("config should parse").config;
+    let mux = config.outbounds[0].mux.as_ref().expect("multiplex");
+    assert_eq!((mux.concurrency, mux.xudp_concurrency), (4, 8));
+    assert_eq!(
+        (mux.max_reuse_times.get(), mux.xudp_max_reuse_times.get()),
+        (32, 64)
+    );
+    assert_eq!(mux.udp443, xray_config::MuxUdp443::Allow);
 }
 
 #[test]
@@ -2494,10 +2948,35 @@ fn rejects_non_string_tls_fingerprint_with_path() {
 }
 
 #[test]
-fn rejects_non_array_tls_alpn_with_path() {
-    let raw = raw_with_tls_settings(r#""serverName": "server.example", "alpn": "h2""#);
+fn tls_alpn_takes_a_comma_separated_string_like_xray_core() {
+    for (alpn, expected) in [
+        (r#""h2,http/1.1""#, vec!["h2", "http/1.1"]),
+        (r#""h2""#, vec!["h2"]),
+        (r#"["h2", "http/1.1"]"#, vec!["h2", "http/1.1"]),
+        ("null", vec![]),
+    ] {
+        let raw = raw_with_tls_settings(&format!(
+            r#""serverName": "server.example", "alpn": {alpn}"#
+        ));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{alpn}: {error:?}"));
+        let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
+            panic!("expected tls security");
+        };
+        assert_eq!(tls.alpn, expected, "{alpn}");
+    }
+}
 
-    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn");
+#[test]
+fn rejects_non_list_tls_alpn_with_path() {
+    for alpn in ["42", r#"{"h2": true}"#, "true"] {
+        let raw = raw_with_tls_settings(&format!(
+            r#""serverName": "server.example", "alpn": {alpn}"#
+        ));
+        assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn");
+    }
+    // `fromMitm` stays refused inside a string list too.
+    let raw = raw_with_tls_settings(r#""serverName": "server.example", "alpn": "h2,fromMitm""#);
+    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn[1]");
 }
 
 #[test]
@@ -2509,7 +2988,7 @@ fn rejects_non_string_tls_alpn_entry_with_path() {
 
 #[test]
 fn rejects_tcp_header_type_with_path() {
-    let raw = raw_with_tcp_settings(r#""header": { "type": "http" }"#);
+    let raw = raw_with_tcp_settings(r#""header": { "type": "srtp" }"#);
 
     assert_parse_error_path(
         &raw,
@@ -2528,7 +3007,7 @@ fn parses_raw_settings_alias() {
 
 #[test]
 fn rejects_raw_header_type_with_path() {
-    let raw = raw_with_raw_settings(r#""header": { "type": "http" }"#);
+    let raw = raw_with_raw_settings(r#""header": { "type": "srtp" }"#);
 
     assert_parse_error_path(
         &raw,
@@ -2629,9 +3108,9 @@ fn rejects_non_object_sockopt_with_path() {
 
 #[test]
 fn rejects_unknown_sockopt_field_with_path() {
-    let raw = raw_with_sockopt(r#"{ "tcpNoDelay": true }"#);
+    let raw = raw_with_sockopt(r#"{ "tcpQuickAck": true }"#);
 
-    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.sockopt.tcpNoDelay");
+    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.sockopt.tcpQuickAck");
 }
 
 fn parsed_sockopt(sockopt: &str) -> xray_config::SocketOptions {
@@ -3175,7 +3654,7 @@ fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
           "https://resolver.example/dns-query",
           "HTTPS+LOCAL://192.0.2.53:8443/custom?profile=mobile",
           "https://[2001:db8::53]",
-          "https://resolver.example?dns=wire"
+          "https://resolver.example?upstream=https://backup.example/dns-query"
         "#,
     );
 
@@ -3224,10 +3703,48 @@ fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
                     domain: "resolver.example".to_owned(),
                     port: 443,
                 },
-                Some("/?dns=wire".to_owned()),
+                Some("/?upstream=https://backup.example/dns-query".to_owned()),
             ),
         ]
     );
+}
+
+#[test]
+fn dns_h2c_urls_keep_dispatch_port_path_and_policy() {
+    let raw = raw_with_dns_servers(
+        r#"
+        "h2c://resolver.example",
+        "H2C+LOCAL://[2001:db8::53]:8080/dns-query?x=3",
+        {"address":"h2c://192.0.2.53:8053/custom", "tag":"clear", "port":5353},
+        {"address":"h2c+local://resolver.example?x=1", "port":5353}
+    "#,
+    );
+    let parsed = parse_xray_json(&raw).unwrap();
+    let servers = &parsed.config.dns.servers;
+    let domain = DnsServerEndpoint::Domain {
+        domain: "resolver.example".into(),
+        port: 443,
+    };
+    assert_eq!(servers.len(), 4);
+    for (server, (transport, endpoint, path)) in servers.iter().zip([
+        (DnsServerTransport::H2cRouted, domain.clone(), "/"),
+        (
+            DnsServerTransport::H2cLocal,
+            DnsServerEndpoint::Ip("[2001:db8::53]:8080".parse().unwrap()),
+            "/dns-query?x=3",
+        ),
+        (
+            DnsServerTransport::H2cRouted,
+            DnsServerEndpoint::Ip("192.0.2.53:8053".parse().unwrap()),
+            "/custom",
+        ),
+        (DnsServerTransport::H2cLocal, domain, "/?x=1"),
+    ]) {
+        assert_eq!(server.transport(), transport);
+        assert_eq!(server.endpoint(), endpoint);
+        assert_eq!(server.https_path(), Some(path));
+    }
+    assert!(matches!(&servers[2], DnsServerConfig::Policy(policy) if policy.tag=="clear"));
 }
 
 #[test]
@@ -3236,6 +3753,12 @@ fn rejects_malformed_dns_over_https_urls() {
         "https://",
         "https:/resolver.example/dns-query",
         "https://user@resolver.example/dns-query",
+        "h2c:/resolver.example",
+        "h2c://user@resolver.example/dns-query",
+        "h2c://resolver.example:0/dns-query",
+        "h2c+local://resolver.example/dns-query#fragment",
+        "h2c+local://[::ffff:198.18.0.2]/dns-query",
+        "h2c://2001:db8::1/dns",
         "https://resolver.example:0/dns-query",
         "https://resolver.example:65536/dns-query",
         "https://2001:db8::53/dns-query",
@@ -3255,7 +3778,7 @@ fn rejects_malformed_dns_over_https_urls() {
 fn dns_over_https_object_ignores_sibling_port_and_keeps_policy_fields() {
     let raw = raw_with_dns_servers(
         r#"{
-          "address": "https://resolver.example:8443/dns-query",
+          "address": "https://resolver.example:8443/dns-query?upstream=https://backup.example",
           "port": 5353,
           "domains": ["full:internal.example"],
           "tag": "dns-doh",
@@ -3275,7 +3798,10 @@ fn dns_over_https_object_ignores_sibling_port_and_keeps_policy_fields() {
             port: 8443,
         }
     );
-    assert_eq!(server.https_path.as_deref(), Some("/dns-query"));
+    assert_eq!(
+        server.https_path.as_deref(),
+        Some("/dns-query?upstream=https://backup.example")
+    );
     assert!(server.domains.matches("internal.example"));
     assert_eq!(server.tag, "dns-doh");
     assert!(server.skip_fallback);
@@ -3406,6 +3932,52 @@ fn classic_dns_shorthands_report_classic_transport() {
         .servers
         .iter()
         .all(|server| server.transport() == DnsServerTransport::Classic));
+}
+
+#[test]
+fn other_dns_server_url_schemes_keep_mains_classic_fallback() {
+    for address in ["udp://192.0.2.53:5353", "OTHER://resolver.example:5353"] {
+        // A string reads as a classic server, as in Xray-core, where it
+        // fails at run time: no load error that would refuse the profile.
+        let raw = raw_with_dns_servers(&format!(r#""{address}""#));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{address}: {error:?}"));
+        let servers = &parsed.config.dns.servers;
+        assert_eq!(servers.len(), 1, "{address}");
+        assert_eq!(
+            servers[0].transport(),
+            DnsServerTransport::Classic,
+            "{address}"
+        );
+
+        // An object address keeps main's own error for any scheme.
+        let raw = raw_with_dns_servers(&format!(r#"{{ "address": "{address}", "port": 5353 }}"#));
+        let error = parse_xray_json(&raw).unwrap_err();
+        let diagnostic = error
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(diagnostic.path.as_deref(), Some("$.dns.servers[0].address"));
+        assert_eq!(
+            diagnostic.message,
+            "object dns server address must not include a port or unsupported URL scheme"
+        );
+    }
+    for (address, transport) in [
+        (
+            "h2c://resolver.example/dns-query",
+            DnsServerTransport::H2cRouted,
+        ),
+        ("H2C+LOCAL://192.0.2.53:8080", DnsServerTransport::H2cLocal),
+    ] {
+        let raw = raw_with_dns_servers(&format!(r#""{address}""#));
+        let parsed = parse_xray_json(&raw).unwrap();
+        assert_eq!(
+            parsed.config.dns.servers[0].transport(),
+            transport,
+            "{address}"
+        );
+    }
 }
 
 #[test]
@@ -4051,16 +4623,52 @@ fn rejects_invalid_dns_server_object_fields_with_precise_paths() {
 }
 
 #[test]
-fn rejects_special_xray_dns_clients_until_their_transport_is_implemented() {
-    for address in ["localhost", "LOCALHOST", "fakedns", "FakeDns"] {
-        let raw = raw_with_dns_servers(&format!(r#"{{ "address": "{address}" }}"#));
-        assert_parse_error_path(&raw, "$.dns.servers[0].address");
-
-        let raw = raw_with_dns_servers(&format!(r#""{address}""#));
-        assert_parse_error_path(&raw, "$.dns.servers[0]");
-
-        let raw = raw_with_dns_servers(&format!(r#""192.0.2.53", "{address}""#));
-        assert_parse_error_path(&raw, "$.dns.servers[1]");
+fn parses_localhost_dns_servers_as_system_resolver_clients() {
+    for (server, path) in [
+        (r#""localhost""#, "string"),
+        (r#""LOCALHOST""#, "string"),
+        (
+            r#"{ "address": "LocalHost", "port": 5353, "domains": ["domain:corp.example.net"], "tag": "dns-local", "skipFallback": true }"#,
+            "object",
+        ),
+    ] {
+        let raw = raw_with_dns_servers(server);
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{server}: {error:?}"));
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{server}: {:?}",
+            parsed.diagnostics
+        );
+        let [DnsServerConfig::Policy(policy)] = parsed.config.dns.servers.as_slice() else {
+            panic!("{server}: expected one policy server");
+        };
+        assert_eq!(policy.transport, DnsServerTransport::System, "{server}");
+        assert_eq!(
+            policy.endpoint,
+            DnsServerEndpoint::Domain {
+                domain: "localhost".to_owned(),
+                port: 53
+            },
+            "{server}"
+        );
+        // Xray-core's local rules come first for the system resolver.
+        for name in [
+            "printer",
+            "nas.lan",
+            "box.local",
+            "router.home.arpa",
+            "x.test",
+        ] {
+            assert!(policy.domains.matches(name), "{server}: {name}");
+        }
+        assert!(!policy.domains.matches("www.example.com"), "{server}");
+        if path == "object" {
+            assert!(policy.domains.matches("git.corp.example.net"));
+            assert_eq!(policy.tag, "dns-local");
+            assert!(policy.skip_fallback);
+        } else {
+            assert_eq!(policy.policy_key, xray_config::DEFAULT_DNS_POLICY_KEY);
+        }
     }
 }
 
@@ -4300,49 +4908,33 @@ fn rejects_non_string_or_array_dns_host_target_with_path() {
     assert_parse_error_path(&raw, "$.dns.hosts.full:server.example");
 }
 
-#[test]
-fn accepts_eight_dns_servers() {
-    let raw = raw_with_dns_servers(
-        r#"
-          "192.0.2.1",
-          "192.0.2.2",
-          "192.0.2.3",
-          "192.0.2.4",
-          "192.0.2.5",
-          "192.0.2.6",
-          "192.0.2.7",
-          "192.0.2.8"
-        "#,
-    );
-
-    let parsed = parse_xray_json(&raw).expect("eight DNS servers should be supported");
-
-    assert_eq!(parsed.config.dns.servers.len(), 8);
+fn numbered_dns_servers(count: usize) -> String {
+    (1..=count)
+        .map(|index| format!(r#""192.0.2.{index}""#))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[test]
-fn rejects_more_than_eight_dns_servers() {
-    let raw = raw_with_dns_servers(
-        r#"
-          "192.0.2.1",
-          "192.0.2.2",
-          "192.0.2.3",
-          "192.0.2.4",
-          "192.0.2.5",
-          "192.0.2.6",
-          "192.0.2.7",
-          "192.0.2.8",
-          "192.0.2.9"
-        "#,
-    );
+fn accepts_thirty_two_dns_servers() {
+    let raw = raw_with_dns_servers(&numbered_dns_servers(32));
+
+    let parsed = parse_xray_json(&raw).expect("32 DNS servers should be supported");
+
+    assert_eq!(parsed.config.dns.servers.len(), 32);
+}
+
+#[test]
+fn rejects_more_than_thirty_two_dns_servers() {
+    let raw = raw_with_dns_servers(&numbered_dns_servers(33));
 
     let error = parse_xray_json(&raw).unwrap_err();
 
     assert_eq!(error.diagnostics[0].path.as_deref(), Some("$.dns.servers"));
-    assert!(error.diagnostics[0].message.contains("9 servers"));
+    assert!(error.diagnostics[0].message.contains("33 servers"));
     assert!(error.diagnostics[0]
         .message
-        .contains("maximum supported per configuration is 8"));
+        .contains("maximum supported per configuration is 32"));
 }
 
 #[test]
@@ -6091,7 +6683,7 @@ fn finalmask_quic_params_full_v26_surface_is_normalized() {
         r#"
           "congestion": "BRUTAL",
           "bbrProfile": "AGGRESSIVE",
-          "brutalUp": "512 kbps",
+          "brutalUp": "640 kbps",
           "brutalDown": "8 Mbps",
           "udpHop": { "ports": "443, 1000-1002, 443", "interval": "30-10" },
           "initStreamReceiveWindow": 16384,
@@ -6120,8 +6712,8 @@ fn finalmask_quic_params_full_v26_surface_is_normalized() {
         Some(QuicParamsSettings {
             congestion: QuicCongestion::Brutal,
             bbr_profile: QuicBbrProfile::Aggressive,
-            brutal_up_bytes_per_sec: 65_536,
-            brutal_down_bytes_per_sec: 1_048_576,
+            brutal_up_bytes_per_sec: 80_000,
+            brutal_down_bytes_per_sec: 1_000_000,
             udp_hop: QuicUdpHopSettings {
                 ports: vec![443, 1000, 1001, 1002, 443],
                 interval: QuicIntervalRange { from: 10, to: 30 },
@@ -6236,7 +6828,7 @@ fn finalmask_accepts_every_upstream_congestion_name_case_insensitively() {
         ("force-brutal", QuicCongestion::ForceBrutal),
     ] {
         let parsed = parse_xray_json(&raw_with_quic_params(&format!(
-            r#""congestion": "{configured}", "brutalUp": "512kbps""#
+            r#""congestion": "{configured}", "brutalUp": "640kbps""#
         )))
         .expect("upstream congestion spelling should parse");
         assert_eq!(
@@ -7135,6 +7727,256 @@ fn raw_with_routing(routing: &str) -> String {
     raw
 }
 
+fn raw_with_burst_observatory(burst: &str) -> String {
+    format!(
+        r#"{{
+          "burstObservatory": {burst},
+          "inbounds": [],
+          "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+        }}"#
+    )
+}
+
+fn burst_ping_config(ping: &str) -> (xray_config::BurstPingConfig, Vec<String>) {
+    let raw = raw_with_burst_observatory(&format!(r#"{{"pingConfig": {ping}}}"#));
+    let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{ping}: {error:?}"));
+    let warned = parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+        .filter_map(|diagnostic| diagnostic.path.clone())
+        .collect();
+    let burst = parsed.config.burst_observatory.expect("burst observatory");
+    (burst.ping, warned)
+}
+
+/// Defaults of `app/observatory/burst/healthping.go` `NewHealthPing`.
+#[test]
+fn burst_observatory_uses_xray_defaults() {
+    let raw = raw_with_burst_observatory(r#"{"pingConfig": {}}"#);
+    let parsed = parse_xray_json(&raw).expect("empty pingConfig should use defaults");
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    assert!(parsed.config.observatory.is_none());
+    let burst = parsed.config.burst_observatory.expect("burst observatory");
+
+    assert!(burst.subject_selectors.is_empty());
+    assert_eq!(burst.ping, xray_config::BurstPingConfig::default());
+    assert_eq!(
+        burst.ping.destination,
+        "https://connectivitycheck.gstatic.com/generate_204"
+    );
+    assert_eq!(burst.ping.connectivity, None);
+    assert_eq!(burst.ping.interval, Duration::from_secs(60));
+    assert_eq!(burst.ping.sampling, 10);
+    assert_eq!(burst.ping.timeout, Duration::from_secs(5));
+    assert_eq!(burst.ping.http_method, "HEAD");
+    assert_eq!(burst.ping.sampling_period(), Duration::from_secs(600));
+    assert_eq!(burst.ping.sample_validity(), Duration::from_secs(1200));
+}
+
+#[test]
+fn parses_burst_observatory_and_trims_like_xray() {
+    let raw = raw_with_burst_observatory(
+        r#"{
+          "subjectSelector": ["proxy-", "direct"],
+          "pingConfig": {
+            "destination": " https://probe.example/generate_204 ",
+            "connectivity": " http://connectivity.example/ ",
+            "interval": "1m30s",
+            "sampling": 4,
+            "timeout": "3s",
+            "httpMethod": " GET "
+          }
+        }"#,
+    );
+
+    let parsed = parse_xray_json(&raw).expect("burst observatory should parse");
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let burst = parsed.config.burst_observatory.expect("burst observatory");
+
+    assert_eq!(burst.subject_selectors, ["proxy-", "direct"]);
+    assert_eq!(
+        burst.ping,
+        xray_config::BurstPingConfig {
+            destination: "https://probe.example/generate_204".to_owned(),
+            connectivity: Some("http://connectivity.example/".to_owned()),
+            interval: Duration::from_secs(90),
+            sampling: 4,
+            timeout: Duration::from_secs(3),
+            http_method: "GET".to_owned(),
+        }
+    );
+}
+
+/// `NewHealthPing`: interval 0 is 1m and a shorter nonzero one 10s; sampling
+/// and timeout at or below zero take their defaults. The upper bounds are
+/// xray-rust's.
+#[test]
+fn burst_observatory_applies_xray_bounds_and_mobile_limits() {
+    for (ping, interval, warns) in [
+        (r#"{"interval": "0s"}"#, 60, false),
+        (r#"{"interval": "0"}"#, 60, false),
+        (r#"{"interval": "10s"}"#, 10, false),
+        (r#"{"interval": "9s"}"#, 10, true),
+        (r#"{"interval": "-5m"}"#, 10, true),
+        (r#"{"interval": "24h"}"#, 86_400, false),
+        (r#"{"interval": "48h"}"#, 86_400, true),
+    ] {
+        let (config, warned) = burst_ping_config(ping);
+        assert_eq!(config.interval, Duration::from_secs(interval), "{ping}");
+        let expected: &[&str] = if warns {
+            &["$.burstObservatory.pingConfig.interval"]
+        } else {
+            &[]
+        };
+        assert_eq!(warned, expected, "{ping}");
+    }
+    for (ping, sampling, warns) in [
+        (r#"{"sampling": 0}"#, 10, false),
+        (r#"{"sampling": -3}"#, 10, false),
+        (r#"{"sampling": 1}"#, 1, false),
+        (r#"{"sampling": 100}"#, 100, false),
+        (r#"{"sampling": 101}"#, 100, true),
+        (r#"{"sampling": 4294967296}"#, 100, true),
+    ] {
+        let (config, warned) = burst_ping_config(ping);
+        assert_eq!(config.sampling, sampling, "{ping}");
+        assert_eq!(warned.len(), usize::from(warns), "{ping}");
+    }
+    for (ping, timeout, warns) in [
+        (r#"{"timeout": "0s"}"#, 5, false),
+        (r#"{"timeout": "-1s"}"#, 5, false),
+        (r#"{"timeout": "60s"}"#, 60, false),
+        (r#"{"timeout": "5m"}"#, 60, true),
+    ] {
+        let (config, warned) = burst_ping_config(ping);
+        assert_eq!(config.timeout, Duration::from_secs(timeout), "{ping}");
+        assert_eq!(warned.len(), usize::from(warns), "{ping}");
+    }
+    for (ping, method) in [
+        (r#"{"httpMethod": ""}"#, "HEAD"),
+        (r#"{"httpMethod": "  "}"#, "GET"),
+        (r#"{"httpMethod": "get"}"#, "get"),
+    ] {
+        assert_eq!(burst_ping_config(ping).0.http_method, method, "{ping}");
+    }
+    let (config, _) = burst_ping_config(r#"{"destination": "  ", "connectivity": " "}"#);
+    assert_eq!(config, xray_config::BurstPingConfig::default());
+}
+
+/// `infra/conf/observatory.go`: "BurstObservatory requires a valid pingConfig".
+#[test]
+fn burst_observatory_requires_ping_config() {
+    for burst in [
+        "{}",
+        r#"{"pingConfig": null}"#,
+        r#"{"subjectSelector": ["proxy-"]}"#,
+    ] {
+        assert_parse_error_path(
+            &raw_with_burst_observatory(burst),
+            "$.burstObservatory.pingConfig",
+        );
+    }
+    let parsed = parse_xray_json(&raw_with_burst_observatory("null"))
+        .expect("a null burstObservatory is absent");
+    assert!(parsed.config.burst_observatory.is_none());
+}
+
+#[test]
+fn rejects_unknown_and_mistyped_burst_observatory_fields() {
+    for (burst, path) in [
+        (r#"[]"#, "$.burstObservatory"),
+        (
+            r#"{"pingConfig": {}, "probeURL": "https://probe.example/"}"#,
+            "$.burstObservatory.probeURL",
+        ),
+        (
+            r#"{"pingConfig": {"samplingCount": 3}}"#,
+            "$.burstObservatory.pingConfig.samplingCount",
+        ),
+        (
+            r#"{"pingConfig": {}, "subjectSelector": "proxy"}"#,
+            "$.burstObservatory.subjectSelector",
+        ),
+        (
+            r#"{"pingConfig": {}, "subjectSelector": [1]}"#,
+            "$.burstObservatory.subjectSelector[0]",
+        ),
+        (r#"{"pingConfig": []}"#, "$.burstObservatory.pingConfig"),
+        (
+            r#"{"pingConfig": {"interval": 60}}"#,
+            "$.burstObservatory.pingConfig.interval",
+        ),
+        (
+            r#"{"pingConfig": {"interval": "soon"}}"#,
+            "$.burstObservatory.pingConfig.interval",
+        ),
+        (
+            r#"{"pingConfig": {"interval": ""}}"#,
+            "$.burstObservatory.pingConfig.interval",
+        ),
+        (
+            r#"{"pingConfig": {"timeout": 5}}"#,
+            "$.burstObservatory.pingConfig.timeout",
+        ),
+        (
+            r#"{"pingConfig": {"sampling": 2.5}}"#,
+            "$.burstObservatory.pingConfig.sampling",
+        ),
+        (
+            r#"{"pingConfig": {"sampling": "10"}}"#,
+            "$.burstObservatory.pingConfig.sampling",
+        ),
+        (
+            r#"{"pingConfig": {"destination": 1}}"#,
+            "$.burstObservatory.pingConfig.destination",
+        ),
+        (
+            r#"{"pingConfig": {"connectivity": false}}"#,
+            "$.burstObservatory.pingConfig.connectivity",
+        ),
+        (
+            r#"{"pingConfig": {"httpMethod": "GE T"}}"#,
+            "$.burstObservatory.pingConfig.httpMethod",
+        ),
+    ] {
+        assert_parse_error_path(&raw_with_burst_observatory(burst), path);
+    }
+}
+
+/// Xray-core registers both as the observatory feature and its strategies
+/// read the first, `observatory` (`infra/conf/xray.go`, `core/xray.go`
+/// `getFeature`). Both are still built, so both must be valid.
+#[test]
+fn observatory_wins_when_both_observatories_are_present() {
+    let both = |burst: &str| {
+        format!(
+            r#"{{
+              "observatory": {{"subjectSelector": ["proxy-"], "probeInterval": "30s"}},
+              "burstObservatory": {burst},
+              "inbounds": [],
+              "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+            }}"#
+        )
+    };
+
+    let parsed = parse_xray_json(&both(
+        r#"{"subjectSelector": ["proxy-"], "pingConfig": {}}"#,
+    ))
+    .expect("both observatories should parse");
+    assert!(parsed.config.observatory.is_some());
+    assert!(parsed.config.burst_observatory.is_some());
+    let warned = parsed
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+        .map(|diagnostic| diagnostic.path.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(warned, [Some("$.burstObservatory")]);
+
+    assert_parse_error_path(&both("{}"), "$.burstObservatory.pingConfig");
+}
+
 fn raw_with_observatory(observatory: &str) -> String {
     format!(
         r#"{{
@@ -7898,5 +8740,110 @@ fn socks_accounts_reject_what_the_parser_refuses() {
         (r#""udp": "yes""#, format!("{base}.udp")),
     ] {
         assert_parse_error_path(&raw_with_socks_settings(settings), &path);
+    }
+}
+
+/// Xray-core runs REALITY over whatever a `dialerProxy` returns, and a
+/// REALITY outbound can carry another: both positions parse, as does a
+/// three-hop chain with REALITY in the middle and the legacy form.
+#[test]
+fn reality_parses_on_either_end_of_a_dialer_proxy_chain() {
+    let reality = serde_json::json!({"network": "tcp", "security": "reality",
+        "realitySettings": {"serverName": "example.com", "fingerprint": "chrome",
+            "publicKey": "3jNx5A3WTFKhvCj3IPljaxbcBjCxhH2dVCNobKv_X1c", "shortId": "1c5694e878"}});
+    let vless = |tag: &str, address: &str, stream: serde_json::Value| {
+        serde_json::json!({"tag": tag, "protocol": "vless",
+            "settings": {"vnext": [{"address": address, "port": 443,
+                "users": [{"id": "49c1a053-d257-466d-a900-048ff5173866", "encryption": "none"}]}]},
+            "streamSettings": stream})
+    };
+    let trojan = |tag: &str, stream: serde_json::Value| {
+        serde_json::json!({"tag": tag, "protocol": "trojan",
+            "settings": {"address": "server.test", "port": 443, "password": "secret"},
+            "streamSettings": stream})
+    };
+    let chained = |mut stream: serde_json::Value, next: &str| {
+        stream["sockopt"] = serde_json::json!({"dialerProxy": next});
+        stream
+    };
+    let socks = serde_json::json!({"tag": "exit", "protocol": "socks",
+        "settings": {"address": "127.0.0.1", "port": 1080}});
+    let mut legacy = vless("entry", "server.test", reality.clone());
+    legacy["proxySettings"] = serde_json::json!({"tag": "exit", "transportLayer": true});
+
+    for (label, outbounds, chained_indices) in [
+        (
+            "REALITY has dialerProxy",
+            vec![
+                vless("entry", "server.test", chained(reality.clone(), "exit")),
+                socks.clone(),
+            ],
+            vec![0],
+        ),
+        (
+            "REALITY is the hop",
+            vec![
+                trojan(
+                    "entry",
+                    chained(serde_json::json!({"network": "tcp"}), "exit"),
+                ),
+                vless("exit", "203.0.113.7", reality.clone()),
+            ],
+            vec![0],
+        ),
+        (
+            "REALITY in the middle of three hops",
+            vec![
+                trojan(
+                    "entry",
+                    chained(serde_json::json!({"network": "tcp"}), "middle"),
+                ),
+                vless("middle", "server.test", chained(reality.clone(), "exit")),
+                socks.clone(),
+            ],
+            vec![0, 1],
+        ),
+        ("legacy proxySettings", vec![legacy, socks.clone()], vec![0]),
+    ] {
+        let raw = serde_json::json!({ "outbounds": outbounds });
+        let parsed = parse_xray_json(&raw.to_string())
+            .unwrap_or_else(|error| panic!("{label}: {:?}", error.diagnostics));
+        for (index, outbound) in parsed.config.outbounds.iter().enumerate() {
+            assert_eq!(
+                outbound.proxy_settings.is_some(),
+                chained_indices.contains(&index),
+                "{label}: outbound {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tun_inbound_guid_is_validated_like_v261222() {
+    let config = |guid: serde_json::Value| {
+        serde_json::json!({"inbounds": [{"protocol": "tun", "settings": {"guid": guid}}]})
+            .to_string()
+    };
+    assert!(parse_xray_json(&config(serde_json::json!(
+        "00010203-0405-0607-0809-0a0b0c0d0e0f"
+    )))
+    .is_ok());
+    assert!(parse_xray_json(&config(serde_json::json!(""))).is_ok());
+    assert!(parse_xray_json(&config(serde_json::Value::Null)).is_ok());
+    for bad in [
+        serde_json::json!("not-a-guid"),
+        serde_json::json!("00010203-0405-0607-0809-0a0b0c0d0e0"),
+        serde_json::json!("00010203-0405-0607-0809-0a0b0c0d0e0zz"),
+        serde_json::json!(123),
+        serde_json::json!(true),
+    ] {
+        let error = parse_xray_json(&config(bad.clone())).unwrap_err();
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|d| d.path.as_deref() == Some("$.inbounds[0].settings.guid")),
+            "{bad}: {error:?}"
+        );
     }
 }

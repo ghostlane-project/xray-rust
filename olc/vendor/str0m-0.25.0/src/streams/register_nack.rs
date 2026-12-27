@@ -3,8 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::rtp_::{Nack, NackEntry, ReportList, SeqNo};
 
-/// Number of out of order packets we keep track of for reports
-const MAX_MISORDER: u64 = 100;
+/// Number of out of order packets we keep track of for reports.
+///
+/// XRAY-PATCH: 1000, not 100. A packet behind this many newer ones is refused however
+/// much it is missed, so this is also how late the answer to a NACK may come. A hundred
+/// packets are 30 ms of a stream of 28 Mbit/s: less than the NACK timer and a round trip.
+const MAX_MISORDER: u64 = 1000;
 
 /// The max number of NACKs we perform for a single packet
 const MAX_NACKS: u8 = 5;
@@ -13,7 +17,10 @@ pub(super) const DEFAULT_RTT: Duration = Duration::from_millis(100);
 const NACK_RETRY_MARGIN: Duration = Duration::from_millis(5);
 
 /// Circular buffer size
-const BUFFER_SIZE: u64 = MAX_MISORDER + 1;
+///
+/// XRAY-PATCH: what it starts with. It grows when a gap has more packets behind it, up to
+/// `MAX_MISORDER + 1`, so a stream that has no such gap holds no more than it did.
+const BUFFER_SIZE: u64 = 100 + 1;
 
 #[derive(Debug)]
 pub struct NackRegister {
@@ -173,6 +180,9 @@ impl NackRegister {
             }
         }
 
+        // XRAY-PATCH: the buffer has a place for each packet of the window.
+        self.cover(start..end, active.end);
+
         if (start..=end).contains(&seq) {
             self.packet_mut(seq).mark_received();
         }
@@ -180,6 +190,22 @@ impl NackRegister {
         self.active = Some(start..end);
 
         new
+    }
+
+    /// XRAY-PATCH: grows the buffer to hold every packet of `window` (its end included).
+    /// Up to `known` it holds them already.
+    fn cover(&mut self, window: Range<SeqNo>, known: SeqNo) {
+        let span = *window.end - *window.start + 1;
+        let old_len = self.packets.len() as u64;
+        if span <= old_len {
+            return;
+        }
+        let len = span.max(2 * old_len).min(MAX_MISORDER + 1);
+        let mut packets = vec![PacketStatus::default(); len as usize];
+        for s in *window.start..=(*known).min(*window.end) {
+            packets[(s % len) as usize] = self.packets[(s % old_len) as usize];
+        }
+        self.packets = packets;
     }
 
     fn init_with_seq(&mut self, seq: SeqNo) {
@@ -501,16 +527,21 @@ mod test {
         reg.update(12.into());
         let now = Instant::now();
         assert_eq!(nack_entries(&mut reg, now, None).len(), 1);
-        for seq in 13..112 {
+        // XRAY-PATCH: the packet that takes 11's place in the buffer once it is full-grown.
+        let reuse = 11 + MAX_MISORDER + 1;
+        for seq in 13..reuse {
             reg.update(seq.into());
         }
-        reg.update(113.into());
-        assert_eq!(reg.as_index(11.into()), reg.as_index(112.into()));
-        assert_eq!(reg.packet(112.into()).nack_count, 0);
-        assert_eq!(reg.packet(112.into()).last_nack_at, None);
+        reg.update((reuse + 1).into());
+        assert_eq!(reg.as_index(11.into()), reg.as_index(reuse.into()));
+        assert_eq!(reg.packet(reuse.into()).nack_count, 0);
+        assert_eq!(reg.packet(reuse.into()).last_nack_at, None);
         assert_eq!(
             nack_entries(&mut reg, now, None),
-            [NackEntry { pid: 112, blp: 0 }]
+            [NackEntry {
+                pid: reuse as u16,
+                blp: 0
+            }]
         );
         assert_not_dirty(&reg);
     }
@@ -636,6 +667,59 @@ mod test {
         let next = 14;
         assert!(reg.accepts(next.into()));
         assert_update(&mut reg, next, true, false, 15..(13 + MAX_MISORDER));
+    }
+
+    // XRAY-PATCH
+    #[test]
+    fn the_answer_to_a_nack_is_taken_behind_a_thousand_packets() {
+        let mut reg = NackRegister::new(None);
+        let now = Instant::now();
+        reg.update(10.into());
+        // 11 is lost, and 900 more come before the answer: 300 ms of a full stream.
+        reg.update(12.into());
+        assert_eq!(nack_entries(&mut reg, now, None).len(), 1);
+        for seq in 13..=912 {
+            assert!(reg.update(seq.into()), "{seq}");
+            if seq % 100 == 0 {
+                assert_not_dirty(&reg);
+            }
+        }
+        // What was asked for is known through every growth of the buffer.
+        assert_eq!(reg.packet(11.into()).nack_count, 1);
+        assert_eq!(
+            nack_entries(&mut reg, now + Duration::from_millis(105), None),
+            [NackEntry { pid: 11, blp: 0 }]
+        );
+        assert!(!reg.accepts(500.into()), "a packet that came is not new");
+        assert!(reg.accepts(11.into()));
+        assert!(reg.update(11.into()));
+        assert_eq!(reg.active, Some(912.into()..912.into()));
+        assert_not_dirty(&reg);
+        // Later than that it is refused, as before.
+        reg.update(914.into());
+        reg.update((914 + MAX_MISORDER).into());
+        assert!(!reg.accepts(913.into()));
+    }
+
+    // XRAY-PATCH
+    #[test]
+    fn a_stream_without_a_long_gap_holds_the_small_buffer() {
+        let mut reg = NackRegister::new(None);
+        for seq in 0..5_000u64 {
+            // Every tenth packet comes 50 late.
+            if seq % 10 != 9 {
+                reg.update(seq.into());
+            }
+            if seq >= 50 && (seq - 50) % 10 == 9 {
+                assert!(reg.update((seq - 50).into()));
+            }
+        }
+        assert_eq!(reg.packets.len() as u64, super::BUFFER_SIZE);
+        // A jump grows it to the window at most.
+        reg.update(1_000_000.into());
+        let len = reg.packets.len() as u64;
+        assert!(len > super::BUFFER_SIZE && len <= MAX_MISORDER + 1, "{len}");
+        assert_not_dirty(&reg);
     }
 
     #[test]

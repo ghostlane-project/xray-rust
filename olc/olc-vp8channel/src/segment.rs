@@ -9,6 +9,8 @@
 pub const OVERHEAD: usize = 24;
 /// `kcpCmdOff`.
 pub const CMD_OFF: usize = 4;
+/// `kcpWndOff`.
+pub const WND_OFF: usize = 6;
 /// `kcpTSOff`.
 pub const TS_OFF: usize = 8;
 /// `kcpLenOff`.
@@ -52,6 +54,21 @@ pub fn pushes(mut segs: &[u8]) -> bool {
 #[must_use]
 pub fn answers(packet: &[u8]) -> bool {
     packet.len() >= OVERHEAD && matches!(packet[CMD_OFF], CMD_ACK | CMD_WINS)
+}
+
+/// Whether a KCP packet is of the conversation every plane is on
+/// (`kcpConvID`): KCP drops any other.
+#[must_use]
+pub fn ours(packet: &[u8]) -> bool {
+    packet.len() >= OVERHEAD && read_u32_le(packet, 0) == olc_kcp::Config::VP8CHANNEL_CONV
+}
+
+/// The receive window a KCP packet's sender names, in segments: every segment
+/// carries it, so the first one's.
+#[must_use]
+pub fn window(packet: &[u8]) -> Option<usize> {
+    (packet.len() >= OVERHEAD)
+        .then(|| usize::from(u16::from_le_bytes([packet[WND_OFF], packet[WND_OFF + 1]])))
 }
 
 #[cfg(test)]

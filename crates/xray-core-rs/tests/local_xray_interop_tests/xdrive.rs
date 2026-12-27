@@ -726,8 +726,12 @@ async fn xdrive_template_meets_xray_in_a_rest_store() {
 /// went every way of the REST store over HTTP/2: tokens fetched again,
 /// objects as JSON, links redirected and followed, retries after rate
 /// limits by reason and by status, and new tokens after forgotten ones.
+/// The stand-in refuses at fixed places of each caller's own requests, so a
+/// client meets every refusal within 40 storage requests of its own.
 fn template_paths_crossed(storage: &Standin, mark: usize, who: &str) {
     let host = " storage.test ";
+    let requests = storage.served_after(mark, &["HTTP/2.0", host, " /api/"]);
+    eprintln!("XDRIVE template, {who}: {requests} storage requests over HTTP/2");
     for (what, parts) in [
         (
             "tokens fetched again",
@@ -1115,7 +1119,9 @@ impl Drop for NatRelay {
 #[tokio::test]
 #[ignore = "requires a pinned Xray-core; run check-xdrive-interop.sh"]
 async fn xdrive_google_drive_over_http3_parrots_chrome() {
-    use super::chrome_parrot_wire::{assert_chrome_first_flight, assert_stock_first_flight};
+    use super::chrome_parrot_wire::{
+        assert_chrome_first_flight, assert_stock_first_flight, assert_v26_11_9_chrome_first_flight,
+    };
     let drive = start_drive().await;
     let server_stream = drive_stream(&drive, json!({}));
     let session = start_server_with(false, move |_| server_stream).await;
@@ -1139,7 +1145,7 @@ async fn xdrive_google_drive_over_http3_parrots_chrome() {
         "Xray-core's client: no QUIC connection"
     );
     for flight in &flights {
-        assert_chrome_first_flight(flight, b"h3");
+        assert_v26_11_9_chrome_first_flight(flight, b"h3");
     }
     for (quic, chrome_parrot) in [
         (None, true),

@@ -264,9 +264,7 @@ impl Link {
                     Some(ip) => ip,
                     None => olc_rtc::ice::default_ipv4().map_err(LinkError::HostIp)?,
                 };
-                let joined =
-                    crate::p2p_engine::connect(&cfg.url, host, crate::vp8link::frame_interval(cfg))
-                        .await?;
+                let joined = crate::p2p_engine::connect(&cfg.url, host).await?;
                 Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
             }
             ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION => {

@@ -18,8 +18,8 @@
 //! dropped. Once a reader has given its end or an error, the buffer never
 //! polls it again: that holds for the end it keeps after bytes, and a caller
 //! that wants the end together with the bytes takes it with
-//! [`RelayBuffer::take_ended`]. The buffer and its budget are those the first read planned;
-//! filling more of it takes nothing more.
+//! [`RelayBuffer::take_end`]. The buffer and its budget are those the first
+//! read planned; filling more of it takes nothing more.
 //!
 //! The size of a read starts small and doubles each time a read fills it,
 //! up to the cap, as a direction that grew its own buffer did; a read that
@@ -36,15 +36,19 @@
 //!
 //! Buffer sizes are powers of two from 1 KiB to 1 MiB. The pool keeps a few
 //! freed buffers of up to 128 KiB for the next read (`kept_bytes`), each
-//! thread one beside the pool's lists, and [`relieve`] lets go of all of
-//! them.
+//! thread one beside the pool's lists. A buffer on a list is not kept for
+//! good: one no direction takes for five to ten seconds is given up, and its
+//! memory leaves the process. [`relieve`] lets go of all of them at once.
 
 use std::cell::Cell;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
 use xray_transport::memory_budget::{BudgetPermits, ByteBudget};
@@ -65,6 +69,18 @@ const CLASSES: usize = 11;
 /// spares together.
 const KEPT_BYTES: usize = 64 * LENT_BUFFER_SIZE;
 const KEPT_BYTES_CONSTRAINED: usize = 4 * LENT_BUFFER_SIZE;
+
+/// How often the pool looks at its free buffers. Those no direction took
+/// between two looks are given up, so a free buffer lasts this long at least
+/// and twice this long at most.
+const AGEING_PERIOD: Duration = Duration::from_secs(5);
+
+/// The smallest buffer that is a mapping of its own on unix.
+#[cfg(unix)]
+const MAPPED_FROM: usize = 64 * 1024;
+
+/// Bytes of the buffers that are mappings now, lent and free.
+static MAPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 fn kept_bytes(class: MemoryClass) -> usize {
     match class {
@@ -87,9 +103,120 @@ fn class_len(class: usize) -> usize {
     1 << (SMALLEST_CLASS_SHIFT as usize + class)
 }
 
+/// The memory of one buffer: its class's bytes, zero when new.
+///
+/// On unix a buffer of [`MAPPED_FROM`] or more is a mapping of its own and
+/// not a block of the allocator's. An allocator keeps a freed block of that
+/// size for whoever asks next: on macOS the pages of 48 freed blocks of
+/// 128 KiB were still in the process's footprint half a minute later. The
+/// pages of a mapping leave it the moment it is unmapped, whichever allocator
+/// the process runs.
+struct Buffer {
+    start: NonNull<u8>,
+    class: u8,
+    /// Whether `start` is a mapping. Where none was to be had, and below that
+    /// size, it is a boxed slice.
+    #[cfg(unix)]
+    mapped: bool,
+}
+
+// SAFETY: the memory has one owner and belongs to no thread, and a shared
+// reference only reads it.
+unsafe impl Send for Buffer {}
+// SAFETY: as above.
+unsafe impl Sync for Buffer {}
+
+impl Buffer {
+    fn new(class: usize) -> Self {
+        let len = class_len(class);
+        #[cfg(unix)]
+        if len >= MAPPED_FROM {
+            // SAFETY: a private anonymous mapping where the kernel finds room
+            // touches nothing the process has.
+            let start = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if start != libc::MAP_FAILED {
+                if let Some(start) = NonNull::new(start.cast::<u8>()) {
+                    MAPPED_BYTES.fetch_add(len, Ordering::Relaxed);
+                    return Self {
+                        start,
+                        class: class as u8,
+                        mapped: true,
+                    };
+                }
+            }
+        }
+        let boxed: Box<[u8]> = vec![0; len].into_boxed_slice();
+        Self {
+            start: NonNull::from(Box::leak(boxed)).cast(),
+            class: class as u8,
+            #[cfg(unix)]
+            mapped: false,
+        }
+    }
+
+    fn class(&self) -> usize {
+        usize::from(self.class)
+    }
+
+    fn len(&self) -> usize {
+        class_len(self.class())
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.mapped {
+            // SAFETY: the whole of the mapping `new` made, which nothing
+            // refers to any more. It cannot fail for such a range.
+            unsafe { libc::munmap(self.start.as_ptr().cast(), self.len()) };
+            MAPPED_BYTES.fetch_sub(self.len(), Ordering::Relaxed);
+            return;
+        }
+        let boxed = std::ptr::slice_from_raw_parts_mut(self.start.as_ptr(), self.len());
+        // SAFETY: the boxed slice `new` leaked, of this length.
+        drop(unsafe { Box::from_raw(boxed) });
+    }
+}
+
+impl Deref for Buffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `start` is this many initialised bytes, which live as long
+        // as `self` and which nothing else writes.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), Buffer::len(self)) }
+    }
+}
+
+impl DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`, and `self` is borrowed alone.
+        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), Buffer::len(self)) }
+    }
+}
+
 /// The buffers no direction holds right now.
+///
+/// A direction takes the one of its class given back last, and a list grows
+/// at that end, so the buffers a quiet process no longer needs sink to the
+/// other. A task looks at the lists every [`AGEING_PERIOD`] for as long as
+/// there are buffers on them, and gives up those no direction took since its
+/// last look. It starts with the first buffer and ends with the last, so a
+/// process whose relays are quiet has neither the buffers nor the timer. A
+/// direction pays nothing for either: it reads no clock, and what it adds to
+/// a list's count is done under the lock the list always took.
 pub(crate) struct Pool {
-    free: Mutex<[Vec<Box<[u8]>>; CLASSES]>,
+    free: Mutex<Free>,
     /// Bytes in `free` and in threads' spares.
     kept: AtomicUsize,
     /// How many bytes to keep.
@@ -101,15 +228,54 @@ pub(crate) struct Pool {
     generation: AtomicUsize,
 }
 
+/// The free buffers, by class.
+struct Free {
+    lists: [List; CLASSES],
+    /// Whether a task is ageing the lists. They hold no buffers without one.
+    ageing: bool,
+}
+
+struct List {
+    /// The newest last.
+    buffers: Vec<Buffer>,
+    /// The fewest buffers the list held since the ageing task last looked:
+    /// that many, the oldest, no direction took in that time.
+    untaken: usize,
+}
+
+impl Free {
+    const fn new() -> Self {
+        Self {
+            lists: [const { List::new() }; CLASSES],
+            ageing: false,
+        }
+    }
+}
+
+impl List {
+    const fn new() -> Self {
+        Self {
+            buffers: Vec::new(),
+            untaken: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Buffer> {
+        let buffer = self.buffers.pop()?;
+        self.untaken = self.untaken.min(self.buffers.len());
+        Some(buffer)
+    }
+}
+
 /// A thread's spare: the buffer it got back last, and which pool's.
 struct Spare {
     pool: &'static Pool,
     generation: usize,
-    buffer: Option<Box<[u8]>>,
+    buffer: Option<Buffer>,
 }
 
 impl Spare {
-    fn into_buffer(mut self) -> Box<[u8]> {
+    fn into_buffer(mut self) -> Buffer {
         let buffer = self.buffer.take().expect("a spare holds its buffer");
         self.pool.kept.fetch_sub(buffer.len(), Ordering::Relaxed);
         buffer
@@ -120,7 +286,7 @@ impl Spare {
     }
 
     fn len(&self) -> usize {
-        self.buffer.as_ref().map_or(0, |buffer| buffer.len())
+        self.buffer.as_ref().map_or(0, Buffer::len)
     }
 }
 
@@ -157,10 +323,16 @@ pub(crate) fn kept_now() -> usize {
     PROCESS_POOL.kept.load(Ordering::Relaxed)
 }
 
+/// The bytes of the buffers, lent and free, that are mappings now: the
+/// process holds them, and its allocator does not count them.
+pub(crate) fn mapped_now() -> usize {
+    MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
 impl Pool {
     const fn with_spares(keep: fn() -> usize) -> Self {
         Self {
-            free: Mutex::new([const { Vec::new() }; CLASSES]),
+            free: Mutex::new(Free::new()),
             kept: AtomicUsize::new(0),
             keep,
             thread_spare: true,
@@ -172,7 +344,7 @@ impl Pool {
     #[cfg(test)]
     const fn new(keep: fn() -> usize) -> Self {
         Self {
-            free: Mutex::new([const { Vec::new() }; CLASSES]),
+            free: Mutex::new(Free::new()),
             kept: AtomicUsize::new(0),
             keep,
             thread_spare: false,
@@ -180,36 +352,29 @@ impl Pool {
         }
     }
 
-    /// A buffer of at least `len` bytes (at most 1 MiB), for a holder that
-    /// gives it back with [`Self::give`] as soon as its bytes are written.
-    pub(crate) fn lend(&'static self, len: usize) -> Box<[u8]> {
-        self.take(class_of(len))
-    }
-
-    /// Takes back a buffer [`Self::lend`] lent.
-    pub(crate) fn give(&'static self, buffer: Box<[u8]>) {
-        self.give_back(buffer);
+    fn free(&self) -> MutexGuard<'_, Free> {
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A buffer of `class`: the thread's spare, the one of that class given
     /// back last, or a new one.
-    fn take(&'static self, class: usize) -> Box<[u8]> {
+    fn take(&'static self, class: usize) -> Buffer {
         if self.thread_spare {
             if let Some(buffer) = self.take_spare(class) {
                 return buffer;
             }
         }
-        let kept = self.free.lock().unwrap_or_else(PoisonError::into_inner)[class].pop();
+        let kept = self.free().lists[class].pop();
         match kept {
             Some(buffer) => {
                 self.kept.fetch_sub(buffer.len(), Ordering::Relaxed);
                 buffer
             }
-            None => vec![0; class_len(class)].into_boxed_slice(),
+            None => Buffer::new(class),
         }
     }
 
-    fn take_spare(&'static self, class: usize) -> Option<Box<[u8]>> {
+    fn take_spare(&'static self, class: usize) -> Option<Buffer> {
         // No spare is reachable while the thread is ending.
         let spare = THREAD_SPARE.try_with(Cell::take).ok().flatten()?;
         if !spare.is_current() {
@@ -224,8 +389,8 @@ impl Pool {
         None
     }
 
-    fn give_back(&'static self, buffer: Box<[u8]>) {
-        let len = buffer.len();
+    fn give_back(&'static self, buffer: Buffer) {
+        let len = Buffer::len(&buffer);
         if len > LENT_BUFFER_SIZE || !self.reserve(len) {
             return;
         }
@@ -260,36 +425,112 @@ impl Pool {
     }
 
     /// Puts a buffer already counted as kept on its list.
-    fn push(&self, buffer: Box<[u8]>) {
-        let class = class_of(buffer.len());
-        self.free.lock().unwrap_or_else(PoisonError::into_inner)[class].push(buffer);
+    fn push(&'static self, buffer: Buffer) {
+        let unattended = {
+            let mut free = self.free();
+            free.lists[buffer.class()].buffers.push(buffer);
+            !std::mem::replace(&mut free.ageing, true)
+        };
+        if unattended {
+            self.start_ageing();
+        }
+    }
+
+    /// Starts the task that ages the lists, on the runtime this thread runs.
+    /// A thread that runs none has given back a buffer nothing would age, and
+    /// the lists do not keep it.
+    fn start_ageing(&'static self) {
+        let ageing = Ageing(self);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(ageing.run());
+        }
+    }
+
+    /// Gives up the free buffers no direction took since the last call, the
+    /// oldest first. Returns whether any are left; with none, the pool is not
+    /// ageing.
+    fn age(&self) -> bool {
+        let mut stale = Vec::new();
+        let left = {
+            let mut free = self.free();
+            for list in &mut free.lists {
+                stale.extend(list.buffers.drain(..list.untaken));
+                list.untaken = list.buffers.len();
+            }
+            let left = free.lists.iter().any(|list| !list.buffers.is_empty());
+            if !left {
+                *free = Free::new();
+            }
+            left
+        };
+        // Freed without the lock a direction may be waiting for.
+        self.let_go(stale);
+        left
+    }
+
+    /// Gives up every free buffer: the task that aged them is gone.
+    fn stop_ageing(&self) {
+        let abandoned = std::mem::replace(&mut *self.free(), Free::new());
+        self.let_go(abandoned.lists.into_iter().flat_map(|list| list.buffers));
     }
 
     fn relieve(&self) -> usize {
         self.generation.fetch_add(1, Ordering::Relaxed);
-        let freed: Vec<Box<[u8]>> = {
-            let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
-            free.iter_mut().flat_map(std::mem::take).collect()
-        };
-        let bytes = freed.iter().map(|buffer| buffer.len()).sum();
+        // The task that ages the lists finds them empty and ends.
+        let freed = std::mem::replace(&mut self.free().lists, Free::new().lists);
+        self.let_go(freed.into_iter().flat_map(|list| list.buffers))
+    }
+
+    /// Frees buffers that were counted as kept, and returns their bytes.
+    fn let_go(&self, buffers: impl IntoIterator<Item = Buffer>) -> usize {
+        let bytes = buffers.into_iter().map(|buffer| Buffer::len(&buffer)).sum();
         self.kept.fetch_sub(bytes, Ordering::Relaxed);
         bytes
     }
 
     #[cfg(test)]
     fn free_buffers(&self) -> usize {
-        self.free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(Vec::len)
-            .sum()
+        let free = self.free();
+        free.lists.iter().map(|list| list.buffers.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn is_ageing(&self) -> bool {
+        self.free().ageing
+    }
+}
+
+/// The task that ages a pool's lists, from the first buffer on them to the
+/// last.
+struct Ageing(&'static Pool);
+
+impl Ageing {
+    async fn run(self) {
+        loop {
+            tokio::time::sleep(AGEING_PERIOD).await;
+            if !self.0.age() {
+                // The lists are empty and know they have no task: nothing to
+                // clear on the way out.
+                std::mem::forget(self);
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Ageing {
+    /// The task ends with buffers on the lists when its runtime shuts down,
+    /// or when there was none to run it. Nothing would age them after that,
+    /// so they go now; the next buffer given back starts a task on the
+    /// runtime that returns it.
+    fn drop(&mut self) {
+        self.0.stop_ageing();
     }
 }
 
 impl Spare {
     /// The spare's buffer, still counted as kept, for its pool's list.
-    fn into_list(mut self) -> Option<(&'static Pool, Box<[u8]>)> {
+    fn into_list(mut self) -> Option<(&'static Pool, Buffer)> {
         let buffer = self.buffer.take()?;
         Some((self.pool, buffer))
     }
@@ -304,19 +545,11 @@ enum Ended {
     Failed(io::Error),
 }
 
-/// How a stream ended after the bytes of a read, as [`RelayBuffer::take_ended`]
-/// tells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadEnd {
-    Closed,
-    Failed,
-}
-
 pub(crate) struct RelayBuffer<'p> {
     pool: &'static Pool,
     permits: BudgetPermits<'p>,
     /// The buffer of the last read, held until its bytes are written.
-    borrowed: Option<Box<[u8]>>,
+    borrowed: Option<Buffer>,
     /// The most a read takes at all.
     cap: usize,
     /// The most the next read takes, budget permitting.
@@ -482,19 +715,11 @@ impl<'p> RelayBuffer<'p> {
     }
 
     /// The end or error the stream gave right after the last read's bytes,
-    /// if it did, for a caller that handles it with them. Taken, it is not
-    /// told by the next read; the error itself is dropped. A caller that
-    /// does not take it gets it from the next read.
-    pub(crate) fn take_ended(&mut self) -> Option<ReadEnd> {
-        match self.take_end()? {
-            Ok(()) => Some(ReadEnd::Closed),
-            Err(_) => Some(ReadEnd::Failed),
-        }
-    }
-
-    /// [`Self::take_ended`] with the error itself: `Ok(())` for an end,
-    /// `Err` for a failure, for a caller that stops using the buffer while
-    /// its reader goes on and must not lose what the reader already said.
+    /// if it did: `Ok(())` for an end, `Err` for a failure. It is for a
+    /// caller that stops using the buffer while its reader goes on and must
+    /// not lose what the reader already said. Taken, it is not told by the
+    /// next read; a caller that does not take it gets it from there.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn take_end(&mut self) -> Option<io::Result<()>> {
         match self.ended.take()? {
             Ended::Eof => Some(Ok(())),
@@ -827,8 +1052,8 @@ mod tests {
         assert_eq!(reader.polls, 4, "the 5 bytes, then the script's end");
     }
 
-    #[test]
-    fn an_error_with_no_bytes_gives_the_buffer_back_as_before() {
+    #[tokio::test(start_paused = true)]
+    async fn an_error_with_no_bytes_gives_the_buffer_back_as_before() {
         let pool = pool();
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool, plenty());
         let mut reader = Scripted::ready([Step::Fail(io::ErrorKind::BrokenPipe), Step::Bytes(10)]);
@@ -903,11 +1128,11 @@ mod tests {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready([Step::Bytes(KIB), Step::End]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
-        assert_eq!(buffer.take_ended(), Some(ReadEnd::Closed));
-        assert_eq!(buffer.take_ended(), None);
+        assert!(matches!(buffer.take_end(), Some(Ok(()))));
+        assert!(buffer.take_end().is_none());
         let mut reader = Scripted::ready([Step::Bytes(KIB), Step::Fail(io::ErrorKind::BrokenPipe)]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(KIB));
-        assert_eq!(buffer.take_ended(), Some(ReadEnd::Failed));
+        assert!(matches!(buffer.take_end(), Some(Err(_))));
         assert_eq!(reader.polls, 2);
         buffer.written(KIB);
         // Taken, it is not told again: the next read asks the reader.
@@ -929,8 +1154,8 @@ mod tests {
         assert!(matches!(buffer.take_end(), Some(Ok(()))));
     }
 
-    #[test]
-    fn a_direction_holds_no_buffer_between_reads() {
+    #[tokio::test(start_paused = true)]
+    async fn a_direction_holds_no_buffer_between_reads() {
         let pool = pool();
         let mut buffer = grown(pool, plenty());
         assert!(buffer.borrowed.is_none(), "given back after its write");
@@ -953,8 +1178,8 @@ mod tests {
         assert_eq!(pool.free_buffers(), free);
     }
 
-    #[test]
-    fn the_small_buffer_is_borrowed_too() {
+    #[tokio::test(start_paused = true)]
+    async fn the_small_buffer_is_borrowed_too() {
         // R7: an idle direction that never grew holds nothing either.
         let pool = pool();
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool, plenty());
@@ -994,8 +1219,8 @@ mod tests {
         assert_eq!(total, 7 + SMALL + 6000 + 3 + SMALL);
     }
 
-    #[test]
-    fn directions_share_one_buffer_when_they_move_bulk_in_turn() {
+    #[tokio::test(start_paused = true)]
+    async fn directions_share_one_buffer_when_they_move_bulk_in_turn() {
         let pool = pool();
         let budget = plenty();
         let mut addresses = Vec::new();
@@ -1008,8 +1233,8 @@ mod tests {
         assert!(addresses.iter().all(|address| *address == addresses[0]));
     }
 
-    #[test]
-    fn the_pool_keeps_no_more_bytes_than_it_may() {
+    #[tokio::test(start_paused = true)]
+    async fn the_pool_keeps_no_more_bytes_than_it_may() {
         let pool = pool();
         let class = class_of(LENT_BUFFER_SIZE);
         let taken: Vec<_> = (0..5).map(|_| pool.take(class)).collect();
@@ -1105,8 +1330,8 @@ mod tests {
         assert_eq!(read_held(&mut buffer, &mut reader), Some(8 * KIB));
     }
 
-    #[test]
-    fn a_thread_keeps_the_buffer_it_got_back_last_without_the_list() {
+    #[tokio::test(start_paused = true)]
+    async fn a_thread_keeps_the_buffer_it_got_back_last_without_the_list() {
         let pool: &'static Pool = Box::leak(Box::new(Pool::with_spares(keep_two)));
         let class = class_of(LENT_BUFFER_SIZE);
         let first = pool.take(class);
@@ -1131,8 +1356,8 @@ mod tests {
         assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn relieving_the_pool_frees_its_lists_and_the_threads_spares() {
+    #[tokio::test(start_paused = true)]
+    async fn relieving_the_pool_frees_its_lists_and_the_threads_spares() {
         let pool: &'static Pool = Box::leak(Box::new(Pool::with_spares(keep_two)));
         let class = class_of(LENT_BUFFER_SIZE);
         let (first, second) = (pool.take(class), pool.take(class));
@@ -1145,6 +1370,155 @@ mod tests {
         let fresh = pool.take(class);
         assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
         drop(fresh);
+    }
+
+    #[test]
+    fn a_new_buffer_is_zero_and_writable_to_its_end() {
+        for class in 0..CLASSES {
+            let mut buffer = Buffer::new(class);
+            assert_eq!(buffer.len(), class_len(class));
+            assert_eq!(buffer[..].len(), class_len(class));
+            #[cfg(unix)]
+            assert_eq!(
+                buffer.mapped,
+                class_len(class) >= MAPPED_FROM,
+                "a large one is a mapping of its own, not the allocator's"
+            );
+            assert!(buffer.iter().all(|byte| *byte == 0));
+            buffer.fill(0xa5);
+            assert!(buffer.iter().all(|byte| *byte == 0xa5));
+        }
+    }
+
+    /// A little past one look of the ageing task.
+    const ONE_LOOK: Duration = AGEING_PERIOD.saturating_add(Duration::from_millis(1));
+
+    /// Three free buffers of 32 KiB and two of 4 KiB, on a pool that may keep
+    /// more.
+    fn five_free(pool: &'static Pool) {
+        let taken: Vec<_> = [32 * KIB, 32 * KIB, 32 * KIB, SMALL, SMALL]
+            .map(|len| pool.take(class_of(len)))
+            .into();
+        for buffer in taken {
+            pool.give_back(buffer);
+        }
+        assert_eq!(pool.free_buffers(), 5);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 104 * KIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn free_buffers_nobody_takes_are_given_up_at_the_second_look() {
+        let pool = pool();
+        five_free(pool);
+        assert!(pool.is_ageing());
+
+        // The first look finds out how many there are.
+        tokio::time::sleep(ONE_LOOK).await;
+        assert_eq!(pool.free_buffers(), 5);
+
+        // The second finds that nobody took them.
+        tokio::time::sleep(AGEING_PERIOD).await;
+        assert_eq!(pool.free_buffers(), 0);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
+        assert!(!pool.is_ageing(), "the task ends with the last buffer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffers_taken_between_two_looks_stay() {
+        let pool = pool();
+        let class = class_of(32 * KIB);
+        five_free(pool);
+        tokio::time::sleep(ONE_LOOK).await;
+
+        // Two directions move data in turn: the two newest of 32 KiB go out
+        // and come back, and the one under them and the small ones are never
+        // taken.
+        let (first, second) = (pool.take(class), pool.take(class));
+        let (first_at, second_at) = (first.as_ptr(), second.as_ptr());
+        pool.give_back(second);
+        pool.give_back(first);
+        tokio::time::sleep(AGEING_PERIOD).await;
+        assert_eq!(pool.free_buffers(), 2);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 64 * KIB);
+        assert!(pool.is_ageing());
+
+        // The same happens until the next look, and the two are still there.
+        let (first, second) = (pool.take(class), pool.take(class));
+        assert_eq!((first.as_ptr(), second.as_ptr()), (first_at, second_at));
+        pool.give_back(second);
+        pool.give_back(first);
+        tokio::time::sleep(AGEING_PERIOD).await;
+        assert_eq!(pool.free_buffers(), 2);
+
+        // Once the directions go quiet too, their buffers follow.
+        tokio::time::sleep(AGEING_PERIOD).await;
+        assert_eq!(pool.free_buffers(), 0);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
+        assert!(!pool.is_ageing());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ageing_starts_again_with_the_next_buffer_given_back() {
+        let pool = pool();
+        for _ in 0..3 {
+            assert!(!pool.is_ageing());
+            pool.give_back(pool.take(class_of(SMALL)));
+            assert_eq!(pool.free_buffers(), 1);
+            assert!(pool.is_ageing());
+            tokio::time::sleep(2 * ONE_LOOK).await;
+            assert_eq!(pool.free_buffers(), 0);
+        }
+        assert!(!pool.is_ageing());
+
+        // Relieved, the lists keep their one task, which ages what comes
+        // back after that and ends with it.
+        five_free(pool);
+        assert_eq!(pool.relieve(), 104 * KIB);
+        assert_eq!(pool.free_buffers(), 0);
+        assert!(pool.is_ageing());
+        five_free(pool);
+        tokio::time::sleep(2 * ONE_LOOK).await;
+        assert_eq!(pool.free_buffers(), 0);
+        assert!(!pool.is_ageing());
+    }
+
+    #[test]
+    fn a_thread_without_a_runtime_leaves_nothing_on_the_lists() {
+        let pool = pool();
+        pool.give_back(pool.take(class_of(SMALL)));
+        assert_eq!(pool.free_buffers(), 0);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
+        assert!(!pool.is_ageing());
+    }
+
+    #[test]
+    fn a_runtime_that_shuts_down_leaves_nothing_on_the_lists() {
+        let pool = pool();
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+        };
+        let first = runtime();
+        first.block_on(async {
+            five_free(pool);
+            // The task runs as far as its sleep.
+            tokio::task::yield_now().await;
+        });
+        assert_eq!(pool.free_buffers(), 5);
+        assert!(pool.is_ageing());
+
+        drop(first);
+        assert_eq!(pool.free_buffers(), 0);
+        assert_eq!(pool.kept.load(Ordering::Relaxed), 0);
+        assert!(!pool.is_ageing());
+
+        // The next runtime ages what it gives back.
+        runtime().block_on(async {
+            five_free(pool);
+            assert!(pool.is_ageing());
+        });
     }
 
     #[test]

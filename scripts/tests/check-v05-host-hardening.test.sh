@@ -12,7 +12,7 @@ die() {
 }
 
 for target in \
-  config_json profile_import dns_wire vless_wire v07_protocols v08_protocols inbound_wire quic_sniff xhttp_framing stream_decoders tun_queue vless_encryption_records vless_encryption_handshake ffi_lifecycle; do
+  config_json profile_import dns_wire vless_wire v07_protocols v08_protocols inbound_wire quic_sniff xhttp_framing stream_decoders dns_response sniff_payload kcp_segments masque_capsules finalmask_udp finalmask_tcp tun_queue vless_encryption_records vless_encryption_handshake ffi_lifecycle; do
   grep -Fq "name = \"$target\"" "$WORKSPACE_ROOT/fuzz/Cargo.toml" || \
     die "fuzz manifest omits $target"
   grep -Fq "    $target" "$HARDENING" || \
@@ -29,7 +29,7 @@ grep -Fq -- '-Zsanitizer=address' "$HARDENING" || \
 grep -Fq 'routing_policy_concurrency_model' "$HARDENING" || \
   die 'host hardening omits the routing publication concurrency model'
 
-grep -Fq '676eaf66f8f05d4d558ee7a74b4736623d3feeb9' "$NETEM" || \
+grep -Fq 'cb0b20ee851d7fd68a903756b0c6ae3cd6486349' "$NETEM" || \
   die 'controlled-network gate does not pin Xray-core'
 grep -Fq 'tc qdisc replace dev lo root netem' "$NETEM" || \
   die 'controlled-network gate does not install netem'

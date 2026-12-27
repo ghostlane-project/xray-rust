@@ -294,10 +294,12 @@ jobs:
           bash scripts/tests/check-v05-performance.test.sh
           bash scripts/tests/check-v05-host-hardening.test.sh
           bash scripts/tests/check-mobile-device-evidence.test.sh
-          python3 -m unittest scripts.tests.test_v06_release_evidence scripts.tests.test_v06_stable_promotion scripts.tests.test_v07_release_evidence scripts.tests.test_v07_stable_promotion scripts.tests.test_v08_release_evidence scripts.tests.test_v09_release_evidence scripts.tests.test_v010_release_evidence
-          python3 -m unittest scripts.tests.test_v07_protocol_parity scripts.tests.test_v07_performance_processes scripts.tests.test_v08_protocol_comparison scripts.tests.test_v08_android_fixture scripts.tests.test_migration_benchmarks scripts.tests.test_migration_campaign scripts.tests.test_build_isolated_release scripts.tests.test_v010_performance
-          python3 -m unittest scripts.tests.test_candidate_ci scripts.tests.test_release_records
-          python3 -m unittest scripts.tests.test_v09_device_fixtures scripts.tests.test_v010_device_fixtures
+          python3 -m unittest scripts.tests.test_v06_release_evidence scripts.tests.test_v06_stable_promotion scripts.tests.test_v07_release_evidence scripts.tests.test_v07_stable_promotion scripts.tests.test_v08_release_evidence scripts.tests.test_v09_release_evidence scripts.tests.test_v010_release_evidence scripts.tests.test_v011_release_evidence scripts.tests.test_v012_release_evidence
+          python3 -m unittest scripts.tests.test_v07_protocol_parity scripts.tests.test_v07_performance_processes scripts.tests.test_v08_protocol_comparison scripts.tests.test_v08_android_fixture scripts.tests.test_migration_benchmarks scripts.tests.test_migration_campaign scripts.tests.test_build_isolated_release scripts.tests.test_v010_performance scripts.tests.test_v011_performance
+          python3 -m unittest scripts.tests.test_candidate_ci scripts.tests.test_release_records scripts.tests.test_changelog scripts.tests.test_perf_gate scripts.tests.test_perf_gate_memory scripts.tests.test_run_perf_gate
+          python3 -m unittest scripts.tests.test_report_code_size
+          python3 scripts/changelog.py check
+          python3 -m unittest scripts.tests.test_v09_device_fixtures scripts.tests.test_v010_device_fixtures scripts.tests.test_v011_device_fixtures scripts.tests.test_v012_tun_trials
           python3 scripts/publish-migration-benchmarks.py verify --report docs/benchmarks/results/2026-10-27-v26.10.21-migration
           python3 scripts/publish-migration-benchmarks.py verify --report docs/benchmarks/results/2026-10-30-perf-branch
           python3 scripts/tests/set-xray-ss2022-udp-pmtu.test.py
@@ -354,7 +356,7 @@ jobs:
     if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
     runs-on: ubuntu-24.04
     # The pinned-interop steps run about 31 minutes (29 on main dbf1360f, 23-27
-    # on the v26.11.9 stack before it); leave room for a slow runner.
+    # on the v26.12.22 stack before it); leave room for a slow runner.
     timeout-minutes: 45
     # Every step builds its test binaries into one target directory, once per
     # run. Incremental caches and full debug info only cost disk here, and the
@@ -368,14 +370,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The pinned Xray-core v26.11.9 source requires Go 1.27.
+      # The pinned Xray-core v26.12.22 source requires Go 1.27.
       # Use one exact toolchain for all oracle and interoperability checks.
       #
       # Every locally committed module's `go.sum` is listed: the cache key uses these
       # paths alone, so a module missing from the list has its dependencies
       # re-downloaded on every run.
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache-dependency-path: |
@@ -391,7 +393,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
 
@@ -442,7 +444,18 @@ jobs:
         run: bash scripts/check-header-custom-interop.sh
       - name: Verify the sudoku mask against pinned Xray-core
         run: bash scripts/check-sudoku-interop.sh
-      - name: Verify the xmc mask against pinned Xray-core
+
+      # XMC and XDRIVE changed their protocols in v26.12.22; the client still
+      # speaks those of the release before, which their checks run against.
+      - name: Check out the previous Xray-core release for XMC and XDRIVE
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: XTLS/Xray-core
+          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9 # v26.11.9
+          path: Xray-core-v26.11.9
+          persist-credentials: false
+
+      - name: Verify the xmc mask against Xray-core v26.11.9
         run: bash scripts/check-xmc-interop.sh
       - name: Verify the xdns mask against pinned Xray-core
         run: bash scripts/check-xdns-interop.sh
@@ -483,10 +496,10 @@ jobs:
 
       - name: Verify the VLESS reverse proxy bridge against pinned Xray-core
         run: bash scripts/check-reverse-interop.sh
-      - name: Verify the XDRIVE client against pinned Xray-core
+      - name: Verify the XDRIVE client against Xray-core v26.11.9
         run: bash scripts/check-xdrive-interop.sh
 
-      - name: Recheck the freedom finalRules, Mux and FinalMask filter config verdicts against pinned Xray-core
+      - name: Recheck the freedom firewall, Mux, FinalMask filter and balancer config verdicts against pinned Xray-core
         run: bash scripts/check-xray-verdicts.sh
 
       - name: Hold pinned Xray-core's own ClientHellos to the uTLS fixtures
@@ -517,12 +530,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
 
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache-dependency-path: Xray-core/go.sum
@@ -552,12 +565,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
 
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache-dependency-path: Xray-core/go.sum
@@ -604,7 +617,7 @@ jobs:
           printf 'Xray-core main revision: `%s`\n' "$revision" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Install Go toolchain required by Xray-core main
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: Xray-core/go.mod
           cache-dependency-path: Xray-core/go.sum
@@ -700,12 +713,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XTLS/Xray-core
-          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
           path: Xray-core
           persist-credentials: false
 
       - name: Install pinned Go toolchain
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache-dependency-path: Xray-core/go.sum
@@ -763,7 +776,27 @@ jobs:
             --component rust-src
 
       - name: Build Apple XCFramework
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/apple-cargo
         run: bash scripts/build-apple-xcframework.sh
+
+      - name: Report release CLI code size by module
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/apple-cargo
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo rustc --locked --release -p xray-cli --bin xray-rust --target aarch64-apple-darwin \
+            -- -C link-arg=-Wl,-map,"$RUNNER_TEMP/cli.map"
+          python3 scripts/report-code-size.py collect "$RUNNER_TEMP/cli.map" \
+            --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/cli-code-size.json" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Archive CLI code size
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-code-size-${{ github.sha }}
+          path: ${{ runner.temp }}/cli-code-size.json
+          if-no-files-found: error
+          retention-days: 90
 
       # Ahead of the Swift tests: the regional-routing test builds a real core
       # over rules carrying geosite/geoip matchers, so it needs the .dat files
@@ -829,6 +862,16 @@ jobs:
     if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      # Maven Central rate-limits the addresses that GitHub's runners share,
+      # and this job resolves every artifact from an empty Gradle home on
+      # purpose (docs/verification.md). Gradle 9.8.1 does retry a request
+      # answered 429, 408 or 5xx, but only three times, 1 and 2 seconds apart,
+      # and then disables the repository for the rest of the build. Eight
+      # tries wait 1, 2, 4 ... 64 seconds, about two minutes for one request.
+      # The property is internal to Gradle: the check after the first build
+      # fails if a new Gradle no longer has it.
+      GRADLE_OPTS: -Dorg.gradle.internal.repository.max.tentatives=8
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -864,6 +907,24 @@ jobs:
 
       - name: Build and verify Android AAR
         run: bash scripts/build-android-adapter.sh
+
+      - name: Check that this Gradle has the retry property
+        env:
+          GRADLE_USER_HOME: ${{ github.workspace }}/target/mobile/android-gradle-home
+        run: |
+          # Gradle ignores a -D it does not know, so a release that renamed
+          # the property would quietly bring back the three-second limit.
+          property="${GRADLE_OPTS#-D}"
+          property="${property%%=*}"
+          jars=("$GRADLE_USER_HOME"/wrapper/dists/gradle-*-bin/*/gradle-*/lib/plugins/gradle-dependency-management-[0-9]*.jar)
+          if [[ ${#jars[@]} -ne 1 || ! -f "${jars[0]}" ]]; then
+            echo "expected one Gradle dependency-management JAR, found: ${jars[*]}" >&2
+            exit 1
+          fi
+          if [[ "$(unzip -p "${jars[0]}" | grep -acF "$property")" -eq 0 ]]; then
+            echo "$property is not in ${jars[0]}; GRADLE_OPTS has no effect" >&2
+            exit 1
+          fi
 
       - name: Test Android adapter
         env:
@@ -910,13 +971,18 @@ jobs:
 
       - name: Verify Gradle wrapper JAR
         run: |
-          echo "3b8a25775a69158b5ad2b1d17a80a88dc7b40a352a73eb27d06c612a7ce68e98  platform/android/gradle/wrapper/gradle-wrapper.jar" | sha256sum --check -
+          echo "621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8  platform/android/gradle/wrapper/gradle-wrapper.jar" | sha256sum --check -
           grep -Fxq \
-            'distributionUrl=https\://services.gradle.org/distributions/gradle-9.8.1-bin.zip' \
+            'distributionUrl=https\://services.gradle.org/distributions/gradle-9.9.3-bin.zip' \
             platform/android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Verify vendored crate provenance and exact patch set
         run: bash scripts/check-vendored-sources.sh
+
+      # Not run here: upstream's check-vendored-packages.sh and
+      # check-vendored-published.sh. They hold vendor/ to the crates upstream
+      # publishes from it; this fork publishes none, and its copies carry
+      # changes of their own (each XRAY-PATCH.md).
 
       - name: Verify Gradle dependency provenance against canonical repositories
         run: |
@@ -924,11 +990,14 @@ jobs:
             platform/android/gradle/verification-metadata.xml \
             --online
           grep -Fxq \
-            'distributionSha256Sum=dce76f55f8e251a3a1f130eb120f30b3d271de2b76c9b0729d316b5a1b6dc01f' \
+            'distributionSha256Sum=4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b' \
             platform/android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Audit RustSec advisories
         run: cargo audit
+
+      - name: Audit vendored and git dependencies against RustSec advisories
+        run: bash scripts/check-vendored-advisories.sh
 
       - name: Audit patched crates as registry releases
         run: |

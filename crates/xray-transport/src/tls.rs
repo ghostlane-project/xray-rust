@@ -12,17 +12,15 @@ use rustls::{
     SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use tokio_rustls::TlsConnector as TokioTlsConnector;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use xray_routing::{Target, TargetAddr};
 
 use crate::{
     connect_tcp_happy_eyeballs, connect_tcp_stream,
-    tls_send::TlsClientStream,
     utls_profiles::UtlsClientHelloProfile,
     utls_shaping::profile_offers_tls13,
     utls_tls::{unshaped_alpn_protocols, TlsAlpnPolicy},
-    BoxedTransportStream, CapturedStream, HappyEyeballsConfig, PenetratingTlsStream,
+    BoxedTransportStream, ClientTlsStream, HappyEyeballsConfig, PenetratingTlsStream,
     SocketProtector, TlsClientConfig, TransportError,
 };
 
@@ -380,12 +378,11 @@ impl TlsConnector {
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<BoxedTransportStream, TransportError> {
-        let stream = TokioTlsConnector::from(prepared.client_config)
-            .connect(prepared.server_name, stream)
+        let stream = ClientTlsStream::connect(prepared.client_config, prepared.server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
 
-        Ok(Box::new(TlsClientStream::new(stream)))
+        Ok(Box::new(stream))
     }
 
     /// [`connect_prepared_stream`](Self::connect_prepared_stream), with the
@@ -396,12 +393,11 @@ impl TlsConnector {
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<(BoxedTransportStream, Option<Vec<u8>>), TransportError> {
-        let stream = TokioTlsConnector::from(prepared.client_config)
-            .connect(prepared.server_name, stream)
+        let stream = ClientTlsStream::connect(prepared.client_config, prepared.server_name, stream)
             .await
             .map_err(TransportError::Tls)?;
-        let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-        Ok((Box::new(TlsClientStream::new(stream)), alpn))
+        let alpn = stream.alpn_protocol().map(<[u8]>::to_vec);
+        Ok((Box::new(stream), alpn))
     }
 
     /// The QUIC TLS configuration for a WARP dial: the connector's own for
@@ -428,12 +424,11 @@ impl TlsConnector {
     ) -> Result<(BoxedTransportStream, Option<Vec<u8>>), TransportError> {
         let mut client = (*self.client_config_for_policy(config, TlsAlpnPolicy::Raw)?).clone();
         warp.apply(&mut client, config);
-        let stream = TokioTlsConnector::from(Arc::new(client))
-            .connect(tls_server_name(config)?, stream)
+        let stream = ClientTlsStream::connect(Arc::new(client), tls_server_name(config)?, stream)
             .await
             .map_err(TransportError::Tls)?;
-        let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
-        Ok((Box::new(TlsClientStream::new(stream)), alpn))
+        let alpn = stream.alpn_protocol().map(<[u8]>::to_vec);
+        Ok((Box::new(stream), alpn))
     }
 
     /// Completes the handshake on a carrier that Vision may unwrap.
@@ -441,19 +436,23 @@ impl TlsConnector {
     /// Once a direction switches to direct mode, Xray-core's Vision reads and
     /// writes the connection under the TLS session (`tls.Conn.NetConn()`),
     /// for plain TLS exactly as for REALITY. The returned stream therefore
-    /// wraps its carrier the way REALITY wraps its socket: reads stay aligned
-    /// to TLS record boundaries, so the cleartext that follows the last
-    /// downlink record never lands in the rustls deframer, until a direct
-    /// read takes the carrier over or the consumer releases the alignment.
+    /// reads its carrier the way REALITY reads its socket: no read crosses a
+    /// TLS record boundary, so the cleartext that follows the last downlink
+    /// record never lands in the rustls deframer, until a direct read takes
+    /// the carrier over or the consumer releases the alignment.
     pub(crate) async fn connect_prepared_penetrating_stream(
         &self,
         stream: BoxedTransportStream,
         prepared: PreparedTlsStream,
     ) -> Result<BoxedTransportStream, TransportError> {
-        let stream = TokioTlsConnector::from(prepared.client_config)
-            .connect(prepared.server_name, CapturedStream::new(stream, None))
-            .await
-            .map_err(TransportError::Tls)?;
+        let stream = ClientTlsStream::connect_record_aligned(
+            prepared.client_config,
+            prepared.server_name,
+            stream,
+            None,
+        )
+        .await
+        .map_err(TransportError::Tls)?;
 
         Ok(Box::new(PenetratingTlsStream::new(stream)))
     }
@@ -1393,11 +1392,15 @@ mod http3_tests {
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
         ];
-        let ca_key = KeyPair::generate().expect("generate CA key");
+        // P-256 by name: the self-signed fixtures elsewhere take rcgen's
+        // default, P-384 since 0.14.12, so this chain keeps P-256 covered.
+        let ca_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate CA key");
         let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
         let ca_issuer = Issuer::new(ca_params, ca_key);
 
-        let leaf_key = KeyPair::generate().expect("generate leaf key");
+        let leaf_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate leaf key");
         let mut leaf_params =
             CertificateParams::new(vec!["server.test".to_owned(), "127.0.0.1".to_owned()])
                 .expect("valid leaf names");

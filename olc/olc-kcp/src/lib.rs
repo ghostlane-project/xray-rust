@@ -23,13 +23,13 @@
 //! Nothing here does I/O or reads a clock: the caller passes `Instant`s
 //! (or, to [`Kcp`], milliseconds) and moves packets. The vp8channel crate
 //! drives it on kcp-go's schedule: [`Session::update`] after the interval it
-//! returns (at most 10 ms), [`Session::input`] for each packet, and the
+//! returns (at most 100 ms), [`Session::input`] for each packet, and the
 //! output queue drained by its writer.
 //!
 //! Settings: [`Config::vp8channel`] is `startKCP`'s (`nodelay 1`, interval
-//! 5 → 10 ms, resend 2, `nc 1`, MTU 1400 so mss 1376, stream mode, ACK no
+//! 100 ms, resend 2, `nc 1`, MTU 1136 so mss 1112, stream mode, ACK no
 //! delay, no write delay, conv `0xC0FFEE01`), with the windows of the host
-//! profile: 512/512 on a phone.
+//! profile: 1024/1024 on a phone.
 
 #![forbid(unsafe_code)]
 

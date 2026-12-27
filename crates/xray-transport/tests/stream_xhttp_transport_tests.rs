@@ -20,18 +20,19 @@ use tokio::time::{timeout, Instant};
 
 use xray_transport::stream::xhttp_composer_test_only::{
     NormalizedRange, XhttpConfig, XhttpConfigInput, XhttpEndpoint, XhttpMetadataPlacement,
-    XhttpModeSelection, XhttpRange, XhttpScheme,
+    XhttpModeSelection, XhttpRange, XhttpScheme, XhttpUplinkDataPlacement,
 };
 use xray_transport::stream::xhttp_transport_test_only::{
     XhttpClock, XhttpDial, XhttpHttpVersion, XhttpTransport, XhttpXmuxPolicy,
 };
 use xray_transport::stream::HeaderMap;
-use xray_transport::{BoxedTransportStream, NetworkResets, TransportError, TransportStream};
+use xray_transport::{BoxedTransportStream, TransportError, TransportStream};
 
 const DEADLINE: Duration = Duration::from_secs(3);
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const H2_FRAME_HEADER_LEN: usize = 9;
 const H2_DATA_FRAME: u8 = 0x0;
+const H2_HEADERS_FRAME: u8 = 0x1;
 const H2_RST_STREAM_FRAME: u8 = 0x3;
 const H2_SETTINGS_FRAME: u8 = 0x4;
 const H2_PING_FRAME: u8 = 0x6;
@@ -48,6 +49,17 @@ struct ObservedH2Reset {
     reason: Reason,
 }
 
+/// The header of one frame the client wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedH2Frame {
+    kind: u8,
+    flags: u8,
+    stream_id: u32,
+    payload_len: usize,
+}
+
+type ObservedH2Frames = Arc<Mutex<Vec<ObservedH2Frame>>>;
+
 struct FrameObservedStream {
     inner: DuplexStream,
     writes: Vec<u8>,
@@ -56,6 +68,7 @@ struct FrameObservedStream {
     ping_ack: Option<oneshot::Sender<()>>,
     resets: Option<mpsc::UnboundedSender<ObservedH2Reset>>,
     first_nonempty_data_end_stream: Option<oneshot::Sender<bool>>,
+    frames: Option<ObservedH2Frames>,
 }
 
 impl FrameObservedStream {
@@ -71,10 +84,26 @@ impl FrameObservedStream {
                 ping_ack: Some(ping_ack),
                 resets: None,
                 first_nonempty_data_end_stream: None,
+                frames: None,
             },
             settings_observed,
             ping_observed,
         )
+    }
+
+    /// Also records the header of every frame the client writes.
+    fn new_with_frame_log(
+        inner: DuplexStream,
+    ) -> (
+        Self,
+        oneshot::Receiver<()>,
+        oneshot::Receiver<()>,
+        ObservedH2Frames,
+    ) {
+        let (mut stream, settings_ack, ping_ack) = Self::new(inner);
+        let frames = ObservedH2Frames::default();
+        stream.frames = Some(Arc::clone(&frames));
+        (stream, settings_ack, ping_ack, frames)
     }
 
     fn new_with_reset_observation(
@@ -129,6 +158,19 @@ impl FrameObservedStream {
 
             let frame_type = self.writes[3];
             let flags = self.writes[4];
+            if let Some(frames) = &self.frames {
+                frames.lock().unwrap().push(ObservedH2Frame {
+                    kind: frame_type,
+                    flags,
+                    stream_id: u32::from_be_bytes([
+                        self.writes[5],
+                        self.writes[6],
+                        self.writes[7],
+                        self.writes[8],
+                    ]) & 0x7fff_ffff,
+                    payload_len,
+                });
+            }
             if frame_type == H2_DATA_FRAME && payload_len > 0 {
                 if let Some(observed) = self.first_nonempty_data_end_stream.take() {
                     let _ = observed.send(flags & H2_END_STREAM_FLAG != 0);
@@ -2028,85 +2070,171 @@ async fn default_xmux_fans_out_three_clients_then_reuses_a_released_slot() {
     assert_eq!(transport.xmux_open_usages().await, vec![0, 0, 0]);
 }
 
-/// A network reset lets every client slot go, with the HTTP/2 connection it
-/// keeps, without a flow arriving to notice; a flow right after a reset is
-/// handed no slot of the old network and dials again.
+/// An HTTP/2 peer whose streams return what they are sent; counts its
+/// connections as they are dialed and as the client closes them.
+fn echoing_h2_dial(dials: Arc<AtomicUsize>, closed: Arc<AtomicUsize>) -> XhttpDial {
+    Arc::new(move || {
+        dials.fetch_add(1, Ordering::AcqRel);
+        let closed = Arc::clone(&closed);
+        let (client, server_io) = tokio::io::duplex(1024 * 1024);
+        tokio::spawn(async move {
+            let mut connection = server::handshake::<_>(server_io).await.unwrap();
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut send) = respond.send_response(ok_response(), false) else {
+                        return;
+                    };
+                    let mut body = request.into_body();
+                    while let Some(Ok(data)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(data.len());
+                        if send.send_data(data, false).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            closed.fetch_add(1, Ordering::AcqRel);
+        });
+        Box::pin(async move { Ok(Box::new(client) as BoxedTransportStream) })
+    })
+}
+
+async fn echo(stream: &mut BoxedTransportStream, payload: &[u8]) {
+    stream.write_all(payload).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut echoed = vec![0; payload.len()];
+    timeout(DEADLINE, stream.read_exact(&mut echoed))
+        .await
+        .expect("the flow reads its echo back")
+        .unwrap();
+    assert_eq!(echoed, payload);
+}
+
+/// A network change: an xmux slot made before it takes no new flow. The one
+/// no flow uses leaves at once and closes its HTTP/2 connection; the one in
+/// use keeps its flow, and its connection until that flow ends. A QUIC
+/// socket move alone retires nothing.
 #[tokio::test]
-async fn a_network_reset_lets_every_slot_go_and_the_next_flow_dials_again() {
+async fn a_network_change_retires_h2_xmux_slots_and_keeps_their_flows() {
     let dials = Arc::new(AtomicUsize::new(0));
-    let dial = success_h2_dial(Arc::clone(&dials));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let dial = echoing_h2_dial(Arc::clone(&dials), Arc::clone(&closed));
     let transport = transport(
         XhttpModeSelection::StreamOne,
         XhttpHttpVersion::Http2,
         unlimited_xmux(),
         4,
     );
-    let resets = NetworkResets::default();
-    transport.follow_network_resets(&resets);
+    let changes = xray_transport::NetworkChanges::default();
+    transport.follow_network_changes(&changes);
+    let open = || transport.open_stream_with_dial(Arc::clone(&dial));
 
-    drop(
-        transport
-            .open_stream_with_dial(Arc::clone(&dial))
-            .await
-            .unwrap(),
-    );
-    drop(
-        transport
-            .open_stream_with_dial(Arc::clone(&dial))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(dials.load(Ordering::Acquire), 1, "an idle slot is reused");
+    for _ in 0..2 {
+        let mut flow = open().await.unwrap();
+        echo(&mut flow, b"pooled").await;
+        drop(flow);
+        changes.notify();
+    }
+    assert_eq!(dials.load(Ordering::Acquire), 1);
+    assert_eq!(closed.load(Ordering::Acquire), 0);
 
-    resets.reset();
-    let second = transport
-        .open_stream_with_dial(Arc::clone(&dial))
-        .await
-        .unwrap();
+    changes.retire_pooled();
+    wait_until(|| closed.load(Ordering::Acquire) == 1).await;
+    assert_eq!(transport.xmux_client_count().await, 0);
+
+    let mut old = open().await.unwrap();
+    assert_eq!(dials.load(Ordering::Acquire), 2);
+    echo(&mut old, b"before the change").await;
+
+    changes.retire_pooled();
+    let mut new = open().await.unwrap();
     assert_eq!(
         dials.load(Ordering::Acquire),
-        2,
-        "the flow after the reset dialed again"
+        3,
+        "a flow after the change joined a connection of the old network"
     );
-    drop(second);
+    echo(&mut new, b"on the new network").await;
+    echo(&mut old, b"after the change").await;
+    assert_eq!(closed.load(Ordering::Acquire), 1);
+    assert_eq!(transport.xmux_open_usages().await, vec![1]);
 
-    resets.reset();
-    timeout(DEADLINE, async {
-        while transport.xmux_client_count().await != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the reset let the idle slot go");
-    drop(transport.open_stream_with_dial(dial).await.unwrap());
+    drop(old);
+    wait_until(|| closed.load(Ordering::Acquire) == 2).await;
+    let mut pooled = open().await.unwrap();
+    echo(&mut pooled, b"pooled again").await;
     assert_eq!(dials.load(Ordering::Acquire), 3);
+    assert_eq!(transport.xmux_open_usages().await, vec![2]);
 }
 
-/// HTTP/3 slots are not let go by a reset: a change of network moves their
-/// QUIC connections to a fresh socket instead. A transport follows the first
-/// resets it is given, once.
+/// Over HTTP/1.1 the slot keeps the upload socket of a finished POST for
+/// its next one; a network change closes it with the slot.
 #[tokio::test]
-async fn only_tcp_xhttp_follows_network_resets_and_only_once() {
-    let resets = NetworkResets::default();
-    let http3 = transport(
-        XhttpModeSelection::StreamOne,
-        XhttpHttpVersion::Http3,
-        unlimited_xmux(),
-        4,
-    );
-    http3.follow_network_resets(&resets);
-    assert_eq!(resets.reset(), 0, "HTTP/3 does not follow resets");
+async fn a_network_change_closes_the_idle_h1_upload_socket_of_its_slot() {
+    let (down_client, mut down_server) = tokio::io::duplex(64 * 1024);
+    let (up_client, mut up_server) = tokio::io::duplex(64 * 1024);
+    let down = tokio::spawn(async move {
+        let head = read_h1_head(&mut down_server).await?;
+        down_server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        Ok::<_, io::Error>(head)
+    });
+    let (uploaded, was_uploaded) = oneshot::channel();
+    let up = tokio::spawn(async move {
+        let head = read_h1_head(&mut up_server).await?;
+        let mut body = vec![0; h1_content_length(&head)?];
+        up_server.read_exact(&mut body).await?;
+        up_server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        let _ = uploaded.send(body);
+        // Kept alive for the slot's next POST, until the slot lets go.
+        let mut rest = Vec::new();
+        up_server.read_to_end(&mut rest).await?;
+        Ok::<_, io::Error>(rest)
+    });
 
-    let http2 = transport(
-        XhttpModeSelection::StreamOne,
-        XhttpHttpVersion::Http2,
+    let transport = transport(
+        XhttpModeSelection::PacketUp,
+        XhttpHttpVersion::Http1,
         unlimited_xmux(),
         4,
     );
-    http2.follow_network_resets(&resets);
-    http2.follow_network_resets(&resets);
-    http2.follow_network_resets(&NetworkResets::default());
-    assert_eq!(resets.reset(), 1, "one follower per transport");
+    let changes = xray_transport::NetworkChanges::default();
+    transport.follow_network_changes(&changes);
+    let mut stream = transport
+        .open_stream_with_dial(queued_dial([down_client, up_client]))
+        .await
+        .unwrap();
+    stream.write_all(b"abcd").await.unwrap();
+    stream.shutdown().await.unwrap();
+    assert_eq!(
+        timeout(DEADLINE, was_uploaded).await.unwrap().unwrap(),
+        b"abcd"
+    );
+    let mut rest = Vec::new();
+    timeout(DEADLINE, stream.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(stream);
+    down.await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!up.is_finished(), "the slot did not keep its upload socket");
+    changes.notify();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!up.is_finished(), "a QUIC socket move closed a TCP socket");
+    assert_eq!(transport.xmux_client_count().await, 1);
+
+    changes.retire_pooled();
+    let rest = timeout(DEADLINE, up)
+        .await
+        .expect("the upload socket of the old network stayed open")
+        .unwrap()
+        .unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(transport.xmux_client_count().await, 0);
 }
 
 #[tokio::test]
@@ -2816,4 +2944,221 @@ async fn wait_until(predicate: impl Fn() -> bool) {
     })
     .await
     .expect("condition did not become true");
+}
+
+#[tokio::test]
+async fn h2_packet_up_delivers_multiple_posts_while_responses_are_stalled() {
+    const MAX_PACKET: usize = 500_000;
+
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let (client_io, settings_ack, _ping_ack) = FrameObservedStream::new(client_io);
+    let (posts_received_tx, mut posts_received_rx) = tokio::sync::mpsc::channel(8);
+    let (release_responses_tx, release_responses_rx) = tokio::sync::watch::channel(false);
+
+    let server_task = tokio::spawn(async move {
+        let mut connection = server::handshake::<_>(server_io)
+            .await
+            .expect("stalled packet server HTTP/2 handshake");
+        let mut held_downlinks = Vec::new();
+        while let Some(exchange) = connection.accept().await {
+            let (request, mut respond) = exchange.expect("stalled packet H2 exchange");
+            if request.method() == Method::GET {
+                let downlink = respond
+                    .send_response(ok_response(), false)
+                    .expect("send persistent downlink headers");
+                held_downlinks.push(downlink);
+                continue;
+            }
+            let posts_received_tx = posts_received_tx.clone();
+            let mut release_rx = release_responses_rx.clone();
+            tokio::spawn(async move {
+                let body = drain_h2_request(request.into_body()).await;
+                posts_received_tx.send(body).await.unwrap();
+                while !*release_rx.borrow() {
+                    if release_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                respond
+                    .send_response(ok_response(), true)
+                    .expect("send delayed packet response");
+            });
+        }
+    });
+
+    let (unused_client, unused_server_io) = tokio::io::duplex(1024 * 1024);
+    let unused_server = tokio::spawn(async move {
+        let _ = server::handshake::<_>(unused_server_io).await;
+    });
+    let (dial, _dials) = scripted_h2_dial([
+        (Box::new(client_io) as BoxedTransportStream, server_task),
+        (
+            Box::new(unused_client) as BoxedTransportStream,
+            unused_server,
+        ),
+    ]);
+    let transport = transport(
+        XhttpModeSelection::PacketUp,
+        XhttpHttpVersion::Http2,
+        unlimited_xmux(),
+        MAX_PACKET as i32,
+    );
+    let mut stream = transport.open_stream_with_dial(dial).await.unwrap();
+    timeout(DEADLINE, settings_ack)
+        .await
+        .expect("client did not acknowledge H2 settings")
+        .expect("settings observer");
+
+    let first = b"small-vless-header";
+    stream.write_all(first).await.unwrap();
+    let got_first = timeout(DEADLINE, posts_received_rx.recv())
+        .await
+        .expect("first POST did not reach server while responses were held")
+        .expect("post channel closed");
+    assert_eq!(got_first, first);
+
+    let second = vec![0x3c_u8; 4096];
+    stream.write_all(&second).await.unwrap();
+    let got_second = timeout(DEADLINE, posts_received_rx.recv())
+        .await
+        .expect("second POST did not complete while first response was stalled")
+        .expect("post channel closed");
+    assert_eq!(got_second, second);
+
+    let third = vec![0x9e_u8; 64 * 1024];
+    stream.write_all(&third).await.unwrap();
+    let got_third = timeout(DEADLINE, posts_received_rx.recv())
+        .await
+        .expect("third POST did not complete while earlier responses were stalled")
+        .expect("post channel closed");
+    assert_eq!(got_third, third);
+
+    release_responses_tx.send(true).unwrap();
+    timeout(DEADLINE, stream.shutdown())
+        .await
+        .expect("packet-up shutdown timed out after releasing stalled responses")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn h2_packet_up_header_placement_ends_the_post_on_its_headers_frame() {
+    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+    let (client_io, settings_ack, _ping_ack, frames) =
+        FrameObservedStream::new_with_frame_log(client_io);
+    let (post_done_tx, post_done_rx) = oneshot::channel();
+    let (release_resp_tx, release_resp_rx) = oneshot::channel();
+
+    let server_task = tokio::spawn(async move {
+        let mut connection = server::handshake::<_>(server_io)
+            .await
+            .expect("header-placement server HTTP/2 handshake");
+        let mut held_downlinks = Vec::new();
+        let mut post_tx = Some(post_done_tx);
+        let mut release_rx = Some(release_resp_rx);
+        while let Some(exchange) = connection.accept().await {
+            let (request, mut respond) = exchange.expect("header-placement H2 exchange");
+            if request.method() == Method::GET {
+                let downlink = respond
+                    .send_response(ok_response(), false)
+                    .expect("send persistent downlink");
+                held_downlinks.push(downlink);
+                continue;
+            }
+            let header_val = request
+                .headers()
+                .get("x-data-0")
+                .expect("expected uplink data chunk in X-Data-0 header")
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let post_stream = u32::from(respond.stream_id());
+            let tx = post_tx.take().unwrap();
+            let rx = release_rx.take().unwrap();
+            tokio::spawn(async move {
+                let body = drain_h2_request(request.into_body()).await;
+                assert!(body.is_empty());
+                let _ = tx.send((post_stream, header_val));
+                let _ = rx.await;
+                respond
+                    .send_response(ok_response(), true)
+                    .expect("send delayed response");
+            });
+        }
+    });
+
+    let (unused_client, unused_server_io) = tokio::io::duplex(1024 * 1024);
+    let unused_server = tokio::spawn(async move {
+        let _ = server::handshake::<_>(unused_server_io).await;
+    });
+    let (dial, _dials) = scripted_h2_dial([
+        (Box::new(client_io) as BoxedTransportStream, server_task),
+        (
+            Box::new(unused_client) as BoxedTransportStream,
+            unused_server,
+        ),
+    ]);
+
+    let mut input = XhttpConfigInput {
+        mode: XhttpModeSelection::PacketUp,
+        path: "/api".to_owned(),
+        x_padding_bytes: XhttpRange::exact(1),
+        sc_max_each_post_bytes: XhttpRange::exact(4096),
+        sc_min_posts_interval_ms: XhttpRange::exact(1),
+        sc_max_buffered_posts: 4,
+        uplink_data_placement: XhttpUplinkDataPlacement::Header,
+        uplink_data_key: "X-Data".to_owned(),
+        ..XhttpConfigInput::default()
+    };
+    input.is_reality = false;
+    let mut config = XhttpConfig::normalize(input).unwrap();
+    config.min_posts_interval_ms = NormalizedRange::exact(0);
+    let endpoint = XhttpEndpoint::new(XhttpScheme::Http, "example.com").unwrap();
+    let transport =
+        XhttpTransport::new(config, endpoint, XhttpHttpVersion::Http2, unlimited_xmux())
+            .unwrap()
+            .with_rng(Box::new(StepRng::new(0x0102_0304_0506_0708, 1)))
+            .unwrap();
+
+    let mut stream = transport.open_stream_with_dial(dial).await.unwrap();
+    timeout(DEADLINE, settings_ack)
+        .await
+        .expect("client did not acknowledge H2 settings")
+        .expect("settings observer");
+
+    stream.write_all(b"header-payload").await.unwrap();
+    let (post_stream, received_header) = timeout(DEADLINE, post_done_rx)
+        .await
+        .expect("POST with header placement did not reach END_STREAM while response held")
+        .expect("post channel closed");
+    assert!(!received_header.is_empty());
+
+    // The payload travels in the header, so Xray-core's request has no body
+    // and Go's HTTP/2 client ends it on the HEADERS frame. While the response
+    // is still withheld the stream must carry that one frame only: no DATA
+    // frame, empty or not, and no RST_STREAM.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let post_frames: Vec<_> = frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame.stream_id == post_stream)
+        .copied()
+        .collect();
+    assert_eq!(
+        post_frames.len(),
+        1,
+        "an empty-body POST must be a single HEADERS frame: {post_frames:?}"
+    );
+    assert_eq!(post_frames[0].kind, H2_HEADERS_FRAME, "{post_frames:?}");
+    assert_ne!(
+        post_frames[0].flags & H2_END_STREAM_FLAG,
+        0,
+        "the HEADERS frame of an empty-body POST must carry END_STREAM: {post_frames:?}"
+    );
+
+    let _ = release_resp_tx.send(());
+    timeout(DEADLINE, stream.shutdown())
+        .await
+        .expect("stream shutdown failed after delayed header-placement response")
+        .unwrap();
 }

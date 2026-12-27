@@ -8,7 +8,8 @@
 //!   JSON config), a room half, or both.
 //! - [`events`]: the lines printed on stdout, one JSON object each, and the
 //!   one writer of them.
-//! - [`core_run`]: the core half, a line run by `xray-core-rs`.
+//! - [`core_run`]: the core half, a line run by `xray-core-rs`, and told when
+//!   the computer moves to another network (`moves.rs`).
 //! - [`room`], [`front`], [`probe`], [`escape`]: the room half, the core in
 //!   front of a room, the one-shot questions and the ways out past a tunnel.
 //!   Each is a file of its own with the signatures the program calls.
@@ -29,6 +30,7 @@ mod escape_macos;
 mod escape_windows;
 pub mod events;
 pub mod front;
+mod moves;
 pub mod probe;
 pub mod room;
 pub mod session;

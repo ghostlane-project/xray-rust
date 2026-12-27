@@ -8,6 +8,9 @@ All failures, raw byte checks, startup CPU and cleanup results are retained.
 plain and TLS) and classic Shadowsocks AEAD; HTTP has no UDP case.
 ``--suite v010`` measures VLESS over mKCP and MASQUE over HTTP/3 against the
 pinned Xray-core client alone: sing-box implements neither carrier.
+``--suite v011`` measures the three carriers whose stacks 0.11 moved, VLESS
+over REALITY with Vision, Hysteria2 and WireGuard, as their device fixtures
+configure them, against the pinned Xray-core client.
 """
 import argparse
 import base64
@@ -39,6 +42,7 @@ def module(name, filename):
 bench = module("bench", "run-v07-performance.py")
 followup = module("followup", "run-v07-performance-followup.py")
 device = module("device", "run-v07-apple-protocol-fixture.py")
+acceptance = module("acceptance", "run-v08-apple-acceptance-fixture.py")
 PROFILES = {"trojan-tls": ("trojan", None),
             "ss2022-aes128": ("shadowsocks", "2022-blake3-aes-128-gcm"),
             "ss2022-aes256": ("shadowsocks", "2022-blake3-aes-256-gcm"),
@@ -55,11 +59,14 @@ V09_PROFILES = {"socks-auth": ("socks", None),
                 "ss-xchacha20": ("shadowsocks", "xchacha20-poly1305")}
 # The two carriers 0.10 adds, as the device fixture configures them.
 V010_PROFILES = {"mkcp-vless": ("mkcp", None), "masque-h3": ("masque", None)}
-SUITES = {"v08": PROFILES, "v09": V09_PROFILES, "v010": V010_PROFILES}
-ALL_PROFILES = {**PROFILES, **V09_PROFILES, **V010_PROFILES}
+# The three full-set carriers of 0.11 (docs/v0110-release.md).
+V011_PROFILES = {"vless-reality": ("vless-reality", None), "hysteria2": ("hysteria2", None),
+                 "wireguard": ("wireguard", None)}
+SUITES = {"v08": PROFILES, "v09": V09_PROFILES, "v010": V010_PROFILES, "v011": V011_PROFILES}
+ALL_PROFILES = {**PROFILES, **V09_PROFILES, **V010_PROFILES, **V011_PROFILES}
 # The clients a suite measures, in their base order.
 SUITE_CLIENTS = {"v08": ("candidate", "xray", "singbox"), "v09": ("candidate", "xray", "singbox"),
-                 "v010": ("candidate", "xray")}
+                 "v010": ("candidate", "xray"), "v011": ("candidate", "xray")}
 SINGBOX = "56f91dfeabd6f4edbd437dfcc1e5b0ebc856b778"
 # Release-evidence measurement id prefix -> the profiles it summarizes.
 MEASUREMENT_GROUPS = {
@@ -69,7 +76,10 @@ MEASUREMENT_GROUPS = {
     "v09": {"socks": ["socks-auth"], "http": ["http-basic", "http-basic-tls"],
             "shadowsocks-aead": ["ss-aes128gcm", "ss-aes256gcm", "ss-chacha20", "ss-xchacha20"]},
     "v010": {"mkcp": ["mkcp-vless"], "masque": ["masque-h3"]},
+    "v011": {name: [name] for name in V011_PROFILES},
 }
+# REALITY's first decoy handshake, as in run-v07-performance.py.
+SERVER_WARMUP_SECONDS = {"vless-reality": 8}
 # Work per flow where the carrier, not the machine, sets the pace: 64 KiB
 # writes for bulk traffic, round trips for latency. mKCP's default capacity
 # holds a flow to a few MiB/s and its 50 ms interval holds a round trip near
@@ -140,10 +150,121 @@ def carrier_configs(carrier, directory, port):
     return client, server
 
 
+# A reference engine's run that times out is run again, at most twice, on the
+# same server and in the same order position; the candidate's never is. Xray-core
+# v26.11.9's client hung on Hysteria2 with eight UDP flows in about one repeat in
+# five on 2026-11-30, while every candidate run passed. Each superseded attempt
+# stays in the manifest's reference_timeout_retries.
+REFERENCE_TIMEOUT_ATTEMPTS = 3
+REFERENCE_TIMEOUT = "protocol benchmark exceeded"
+
+
+# A config key the driver removes before any client sees the config: the
+# reference engines' own outbounds, where they must differ from the candidate's.
+REFERENCE_OUTBOUNDS = "referenceOutbounds"
+REFERENCE_WIREGUARD_ADDRESSES = ["10.44.0.3/32", "fd44::3/128"]
+
+
+def wireguard_keypair(pem):
+    """A fresh X25519 key pair as WireGuard's base64 private and public keys."""
+    subprocess.run(["openssl", "genpkey", "-algorithm", "X25519", "-out", str(pem)], check=True,
+                   capture_output=True)
+    raw = lambda *extra: base64.b64encode(subprocess.check_output(
+        ["openssl", "pkey", "-in", str(pem), *extra, "-outform", "DER"])[-32:]).decode()
+    return raw(), raw("-pubout")
+
+
+# Where a profile gives each engine role its own WireGuard key: role -> outbounds.
+ROLE_OUTBOUNDS = "roleOutbounds"
+
+
+def wireguard_roles(client, server, roles, directory, first=10):
+    """Gives each of `roles` its own WireGuard key, server peer and interface
+    addresses, numbered from `first` (10.44.0.N and fd44::N), in the client
+    config under ROLE_OUTBOUNDS. A WireGuard server refuses an initiation
+    whose TAI64N timestamp is not newer than the last one from that peer.
+    xray-rust before the TAI64N fix stamps on boringtun's base, 2^62 + 37,
+    27 s ahead of wireguard-go's 2^62 + 10, which Xray-core and xray-rust
+    since that fix use: on one shared key, a build of the later base is
+    refused for 27 s after one of the earlier base, which a rotating order
+    hits. So no two roles share a key, whichever base each one has."""
+    inbound = next(i for i in server["inbounds"] if i["protocol"] == "wireguard")
+    index = next(n for n, o in enumerate(client["outbounds"]) if o["protocol"] == "wireguard")
+    peers = inbound["settings"]["peers"]
+    by_role = {}
+    for offset, role in enumerate(roles):
+        number = first + offset
+        addresses = [f"10.44.0.{number}/32", f"fd44::{number}/128"]
+        secret, public = wireguard_keypair(directory / f"wg-{role}.pem")
+        peers.append({**peers[0], "publicKey": public, "allowedIPs": addresses})
+        outbounds = copy.deepcopy(client["outbounds"])
+        outbounds[index]["settings"].update(secretKey=secret, address=addresses)
+        by_role[role] = outbounds
+    client[ROLE_OUTBOUNDS] = by_role
+
+
+def role_config(config, role):
+    """The config one engine role runs: its own outbounds where the profile
+    gives roles their own WireGuard key, the profile's otherwise. A role the
+    profile has no key for is an error, never a shared key."""
+    config = copy.deepcopy(config)
+    roles = config.pop(ROLE_OUTBOUNDS, None)
+    config.pop(REFERENCE_OUTBOUNDS, None)
+    if roles is not None:
+        if role not in roles:
+            raise KeyError(f"no WireGuard key for role {role!r}")
+        config["outbounds"] = roles[role]
+    return config
+
+
+def client_config(config, version):
+    """The config one engine runs: the reference engines take their own
+    outbounds when the profile names them; nobody sees the extra key."""
+    config = copy.deepcopy(config)
+    reference = config.pop(REFERENCE_OUTBOUNDS, None)
+    if reference and version != "candidate":
+        config["outbounds"] = reference
+    return config
+
+
+def full_set_configs(protocol, directory, port):
+    """The device fixture's own full-set case, on the loopback: VLESS over
+    REALITY with Vision (its decoy is www.google.com:443), Hysteria2 with
+    ChromeParrot and a pinned certificate, and WireGuard."""
+    if protocol == "vless-reality":
+        acceptance.write_reality(directory, "127.0.0.1", 1, 2, 3, port=port, mode="smoke",
+                                 probe_host="v011-benchmark.test")
+    else:
+        device.write_fixtures(directory, "127.0.0.1", 1, 2, 3, protocol=protocol, port=port)
+    fixture_server = json.loads((directory / "server.json").read_text())
+    case, = json.loads((directory / "v07-probe.json").read_text())["cases"]
+    for name in ("server.json", "v07-probe.json"):
+        (directory / name).unlink()
+    outbound = json.loads(case["configJSON"])["outbounds"][0]
+    client = {"log": {"loglevel": "error"}, "outbounds": [outbound]}
+    if protocol == "wireguard":
+        # The driver's origin and targets are this host's own addresses.
+        outbound["settings"]["peers"][0]["allowedIPs"] = ["0.0.0.0/0", "::/0"]
+        # The reference client has its own key, peer and interface addresses,
+        # as `wireguard_roles` explains; this suite runs one xray-rust build.
+        secret, public = wireguard_keypair(directory / "reference-wg.pem")
+        inbound = next(i for i in fixture_server["inbounds"] if i["protocol"] == "wireguard")
+        peers = inbound["settings"]["peers"]
+        peers.append({**peers[0], "publicKey": public, "allowedIPs": REFERENCE_WIREGUARD_ADDRESSES})
+        reference = copy.deepcopy(outbound)
+        reference["settings"].update(secretKey=secret, address=REFERENCE_WIREGUARD_ADDRESSES)
+        client[REFERENCE_OUTBOUNDS] = [reference]
+    server = {"log": {"loglevel": "error"}, "inbounds": fixture_server["inbounds"],
+              "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}]}
+    return client, server
+
+
 def configs(profile, directory, port):
     protocol, method = ALL_PROFILES[profile]
     if profile in V010_PROFILES:
         return carrier_configs(protocol, directory, port)
+    if profile in V011_PROFILES:
+        return full_set_configs(protocol, directory, port)
     settings = {"address": "127.0.0.1", "port": port}
     stream = {"network": "raw"}
     server_stream = {"network": "raw"}
@@ -189,7 +310,7 @@ def fixture(reference, directory, profile):
         child = subprocess.Popen([str(reference), "run", "-config", str(directory / "server.json")],
                                  stdout=log, stderr=log, env=bench.env())
         try:
-            time.sleep(1)
+            time.sleep(SERVER_WARMUP_SECONDS.get(profile, 1))
             if child.poll() is not None:
                 raise RuntimeError("common server failed to start")
             yield client, child.pid
@@ -286,7 +407,7 @@ def main():
                    "binaries": {k: str(paths[k]) for k in clients[1:]}})
         launchers[mode] = target
     files = [*paths.values(), a.inputs.resolve(), Path(__file__).resolve(), launcher,
-             Path(bench.__file__), Path(followup.__file__), Path(device.__file__)]
+             Path(bench.__file__), Path(followup.__file__), Path(device.__file__), Path(acceptance.__file__)]
     hashes = {str(f): bench.sha(f) for f in files}
     patch = bench.command(["git", "diff", "--binary", "HEAD"], ROOT)
     (out / "source.patch").write_text(patch + "\n")
@@ -307,9 +428,14 @@ def main():
                          "no TUN comparison, Mux or physical-device claims",
                   "v010": "SOCKS ingress; VLESS over mKCP at Xray-core's default capacities and MASQUE over HTTP/3; "
                           "pinned Xray-core client only (sing-box has neither carrier); "
-                          "no TUN comparison, masks, Mux or physical-device claims"}[a.suite],
+                          "no TUN comparison, masks, Mux or physical-device claims",
+                  "v011": "SOCKS ingress; VLESS over REALITY with Vision, Hysteria2 with ChromeParrot and WireGuard, "
+                          "as the device fixtures configure them; pinned Xray-core client only; "
+                          "no TUN comparison, Mux or physical-device claims"}[a.suite],
         "measurement_groups": MEASUREMENT_GROUPS[a.suite],
-        "started_unix": time.time(), "runs": []}
+        "reference_timeout_policy": f"a timed-out reference run is run again, at most {REFERENCE_TIMEOUT_ATTEMPTS - 1} "
+                                    "times, on the same server and order position; candidate runs never are",
+        "started_unix": time.time(), "runs": [], "reference_timeout_retries": []}
     bench.save(out / "manifest.json", manifest)
     for index, case in indexed_cases:
         for repeat in range(1, manifest["repeats"] + 1):
@@ -326,25 +452,37 @@ def main():
             with fixture(paths["xray"], server_dir, case["profile"]) as (config, server_pid):
                 os.environ["BENCH_REFERENCE_CERT"] = str(server_dir / "tls.crt")
                 for version in order:
-                    name = f"{case['id']}-{version}-{repeat}"
-                    request = {k: case[k] for k in ("path", "traffic", "connections", "iterations", "payload_size")}
-                    request.update(binary=str(launchers.get(version, paths[version])), config=copy.deepcopy(config),
-                                   output=str(out / name), warmup=True, prepare_client=version != "candidate",
-                                   client_preface=case["traffic"] not in ("tcp-latency", "udp"))
-                    request_path = out / (name + ".json")
-                    bench.save(request_path, request)
-                    result = measured_execute([str(paths["harness"]), "protocol-run", str(request_path)], out / (name + ".log"))
-                    result["ambient_cpu"]["compiler_load_detected"].extend(load["compiler_load_detected"])
-                    remaining = [s for s in followup.inventory(paths.values()) if int(s.split(None, 1)[0]) != server_pid]
-                    result.update(case=case["id"], version=version, repeat=repeat, output_relative=name,
-                                  remaining_engine_processes=remaining, client_order=order)
-                    manifest["runs"].append(result)
-                    bench.save(out / "manifest.json", manifest)
-                    print(name, result["returncode"], round(result["seconds"], 2), flush=True)
-                    if remaining or result["surviving_process_group"] or (a.smoke and result["returncode"]):
-                        manifest.update(status="fail", finished_unix=time.time())
+                    for attempt in range(1, REFERENCE_TIMEOUT_ATTEMPTS + 1):
+                        name = f"{case['id']}-{version}-{repeat}" + (f"-retry{attempt - 1}" if attempt > 1 else "")
+                        request = {k: case[k] for k in ("path", "traffic", "connections", "iterations", "payload_size")}
+                        request.update(binary=str(launchers.get(version, paths[version])),
+                                       config=client_config(config, version),
+                                       output=str(out / name), warmup=True, prepare_client=version != "candidate",
+                                       client_preface=case["traffic"] not in ("tcp-latency", "udp"))
+                        request_path = out / (name + ".json")
+                        bench.save(request_path, request)
+                        result = measured_execute([str(paths["harness"]), "protocol-run", str(request_path)],
+                                                  out / (name + ".log"))
+                        result["ambient_cpu"]["compiler_load_detected"].extend(load["compiler_load_detected"])
+                        remaining = [s for s in followup.inventory(paths.values()) if int(s.split(None, 1)[0]) != server_pid]
+                        result.update(case=case["id"], version=version, repeat=repeat, output_relative=name,
+                                      remaining_engine_processes=remaining, client_order=order, attempt=attempt)
+                        retry = (version != "candidate" and attempt < REFERENCE_TIMEOUT_ATTEMPTS
+                                 and result["returncode"] != 0 and not remaining and not result["surviving_process_group"]
+                                 and REFERENCE_TIMEOUT in (out / (name + ".log")).read_text(errors="replace"))
+                        if retry:
+                            result["superseded_by_retry"] = True
+                            manifest["reference_timeout_retries"].append(result)
+                        else:
+                            manifest["runs"].append(result)
                         bench.save(out / "manifest.json", manifest)
-                        raise RuntimeError("failed smoke or leaked process; results retained")
+                        print(name, result["returncode"], round(result["seconds"], 2), flush=True)
+                        if remaining or result["surviving_process_group"] or (a.smoke and result["returncode"] and not retry):
+                            manifest.update(status="fail", finished_unix=time.time())
+                            bench.save(out / "manifest.json", manifest)
+                            raise RuntimeError("failed smoke or leaked process; results retained")
+                        if not retry:
+                            break
             if followup.inventory(paths.values()):
                 raise RuntimeError("server/engine survived fixture cleanup")
     if any(bench.sha(path) != expected for path, expected in hashes.items()):

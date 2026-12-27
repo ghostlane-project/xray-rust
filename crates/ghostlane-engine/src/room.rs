@@ -18,7 +18,7 @@
 //!   "direct_rules": "...",
 //!   "dtls_profile": "chrome",
 //!   "channel": "...",
-//!   "vp8": {"fps": 30, "batch": 64},
+//!   "vp8": {"fps": 60, "batch": 64},
 //!   "debug": false
 //! }
 //! ```
@@ -135,6 +135,7 @@ pub(crate) fn ask(
 #[cfg(feature = "rooms")]
 mod carried {
     use std::collections::{BTreeMap, HashSet};
+    use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::Arc;
     use std::time::Duration;
@@ -605,7 +606,7 @@ mod carried {
                 .map_err(at("$.direct_rules"))?;
         }
         if let Some((fps, batch)) = half.vp8 {
-            let (default_fps, default_batch) = (30, 64);
+            let (default_fps, default_batch) = (60, 64);
             let fps = if fps == 0 { default_fps } else { fps };
             let batch = if batch == 0 { default_batch } else { batch };
             runtime.set_vp8_options(fps, batch).map_err(at("$.vp8"))?;
@@ -706,25 +707,34 @@ mod carried {
     /// process's one protector, as olc-ffi's setter would install it; a
     /// session without a way out removes it.
     fn protect_through(escape: Option<Escape>, events: &Events) {
-        let protector = escape.map(|escape| -> PeerProtector {
-            let events = events.clone();
-            Arc::new(move |fd: RawFd, peer: Option<SocketAddr>| {
-                match escape.bind(i64::from(fd), peer) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        events.log(
-                            Level::Warning,
-                            format!(
-                                "a socket of the room could not be bound to `{}`: {error}",
-                                escape.interface()
-                            ),
-                        );
-                        false
-                    }
+        set_peer_protector(escape.map(|escape| -> Arc<dyn PeerProtector> {
+            Arc::new(RoomProtector(escape, events.clone()))
+        }));
+    }
+
+    struct RoomProtector(Escape, Events);
+
+    impl PeerProtector for RoomProtector {
+        fn allows(&self, fd: RawFd, peer: Option<SocketAddr>) -> bool {
+            let Self(escape, events) = self;
+            match escape.bind(i64::from(fd), peer) {
+                Ok(()) => true,
+                Err(error) => {
+                    events.log(
+                        Level::Warning,
+                        format!(
+                            "a socket of the room could not be bound to `{}`: {error}",
+                            escape.interface()
+                        ),
+                    );
+                    false
                 }
-            })
-        });
-        set_peer_protector(protector);
+            }
+        }
+
+        fn refused(&self, peer: SocketAddr, refusal: io::Error) -> io::Result<()> {
+            self.0.refused(peer, refusal)
+        }
     }
 
     /// The room's log lines, as `log` events: one per line, without the

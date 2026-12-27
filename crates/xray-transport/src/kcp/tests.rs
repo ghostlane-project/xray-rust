@@ -30,7 +30,11 @@ struct Seen {
 
 /// An echo peer on loopback: one engine for the first conversation.
 async fn echo_peer(masks: Vec<KcpMask>) -> (SocketAddr, Arc<StdMutex<Seen>>) {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    echo_peer_at("127.0.0.1:0".parse().unwrap(), masks).await
+}
+
+async fn echo_peer_at(at: SocketAddr, masks: Vec<KcpMask>) -> (SocketAddr, Arc<StdMutex<Seen>>) {
+    let socket = UdpSocket::bind(at).await.unwrap();
     let address = socket.local_addr().unwrap();
     let seen = Arc::new(StdMutex::new(Seen::default()));
     let record = Arc::clone(&seen);
@@ -117,6 +121,32 @@ async fn bytes_come_back_from_an_echo_peer() {
     let seen = seen.lock().unwrap();
     let conv = seen.segments[0].conv();
     assert!(seen.segments.iter().all(|segment| segment.conv() == conv));
+}
+
+/// The peer's system refuses what comes before the peer is there, and Windows
+/// hands that to the next receive.
+#[tokio::test]
+async fn a_peer_that_starts_late_is_heard() {
+    // Not the address the other tests take their ports of, where there is another.
+    let host = if cfg!(target_vendor = "apple") {
+        "127.0.0.1:0"
+    } else {
+        "127.0.0.2:0"
+    };
+    let at = {
+        let socket = UdpSocket::bind(host).await.unwrap();
+        socket.local_addr().unwrap()
+    };
+    let mut stream = connect(&[at], None, &config(Vec::new()), None, None)
+        .await
+        .unwrap();
+    stream.write_all(b"hello").await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _peer = echo_peer_at(at, Vec::new()).await;
+    let mut echoed = [0; 5];
+    within(stream.read_exact(&mut echoed)).await.unwrap();
+    assert_eq!(&echoed, b"hello");
 }
 
 #[tokio::test]

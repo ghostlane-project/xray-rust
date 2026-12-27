@@ -154,5 +154,76 @@ class ComparisonTests(unittest.TestCase):
                     launcher.translate(client, "singbox", "")
 
 
+class WireguardReferenceKeyTests(unittest.TestCase):
+    def test_the_reference_client_has_its_own_key_peer_and_addresses(self):
+        with tempfile.TemporaryDirectory() as temp:
+            client, server = collector.full_set_configs("wireguard", Path(temp), 47000)
+        inbound = next(i for i in server["inbounds"] if i["protocol"] == "wireguard")
+        first, second = inbound["settings"]["peers"]
+        candidate = collector.client_config(client, "candidate")
+        reference = collector.client_config(client, "xray")
+        for config in (candidate, reference):
+            self.assertNotIn(collector.REFERENCE_OUTBOUNDS, config)
+        mine, theirs = candidate["outbounds"][0]["settings"], reference["outbounds"][0]["settings"]
+        self.assertNotEqual(mine["secretKey"], theirs["secretKey"])
+        self.assertNotEqual(first["publicKey"], second["publicKey"])
+        self.assertEqual(first["preSharedKey"], second["preSharedKey"])
+        self.assertEqual(second["allowedIPs"], collector.REFERENCE_WIREGUARD_ADDRESSES)
+        self.assertEqual(theirs["address"], collector.REFERENCE_WIREGUARD_ADDRESSES)
+        self.assertEqual(mine["address"], first["allowedIPs"])
+        self.assertEqual(mine["peers"], theirs["peers"])
+        self.assertEqual(theirs["peers"][0]["allowedIPs"], ["0.0.0.0/0", "::/0"])
+
+    def test_other_profiles_give_every_engine_the_same_config(self):
+        with tempfile.TemporaryDirectory() as temp:
+            client, _ = collector.full_set_configs("hysteria2", Path(temp), 47001)
+        self.assertNotIn(collector.REFERENCE_OUTBOUNDS, client)
+        self.assertEqual(collector.client_config(client, "xray"), collector.client_config(client, "candidate"))
+
+
+
+def wireguard_keys_by_role(config, server, roles):
+    """role -> (the WireGuard outbound's secret key, its addresses), and the
+    server's peers' public keys."""
+    by_role = {}
+    for role in roles:
+        settings = next(o for o in collector.role_config(config, role)["outbounds"]
+                        if o["protocol"] == "wireguard")["settings"]
+        by_role[role] = (settings["secretKey"], tuple(settings["address"]))
+    inbound = next(i for i in server["inbounds"] if i["protocol"] == "wireguard")
+    return by_role, [peer["publicKey"] for peer in inbound["settings"]["peers"]]
+
+
+class WireguardRoleKeyTests(unittest.TestCase):
+    """Builds of xray-rust before and after the TAI64N fix stamp handshakes
+    27 s apart, and a server refuses the later base after the earlier one on
+    one key: no two roles may share a key."""
+
+    def test_every_role_has_its_own_key_peer_and_addresses(self):
+        roles = ("cand", "copy", "anchor", "prev", "xray")
+        with tempfile.TemporaryDirectory() as temp:
+            client, server = collector.full_set_configs("wireguard", Path(temp), 47002)
+            peers_before = len(next(i for i in server["inbounds"]
+                                    if i["protocol"] == "wireguard")["settings"]["peers"])
+            collector.wireguard_roles(client, server, roles, Path(temp), first=20)
+        by_role, public_keys = wireguard_keys_by_role(client, server, roles)
+        self.assertEqual(len({key for key, _ in by_role.values()}), len(roles))
+        self.assertEqual(len({addresses for _, addresses in by_role.values()}), len(roles))
+        self.assertEqual(len(public_keys), peers_before + len(roles))
+        self.assertEqual(len(set(public_keys)), len(public_keys))
+        for role in roles:
+            config = collector.role_config(client, role)
+            self.assertNotIn(collector.ROLE_OUTBOUNDS, config)
+            self.assertNotIn(collector.REFERENCE_OUTBOUNDS, config)
+        # A role without a key of its own is an error, not the shared key.
+        with self.assertRaises(KeyError):
+            collector.role_config(client, "baseline")
+
+    def test_profiles_without_roles_are_the_same_for_every_role(self):
+        with tempfile.TemporaryDirectory() as temp:
+            client, _ = collector.full_set_configs("hysteria2", Path(temp), 47003)
+        self.assertEqual(collector.role_config(client, "cand"), collector.role_config(client, "xray"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::time::Duration;
 
 use olc_vp8channel::engine::Joined;
 
@@ -74,8 +73,6 @@ pub struct CarrierJoin {
     pub relay_only: bool,
     /// The most joins the run may start, rejoins included; 0 is no limit.
     pub max_joins: u32,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
 }
 
 impl CarrierJoin {
@@ -102,7 +99,6 @@ impl CarrierJoin {
             host_ip: cfg.host_ip()?,
             relay_only: cfg.relay_only()?,
             max_joins: cfg.max_joins,
-            frame_interval: crate::vp8link::frame_interval(cfg),
         })
     }
 }
@@ -122,7 +118,6 @@ impl std::fmt::Debug for CarrierJoin {
             .field("host_ip", &self.host_ip)
             .field("relay_only", &self.relay_only)
             .field("max_joins", &self.max_joins)
-            .field("frame_interval", &self.frame_interval)
             .finish()
     }
 }
@@ -165,7 +160,6 @@ impl VideoCarriers for BuiltIn {
                     name: &join.name,
                     default_ice: join.default_ice,
                     host_ip: join.host_ip,
-                    frame_interval: join.frame_interval,
                     max_joins: join.max_joins,
                 })
                 .await
@@ -193,7 +187,6 @@ async fn dion(join: &CarrierJoin) -> Result<Joined, JoinError> {
         provider_base: join.provider_base.as_deref(),
         name: &join.name,
         host_ip: join.host_ip,
-        frame_interval: join.frame_interval,
         max_joins: join.max_joins,
     })
     .await
@@ -217,7 +210,6 @@ async fn vkcalls(join: &CarrierJoin) -> Result<Joined, JoinError> {
         host_ip: join.host_ip,
         relay_only: join.relay_only,
         max_joins: join.max_joins,
-        frame_interval: join.frame_interval,
     })
     .await
     .map_err(|e| JoinError::Carrier(Box::new(e)))
@@ -240,7 +232,6 @@ async fn myteam(join: &CarrierJoin) -> Result<Joined, JoinError> {
         host_ip: join.host_ip,
         relay_only: join.relay_only,
         max_joins: join.max_joins,
-        frame_interval: join.frame_interval,
     })
     .await
     .map_err(|e| JoinError::Carrier(Box::new(e)))
@@ -248,6 +239,8 @@ async fn myteam(join: &CarrierJoin) -> Result<Joined, JoinError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::config::ENGINE_VKCALLS;
 
@@ -275,7 +268,6 @@ mod tests {
             assert_eq!(j.room, room);
             assert_eq!(j.default_ice, "tcp");
             assert_eq!((j.name.as_str(), j.max_joins), ("Anna K", 3));
-            assert_eq!(j.frame_interval, Duration::from_nanos(16_666_666));
             assert!(j.extra.is_empty() && j.provider_base.is_none());
         }
         let vk = join(
@@ -376,7 +368,6 @@ mod tests {
         assert_eq!((j.name.as_str(), j.max_joins), ("Anna K", 3));
         assert_eq!(j.host_ip, Some("192.0.2.7".parse().unwrap()));
         assert_eq!(j.provider_base.as_deref(), Some("http://127.0.0.1:9"));
-        assert_eq!(j.frame_interval, Duration::from_nanos(16_666_666));
         assert!(j.extra.is_empty());
         let direct = join(
             r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"vp8channel","engine":"dion","token":"tok-1","engine_extra":{"event_id":"ev-0001"}}"#,

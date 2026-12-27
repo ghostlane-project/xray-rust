@@ -53,9 +53,9 @@
 //!
 //! The memory is process-wide, holds at most
 //! [`REALITY_HELLO_MEMORY_CAPACITY`] servers (the oldest goes first), keeps
-//! no task or timer, and is emptied by `NetworkResets::reset`, which a host
-//! calls when the device moved to another network. A dial under way at the
-//! reset learnt its outcome on the old network, so it writes nothing.
+//! no task or timer, and is emptied by `NetworkChanges::retire_pooled`, which
+//! a host calls when the device moved to another network. A dial under way at
+//! the change learnt its outcome on the old network, so it writes nothing.
 
 use std::{
     collections::VecDeque,

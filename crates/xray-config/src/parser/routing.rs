@@ -5,8 +5,9 @@ use super::{parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIME
 use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
-    RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin,
-    RoutingProcesses, RoutingRule, RoutingRuleTarget, RoutingUsers,
+    RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadCostPattern,
+    RoutingLeastLoadSettings, RoutingOrigin, RoutingProcesses, RoutingRule, RoutingRuleTarget,
+    RoutingUsers,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -31,6 +32,15 @@ impl Parser<'_> {
         }
 
         self.reject_unknown_fields(routing, routing_path, &surface::ROUTING);
+        // Xray-core dropped `domainMatcher` (hybrid or linear) and always
+        // builds the same matcher now; the domain rules match the same names
+        // whichever was asked for.
+        self.warn_inert_key(
+            routing,
+            "domainMatcher",
+            routing_path,
+            "`domainMatcher` is ignored, as Xray-core v26.10.31 ignores it: the domain rules match the same names with either matcher",
+        );
 
         let domain_strategy = self.parse_routing_domain_strategy(routing);
 
@@ -105,34 +115,18 @@ impl Parser<'_> {
         }
 
         let selector_path = format!("{path}.selector");
-        let selectors = match balancer.get("selector") {
-            Some(Value::String(selector)) => vec![selector.clone()],
-            Some(Value::Array(values)) => {
-                let mut selectors = Vec::with_capacity(values.len());
-                for (selector_index, selector) in values.iter().enumerate() {
-                    let Some(selector) = selector.as_str() else {
-                        self.error(
-                            format!("{selector_path}[{selector_index}]"),
-                            "routing balancer selector must be a string",
-                        );
-                        return None;
-                    };
-                    selectors.push(selector.to_owned());
+        // A `StringList`, as in Xray-core: one string is split at commas.
+        let selectors: Vec<String> =
+            match self.string_list(balancer.get("selector"), &selector_path)? {
+                Some(entries) => entries
+                    .into_iter()
+                    .map(|entry| entry.text.to_owned())
+                    .collect(),
+                None => {
+                    self.error(selector_path, "missing routing balancer selector");
+                    return None;
                 }
-                selectors
-            }
-            Some(_) => {
-                self.error(
-                    selector_path,
-                    "routing balancer selector must be a string or array",
-                );
-                return None;
-            }
-            None => {
-                self.error(selector_path, "missing routing balancer selector");
-                return None;
-            }
-        };
+            };
         if selectors.is_empty() {
             self.error(
                 format!("{path}.selector"),
@@ -210,13 +204,12 @@ impl Parser<'_> {
                 .map(RoutingBalancerStrategy::LeastLoad);
         }
         if let Some(settings) = strategy.get("settings") {
-            match settings {
-                Value::Null => {}
-                Value::Object(settings) if settings.is_empty() => {}
-                _ => self.error(
+            if !settings.is_null() && !settings.is_object() {
+                self.error(
                     format!("{strategy_path}.settings"),
-                    "routing balancer strategy settings are only supported for leastLoad",
-                ),
+                    "routing balancer strategy settings must be an object or null",
+                );
+                return None;
             }
         }
         if kind.eq_ignore_ascii_case("random") {
@@ -399,20 +392,17 @@ impl Parser<'_> {
                     return None;
                 };
                 self.reject_unknown_fields(value, &item_path, &surface::LEAST_LOAD_COST);
-                if cost.get("regexp").and_then(Value::as_bool).unwrap_or(false) {
-                    self.error(
-                        format!("{item_path}.regexp"),
-                        "leastLoad regexp costs are not supported by the bounded mobile profile",
-                    );
-                    return None;
-                }
-                if cost.get("regexp").is_some_and(|value| !value.is_boolean()) {
-                    self.error(
-                        format!("{item_path}.regexp"),
-                        "leastLoad cost regexp must be a boolean",
-                    );
-                    return None;
-                }
+                let regexp = match cost.get("regexp") {
+                    None => false,
+                    Some(Value::Bool(regexp)) => *regexp,
+                    Some(_) => {
+                        self.error(
+                            format!("{item_path}.regexp"),
+                            "leastLoad cost regexp must be a boolean",
+                        );
+                        return None;
+                    }
+                };
                 let Some(tag_substring) = cost.get("match").and_then(Value::as_str) else {
                     self.error(
                         format!("{item_path}.match"),
@@ -427,41 +417,74 @@ impl Parser<'_> {
                     );
                     return None;
                 }
-                let Some(value) = cost.get("value").and_then(Value::as_f64) else {
-                    self.error(
-                        format!("{item_path}.value"),
-                        "leastLoad cost value must be a number",
-                    );
-                    return None;
+                let pattern = if regexp {
+                    match RegexMatcher::new(tag_substring) {
+                        Ok(pattern) => RoutingLeastLoadCostPattern::Regex(pattern),
+                        Err(error) => {
+                            self.error(
+                                format!("{item_path}.match"),
+                                format!("leastLoad cost regexp does not compile: {}", error.message),
+                            );
+                            return None;
+                        }
+                    }
+                } else {
+                    RoutingLeastLoadCostPattern::Substring(tag_substring.to_owned())
                 };
-                if !value.is_finite() || value <= 0.0 || value > MAX_LEAST_LOAD_COST {
-                    self.error(
-                        format!("{item_path}.value"),
-                        format!("leastLoad cost value must be greater than 0 and no greater than {MAX_LEAST_LOAD_COST}"),
-                    );
-                    return None;
-                }
+                let value_millionths = match cost.get("value") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => match value.as_f64() {
+                        Some(value) if value.is_finite() => {
+                            if value > MAX_LEAST_LOAD_COST {
+                                self.error(
+                                    format!("{item_path}.value"),
+                                    format!("leastLoad cost value must be no greater than {MAX_LEAST_LOAD_COST}"),
+                                );
+                                return None;
+                            }
+                            if value > 0.0 {
+                                Some(((value * 1_000_000.0).round() as u64).max(1))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                format!("{item_path}.value"),
+                                "leastLoad cost value must be a number",
+                            );
+                            return None;
+                        }
+                    },
+                };
                 Some(RoutingLeastLoadCost {
-                    tag_substring: tag_substring.to_owned(),
-                    value_millionths: ((value * 1_000_000.0).round() as u64).max(1),
+                    pattern,
+                    value_millionths,
                 })
             })
             .collect()
     }
 
     fn parse_routing_domain_strategy(&mut self, routing: &Value) -> RoutingDomainStrategy {
-        match self.optional_string_at(
+        // Xray-core's `getDomainStrategy` (`infra/conf/router.go`) ignores
+        // case and reads anything it does not know as AsIs.
+        let Some(strategy) = self.nullable_string_at(
             routing,
             "domainStrategy",
             "$.routing.domainStrategy".to_owned(),
-        ) {
-            None | Some("AsIs") => RoutingDomainStrategy::AsIs,
-            Some("IPIfNonMatch") => RoutingDomainStrategy::IpIfNonMatch,
-            Some("IPOnDemand") => RoutingDomainStrategy::IpOnDemand,
-            Some(strategy) => {
-                self.error(
+        ) else {
+            return RoutingDomainStrategy::AsIs;
+        };
+        match strategy.to_ascii_lowercase().as_str() {
+            "" | "asis" => RoutingDomainStrategy::AsIs,
+            "ipifnonmatch" => RoutingDomainStrategy::IpIfNonMatch,
+            "ipondemand" => RoutingDomainStrategy::IpOnDemand,
+            _ => {
+                self.warning(
                     "$.routing.domainStrategy",
-                    format!("unsupported routing domainStrategy `{strategy}`"),
+                    format!(
+                        "unknown routing domainStrategy `{strategy}` is read as AsIs, as Xray-core reads it; use AsIs, IPIfNonMatch or IPOnDemand"
+                    ),
                 );
                 RoutingDomainStrategy::AsIs
             }

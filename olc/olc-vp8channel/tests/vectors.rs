@@ -11,24 +11,29 @@
 //! - `vp8/inbound-verdicts.json` (W27): what a client does with each frame;
 //! - `vp9/carrier.json` (W34, W35): the VP9 dress and payloader;
 //! - `vp8/rtp.json` (W36): pion's VP8 payloader and packetizer;
+//! - `vp8/alone.json`: a batch cut so that each RTP packet is read alone, and
+//!   what a reader makes of each (at the engine's pin);
 //! - `vp8/rtp-reader.json` (W36, W37): RED, the reorder buffer and the
-//!   assemblers, over scripts of packets.
+//!   assemblers, over scripts of packets, two of them over a way that shuffles,
+//!   loses and repeats. At the engine's pin (`OLC_PIN`): its reader hands on
+//!   what can be read behind a gap, the port's pin waited.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use olc_interop::{bytes, hex, load, pattern, sha256_hex};
+use olc_interop::{bytes, hex, load, load_engine, pattern, sha256_hex};
 use olc_kcp::link;
 use olc_vp8channel::conn::Packet;
 use olc_vp8channel::lane::{batch_sample_up_to, LaneParams};
 use olc_vp8channel::rtp::{Packetizer, Payloader, RtpPacket, Vp8Payloader, PAYLOAD_MTU};
-use olc_vp8channel::rtp_reader::{accepts, red_primary, TrackReader};
+use olc_vp8channel::rtp_reader::{accepts, red_primary, TrackReader, MIME_VP8, MIME_VP9};
 use olc_vp8channel::wire::{
-    binding_token, datagram_frame, epoch_crc, epoch_header, format_peer_id, parse_epoch_header,
-    parse_peer_id, split_datagram_batch_payload, split_datagram_payload, split_kcp_payload,
-    split_room_hint, EPOCH_HDR_LEN, VP8_KEEPALIVE,
+    append_batch_packet, binding_token, datagram_frame, epoch_crc, epoch_header, format_peer_id,
+    parse_epoch_header, parse_peer_id, split_datagram_batch_payload, split_datagram_payload,
+    split_kcp_payload, split_room_hint, DATAGRAM_BATCH_MAGIC, DATAGRAM_MAGIC, EPOCH_HDR_LEN,
+    KCP_BATCH_MAGIC, VP8_KEEPALIVE,
 };
 use olc_vp8channel::writer::Writer;
 use olc_vp8channel::{vp9, Carrier, Channel, Config, Inbound, Options};
@@ -520,6 +525,62 @@ fn w36_what_pion_makes_of_a_sample() {
     assert_rtp(arr(&vk["packets"]), &got, "vp9 keyframe");
 }
 
+/// `zzAloneVectors`: the same packets out of a batch, and the same frame out
+/// of each of them alone, or none.
+#[test]
+fn a_batch_is_cut_and_its_packets_read_as_the_engine_does() {
+    let v = load_engine("vp8/alone.json");
+    assert_eq!(usize_of(&v["payload_mtu"]), PAYLOAD_MTU);
+    let id = u16::try_from(v["picture_id"].as_u64().unwrap()).unwrap();
+    let cases = arr(&v["cases"]);
+    assert!(cases.len() >= 20, "{} cases", cases.len());
+    for c in cases {
+        let what = format!("{} vp9 {}", c["name"], c["vp9"]);
+        let datagrams = c["datagrams"].as_bool().unwrap();
+        let mut frame =
+            epoch_header(u32_of(&v["token"]), u32_of(&v["src"]), u32_of(&v["dst"])).to_vec();
+        frame.extend_from_slice(if datagrams {
+            &DATAGRAM_BATCH_MAGIC
+        } else {
+            &KCP_BATCH_MAGIC
+        });
+        for e in arr(&c["entries"]) {
+            let data = spec(e);
+            let entry = if datagrams {
+                [&DATAGRAM_MAGIC[..], &data].concat()
+            } else {
+                [&data[..], &link::crc32c(&data).to_be_bytes()].concat()
+            };
+            append_batch_packet(&mut frame, &entry);
+        }
+        let (carrier, mime, packets) = if c["vp9"].as_bool().unwrap() {
+            let mut sample = Vec::new();
+            vp9::dress(&mut sample, &frame, c["keyframe"].as_bool().unwrap());
+            let packets = vp9::Payloader::with_picture_id(id).payload(PAYLOAD_MTU, &sample);
+            (Carrier::Vp9, MIME_VP9, packets)
+        } else {
+            let packets = Vp8Payloader::with_picture_id(id).payload(PAYLOAD_MTU, &frame);
+            (Carrier::Vp8, MIME_VP8, packets)
+        };
+        assert_digest(&c["packets"], &packets, &what);
+        let alone = arr(&c["alone"]);
+        assert_eq!(alone.len(), packets.len(), "{what}");
+        for (i, (packet, want)) in packets.iter().zip(alone).enumerate() {
+            let mut frames = Vec::new();
+            let marker = i + 1 == packets.len();
+            let mut reader = TrackReader::new(carrier, mime).unwrap();
+            reader.push(7, marker, 96, packet, Instant::now(), &mut |f| {
+                frames.push(f.to_vec());
+            });
+            match (want.is_null(), &frames[..]) {
+                (true, []) => {}
+                (false, [f]) => assert_bytes(want, f, &format!("{what}: packet {i}")),
+                (_, got) => panic!("{what}: packet {i}: {} frames", got.len()),
+            }
+        }
+    }
+}
+
 /// `zzREDPayload`.
 fn red_payload(pt: u8, primary: &[u8], redundant: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -535,13 +596,23 @@ fn red_payload(pt: u8, primary: &[u8], redundant: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// `zzGenerate`: the frames, peer to us, through our packetizer at 60 fps.
+/// `zzGenerate`: the frames, peer to us, through our packetizer at 60 fps: a
+/// pattern each, or a batch of KCP packets.
 fn generate(payloader: Payloader, seq: u16, frames: &[Value], dress: bool) -> Vec<RtpPacket> {
     let mut k = Packetizer::new(payloader, seq, 0);
     let mut out = Vec::new();
     for f in frames {
         let mut frame = epoch_header(token(), 0x200, 0x100).to_vec();
-        frame.extend_from_slice(&spec(f));
+        if let Some(entries) = f["entries"].as_array() {
+            frame.extend_from_slice(&KCP_BATCH_MAGIC);
+            for e in entries {
+                let packet = spec(e);
+                let crc = link::crc32c(&packet).to_be_bytes();
+                append_batch_packet(&mut frame, &[&packet[..], &crc].concat());
+            }
+        } else {
+            frame.extend_from_slice(&spec(f));
+        }
         let sample = if dress {
             let mut d = Vec::new();
             vp9::dress(&mut d, &frame, f["keyframe"].as_bool().unwrap_or(false));
@@ -638,7 +709,7 @@ fn run_reader(v: &Value, carrier: Carrier, mime: &str, gen: &[RtpPacket]) {
 
 #[test]
 fn w36_w37_the_track_reader() {
-    let v = load("vp8/rtp-reader.json");
+    let v = load_engine("vp8/rtp-reader.json");
     for c in arr(&v["red"]) {
         let input = bytes(c, "hex");
         let got = red_primary(&input);
@@ -685,4 +756,25 @@ fn w36_w37_the_track_reader() {
     );
     assert_list(&s["generated"], &gen);
     run_reader(s, Carrier::Vp9, "video/VP9", &gen);
+
+    for (name, carrier, mime) in [
+        ("vp8_bad_way", Carrier::Vp8, MIME_VP8),
+        ("vp9_bad_way", Carrier::Vp9, MIME_VP9),
+    ] {
+        let s = &v[name];
+        let id = u16::try_from(s["picture_id"].as_u64().unwrap()).unwrap();
+        let payloader = match carrier {
+            Carrier::Vp8 => Payloader::Vp8(Vp8Payloader::with_picture_id(id)),
+            Carrier::Vp9 => Payloader::Vp9(vp9::Payloader::with_picture_id(id)),
+        };
+        let seq = u16::try_from(s["seq"].as_u64().unwrap()).unwrap();
+        let gen = generate(
+            payloader,
+            seq,
+            arr(&s["frames"]),
+            matches!(carrier, Carrier::Vp9),
+        );
+        assert_list(&s["generated"], &gen);
+        run_reader(s, carrier, mime, &gen);
+    }
 }

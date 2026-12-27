@@ -88,12 +88,12 @@ pub fn configuration_contract() -> Value {
         "objects": crate::surface::OBJECTS,
         "additionalSurfaces": [
             {"context": "$.inbounds[].settings (tun)", "fields": ["userLevel"], "semantics": "Only userLevel is consumed. Other input is ignored, not a supported interface/route configuration."},
-            {"context": "streamSettings.realitySettings", "fields": ["serverName", "fingerprint", "publicKey", "shortId", "spiderX", "mldsa65Verify"], "semantics": "Validated by the dedicated REALITY parser when selected. Additional fields are currently ignored, not advertised as runtime features."},
+            {"context": "streamSettings.realitySettings", "fields": ["serverName", "fingerprint", "password", "publicKey", "shortId", "spiderX", "mldsa65Verify"], "semantics": "Validated by the dedicated REALITY parser when selected. Additional fields are currently ignored, not advertised as runtime features."},
             {"context": "$.dns.hosts", "semantics": "Dynamic domain-matcher keys map to an IP, domain alias or nonempty IP array; parser budgets and geodata expansion apply."},
             {"context": "$.policy.levels", "semantics": "Dynamic u32 level keys map to POLICY_LEVEL."},
             {"context": "wsSettings.headers; httpupgradeSettings.headers; xhttpSettings.headers", "semantics": "Dynamic header names with string/null values and carrier-specific Host rules."},
             {"context": "$.outbounds[].settings.headers (http)", "semantics": "Dynamic header names with string/null Go template values; see HTTP_OUTBOUND."},
-            {"context": "xhttpSettings.downloadSettings; splithttpSettings.downloadSettings; effective extra.downloadSettings", "fields": ["address", "port"], "extends": "STREAM", "semantics": "Requires address, port 1..65535 and explicit XHTTP method/network. A separate bounded stream is parsed with paths remapped to downloadSettings; recursive downloads, stream-one and chaining are unsupported."}
+            {"context": "xhttpSettings.downloadSettings; splithttpSettings.downloadSettings; effective extra.downloadSettings", "fields": ["address", "port"], "extends": "STREAM", "semantics": "Requires address, port 1..65535 and explicit XHTTP method/network. A separate bounded stream is parsed with paths remapped to downloadSettings; recursive downloads and stream-one remain unsupported. `downloadSettings.sockopt.dialerProxy` is parsed as the download leg's independent proxy target (inert under upload `penetrate: true`) and its transport-layer chain is validated by the core graph; domainStrategy and addressPortStrategy cannot be combined with it yet."}
         ],
         "examples": configuration_examples(),
         "documentation": "docs/config-tooling.md"

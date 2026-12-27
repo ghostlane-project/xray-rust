@@ -91,38 +91,40 @@ pub(super) fn header_aead(
         Zeroizing::new(nonce[..12].try_into().unwrap()),
     )
 }
+/// The records of one direction, numbered. The number has two bytes and starts
+/// over after 65,536 records: every VMess server and client counts that way,
+/// so a side that stopped there would cut a download at half a gigabyte. A
+/// nonce that comes back is the protocol's own weakness, on every connection
+/// of that length; what must stay secret needs TLS inside or around VMess.
 pub(super) struct Counter {
     aead: Aead,
     iv: Zeroizing<[u8; 12]>,
-    next: Option<u16>,
+    next: u16,
 }
 impl Counter {
     pub(super) fn new(cipher: Cipher, key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
             aead: Aead::new(cipher, key),
             iv: Zeroizing::new(iv[..12].try_into().unwrap()),
-            next: Some(0),
+            next: 0,
         }
     }
-    fn nonce(&mut self) -> io::Result<[u8; 12]> {
-        let next = self
-            .next
-            .ok_or_else(|| invalid("VMess nonce counter exhausted"))?;
-        self.next = next.checked_add(1);
-        self.iv[..2].copy_from_slice(&next.to_be_bytes());
-        Ok(*self.iv)
+    fn nonce(&mut self) -> [u8; 12] {
+        self.iv[..2].copy_from_slice(&self.next.to_be_bytes());
+        self.next = self.next.wrapping_add(1);
+        *self.iv
     }
     #[cfg(test)]
     pub(super) fn seal(&mut self, bytes: &mut Vec<u8>) -> io::Result<()> {
-        let nonce = self.nonce()?;
+        let nonce = self.nonce();
         self.aead.seal(&nonce, &[], bytes)
     }
     pub(super) fn seal_from(&mut self, bytes: &mut Vec<u8>, start: usize) -> io::Result<()> {
-        let nonce = self.nonce()?;
+        let nonce = self.nonce();
         self.aead.0.seal_from(&nonce, &[], bytes, start)
     }
     pub(super) fn open(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let nonce = self.nonce()?;
+        let nonce = self.nonce();
         self.aead.open(&nonce, &[], bytes)
     }
 }
@@ -131,13 +133,22 @@ impl Counter {
 mod tests {
     use super::*;
     #[test]
-    fn vmess_counter_rejects_wrap_and_modified_authentication_tags() {
+    fn vmess_counter_starts_over_after_65536_records() {
         for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
             let mut writer = Counter::new(cipher, &[1; 16], &[2; 16]);
-            writer.next = Some(u16::MAX);
-            let mut data = vec![1];
-            writer.seal(&mut data).unwrap();
-            assert!(writer.seal(&mut vec![1]).is_err());
+            let mut first = vec![1];
+            writer.seal(&mut first).unwrap();
+            for _ in 0..u16::MAX {
+                writer.seal(&mut vec![1]).unwrap();
+            }
+            let mut again = vec![1];
+            writer.seal(&mut again).unwrap();
+            assert_eq!(first, again, "the counter is back at zero");
+        }
+    }
+    #[test]
+    fn vmess_counter_rejects_modified_authentication_tags() {
+        for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
             let mut writer = Counter::new(cipher, &[1; 16], &[2; 16]);
             let mut data = vec![1];
             writer.seal(&mut data).unwrap();

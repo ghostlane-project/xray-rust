@@ -155,7 +155,27 @@ internal fun prepareAndroidVpnConfigWithinDeadline(
         "IPv4 fake-IP DNS cannot be used with an IPv6-only queryStrategy"
     }
     val usesLocalDnsAnchor = usesFakeIp || (dnsServers?.length() ?: 0) > 0
-    if (usesFakeIp && (dnsServers?.length() ?: 0) == 0) {
+    // The core maps a `fakedns` entry onto fake-IP and asks no wire server for
+    // it, so it counts as fake-IP here and not as an upstream.
+    val fakeDnsServers = if (dnsServers == null) {
+        0
+    } else {
+        (0 until dnsServers.length()).count { isFakeDnsServer(dnsServers.opt(it)) }
+    }
+    // Neither is `localhost`: it asks the core's bootstrap resolver, which
+    // inside a VPN answers from dns.hosts alone, since the platform resolver
+    // would ask the tunnel itself.
+    val localhostDnsServers = if (dnsServers == null) {
+        0
+    } else {
+        (0 until dnsServers.length()).count { isLocalhostDnsServer(dnsServers.opt(it)) }
+    }
+    val wireDnsServers = (dnsServers?.length() ?: 0) - fakeDnsServers - localhostDnsServers
+    require(usesFakeIp || fakeDnsServers > 0 || localhostDnsServers == 0 || wireDnsServers > 0) {
+        "dns.servers lists only `localhost`, which inside a VPN answers from dns.hosts alone: " +
+            "add a DNS server or enable dns.fakeIp"
+    }
+    if ((usesFakeIp || fakeDnsServers > 0) && wireDnsServers == 0) {
         validateAndroidDnsPreflightTopology(
             androidDnsPreflightTopology(
                 root = root,
@@ -589,6 +609,9 @@ private fun dnsServerBootstrapDomainFromString(server: String): AndroidDnsBootst
         "DNS server must not contain surrounding whitespace"
     }
     require(server.isNotEmpty()) { "DNS server must not be empty" }
+    if (isXrayInternalDnsServer(server)) {
+        return null
+    }
     if (isIpLiteral(server)) {
         validateDirectDnsUpstreamAddress(server, 53)
         return null
@@ -672,16 +695,42 @@ private fun dnsServerBootstrapDomainFromObjectFields(
         validateDirectDnsUpstreamAddress(address, port)
         return null
     }
-    require(
-        !address.equals("localhost", ignoreCase = true) &&
-            !address.equals("fakedns", ignoreCase = true),
-    ) {
-        "special DNS server `$address` is not supported yet"
+    if (isXrayInternalDnsServer(address)) {
+        return null
     }
     require(':' !in address) {
         "object DNS server address must not include a port or unsupported URL scheme"
     }
     return AndroidDnsBootstrapDomain(normalizeBootstrapDomain(address), port)
+}
+
+/**
+ * Xray-core's `localhost` (the system resolver, which the core asks through its
+ * own bootstrap resolver) and `fakedns` (which the core maps onto `dns.fakeIp`)
+ * are no wire servers: they have no address to resolve before the tunnel starts.
+ */
+private fun isXrayInternalDnsServer(address: String): Boolean =
+    address.equals("localhost", ignoreCase = true) ||
+        address.equals("fakedns", ignoreCase = true)
+
+internal fun isFakeDnsServer(server: Any?): Boolean {
+    val address = when (server) {
+        is String -> server
+        is JSONObject -> server.opt("address")
+        is Map<*, *> -> server["address"]
+        else -> null
+    }
+    return address is String && address.equals("fakedns", ignoreCase = true)
+}
+
+internal fun isLocalhostDnsServer(server: Any?): Boolean {
+    val address = when (server) {
+        is String -> server
+        is JSONObject -> server.opt("address")
+        is Map<*, *> -> server["address"]
+        else -> null
+    }
+    return address is String && address.equals("localhost", ignoreCase = true)
 }
 
 private fun hasDnsTcpUrlScheme(server: String): Boolean {
@@ -693,10 +742,15 @@ private fun hasDnsTcpUrlScheme(server: String): Boolean {
     return scheme.equals("tcp", ignoreCase = true) ||
         scheme.equals("tcp+local", ignoreCase = true) ||
         scheme.equals("tls", ignoreCase = true) ||
-        scheme.equals("https", ignoreCase = true) ||
-        scheme.equals("https+local", ignoreCase = true) ||
+        isDnsHttp2Scheme(scheme) ||
         scheme.equals("quic+local", ignoreCase = true)
 }
+
+private fun isDnsHttp2Scheme(scheme: String): Boolean =
+    scheme.equals("https", ignoreCase = true) ||
+        scheme.equals("https+local", ignoreCase = true) ||
+        scheme.equals("h2c", ignoreCase = true) ||
+        scheme.equals("h2c+local", ignoreCase = true)
 
 private fun dnsServerBootstrapDomainFromTcpUrl(server: String): AndroidDnsBootstrapDomain? {
     require(server.none(::isForbiddenDnsTcpUrlCharacter)) {
@@ -707,10 +761,9 @@ private fun dnsServerBootstrapDomainFromTcpUrl(server: String): AndroidDnsBootst
         "unsupported DNS TCP server URL scheme"
     }
     val scheme = server.substring(0, schemeSeparator)
-    val isHttps = scheme.equals("https", ignoreCase = true) ||
-        scheme.equals("https+local", ignoreCase = true)
+    val isHttp2 = isDnsHttp2Scheme(scheme)
     val defaultPort = when {
-        isHttps -> 443
+        isHttp2 -> 443
         scheme.equals("tls", ignoreCase = true) ||
             scheme.equals("quic+local", ignoreCase = true) -> 853
         else -> 53
@@ -719,7 +772,7 @@ private fun dnsServerBootstrapDomainFromTcpUrl(server: String): AndroidDnsBootst
         "DNS TCP server URL must use an authority"
     }
     val remainder = server.substring(schemeSeparator + 3)
-    val authorityEnd = if (isHttps) {
+    val authorityEnd = if (isHttp2) {
         listOf(remainder.indexOf('/'), remainder.indexOf('?'))
             .filter { it >= 0 }
             .minOrNull() ?: remainder.length
@@ -731,15 +784,15 @@ private fun dnsServerBootstrapDomainFromTcpUrl(server: String): AndroidDnsBootst
     require(authority.isNotEmpty() && authority.none { it in "@\\%" }) {
         "DNS stream server URL must contain an authority host and optional port"
     }
-    if (isHttps) {
-        require('#' !in remainder) { "DNS HTTPS server URL must not contain a fragment" }
+    if (isHttp2) {
+        require('#' !in remainder) { "DNS HTTP/2 server URL must not contain a fragment" }
         require(
             pathAndQuery.isEmpty() ||
                 pathAndQuery.startsWith('/') ||
                 pathAndQuery.startsWith('?'),
-        ) { "DNS HTTPS server URL contains an invalid path or query" }
+        ) { "DNS HTTP/2 server URL contains an invalid path or query" }
         require(pathAndQuery.all { it.code <= 0x7f } && '\\' !in pathAndQuery) {
-            "DNS HTTPS server URL contains an invalid path or query"
+            "DNS HTTP/2 server URL contains an invalid path or query"
         }
     } else {
         require(pathAndQuery.isEmpty() && authority.none { it in "/?#" }) {
@@ -1221,7 +1274,7 @@ private const val MAX_BOOTSTRAP_ALIAS_DEPTH = 8
 private const val MAX_BLOCKED_DNS_LOOKUP_THREADS = 2
 private const val DNS_LOOKUP_THREAD_KEEP_ALIVE_SECONDS = 30L
 private const val EXACT_DNS_HOST_PREFIX = "full:"
-private const val MAX_DNS_SERVERS = 8
+private const val MAX_DNS_SERVERS = 32
 private const val DNS_FAMILY_IPV4 = 1
 private const val DNS_FAMILY_IPV6 = 2
 

@@ -237,8 +237,8 @@ async fn assert_carries(mut stream: BoxedTransportStream) {
 fn forget_everything() {
     TransportDialer::system()
         .expect("the system dialer")
-        .network_resets()
-        .reset();
+        .network_changes()
+        .retire_pooled();
 }
 
 fn has_key(request: &str) -> bool {

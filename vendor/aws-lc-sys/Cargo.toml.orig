@@ -1,8 +1,8 @@
 [package]
 name = "aws-lc-sys"
 description = "AWS-LC is a general-purpose cryptographic library maintained by the AWS Cryptography team for AWS and their customers. It іs based on code from the Google BoringSSL project and the OpenSSL project."
-version = "0.45.0"
-links = "aws_lc_0_45_0"
+version = "0.47.0"
+links = "aws_lc_0_47_0"
 authors = ["AWS-LC"]
 edition = "2021"
 repository = "https://github.com/aws/aws-lc-rs"
@@ -66,6 +66,10 @@ bindgen = ["dep:bindgen"] # Generate the bindings on the targeted platform as a 
 disable-prebuilt-nasm = []
 prebuilt-nasm = []
 all-bindings = []
+# Enabled by aws-lc-rs's `unstable` feature. Unstable APIs may depend on
+# recent AWS-LC mainline releases, so this raises the minimum version a
+# system-installed AWS-LC must satisfy (see builder/system_library.rs).
+unstable = []
 default = ['all-bindings']
 fips = ['dep:bindgen']
 
@@ -82,4 +86,4 @@ bindgen = { workspace = true, optional = true }
 pkg-config = { workspace = true }
 
 [package.metadata.aws-lc-sys]
-commit-hash = "02561621ffa4cf17c0c4f70bc11a82df36b42ae9"
+commit-hash = "cd481c207e38f06aeb5766f4a1cdfce10a4c0af8"

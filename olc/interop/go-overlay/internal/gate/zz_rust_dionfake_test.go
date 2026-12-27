@@ -299,14 +299,14 @@ type dionFakeRun struct {
 	flavours []string
 }
 
-// runDionFake is the gate's plan on the dionfake target over `hub`, for the
-// scenarios `keep` names (all of S0-S5 for a nil one). It fails the test for
-// a flavour or a room it cannot serve, and for a cell that fails unless
-// `failing` says the run expects one (it is logged then, and the caller reads
-// the report). A run that expects a failing cell is not the gate's: it keeps
+// runDionFake is the gate's plan on the dionfake target over `hub`, with the
+// scenarios `plan` makes of S0-S5 (those themselves for a nil one). It fails
+// the test for a flavour or a room it cannot serve, and for a cell that fails
+// unless `failing` says the run expects one (it is logged then, and the caller
+// reads the report). A run with a plan of its own is not the gate's: it keeps
 // its logs in a directory of its own beside the gate's and writes no report
 // file, so the report in the gate's directory stays the gate's.
-func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, failing bool) dionFakeRun {
+func runDionFake(t *testing.T, hub *dionfake.Hub, plan func([]Scenario) []Scenario, failing bool) dionFakeRun {
 	t.Helper()
 	root := moduleRoot(t)
 	dir, err := resolveDir(root, *gateDir)
@@ -315,8 +315,8 @@ func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, fail
 	}
 	dir = filepath.Join(dir, targetDionFake)
 	reportPath := filepath.Join(dir, reportName)
-	if failing {
-		dir += "-expected-failure"
+	if plan != nil {
+		dir += "-" + strings.ToLower(t.Name())
 		reportPath = ""
 	}
 	if err := os.MkdirAll(dir, artifactsPerm); err != nil {
@@ -334,8 +334,8 @@ func runDionFake(t *testing.T, hub *dionfake.Hub, keep func(Scenario) bool, fail
 	registryMu.Lock()
 	saved := registry
 	registry = rtcScenarios(saved)
-	if keep != nil {
-		registry = slices.DeleteFunc(registry, func(s Scenario) bool { return !keep(s) })
+	if plan != nil {
+		registry = plan(registry)
 	}
 	registryMu.Unlock()
 	t.Cleanup(func() {
@@ -438,6 +438,94 @@ func TestGateRustDionFake(t *testing.T) {
 	}
 }
 
+const (
+	// callRebuiltAfter is when the server's call drops, counted from its join:
+	// the client is up and has pulled pages by then.
+	callRebuiltAfter = 15 * time.Second
+	// callRebuiltGiveUp ends the wait for a page: past the minute and a half
+	// after which a client that was told nothing finds out by itself.
+	callRebuiltGiveUp = 2 * time.Minute
+	callRebuiltTry    = 3 * time.Second
+	callRebuiltEvery  = 200 * time.Millisecond
+)
+
+// runCallRebuilt is S9 for a server that never stops: its call drops, as a
+// relay that puts it out does, and it joins anew by itself and goes on under
+// another epoch, where it says goodbye to the sessions it had. The cell's
+// client pulls the small resource all along, until a pull is whole that began
+// after the server's second join; what counts is the longest time in which it
+// got none.
+func (t *DionFakeTarget) runCallRebuilt(ctx context.Context, env *Env) (Metrics, error) {
+	ctx, cancel := context.WithTimeout(ctx, callRebuiltAfter+callRebuiltGiveUp)
+	defer cancel()
+	m := Metrics{MetricHostReturnTotal: 1, MetricHostReturnOK: 0}
+	last, worst := time.Now(), time.Duration(0)
+	for {
+		joins := t.serverJoins(env.Endpoint.Room)
+		try, done := context.WithTimeout(ctx, callRebuiltTry)
+		_, err := Pull(try, env.HTTP, env.Load.Small, smallBytes)
+		done()
+		if err == nil {
+			worst, last = max(worst, time.Since(last)), time.Now()
+			if joins > 1 {
+				m[MetricHostReturnOK], m[MetricHostReturnMsMax] = 1, ms(worst)
+				return m, nil
+			}
+		}
+		if !pause(ctx, callRebuiltEvery) {
+			return m, fmt.Errorf("the last page came %s ago", time.Since(last).Round(time.Second))
+		}
+	}
+}
+
+// serverJoins is how many times the server joined the open room at url.
+func (t *DionFakeTarget) serverJoins(url string) int {
+	t.mu.Lock()
+	r, ok := t.rooms[url]
+	t.mu.Unlock()
+	if !ok {
+		return 0
+	}
+	n := 0
+	for _, j := range r.room.State().Joins {
+		if j.Guest != rustFlavour {
+			n++
+		}
+	}
+	return n
+}
+
+// TestGateRustDionFakeServerRejoins holds the client to a server whose call
+// is rebuilt: it is back with it in S9's 15 s. A client that took the
+// goodbye for a stranger's waited out its liveness window, a minute and a
+// half.
+func TestGateRustDionFakeServerRejoins(t *testing.T) {
+	if *gateTargetName != targetDionFake {
+		t.Skip("the DION fake-call gate runs with -olcrtc.gate-target=dionfake")
+	}
+	t.Setenv("OLCRTC_TEST_PROVIDER_DROP_AFTER", callRebuiltAfter.String())
+	hub, err := dionfake.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	run := runDionFake(t, hub, func([]Scenario) []Scenario {
+		return []Scenario{{ID: "S9", Name: "the server's call rebuilt", Applies: always,
+			Run: func(ctx context.Context, env *Env) (Metrics, error) {
+				t, ok := env.Target.(*DionFakeTarget)
+				if !ok {
+					return nil, errors.New("the target has no fake call")
+				}
+				return t.runCallRebuilt(ctx, env)
+			}}}
+	}, false)
+	if len(run.rep.Cells) != 1 {
+		t.Fatalf("%d cells ran, want 1", len(run.rep.Cells))
+	}
+	c := run.rep.Cells[0]
+	t.Logf("cell %s: %s %v %q", c.ID, c.Status, c.Metrics, c.Failures)
+}
+
 // gateReports is every report under the gate's directory, by path, as it
 // reads now.
 func gateReports(t *testing.T) map[string]string {
@@ -494,7 +582,9 @@ func TestGateRustDionFakeWithoutHeartbeat(t *testing.T) {
 	quietAfterLoad = 90 * time.Second
 	t.Cleanup(func() { quietAfterLoad = saved })
 	before := gateReports(t)
-	run := runDionFake(t, hub, func(s Scenario) bool { return s.ID == "S4" }, true)
+	run := runDionFake(t, hub, func(all []Scenario) []Scenario {
+		return slices.DeleteFunc(all, func(s Scenario) bool { return s.ID != "S4" })
+	}, true)
 	// The gate's report is read from its directory by whoever ran the set
 	// (the app's release gate counts its cells): a run whose cell is meant
 	// to fail may leave no report there, nor change the gate's own.

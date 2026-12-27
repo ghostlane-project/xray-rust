@@ -86,7 +86,7 @@ fn go_peer() -> Option<PathBuf> {
 /// Which profile a side runs (vp8channel/kcp.go:17-36,76-106).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    /// The phone: 512/512.
+    /// The phone: 1024/1024.
     Phone,
     /// An exit: 4096/4096.
     Server,
@@ -767,12 +767,12 @@ async fn run(go: &Path, a_imp: Imp, b_imp: Imp, n: u64, seed: u64, chaos: Chaos)
     }
 }
 
-/// The phone's worst case (session.rs, Memory) with W = R = 512 and M = 45
+/// The phone's worst case (session.rs, Memory) with W = R = 1024 and M = 56
 /// segments a write (4 + 61,440 bytes): W − 1 + M sent and 2R − 1 received
 /// segment buffers, plus the pool's 64 kept free, of 1476 bytes; the output
-/// queue's 2048 packets and 64 kept free, of at most 1400; the read buffer.
+/// queue's 2048 packets and 64 kept free, of at most 1136; the read buffer.
 fn phone_bound() -> usize {
-    (512 - 1 + 45 + 2 * 512 - 1 + 64) * 1476 + (2048 + 64) * 1400 + 1500
+    (1024 - 1 + 56 + 2 * 1024 - 1 + 64) * 1476 + (2048 + 64) * 1136 + 1500
 }
 
 fn check_rust(run: &Run) {

@@ -33,8 +33,11 @@ use crate::seq::{
 use crate::xmpp::conn::BoxFut;
 
 /// What the sender holds in its queue: frames, not bytes
-/// (`defaultSendQueueSize`).
-pub const SEND_QUEUE: usize = 32;
+/// (`defaultSendQueueSize`). The queue is one line: a new stream's first bytes
+/// and a ping stand behind every frame in it, while what waits above it waits
+/// in smux, where the streams take turns. Four frames keep the send loop fed;
+/// what the relay holds is the relay window's to bound.
+pub const SEND_QUEUE: usize = 4;
 /// The backlog below the sender above which it waits
 /// (`bridgeBacklogHighWater`): 256 KiB, a congestion window's worth and then
 /// some, under the relay window it sits on top of.
@@ -725,8 +728,12 @@ impl Sh {
     async fn wait_relay_room(&self, wire: &Arc<dyn Wire>, frame: &[u8]) -> bool {
         let retry = lock(&self.core).win.timing().retry;
         let mut closed = self.closed.subscribe();
-        while !self.relay_ready(wire) {
+        loop {
+            // Before the look: an echo between the two is not missed.
             let woken = self.relay_wake.notified();
+            if self.relay_ready(wire) {
+                return true;
+            }
             tokio::select! {
                 () = wait_closed(&mut closed) => return false,
                 () = woken => {}
@@ -736,7 +743,6 @@ impl Sh {
                 return false;
             }
         }
-        true
     }
 
     async fn send_frame(&self, mut frame: Vec<u8>) {
@@ -1081,7 +1087,7 @@ mod tests {
     async fn a_full_queue_makes_the_sender_wait_and_a_close_frees_it() {
         let r = rig(false);
         r.bridge.mark_ready();
-        // The wire is behind: the loop holds one frame and the queue 32.
+        // The wire is behind: the loop holds one frame, the queue the rest.
         r.wire
             .backlog
             .store(BACKLOG_HIGH_WATER + 1, Ordering::Relaxed);
@@ -1115,6 +1121,38 @@ mod tests {
         settle().await;
         r.bridge.close();
         assert_eq!(waiting.await.unwrap(), Err(BridgeError::Closed));
+    }
+
+    /// What the bridge has taken and not sent stands in front of a new
+    /// stream's first bytes, so it is a part of what the relay is given at
+    /// once ([`crate::relaywin::WINDOW`]) and not a multiple of it.
+    #[tokio::test(start_paused = true)]
+    async fn what_waits_for_the_wire_is_a_part_of_the_relays_window() {
+        // The transport's own (datachannel's `defaultMaxPayload`).
+        const FRAME: usize = 12 << 10;
+        let r = rig(false);
+        r.bridge.mark_ready();
+        r.wire
+            .backlog
+            .store(BACKLOG_HIGH_WATER + 1, Ordering::Relaxed);
+        let taken = Arc::new(AtomicUsize::new(0));
+        let (bridge, count) = (r.bridge.clone(), taken.clone());
+        let sender = tokio::spawn(async move {
+            while bridge.send(Some(&[7; FRAME])).await.is_ok() {
+                count.fetch_add(FRAME, Ordering::Relaxed);
+            }
+        });
+        for _ in 0..4 {
+            settle().await;
+        }
+        let taken = taken.load(Ordering::Relaxed);
+        assert!(taken > FRAME, "{taken} bytes do not keep the send loop fed");
+        assert!(
+            taken as u64 <= crate::relaywin::WINDOW / 2,
+            "{taken} bytes stand in front of what is sent next"
+        );
+        r.bridge.close();
+        sender.await.unwrap();
     }
 
     /// The backlog gate (`backlog_test.go`): nothing goes above the mark.
@@ -1241,8 +1279,8 @@ mod tests {
         r.bridge
             .deliver(gen, Some(&from_peer(0xb0b0, local, b"hi", "ep-b")));
         // Small frames, so that the messages bind before the 64 KiB a window
-        // not yet sized for its leg lets out.
-        let chunk = vec![7u8; 1000];
+        // not yet sized for its leg lets out, and no mark goes for the bytes.
+        let chunk = vec![7u8; 100];
         // The first frame is marked; its echo turns the window on.
         r.bridge.send(Some(&chunk)).await.unwrap();
         settle().await;
@@ -1262,8 +1300,10 @@ mod tests {
         r.bridge
             .deliver(gen, Some(&window_from(&echo(first.counter), "ep-b")));
         // Now send past the window (frames of this size fill its messages
-        // first): it holds.
-        let n = crate::relaywin::MESSAGES + 8;
+        // first, and its marks are messages too): it holds, one frame in the
+        // loop's hand and the rest queued. No send may wait: the paused clock
+        // would run to the probe and past it.
+        let n = crate::relaywin::MESSAGES;
         for _ in 0..n {
             r.bridge.send(Some(&chunk)).await.unwrap();
         }
@@ -1530,7 +1570,7 @@ mod tests {
             let gen = r.bridge.generation();
             r.bridge
                 .deliver(gen, Some(&data_from(SERVER, local, 1, b"hi", SRV1)));
-            let chunk = vec![7u8; 1000];
+            let chunk = vec![7u8; 100];
             r.bridge.send(Some(&chunk)).await.unwrap();
             settle().await;
             let first = r
@@ -1547,7 +1587,9 @@ mod tests {
                 counter: first.counter,
             };
             r.bridge.deliver(gen, Some(&window_from(&echo, SRV1)));
-            let n = MESSAGES + 8;
+            // The marks are messages too, so fewer frames go: one more is in
+            // the loop's hand, the rest are queued.
+            let n = MESSAGES;
             for _ in 0..n {
                 r.bridge.send(Some(&chunk)).await.unwrap();
             }
@@ -1577,7 +1619,7 @@ mod tests {
             r.bridge.deliver(gen, Some(&window_from(&echo, SRV1)));
             settle().await;
             let all: Vec<u32> = numbers(&r.wire).iter().map(|n| n.0).collect();
-            assert_eq!(all.len(), MESSAGES + 9, "the held frames went");
+            assert_eq!(all.len(), MESSAGES + 1, "the held frames went");
             assert_eq!(all, (1..=all.len() as u32).collect::<Vec<_>>());
 
             // A frame made stale by a reconnect during the hold takes none.

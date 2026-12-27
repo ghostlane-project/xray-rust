@@ -46,6 +46,196 @@ class EvidenceAllowlists(unittest.TestCase):
         for path in outside:
             self.assertIn((path, "generic-api-key"), self.scan(outside))
 
+    def test_v0120_evidence_exceptions_are_narrow(self):
+        base = "docs/device-results/2026-12-17-v0120-candidate/"
+        feature = base + "performance-features/build-manifest.json"
+        collector = base + "tools/campaign/shared/udp_cancel_v09.py"
+        inventory = json.loads((ROOT / base / "inventory.json").read_text())
+        hashes = {base + f["path"]: f["publishedSHA256"] for f in inventory["files"]}
+        reviewed = {}
+        for path in (feature, collector):
+            data = (ROOT / path).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), hashes[path])
+            reviewed[path] = data.decode()
+        self.assertEqual(self.scan(reviewed), set())
+
+        other = "e79a0029cc782ff8166c708f8c911ef39de33563b71a30df2cd2ff1d63d799ab"
+        digests = json.loads(reviewed[feature])["binarySha256"]
+        for field, rule in [("keys", "generic-api-key"), ("xray-core", "jfrog-identity-token"),
+                            ("xray-rust", "jfrog-identity-token")]:
+            with self.subTest(field=field):
+                changed = reviewed[feature].replace(digests[field], other)
+                self.assertIn((feature, rule), self.scan({feature: changed}))
+                self.assertIn(("other/" + feature, rule), self.scan({"other/" + feature: reviewed[feature]}))
+        changed = reviewed[collector].replace("shadowsocks-aead-aes-256-gcm", "ABcdeF01234" + "GHijk56789lMno")
+        self.assertIn((collector, "generic-api-key"), self.scan({collector: changed}))
+        self.assertIn(("other/" + collector, "generic-api-key"), self.scan({"other/" + collector: reviewed[collector]}))
+        commands = "docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/commands.sh"
+        replay = (ROOT / commands).read_text()
+        gate = json.loads((ROOT / base / "perf-gate/perf-gate.json").read_text())
+        checksum = gate["engines"]["xray"]["sha256"]
+        self.assertIn("xray_core_sha256=" + checksum, replay.splitlines())
+        self.assertEqual(self.scan({commands: replay}), set())
+        self.assertIn((commands, "jfrog-identity-token"), self.scan({commands: replay.replace(checksum, other)}))
+        self.assertIn(("other/" + commands, "jfrog-identity-token"), self.scan({"other/" + commands: replay}))
+        for path in [*reviewed, commands]:
+            self.assertIn((path, "generic-api-key"), self.scan({path: json.dumps({"api_key": digests["keys"]})}))
+
+    def test_v0110_evidence_exceptions_are_narrow(self):
+        base = "docs/device-results/2026-12-01-v0110-candidate/"
+        feature = base + "performance-features/build-manifest.json"
+        manifests = (base + "performance-protocols/manifest.json",
+                     base + "release-comparison/manifest.json")
+        collector = base + "tools/campaign/shared/udp_cancel_v09.py"
+        inventory = json.loads((ROOT / base / "inventory.json").read_text())
+        hashes = {item["path"]: item["publishedSHA256"] for item in inventory["files"]}
+        reviewed = {}
+        for path in (feature, *manifests, collector):
+            content = (ROOT / path).read_bytes()
+            self.assertEqual(hashlib.sha256(content).hexdigest(), hashes[path[len(base):]])
+            reviewed[path] = content.decode()
+        self.assertEqual(self.scan(reviewed), set())
+
+        # Another value on the same line is a finding again.
+        other = "e79a0029cc782ff8166c708f8c911ef39de33563b71a30df2cd2ff1d63d799ab"
+        digests = json.loads(reviewed[feature])["binarySha256"]
+        reference = "2df3b4db46156c94c6961a001ebf8463b920aceb1cd5b6dfdb406a1874cbf94f"
+        for path, digest in [(feature, digests["xray-core"]), (feature, digests["xray-rust"]),
+                             (manifests[0], reference), (manifests[1], reference)]:
+            self.assertIn(digest, reviewed[path])
+            self.assertIn((path, "jfrog-identity-token"),
+                          self.scan({path: reviewed[path].replace(digest, other)}))
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: reviewed[feature].replace(digests["keys"], other)}))
+        synthetic = "ABcdeF01234" + "GHijk56789lMno"
+        self.assertIn((collector, "generic-api-key"), self.scan(
+            {collector: reviewed[collector].replace("shadowsocks-aead-aes-256-gcm", synthetic)}))
+
+        # The same digest under a credential's name is a finding.
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: json.dumps({"api_key": digests["keys"]})}))
+
+        # The same content anywhere else is a finding.
+        outside = {"unreviewed/" + path: content for path, content in reviewed.items()}
+        findings = self.scan(outside)
+        for path in (feature, *manifests):
+            self.assertIn(("unreviewed/" + path, "jfrog-identity-token"), findings)
+        for path in (feature, collector):
+            self.assertIn(("unreviewed/" + path, "generic-api-key"), findings)
+
+        # Real credential shapes are still found in the reviewed paths.
+        token = "ghp_" + "aB7cD9eF2gH4iJ6kL8mN0oP1qR3sT5uV7wX9"
+        controls = {path: json.dumps({"api_key": synthetic, "token": token}) for path in reviewed}
+        findings = self.scan(controls)
+        for path in controls:
+            self.assertIn((path, "generic-api-key"), findings)
+            self.assertIn((path, "github-pat"), findings)
+
+    def test_v0101_evidence_exceptions_are_narrow(self):
+        base = "docs/device-results/2026-11-17-v0101-candidate/"
+        feature = base + "performance-features/build-manifest.json"
+        manifests = (base + "performance-protocols/manifest.json",
+                     base + "release-comparison/manifest.json")
+        collector = base + "tools/campaign/shared/udp_cancel_v09.py"
+        inventory = json.loads((ROOT / base / "inventory.json").read_text())
+        hashes = {item["path"]: item["publishedSHA256"] for item in inventory["files"]}
+        reviewed = {}
+        for path in (feature, *manifests, collector):
+            content = (ROOT / path).read_bytes()
+            self.assertEqual(hashlib.sha256(content).hexdigest(), hashes[path[len(base):]])
+            reviewed[path] = content.decode()
+        self.assertEqual(self.scan(reviewed), set())
+
+        # Another value on the same line is a finding again.
+        other = "e79a0029cc782ff8166c708f8c911ef39de33563b71a30df2cd2ff1d63d799ab"
+        digests = json.loads(reviewed[feature])["binarySha256"]
+        reference = "799824a3005d4a5d699cfdf9634e7601a48c33028884142e0fccf783692f322d"
+        for path, digest in [(feature, digests["xray-core"]), (feature, digests["xray-rust"]),
+                             (manifests[0], reference), (manifests[1], reference)]:
+            self.assertIn(digest, reviewed[path])
+            self.assertIn((path, "jfrog-identity-token"),
+                          self.scan({path: reviewed[path].replace(digest, other)}))
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: reviewed[feature].replace(digests["keys"], other)}))
+        synthetic = "ABcdeF01234" + "GHijk56789lMno"
+        self.assertIn((collector, "generic-api-key"), self.scan(
+            {collector: reviewed[collector].replace("shadowsocks-aead-aes-256-gcm", synthetic)}))
+
+        # The same digest under a credential's name is a finding.
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: json.dumps({"api_key": digests["keys"]})}))
+
+        # The same content anywhere else is a finding.
+        outside = {"unreviewed/" + path: content for path, content in reviewed.items()}
+        findings = self.scan(outside)
+        for path in (feature, *manifests):
+            self.assertIn(("unreviewed/" + path, "jfrog-identity-token"), findings)
+        for path in (feature, collector):
+            self.assertIn(("unreviewed/" + path, "generic-api-key"), findings)
+
+        # Real credential shapes are still found in the reviewed paths.
+        token = "ghp_" + "aB7cD9eF2gH4iJ6kL8mN0oP1qR3sT5uV7wX9"
+        controls = {path: json.dumps({"api_key": synthetic, "token": token}) for path in reviewed}
+        findings = self.scan(controls)
+        for path in controls:
+            self.assertIn((path, "generic-api-key"), findings)
+            self.assertIn((path, "github-pat"), findings)
+
+    def test_v0100_evidence_exceptions_are_narrow(self):
+        base = "docs/device-results/2026-11-15-v0100-candidate/"
+        feature = base + "performance-features/build-manifest.json"
+        manifests = (base + "performance-protocols/manifest.json",
+                     base + "release-comparison/manifest.json")
+        tool = base + "tools/campaign/make_inventory.py"
+        collector = base + "tools/campaign/shared/udp_cancel_v09.py"
+        inventory = json.loads((ROOT / base / "inventory.json").read_text())
+        hashes = {item["path"]: item["publishedSHA256"] for item in inventory["files"]}
+        reviewed = {}
+        for path in (feature, *manifests, tool, collector):
+            content = (ROOT / path).read_bytes()
+            self.assertEqual(hashlib.sha256(content).hexdigest(), hashes[path[len(base):]])
+            reviewed[path] = content.decode()
+        self.assertEqual(self.scan(reviewed), set())
+
+        # Another value on the same line is a finding again.
+        other = "e79a0029cc782ff8166c708f8c911ef39de33563b71a30df2cd2ff1d63d799ab"
+        digests = json.loads(reviewed[feature])["binarySha256"]
+        reference = "799824a3005d4a5d699cfdf9634e7601a48c33028884142e0fccf783692f322d"
+        for path, digest in [(feature, digests["xray-core"]), (feature, digests["xray-rust"]),
+                             (manifests[0], reference), (manifests[1], reference), (tool, reference)]:
+            self.assertIn(digest, reviewed[path])
+            self.assertIn((path, "jfrog-identity-token"),
+                          self.scan({path: reviewed[path].replace(digest, other)}))
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: reviewed[feature].replace(digests["keys"], other)}))
+        helper = "b883ae45a4542d0fcaa5df4439ec5a06913364ed5850094edd85ffbd7aa38f86"
+        self.assertIn(helper, reviewed[tool])
+        self.assertIn((tool, "generic-api-key"),
+                      self.scan({tool: reviewed[tool].replace(helper, other)}))
+        synthetic = "ABcdeF01234" + "GHijk56789lMno"
+        self.assertIn((collector, "generic-api-key"), self.scan(
+            {collector: reviewed[collector].replace("shadowsocks-aead-aes-256-gcm", synthetic)}))
+
+        # The same digest under a credential's name is a finding.
+        self.assertIn((feature, "generic-api-key"),
+                      self.scan({feature: json.dumps({"api_key": digests["keys"]})}))
+
+        # The same content anywhere else is a finding.
+        outside = {"unreviewed/" + path: content for path, content in reviewed.items()}
+        findings = self.scan(outside)
+        for path in (feature, *manifests, tool):
+            self.assertIn(("unreviewed/" + path, "jfrog-identity-token"), findings)
+        for path in (feature, tool, collector):
+            self.assertIn(("unreviewed/" + path, "generic-api-key"), findings)
+
+        # Real credential shapes are still found in the reviewed paths.
+        token = "ghp_" + "aB7cD9eF2gH4iJ6kL8mN0oP1qR3sT5uV7wX9"
+        controls = {path: json.dumps({"api_key": synthetic, "token": token}) for path in reviewed}
+        findings = self.scan(controls)
+        for path in controls:
+            self.assertIn((path, "generic-api-key"), findings)
+            self.assertIn((path, "github-pat"), findings)
+
     def test_v090_evidence_exceptions_are_narrow(self):
         base = "docs/device-results/2026-11-02-v090-candidate/"
         names = ("performance-protocols/manifest.json",
@@ -529,9 +719,12 @@ class EvidenceAllowlists(unittest.TestCase):
     def test_ktalk_made_up_token_exception_is_narrow(self):
         # The Kontur Talk client's made-up session tokens (tok-0123456789abcdef,
         # tok+/=0123456789abcdef) in the tests, the fake room and the vectors.
+        # The vectors' directory is named after the engine they were made with.
+        lib = ROOT / "olc/interop/lib.sh"
+        pin = re.search(r"^OLC_PIN=([0-9a-f]{8})", lib.read_text(), re.M).group(1) if lib.exists() else ""
         reviewed = [
             "olc/interop/go-overlay/internal/gate/zz_rust_ktalkfake_test.go",
-            "olc/interop/vectors/41e5de09/ktalk/credentials.json",
+            f"olc/interop/vectors/{pin}/ktalk/credentials.json",
             "olc/olc-jitsi/src/join.rs",
             "olc/olc-jitsi/src/reissue.rs",
             "olc/olc-jitsi/src/signal.rs",
