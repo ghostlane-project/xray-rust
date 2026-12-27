@@ -1749,13 +1749,12 @@ fn a_geosite_selection_without_domains_matches_nothing() {
     assert!(ext_site.matches_domain(Some("api.example.com")));
 }
 
-/// Two large geosite categories fit one configuration: an ad list beside a
+/// Large geosite categories fit one configuration: an ad list beside a
 /// country list, the sizes Loyalsoldier's `category-ads-all` and `cn` were
-/// reported at. The first alone was over the earlier limit of 200,000 an
-/// entry, and the two together over the earlier 250,000 a configuration. So
-/// does what a host writes for one routing step, up to 300,000 names in one
-/// entry. An entry beyond 400,000 is refused, and the error names it, not
-/// only the file.
+/// reported at, and what a host writes for one routing step, up to 300,000
+/// names in one entry. Lists this long are held as hashes and charged to the
+/// budget for those; shorter ones are kept as text, and past that budget the
+/// next reference is refused.
 #[test]
 fn large_geosite_categories_fit_the_domain_matcher_budget() {
     let asset_dir = unique_temp_dir("geosite-large-entry");
@@ -1772,7 +1771,7 @@ fn large_geosite_categories_fit_the_domain_matcher_budget() {
             entry("ADS", "ads", 203_233),
             entry("CN", "cn", 110_258),
             entry("ONE-STEP", "step", 300_000),
-            entry("TOO-MANY", "many", 400_001),
+            entry("MIDDLE", "middle", 62_501),
         ],
     );
 
@@ -1795,13 +1794,27 @@ fn large_geosite_categories_fit_the_domain_matcher_budget() {
         .expect("the names of one routing step should load");
     assert!(parsed.config.routing.rules[0].matches_domain(Some("step299999.example")));
 
-    let raw =
-        raw_with_routing(r#""rules": [{"domain": ["geosite:too-many"], "outboundTag": "proxy"}]"#);
+    let raw = raw_with_routing(
+        r#""rules": [{"domain": ["geosite:ads"], "outboundTag": "proxy"},
+                     {"domain": ["geosite:cn"], "outboundTag": "proxy"},
+                     {"domain": ["geosite:one-step"], "outboundTag": "proxy"}]"#,
+    );
+    parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+        .expect("more hashed names than the budget for text holds");
+
+    // 62,501 names are kept as text, and eight references to them are one
+    // name each past the 500,000.
+    let rules = vec![r#"{"domain": ["geosite:middle"], "outboundTag": "proxy"}"#; 8].join(",");
+    let raw = raw_with_routing(&format!(r#""rules": [{rules}]"#));
     let error = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
-        .expect_err("an entry beyond the limit should be refused");
+        .expect_err("a name past the budget should be refused");
+    assert_eq!(
+        error.diagnostics[0].path.as_deref(),
+        Some("$.routing.rules[7].domain[0]")
+    );
     let message = &error.diagnostics[0].message;
     assert!(
-        message.contains("entry `TOO-MANY`: geosite contains more than 400000 domains"),
+        message.contains("requires at least 62501 domain matchers, but only 62493 slots remain"),
         "{message}"
     );
     let _ = fs::remove_dir_all(&asset_dir);

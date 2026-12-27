@@ -16,23 +16,27 @@ use xray_routing::{
 };
 
 use crate::geodata_cache::{FileIdentity, GeoIpEntry, GeodataCache, IpKey, SiteKey};
+use crate::geodata_pieces::{self, PieceError, PIECE_SIZE};
 use crate::geodata_wire::{self, Unsupported};
 use crate::model::domain_matcher_set_error;
 use crate::{ConfigModelError, DomainMatcher, IpCidr, RegexMatcher};
 
 const MAX_GEODATA_FILE_SIZE: u64 = 128 * 1024 * 1024;
+/// An entry held whole: a `geoip.dat` entry, and a `geosite.dat` entry that
+/// cannot be read in pieces, such as one only prost decodes. A longer
+/// `geosite.dat` entry is read in pieces and may be as long as the file.
 const MAX_GEODATA_ENTRY_SIZE: usize = 32 * 1024 * 1024;
 const MAX_GEODATA_INDEX_ENTRIES: usize = 65_536;
 const MAX_GEODATA_INDEX_CODE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GEODATA_CODE_SIZE: usize = 256;
-/// Domains in one selected entry. While an entry is compiled it takes about
-/// 70 bytes a domain, nearly three times what it keeps, so this limit bounds
-/// the peak of a load at some 28 MB, where the configuration's domain budget
-/// bounds what stays. The hosts write all names of one routing step into one
-/// entry, up to 300,000 of them; the largest public entry known,
-/// Loyalsoldier's `category-ads-all`, passed 200,000 in 2026.
-const MAX_GEODATA_DOMAINS: usize = 400_000;
-const MAX_GEODATA_DOMAIN_ATTRIBUTES: usize = 400_000;
+/// Domains in one selected entry, which bounds the work of a load; what it
+/// holds is bounded by the configuration's budgets. The largest public entry
+/// known, `ru-blocked-all`, has 1,774,040.
+const MAX_GEODATA_DOMAINS: usize = 4_000_000;
+const MAX_GEODATA_DOMAIN_ATTRIBUTES: usize = 4_000_000;
+/// Domains in an entry decoded by prost, which takes a few hundred bytes of
+/// heap a domain.
+const MAX_GEODATA_DECODED_DOMAINS: usize = 400_000;
 const MAX_GEODATA_DOMAIN_VALUE_SIZE: usize = 4 * 1024;
 const MAX_GEODATA_ATTRIBUTE_SIZE: usize = 1024;
 const MAX_GEODATA_CIDRS: usize = 500_000;
@@ -54,6 +58,8 @@ pub(crate) struct GeodataLoader {
     /// this configuration only so that its repeated references still compile
     /// once.
     recent: GeodataCache,
+    /// See [`geodata_pieces`]; a field so that tests can read in small ones.
+    piece_size: usize,
     #[cfg(test)]
     index_builds: usize,
     #[cfg(test)]
@@ -79,6 +85,7 @@ impl GeodataLoader {
             files: HashMap::new(),
             cache,
             recent: GeodataCache::new(usize::MAX, Duration::ZERO),
+            piece_size: PIECE_SIZE,
             #[cfg(test)]
             index_builds: 0,
             #[cfg(test)]
@@ -90,28 +97,31 @@ impl GeodataLoader {
 
     /// The domains `file_name:code@attrs` selects, compiled for `mode` into
     /// one shared set. Its [`DomainPatternSet::source_count`] is what the
-    /// selection charges against the matcher budget.
+    /// selection charges against the matcher budgets, the names it keeps as
+    /// hashes against their own.
     pub(crate) fn load_site_patterns(
         &mut self,
         file_name: &str,
         code: &str,
         attrs: &[String],
         mode: DomainNameMode,
-        max_matchers: usize,
+        slots: DomainSlots,
     ) -> Result<Arc<DomainPatternSet>, GeodataError> {
         let code = normalize_code(code);
         let identity = self.opened_file(file_name)?.identity.clone();
         let key = SiteKey::new(identity, &code, attrs, mode);
         if let Some(patterns) = self.cache.site(&key).or_else(|| self.recent.site(&key)) {
-            ensure_domain_matcher_budget(file_name, &code, patterns.source_count(), max_matchers)?;
+            let hashed = patterns.hashed_source_count();
+            slots.ensure(file_name, &code, patterns.source_count() - hashed, hashed)?;
             return Ok(patterns);
         }
 
-        let (body, path) = self.read_entry(file_name, &code, validate_geo_site_body)?;
+        let (body, path) = self.read_site(file_name, &code, key.attrs())?;
         self.record_site_decode();
-        let site = DecodedSite::decode(&body, &path, &code)?;
+        let site = body.decode(&path, &code)?;
         let selection = site.selection(key.attrs(), &path)?;
-        ensure_domain_matcher_budget(file_name, &code, selection.count, max_matchers)?;
+        let hashed = selection.hashed();
+        slots.ensure(file_name, &code, selection.count - hashed, hashed)?;
 
         let mut builder = DomainPatternSet::builder();
         selection.reserve(&mut builder);
@@ -149,11 +159,16 @@ impl GeodataLoader {
         max_matchers: usize,
     ) -> Result<Vec<DomainMatcher>, GeodataError> {
         let code = normalize_code(code);
-        let (body, path) = self.read_entry(file_name, &code, validate_geo_site_body)?;
+        let (body, path) = self.read_site(file_name, &code, attrs)?;
         self.record_site_decode();
-        let site = DecodedSite::decode(&body, &path, &code)?;
+        let site = body.decode(&path, &code)?;
         let selection = site.selection(attrs, &path)?;
-        ensure_domain_matcher_budget(file_name, &code, selection.count, max_matchers)?;
+        // Matchers kept apart keep their names as text, however many.
+        DomainSlots {
+            kept: max_matchers,
+            hashed: 0,
+        }
+        .ensure(file_name, &code, selection.count, 0)?;
 
         let mut matchers = Vec::with_capacity(selection.count);
         site.for_each_selected(attrs, &path, |domain| {
@@ -298,6 +313,50 @@ impl GeodataLoader {
             file_name: file_name.to_owned(),
             code,
         })
+    }
+
+    /// The `geosite.dat` entry of `code`: read whole when it is one piece
+    /// long, and walked in pieces otherwise, this first walk checking it and
+    /// counting what `attrs` selects.
+    fn read_site(
+        &mut self,
+        file_name: &str,
+        code: &str,
+        attrs: &[String],
+    ) -> Result<(SiteBody, PathBuf), GeodataError> {
+        let piece_size = self.piece_size;
+        let indexed = self.indexed_file(file_name)?;
+        let path = indexed.path.clone();
+        let location = indexed
+            .location(code)?
+            .ok_or_else(|| GeodataError::CodeNotFound {
+                file_name: file_name.to_owned(),
+                code: code.to_owned(),
+            })?;
+        if location.len > piece_size {
+            let file = indexed
+                .file
+                .try_clone()
+                .map_err(|source| GeodataError::Read {
+                    path: path.clone(),
+                    source,
+                })?;
+            if let Some(entry) = PiecedSite::check(file, &path, location, piece_size, code, attrs)?
+            {
+                return Ok((SiteBody::Pieced(entry), path));
+            }
+            if location.len > MAX_GEODATA_ENTRY_SIZE {
+                return Err(invalid_geodata_file(
+                    &path,
+                    format!(
+                        "entry `{code}`: entry body is {} bytes and cannot be read in pieces; maximum supported size of such an entry is {MAX_GEODATA_ENTRY_SIZE} bytes",
+                        location.len
+                    ),
+                ));
+            }
+        }
+        let (body, path) = self.read_entry(file_name, code, validate_geo_site_body)?;
+        Ok((SiteBody::Whole(body), path))
     }
 
     /// Reads and bounds-checks the entry body of `code`.
@@ -521,13 +580,14 @@ pub(crate) enum GeodataError {
     #[error("geodata file `{file_name}` does not contain code `{code}`")]
     CodeNotFound { file_name: String, code: String },
     #[error(
-        "geosite `{file_name}:{code}` requires at least {expanded} domain matchers, but only {remaining} slots remain in this configuration's matcher budget"
+        "geosite `{file_name}:{code}` requires at least {expanded} {budget}, but only {remaining} slots remain in this configuration's matcher budget"
     )]
     DomainMatcherBudgetExceeded {
         file_name: String,
         code: String,
         expanded: usize,
         remaining: usize,
+        budget: DomainBudget,
     },
     #[error(
         "geoip `{file_name}:{code}` expands to {expanded} IP matchers, but only {remaining} slots remain in this configuration's matcher budget"
@@ -622,8 +682,12 @@ impl OpenedGeodataFile {
         Ok(FileIdentity::new(&self.path, &metadata) == self.identity)
     }
 
+    fn location(&mut self, code: &str) -> Result<Option<GeodataEntryLocation>, GeodataError> {
+        Ok(self.index()?.get(code).copied())
+    }
+
     fn read_entry(&mut self, code: &str) -> Result<Option<Vec<u8>>, GeodataError> {
-        let Some(location) = self.index()?.get(code).copied() else {
+        let Some(location) = self.location(code)? else {
             return Ok(None);
         };
         if location.len > MAX_GEODATA_ENTRY_SIZE {
@@ -939,29 +1003,40 @@ fn decode_varint_from_slice(bytes: &[u8]) -> Option<(u64, usize)> {
 }
 
 fn validate_geo_site_body(body: &[u8]) -> Result<(), String> {
-    let mut domains = 0usize;
-    let mut attributes = 0usize;
-    visit_length_delimited_fields(body, |field, value| {
-        match field {
-            1 if value.len() > MAX_GEODATA_CODE_SIZE => {
-                return Err(format!(
-                    "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
-                    value.len()
-                ));
-            }
-            2 => {
-                domains = domains.saturating_add(1);
-                if domains > MAX_GEODATA_DOMAINS {
+    SiteLimits::default().check(body)
+}
+
+/// What the limits of a `geosite.dat` entry count, summed over its pieces.
+#[derive(Debug, Default)]
+struct SiteLimits {
+    domains: usize,
+    attributes: usize,
+}
+
+impl SiteLimits {
+    fn check(&mut self, body: &[u8]) -> Result<(), String> {
+        visit_length_delimited_fields(body, |field, value| {
+            match field {
+                1 if value.len() > MAX_GEODATA_CODE_SIZE => {
                     return Err(format!(
-                        "geosite contains more than {MAX_GEODATA_DOMAINS} domains"
+                        "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
+                        value.len()
                     ));
                 }
-                validate_geo_domain_body(value, &mut attributes)?;
+                2 => {
+                    self.domains = self.domains.saturating_add(1);
+                    if self.domains > MAX_GEODATA_DOMAINS {
+                        return Err(format!(
+                            "geosite contains more than {MAX_GEODATA_DOMAINS} domains"
+                        ));
+                    }
+                    validate_geo_domain_body(value, &mut self.attributes)?;
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(())
-    })
+            Ok(())
+        })
+    }
 }
 
 fn validate_geo_domain_body(body: &[u8], total_attributes: &mut usize) -> Result<(), String> {
@@ -1084,21 +1159,54 @@ fn visit_length_delimited_fields(
     Ok(())
 }
 
-fn ensure_domain_matcher_budget(
-    file_name: &str,
-    code: &str,
-    matcher_count: usize,
-    max_matchers: usize,
-) -> Result<(), GeodataError> {
-    if matcher_count > max_matchers {
-        return Err(GeodataError::DomainMatcherBudgetExceeded {
-            file_name: file_name.to_owned(),
-            code: code.to_owned(),
-            expanded: matcher_count,
-            remaining: max_matchers,
-        });
+/// What is left of the configuration's two domain budgets: one for the names
+/// kept as text, one for those a long list keeps as hashes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DomainSlots {
+    pub(crate) kept: usize,
+    pub(crate) hashed: usize,
+}
+
+impl DomainSlots {
+    fn ensure(
+        self,
+        file_name: &str,
+        code: &str,
+        kept: usize,
+        hashed: usize,
+    ) -> Result<(), GeodataError> {
+        for (expanded, remaining, budget) in [
+            (kept, self.kept, DomainBudget::Kept),
+            (hashed, self.hashed, DomainBudget::Hashed),
+        ] {
+            if expanded > remaining {
+                return Err(GeodataError::DomainMatcherBudgetExceeded {
+                    file_name: file_name.to_owned(),
+                    code: code.to_owned(),
+                    expanded,
+                    remaining,
+                    budget,
+                });
+            }
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Which domain budget a message names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DomainBudget {
+    Kept,
+    Hashed,
+}
+
+impl std::fmt::Display for DomainBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Kept => "domain matchers",
+            Self::Hashed => "domain names held as hashes",
+        })
+    }
 }
 
 fn ensure_ip_matcher_budget(
@@ -1134,10 +1242,161 @@ fn reread_error(path: &Path) -> GeodataError {
     invalid_geodata_file(path, "geodata entry changed between two reads")
 }
 
+/// A `geosite.dat` entry as it was read.
+enum SiteBody {
+    Whole(Vec<u8>),
+    Pieced(PiecedSite),
+}
+
+impl SiteBody {
+    fn decode(&self, path: &Path, code: &str) -> Result<DecodedSite<'_>, GeodataError> {
+        match self {
+            Self::Whole(body) => DecodedSite::decode(body, path, code),
+            Self::Pieced(entry) => Ok(DecodedSite::Pieced(entry)),
+        }
+    }
+}
+
+/// A plain `GeoSite` entry longer than one piece: what the first walk over it
+/// found, which the second must find again.
+struct PiecedSite {
+    file: File,
+    location: GeodataEntryLocation,
+    piece_size: usize,
+    code: String,
+    selection: SiteSelection,
+}
+
+/// A walk stops at what a piece holds, or at the error of what it was for.
+enum Stop {
+    Unsupported,
+    Failed(GeodataError),
+}
+
+impl PiecedSite {
+    /// The first walk: checks the entry, finds its code and counts what
+    /// `attrs` selects. `None` when only the reader of whole bodies can take
+    /// it, or say what is wrong with it.
+    fn check(
+        file: File,
+        path: &Path,
+        location: GeodataEntryLocation,
+        piece_size: usize,
+        code: &str,
+        attrs: &[String],
+    ) -> Result<Option<Self>, GeodataError> {
+        let mut entry = Self {
+            file,
+            location,
+            piece_size,
+            code: code.to_owned(),
+            selection: SiteSelection::default(),
+        };
+        let mut limits = SiteLimits::default();
+        let mut selection = SiteSelection::default();
+        let walked = entry.walk(
+            path,
+            |piece| {
+                // The file is sound when only one entry is over a limit, so the
+                // message names that entry.
+                limits.check(piece).map_err(|message| {
+                    Stop::Failed(invalid_geodata_file(
+                        path,
+                        format!("entry `{code}`: {message}"),
+                    ))
+                })
+            },
+            |domain| {
+                if domain.has_attrs(attrs) {
+                    selection.add(domain);
+                }
+                Ok(())
+            },
+        );
+        match walked {
+            Ok(decoded) => {
+                check_decoded_code(&decoded, code, path)?;
+                entry.selection = selection;
+                Ok(Some(entry))
+            }
+            Err(PieceError::NotInPieces | PieceError::Visit(Stop::Unsupported)) => Ok(None),
+            Err(PieceError::Read(source)) => Err(GeodataError::Read {
+                path: path.to_path_buf(),
+                source,
+            }),
+            Err(PieceError::Visit(Stop::Failed(error))) => Err(error),
+        }
+    }
+
+    /// Walks the entry piece by piece, `piece` first and then `domain` for
+    /// every record, and returns the code, the last one winning as in
+    /// protobuf.
+    fn walk(
+        &self,
+        path: &Path,
+        mut piece: impl FnMut(&[u8]) -> Result<(), Stop>,
+        mut domain: impl FnMut(&DomainRecord<'_>) -> Result<(), GeodataError>,
+    ) -> Result<String, PieceError<Stop>> {
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(self.location.offset))
+            .map_err(PieceError::Read)?;
+        let mut code = String::new();
+        geodata_pieces::for_each_piece(&mut file, self.location.len, self.piece_size, |bytes| {
+            piece(bytes)?;
+            if let Some(found) =
+                geodata_wire::site_fields(bytes).map_err(|Unsupported| Stop::Unsupported)?
+            {
+                code.clear();
+                code.push_str(found);
+            }
+            for record in geodata_wire::site_domains(bytes) {
+                let record = record.map_err(|Unsupported| Stop::Failed(reread_error(path)))?;
+                domain(&DomainRecord::Wire(record)).map_err(Stop::Failed)?;
+            }
+            Ok(())
+        })?;
+        Ok(code)
+    }
+
+    /// The second walk, over what the first one accepted.
+    fn for_each_selected(
+        &self,
+        attrs: &[String],
+        path: &Path,
+        mut visit: impl FnMut(&DomainRecord<'_>) -> Result<(), GeodataError>,
+    ) -> Result<(), GeodataError> {
+        let mut selection = SiteSelection::default();
+        let walked = self.walk(
+            path,
+            |_| Ok(()),
+            |domain| {
+                if domain.has_attrs(attrs) {
+                    selection.add(domain);
+                    visit(domain)?;
+                }
+                Ok(())
+            },
+        );
+        match walked {
+            Ok(code) if code == self.code && selection == self.selection => Ok(()),
+            Ok(_) | Err(PieceError::NotInPieces | PieceError::Visit(Stop::Unsupported)) => {
+                Err(reread_error(path))
+            }
+            Err(PieceError::Read(source)) => Err(GeodataError::Read {
+                path: path.to_path_buf(),
+                source,
+            }),
+            Err(PieceError::Visit(Stop::Failed(error))) => Err(error),
+        }
+    }
+}
+
 /// A `GeoSite` entry, read in place when the body is plain protobuf
-/// ([`geodata_wire`]) and decoded by prost otherwise.
+/// ([`geodata_wire`]), walked in pieces when it is long, and decoded by prost
+/// otherwise.
 enum DecodedSite<'a> {
     Wire(&'a [u8]),
+    Pieced(&'a PiecedSite),
     Prost(GeoSite),
 }
 
@@ -1149,6 +1408,7 @@ impl<'a> DecodedSite<'a> {
                 Ok(Self::Wire(body))
             }
             Err(Unsupported) => {
+                ensure_decodable(body, path, code)?;
                 let site = GeoSite::decode(body).map_err(|source| GeodataError::Decode {
                     path: path.to_path_buf(),
                     source,
@@ -1167,6 +1427,9 @@ impl<'a> DecodedSite<'a> {
         path: &Path,
         mut visit: impl FnMut(&DomainRecord<'_>) -> Result<(), GeodataError>,
     ) -> Result<(), GeodataError> {
+        if let Self::Pieced(entry) = self {
+            return entry.for_each_selected(attrs, path, visit);
+        }
         let mut visit = |domain: &DomainRecord<'_>| {
             if domain.has_attrs(attrs) {
                 visit(domain)
@@ -1181,6 +1444,7 @@ impl<'a> DecodedSite<'a> {
                     visit(&DomainRecord::Wire(domain))?;
                 }
             }
+            Self::Pieced(_) => unreachable!("walked above"),
             Self::Prost(site) => {
                 for domain in &site.domain {
                     visit(&DomainRecord::Prost(domain))?;
@@ -1190,7 +1454,12 @@ impl<'a> DecodedSite<'a> {
         Ok(())
     }
 
+    /// What `attrs` selects; an entry in pieces counted it on its first walk,
+    /// with the same `attrs`.
     fn selection(&self, attrs: &[String], path: &Path) -> Result<SiteSelection, GeodataError> {
+        if let Self::Pieced(entry) = self {
+            return Ok(entry.selection);
+        }
         let mut selection = SiteSelection::default();
         self.for_each_selected(attrs, path, |domain| {
             selection.add(domain);
@@ -1201,7 +1470,7 @@ impl<'a> DecodedSite<'a> {
 }
 
 /// How many domains of each kind a selection holds, and their bytes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SiteSelection {
     count: usize,
     full: (usize, usize),
@@ -1226,6 +1495,14 @@ impl SiteSelection {
         };
         kind.0 += 1;
         kind.1 += len;
+    }
+
+    /// How many of the names [`Self::reserve`] has the builder keep as hashes.
+    fn hashed(&self) -> usize {
+        [self.full.0, self.suffix.0]
+            .into_iter()
+            .filter(|count| *count >= DomainPatternSet::HASHED_FROM)
+            .sum()
     }
 
     fn reserve(&self, builder: &mut DomainPatternSetBuilder) {
@@ -1389,6 +1666,25 @@ impl<'a> DecodedGeoIp<'a> {
     }
 }
 
+/// Refuses to decode with prost more domains than it can be given.
+fn ensure_decodable(body: &[u8], path: &Path, code: &str) -> Result<(), GeodataError> {
+    let mut domains = 0_usize;
+    visit_length_delimited_fields(body, |field, _| {
+        domains += usize::from(field == 2);
+        Ok(())
+    })
+    .map_err(|message| invalid_geodata_file(path, format!("entry `{code}`: {message}")))?;
+    if domains > MAX_GEODATA_DECODED_DOMAINS {
+        return Err(invalid_geodata_file(
+            path,
+            format!(
+                "entry `{code}`: geosite that is not plain protobuf contains more than {MAX_GEODATA_DECODED_DOMAINS} domains"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn cidr_to_ip_cidr(
     ip: &[u8],
     prefix: u32,
@@ -1490,13 +1786,14 @@ mod tests {
     };
 
     use prost::Message;
-    use xray_routing::{DomainNameMode, IpMatcherSet};
+    use xray_routing::{DomainNameMode, DomainPatternSet, IpMatcherSet};
 
     use super::{
         cidr_to_ip_cidr, find_entry_body, geodata_wire, scan_entry_code, validate_geo_ip_body,
-        validate_geo_site_body, DecodedSite, GeoCidr, GeoDomain, GeoDomainAttribute, GeoDomainType,
-        GeoIp, GeoSite, GeodataCache, GeodataError, GeodataLoader, MAX_GEODATA_DOMAINS,
-        MAX_GEODATA_INDEX_ENTRIES,
+        validate_geo_site_body, DecodedSite, DomainBudget, DomainSlots, GeoCidr, GeoDomain,
+        GeoDomainAttribute, GeoDomainType, GeoIp, GeoSite, GeodataCache, GeodataError,
+        GeodataLoader, PiecedSite, MAX_GEODATA_DECODED_DOMAINS, MAX_GEODATA_DOMAINS,
+        MAX_GEODATA_ENTRY_SIZE, MAX_GEODATA_INDEX_ENTRIES,
     };
     use crate::DomainMatcher;
 
@@ -1837,8 +2134,7 @@ mod tests {
     /// An entry may hold 400,000 domains and no more, whatever room the
     /// configuration's budget has left.
     #[test]
-    fn geosite_entry_holds_four_hundred_thousand_domains() {
-        const _: () = assert!(MAX_GEODATA_DOMAINS < crate::MAX_CONFIG_DOMAIN_MATCHERS);
+    fn geosite_entry_holds_four_million_domains() {
         let mut body = vec![0x0a, 0x04];
         body.extend_from_slice(b"TEST");
         for _ in 0..MAX_GEODATA_DOMAINS {
@@ -1848,7 +2144,7 @@ mod tests {
 
         body.extend_from_slice(&[0x12, 0x00]);
         let error = validate_geo_site_body(&body).unwrap_err();
-        assert_eq!(error, "geosite contains more than 400000 domains");
+        assert_eq!(error, "geosite contains more than 4000000 domains");
     }
 
     fn private_cache() -> Arc<GeodataCache> {
@@ -1908,7 +2204,13 @@ mod tests {
 
         let mut first = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         let compiled = first
-            .load_site_patterns("geosite.dat", "test", &[], DomainNameMode::Routing, 3)
+            .load_site_patterns(
+                "geosite.dat",
+                "test",
+                &[],
+                DomainNameMode::Routing,
+                slots(3),
+            )
             .unwrap();
         assert_eq!(compiled.source_count(), 3);
         assert!(compiled.matches("www.1.EXAMPLE"));
@@ -1916,7 +2218,13 @@ mod tests {
 
         let mut second = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         let reused = second
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 3)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(3),
+            )
             .unwrap();
         assert!(Arc::ptr_eq(&compiled, &reused));
         assert_eq!(
@@ -1936,12 +2244,24 @@ mod tests {
         let cache = private_cache();
         let mut first = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         first
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 3)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(3),
+            )
             .unwrap();
 
         let mut second = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         let error = second
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 2)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(2),
+            )
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1955,7 +2275,13 @@ mod tests {
 
         let mut cold = GeodataLoader::with_cache(vec![root.clone()], private_cache());
         let error = cold
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 2)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(2),
+            )
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1991,7 +2317,7 @@ mod tests {
                 "TEST",
                 &["ads".to_owned()],
                 DomainNameMode::Routing,
-                10,
+                slots(10),
             )
             .unwrap();
         assert_eq!(ads.source_count(), 4);
@@ -2002,7 +2328,7 @@ mod tests {
                 "TEST",
                 &["ADS".to_owned(), "ads".to_owned()],
                 DomainNameMode::Routing,
-                10,
+                slots(10),
             )
             .unwrap();
         assert!(Arc::ptr_eq(&ads, &same));
@@ -2012,7 +2338,7 @@ mod tests {
                 "TEST",
                 &["cn".to_owned(), "ads".to_owned()],
                 DomainNameMode::Routing,
-                10,
+                slots(10),
             )
             .unwrap();
         assert_eq!(both.source_count(), 1);
@@ -2023,7 +2349,7 @@ mod tests {
                 "TEST",
                 &["ads".to_owned()],
                 DomainNameMode::Routing,
-                3,
+                slots(3),
             )
             .unwrap_err();
         assert!(matches!(
@@ -2057,18 +2383,30 @@ mod tests {
         let mut loader = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
 
         let routing = loader
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 10)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(10),
+            )
             .unwrap();
         let dns = loader
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Dns, 10)
+            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Dns, slots(10))
             .unwrap();
         assert!(Arc::ptr_eq(&routing, &dns));
 
         let routing = loader
-            .load_site_patterns("geosite.dat", "DOTTED", &[], DomainNameMode::Routing, 10)
+            .load_site_patterns(
+                "geosite.dat",
+                "DOTTED",
+                &[],
+                DomainNameMode::Routing,
+                slots(10),
+            )
             .unwrap();
         let dns = loader
-            .load_site_patterns("geosite.dat", "DOTTED", &[], DomainNameMode::Dns, 10)
+            .load_site_patterns("geosite.dat", "DOTTED", &[], DomainNameMode::Dns, slots(10))
             .unwrap();
         assert!(!Arc::ptr_eq(&routing, &dns));
         assert!(routing.matches("a.dotted.example.") && !routing.matches("a.dotted.example"));
@@ -2091,7 +2429,13 @@ mod tests {
         let load = || {
             let mut loader = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
             let patterns = loader
-                .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 10)
+                .load_site_patterns(
+                    "geosite.dat",
+                    "TEST",
+                    &[],
+                    DomainNameMode::Routing,
+                    slots(10),
+                )
                 .unwrap();
             (patterns, loader.site_decodes)
         };
@@ -2226,7 +2570,7 @@ mod tests {
         let mut loader = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         let mut site = |code| {
             loader
-                .load_site_patterns("geosite.dat", code, &[], DomainNameMode::Routing, 10)
+                .load_site_patterns("geosite.dat", code, &[], DomainNameMode::Routing, slots(10))
                 .unwrap_err()
         };
         assert!(matches!(site("EMPTY"), GeodataError::InvalidDomain { .. }));
@@ -2307,7 +2651,7 @@ mod tests {
 
         for code in ["FIRST", "SECOND"] {
             let patterns = loader
-                .load_site_patterns("geosite.dat", code, &[], DomainNameMode::Routing, 10)
+                .load_site_patterns("geosite.dat", code, &[], DomainNameMode::Routing, slots(10))
                 .unwrap();
             assert!(patterns.matches(&format!("{}.example", code.to_ascii_lowercase())));
         }
@@ -2338,7 +2682,13 @@ mod tests {
 
         for _ in 0..2 {
             let error = loader
-                .load_site_patterns("geosite.dat", "FIRST", &[], DomainNameMode::Routing, 10)
+                .load_site_patterns(
+                    "geosite.dat",
+                    "FIRST",
+                    &[],
+                    DomainNameMode::Routing,
+                    slots(10),
+                )
                 .unwrap_err();
             assert!(
                 matches!(&error, GeodataError::InvalidFile { message, .. } if message.contains("beyond the end")),
@@ -2374,10 +2724,16 @@ mod tests {
         let mut loader = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
 
         let first = loader
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 10)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(10),
+            )
             .unwrap();
         let second = loader
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Dns, 10)
+            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Dns, slots(10))
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         for _ in 0..2 {
@@ -2399,7 +2755,13 @@ mod tests {
             .unwrap();
         let mut next = GeodataLoader::with_cache(vec![root.clone()], Arc::clone(&cache));
         let again = next
-            .load_site_patterns("geosite.dat", "TEST", &[], DomainNameMode::Routing, 10)
+            .load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                slots(10),
+            )
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(next.site_decodes, 1);
@@ -2750,10 +3112,15 @@ mod tests {
             .clone()
             .unwrap();
         let mut checked_names = 0;
-        for code in site_codes.keys() {
-            let (body, path) = loader
-                .read_entry("geosite.dat", code, validate_geo_site_body)
-                .unwrap();
+        let path = dir.join("geosite.dat");
+        let mut file = fs::File::open(&path).unwrap();
+        for (code, location) in &site_codes {
+            // Read here and not by the loader: the largest entries are longer
+            // than a body it holds whole.
+            let mut body = vec![0; location.len];
+            file.seek(SeekFrom::Start(location.offset)).unwrap();
+            file.read_exact(&mut body).unwrap();
+            eprintln!("geosite:{code}: {} bytes", body.len());
             assert_eq!(
                 wire_site(&body).ok(),
                 prost_site(&body),
@@ -2795,7 +3162,7 @@ mod tests {
                 for mode in [DomainNameMode::Routing, DomainNameMode::Dns] {
                     let expected = ReferenceMatcher::new(&matchers, mode);
                     let compiled = loader
-                        .load_site_patterns("geosite.dat", code, filter, mode, usize::MAX)
+                        .load_site_patterns("geosite.dat", code, filter, mode, slots(usize::MAX))
                         .unwrap();
                     assert_eq!(compiled.source_count(), matchers.len());
                     for probe in &probes {
@@ -2847,6 +3214,339 @@ mod tests {
             site_codes.len(),
             ip_codes.len()
         );
+    }
+
+    fn slots(kept: usize) -> DomainSlots {
+        DomainSlots {
+            kept,
+            hashed: usize::MAX,
+        }
+    }
+
+    fn pieced_loader(root: &Path, piece_size: usize) -> GeodataLoader {
+        let mut loader = GeodataLoader::with_cache(vec![root.to_path_buf()], private_cache());
+        loader.piece_size = piece_size;
+        loader
+    }
+
+    /// What loading `code` from `root` answers, as matchers and as the set
+    /// compiled from them, read `piece_size` bytes at a time.
+    fn loaded(root: &Path, piece_size: usize, code: &str, attrs: &[&str]) -> String {
+        let attrs = attrs
+            .iter()
+            .map(|attr| (*attr).to_owned())
+            .collect::<Vec<_>>();
+        let mut loader = pieced_loader(root, piece_size);
+        let matchers = loader.load_site_matchers("geosite.dat", code, &attrs, usize::MAX);
+        let patterns = loader
+            .load_site_patterns(
+                "geosite.dat",
+                code,
+                &attrs,
+                DomainNameMode::Routing,
+                slots(usize::MAX),
+            )
+            .map(|set| {
+                let probes = [
+                    "exact.example",
+                    "a.ads.example",
+                    "x-kw-y",
+                    "a1",
+                    "long.example",
+                ];
+                format!("{set:?} {:?}", probes.map(|probe| set.matches(probe)))
+            });
+        format!("{matchers:?} {patterns:?}")
+    }
+
+    /// A body with every kind of name, attributes, a field longer than the
+    /// small pieces, and the code at the end, where one walk must find it.
+    fn long_body(code_last: bool) -> Vec<u8> {
+        let domain = |kind: GeoDomainType, value: &str, attrs: &[&str]| {
+            let mut bytes = Vec::new();
+            let domain = GeoDomain {
+                r#type: kind as i32,
+                ..suffix_domain(value, attrs)
+            };
+            bytes_field(&mut bytes, 2, &domain.encode_to_vec());
+            bytes
+        };
+        let mut body = Vec::new();
+        if !code_last {
+            bytes_field(&mut body, 1, b"LONG");
+        }
+        for index in 0..40 {
+            let name = format!("host-{index}{}.example", "x".repeat(index * 3));
+            body.extend(domain(GeoDomainType::Full, &name, &["ads"]));
+        }
+        body.extend(domain(GeoDomainType::Full, "exact.example", &[]));
+        body.extend(domain(GeoDomainType::Domain, "ads.example", &["ads", "cn"]));
+        body.extend(domain(GeoDomainType::Substr, "-kw-", &[]));
+        body.extend(domain(GeoDomainType::Regex, "^a[0-9]$", &["cn"]));
+        body.extend(domain(GeoDomainType::Domain, &"long.".repeat(120), &[]));
+        varint_field(&mut body, 9, 7);
+        if code_last {
+            bytes_field(&mut body, 1, b"OTHER");
+            bytes_field(&mut body, 1, b"LONG");
+        }
+        body
+    }
+
+    #[test]
+    fn an_entry_read_in_pieces_loads_as_one_read_whole() {
+        for code_last in [false, true] {
+            let root = unique_temp_dir("pieces");
+            let body = long_body(code_last);
+            write_entry_file(&root.join("geosite.dat"), std::slice::from_ref(&body));
+            let code = if code_last { "LONG" } else { "long" };
+            // The index takes the last code too.
+            for attrs in [&[][..], &["ads"], &["cn"], &["none"]] {
+                let whole = loaded(&root, usize::MAX, code, attrs);
+                assert!(whole.contains("Ok("), "{whole}");
+                for piece_size in (1..=64).chain([127, 128, 129, 700, 1024, body.len() - 1]) {
+                    assert_eq!(
+                        loaded(&root, piece_size, code, attrs),
+                        whole,
+                        "piece size {piece_size}, {attrs:?}"
+                    );
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A body cut off inside a field, a group, a mistyped field and a code
+    /// that is another one: what the whole body answers, in pieces too.
+    #[test]
+    fn an_entry_that_cannot_be_read_in_pieces_answers_as_the_whole_body_does() {
+        let plain = long_body(false);
+        let mut cut = plain.clone();
+        cut.truncate(plain.len() / 2);
+        let mut group = plain.clone();
+        group.extend([0x1b, 0x1c]);
+        let mut mistyped = plain.clone();
+        varint_field(&mut mistyped, 2, 1);
+        let mut mistyped_late = long_body(true);
+        varint_field(&mut mistyped_late, 1, 1);
+        let mut renamed = plain.clone();
+        bytes_field(&mut renamed, 1, b"ELSE");
+        for body in [cut, group, mistyped, mistyped_late, renamed] {
+            let root = unique_temp_dir("unpieced");
+            write_entry_file(&root.join("geosite.dat"), std::slice::from_ref(&body));
+            let whole = loaded(&root, usize::MAX, "LONG", &[]);
+            for piece_size in [1, 7, 64, 1024] {
+                assert_eq!(
+                    loaded(&root, piece_size, "LONG", &[]),
+                    whole,
+                    "{piece_size}"
+                );
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn mutated_bodies_read_in_pieces_answer_as_whole_ones() {
+        let plain = long_body(false);
+        let root = unique_temp_dir("mutated-pieces");
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..600 {
+            let mut body = plain.clone();
+            for _ in 0..=next() % 3 {
+                if body.is_empty() {
+                    break;
+                }
+                let index = (next() % body.len() as u64) as usize;
+                match next() % 4 {
+                    0 => body[index] = next() as u8,
+                    1 => body[index] ^= 1 << (next() % 8),
+                    2 => body.truncate(index),
+                    _ => body.insert(index, next() as u8),
+                }
+            }
+            write_entry_file(&root.join("geosite.dat"), std::slice::from_ref(&body));
+            let piece_size = 1 + (next() % 200) as usize;
+            assert_eq!(
+                loaded(&root, piece_size, "LONG", &[]),
+                loaded(&root, usize::MAX, "LONG", &[]),
+                "round {round}, piece size {piece_size}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record longer than a piece may be is no reason to refuse an entry
+    /// that can still be held whole.
+    #[test]
+    fn a_record_too_long_for_a_piece_is_read_whole() {
+        let root = unique_temp_dir("long-record");
+        let attrs = vec!["attribute-of-some-length"; 3_000];
+        let site = GeoSite {
+            code: "TEST".to_owned(),
+            domain: vec![suffix_domain("long.example", &attrs)],
+        };
+        write_sites(&root.join("geosite.dat"), &[site]);
+        let matchers = pieced_loader(&root, 64)
+            .load_site_matchers("geosite.dat", "TEST", &[], usize::MAX)
+            .unwrap();
+        assert_eq!(matchers, [DomainMatcher::Suffix("long.example".to_owned())]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_long_entry_that_only_prost_could_decode_is_refused() {
+        let root = unique_temp_dir("long-unsupported");
+        let path = root.join("geosite.dat");
+        let size = MAX_GEODATA_ENTRY_SIZE as u64 + 1;
+        // A mistyped `domain` field right after the code, and one unknown
+        // field of zeros to the end.
+        let mut body = b"\x0a\x04TEST\x10\x00\x4a".to_vec();
+        let padding = size - body.len() as u64 - 4;
+        encode_varint(padding, &mut body);
+        assert_eq!(body.len() as u64 + padding, size);
+        let mut head = vec![0];
+        encode_varint(size, &mut head);
+        head.extend(body);
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&head).unwrap();
+        file.set_len(head.len() as u64 + padding).unwrap();
+
+        let error = pieced_loader(&root, 1024)
+            .load_site_matchers("geosite.dat", "TEST", &[], usize::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entry `TEST`") && error.contains("cannot be read in pieces"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prost_is_given_no_more_domains_than_it_can_hold() {
+        let root = unique_temp_dir("decoded-domains");
+        let mut body = Vec::new();
+        bytes_field(&mut body, 1, b"TEST");
+        for _ in 0..=MAX_GEODATA_DECODED_DOMAINS {
+            bytes_field(&mut body, 2, b"");
+        }
+        varint_field(&mut body, 1, 1);
+        write_entry_file(&root.join("geosite.dat"), &[body]);
+
+        let error = pieced_loader(&root, 1024)
+            .load_site_matchers("geosite.dat", "TEST", &[], usize::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not plain protobuf"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The limit on the domains of an entry is summed over its pieces.
+    #[test]
+    fn one_domain_too_many_is_refused_in_pieces() {
+        let root = unique_temp_dir("too-many-pieced");
+        let mut body = Vec::new();
+        bytes_field(&mut body, 1, b"TEST");
+        for _ in 0..=MAX_GEODATA_DOMAINS {
+            bytes_field(&mut body, 2, b"");
+        }
+        write_entry_file(&root.join("geosite.dat"), &[body]);
+
+        let error = pieced_loader(&root, 64 * 1024)
+            .load_site_matchers("geosite.dat", "TEST", &[], usize::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entry `TEST`: geosite contains more than 4000000 domains"),
+            "{error}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_long_entry_that_changes_between_the_walks_is_an_error() {
+        let root = unique_temp_dir("reread");
+        let path = root.join("geosite.dat");
+        write_entry_file(&path, &[long_body(false)]);
+        let mut loader = pieced_loader(&root, 64);
+        let indexed = loader.indexed_file("geosite.dat").unwrap();
+        let location = indexed.location("LONG").unwrap().unwrap();
+        let file = indexed.file.try_clone().unwrap();
+        let entry = PiecedSite::check(file, &path, location, 64, "LONG", &[])
+            .unwrap()
+            .expect("a plain body");
+        let walk = || entry.for_each_selected(&[], &path, |_| Ok(()));
+        walk().unwrap();
+
+        // The same length, one name's kind changed.
+        let mut bytes = fs::read(&path).unwrap();
+        let kind = bytes
+            .windows(3)
+            .position(|bytes| bytes == [0x08, 0x03, 0x12])
+            .unwrap();
+        bytes[kind + 1] = 0x02;
+        fs::write(&path, bytes).unwrap();
+
+        let error = walk().unwrap_err().to_string();
+        assert!(error.contains("changed between two reads"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Each domain budget refuses the entry that would go past it, and says
+    /// which it is, before anything is built.
+    #[test]
+    fn each_domain_budget_refuses_one_name_too_many() {
+        let root = unique_temp_dir("budgets");
+        let names = DomainPatternSet::HASHED_FROM;
+        let site = GeoSite {
+            code: "TEST".to_owned(),
+            domain: (0..names)
+                .map(|index| suffix_domain(&format!("{index}.example"), &[]))
+                .chain([GeoDomain {
+                    r#type: GeoDomainType::Full as i32,
+                    ..suffix_domain("kept.example", &[])
+                }])
+                .collect(),
+        };
+        write_sites(&root.join("geosite.dat"), &[site]);
+        let mut loader = pieced_loader(&root, 1024);
+        let mut load = |kept, hashed| {
+            loader.load_site_patterns(
+                "geosite.dat",
+                "TEST",
+                &[],
+                DomainNameMode::Routing,
+                DomainSlots { kept, hashed },
+            )
+        };
+        for (kept, hashed, budget, message) in [
+            (0, names, DomainBudget::Kept, "at least 1 domain matchers"),
+            (
+                1,
+                names - 1,
+                DomainBudget::Hashed,
+                "at least 65536 domain names held as hashes",
+            ),
+        ] {
+            // Once before the set is cached, and once from the cache.
+            let error = load(kept, hashed).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(matches!(
+                error,
+                GeodataError::DomainMatcherBudgetExceeded { budget: named, .. } if named == budget
+            ));
+        }
+        let set = load(1, names).unwrap();
+        assert_eq!(set.hashed_source_count(), names);
+        assert_eq!(set.source_count(), names + 1);
+        assert!(load(0, names).is_err() && load(1, names - 1).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

@@ -1,6 +1,7 @@
 mod diagnostic;
 mod geodata;
 mod geodata_cache;
+mod geodata_pieces;
 mod geodata_wire;
 mod json_comments;
 pub use json_comments::strip as strip_json_comments;

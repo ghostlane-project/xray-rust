@@ -289,26 +289,27 @@ impl Parser<'_> {
         }
         let mut matchers = DomainMatcherSet::builder();
         for entry in entries {
-            let remaining = self.matcher_budget.remaining_domain_matchers();
-            if remaining == 0 {
+            let slots = self.matcher_budget.domain_slots();
+            if slots.kept == 0 && slots.hashed == 0 {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;
             }
             if let Some((file_name, spec)) = self.geosite_reference(entry.text, &entry.path)? {
                 let patterns =
-                    self.parse_geosite_patterns(file_name, spec, &entry.path, remaining, mode)?;
-                if !self
-                    .matcher_budget
-                    .consume_domain_matchers(patterns.source_count())
-                {
+                    self.parse_geosite_patterns(file_name, spec, &entry.path, slots, mode)?;
+                if !self.matcher_budget.consume_patterns(&patterns) {
                     self.domain_matcher_budget_error(&entry.path);
                     return None;
                 }
                 matchers.insert_shared(&patterns);
                 continue;
             }
+            if slots.kept == 0 {
+                self.domain_matcher_budget_error(&entry.path);
+                return None;
+            }
             let parsed =
-                self.domain_rule(entry.text, &entry.path, remaining, PlainDomain::Substring)?;
+                self.domain_rule(entry.text, &entry.path, slots.kept, PlainDomain::Substring)?;
             if !self.matcher_budget.consume_domain_matchers(parsed.len()) {
                 self.domain_matcher_budget_error(&entry.path);
                 return None;

@@ -156,11 +156,17 @@ fn attribute_key(body: &[u8]) -> Result<&str, Unsupported> {
 /// Checks a whole `GeoSite { code = 1; repeated domain = 2 }` body, every
 /// domain record included, and returns its code.
 pub(crate) fn site_code(body: &[u8]) -> Result<&str, Unsupported> {
-    let mut code = "";
+    Ok(site_fields(body)?.unwrap_or(""))
+}
+
+/// [`site_code`] for a piece of a body: `None` when the piece holds no code,
+/// which in another piece must not be taken for an empty one.
+pub(crate) fn site_fields(body: &[u8]) -> Result<Option<&str>, Unsupported> {
+    let mut code = None;
     let mut fields = Fields::new(body);
     while let Some((field, value)) = fields.next_field()? {
         match (field, value) {
-            (1, Value::Bytes(bytes)) => code = utf8(bytes)?,
+            (1, Value::Bytes(bytes)) => code = Some(utf8(bytes)?),
             (2, Value::Bytes(bytes)) => {
                 Domain::parse(bytes)?;
             }

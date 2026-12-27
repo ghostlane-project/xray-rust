@@ -52,7 +52,7 @@ use xray_routing::{
 use crate::model::build_domain_matcher_set;
 use crate::LogConfig;
 use crate::{
-    geodata::{default_geodata_dirs, GeodataLoader},
+    geodata::{default_geodata_dirs, DomainSlots, GeodataLoader},
     AddressPortStrategy, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
     DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig,
     DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy,
@@ -78,14 +78,21 @@ const MAX_OBSERVATORY_PROBE_INTERVAL: std::time::Duration =
 const MAX_DNS_OUTBOUND_RULES: usize = 4_096;
 const MAX_DNS_QTYPE_SELECTORS: usize = 65_536;
 const MAX_ROUTING_PORT_SELECTORS: usize = 65_536;
-/// Domain matchers a configuration may hold, geosite entries and inline
-/// domains together. A compiled geosite domain takes about 26 bytes, so the
-/// budget is some 13 MB of routing state at most. It was 250,000 until two
+/// Domain matchers a configuration may hold as text, geosite entries and
+/// inline domains together. A compiled geosite domain takes about 26 bytes, so
+/// the budget is some 13 MB of routing state at most. It was 250,000 until two
 /// common geosite categories together no longer fitted: an ad list of 203,000
 /// domains beside a country list of 110,000.
 pub const MAX_CONFIG_DOMAIN_MATCHERS: usize = 500_000;
+/// Domain names a configuration may hold as hashes, on top of the above: the
+/// names of geosite entries long enough that only hashes are kept
+/// ([`DomainPatternSet::HASHED_FROM`]). About 8.5 bytes a name, so 34 MB at
+/// most.
+const MAX_CONFIG_HASHED_DOMAIN_NAMES: usize = 4_000_000;
 const MAX_CONFIG_IP_MATCHERS: usize = 750_000;
-const MAX_CONFIG_MATCHERS: usize = 1_250_000;
+/// The three budgets above together.
+const MAX_CONFIG_MATCHERS: usize =
+    MAX_CONFIG_DOMAIN_MATCHERS + MAX_CONFIG_HASHED_DOMAIN_NAMES + MAX_CONFIG_IP_MATCHERS;
 const MAX_CONFIG_GEODATA_ATTR_FILTERS: usize = 32;
 const MAX_CONFIG_GEODATA_ATTRIBUTE_SIZE: usize = 256;
 /// Xray-core sets no limit; full subscriptions list a dozen or two
@@ -182,6 +189,7 @@ fn insert_domain_matchers(
 struct MatcherBudgetLimits {
     routing_rules: usize,
     domain_matchers: usize,
+    hashed_domain_names: usize,
     ip_matchers: usize,
     total_matchers: usize,
 }
@@ -189,6 +197,7 @@ struct MatcherBudgetLimits {
 const DEFAULT_MATCHER_BUDGET_LIMITS: MatcherBudgetLimits = MatcherBudgetLimits {
     routing_rules: MAX_ROUTING_RULES,
     domain_matchers: MAX_CONFIG_DOMAIN_MATCHERS,
+    hashed_domain_names: MAX_CONFIG_HASHED_DOMAIN_NAMES,
     ip_matchers: MAX_CONFIG_IP_MATCHERS,
     total_matchers: MAX_CONFIG_MATCHERS,
 };
@@ -197,6 +206,7 @@ const DEFAULT_MATCHER_BUDGET_LIMITS: MatcherBudgetLimits = MatcherBudgetLimits {
 struct MatcherBudget {
     limits: MatcherBudgetLimits,
     domain_matchers: usize,
+    hashed_domain_names: usize,
     ip_matchers: usize,
 }
 
@@ -241,6 +251,7 @@ impl MatcherBudget {
         Self {
             limits,
             domain_matchers: 0,
+            hashed_domain_names: 0,
             ip_matchers: 0,
         }
     }
@@ -252,6 +263,19 @@ impl MatcherBudget {
             .min(self.remaining_total_matchers())
     }
 
+    /// Both domain budgets as they stand, for an entry to be checked against
+    /// before it is built.
+    fn domain_slots(&self) -> DomainSlots {
+        DomainSlots {
+            kept: self.remaining_domain_matchers(),
+            hashed: self
+                .limits
+                .hashed_domain_names
+                .saturating_sub(self.hashed_domain_names)
+                .min(self.remaining_total_matchers()),
+        }
+    }
+
     fn remaining_ip_matchers(&self) -> usize {
         self.limits
             .ip_matchers
@@ -260,9 +284,11 @@ impl MatcherBudget {
     }
 
     fn remaining_total_matchers(&self) -> usize {
-        self.limits
-            .total_matchers
-            .saturating_sub(self.domain_matchers.saturating_add(self.ip_matchers))
+        self.limits.total_matchers.saturating_sub(
+            self.domain_matchers
+                .saturating_add(self.hashed_domain_names)
+                .saturating_add(self.ip_matchers),
+        )
     }
 
     fn consume_domain_matchers(&mut self, count: usize) -> bool {
@@ -270,6 +296,26 @@ impl MatcherBudget {
             return false;
         }
         self.domain_matchers += count;
+        true
+    }
+
+    /// Charges a compiled geosite entry: the names it keeps as hashes to their
+    /// budget, the rest to the domain matchers'.
+    fn consume_patterns(&mut self, patterns: &DomainPatternSet) -> bool {
+        let hashed = patterns.hashed_source_count();
+        self.consume_domains(patterns.source_count() - hashed, hashed)
+    }
+
+    fn consume_domains(&mut self, kept: usize, hashed: usize) -> bool {
+        let slots = self.domain_slots();
+        if kept > slots.kept
+            || hashed > slots.hashed
+            || kept.saturating_add(hashed) > self.remaining_total_matchers()
+        {
+            return false;
+        }
+        self.domain_matchers += kept;
+        self.hashed_domain_names += hashed;
         true
     }
 
@@ -1767,13 +1813,13 @@ impl Parser<'_> {
         file_name: &str,
         code_spec: &str,
         path: &str,
-        max_matchers: usize,
+        slots: DomainSlots,
         mode: DomainNameMode,
     ) -> Option<Arc<DomainPatternSet>> {
         let (code, attrs) = self.parse_geosite_code_and_attrs(code_spec, path)?;
         match self
             .geodata_loader
-            .load_site_patterns(file_name, code, &attrs, mode, max_matchers)
+            .load_site_patterns(file_name, code, &attrs, mode, slots)
         {
             Ok(patterns) => Some(patterns),
             Err(error) => {
@@ -2161,8 +2207,9 @@ impl Parser<'_> {
         self.error(
             path,
             format!(
-                "configuration exceeds the domain matcher budget (maximum {} domain matchers and {} total domain/IP matchers)",
+                "configuration exceeds the domain matcher budget (maximum {} domain matchers, {} domain names held as hashes and {} total domain/IP matchers)",
                 self.matcher_budget.limits.domain_matchers,
+                self.matcher_budget.limits.hashed_domain_names,
                 self.matcher_budget.limits.total_matchers
             ),
         );
@@ -3036,9 +3083,13 @@ mod tests {
 
         assert!(domain_budget.consume_domain_matchers(500_000));
         assert!(!domain_budget.consume_domain_matchers(1));
+        // Names held as hashes have a budget of their own.
+        assert!(!domain_budget.consume_domains(0, 4_000_001));
+        assert!(domain_budget.consume_domains(0, 4_000_000));
+        assert!(!domain_budget.consume_domains(0, 1));
         assert!(ip_budget.consume_ip_matchers(750_000));
         assert!(!ip_budget.consume_ip_matchers(1));
-        assert!(combined_budget.consume_domain_matchers(500_000));
+        assert!(combined_budget.consume_domains(500_000, 4_000_000));
         assert!(combined_budget.consume_ip_matchers(750_000));
         assert_eq!(combined_budget.remaining_total_matchers(), 0);
         assert!(!combined_budget.consume_domain_matchers(1));
@@ -3057,6 +3108,7 @@ mod tests {
         assert!(budget.consume_domain_matchers(2));
         assert!(budget.consume_ip_matchers(2));
         assert!(!budget.consume_domain_matchers(1));
+        assert!(!budget.consume_domains(0, 1));
         assert!(!budget.consume_ip_matchers(1));
     }
 
@@ -3093,6 +3145,7 @@ mod tests {
         let limits = MatcherBudgetLimits {
             routing_rules: 16,
             domain_matchers: 1,
+            hashed_domain_names: 8,
             ip_matchers: 8,
             total_matchers: 8,
         };
@@ -3124,6 +3177,7 @@ mod tests {
         let limits = MatcherBudgetLimits {
             routing_rules: 16,
             domain_matchers: 8,
+            hashed_domain_names: 8,
             ip_matchers: 1,
             total_matchers: 8,
         };
@@ -3156,6 +3210,7 @@ mod tests {
         let limits = MatcherBudgetLimits {
             routing_rules: 16,
             domain_matchers: 8,
+            hashed_domain_names: 8,
             ip_matchers: 1,
             total_matchers: 8,
         };
@@ -3204,6 +3259,7 @@ mod tests {
         let limits = MatcherBudgetLimits {
             routing_rules: 16,
             domain_matchers: 5,
+            hashed_domain_names: 5,
             ip_matchers: 5,
             total_matchers: 8,
         };
