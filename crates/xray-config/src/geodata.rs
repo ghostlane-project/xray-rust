@@ -2131,8 +2131,8 @@ mod tests {
         assert!(error.contains("domains"));
     }
 
-    /// An entry may hold 400,000 domains and no more, whatever room the
-    /// configuration's budget has left.
+    /// An entry may hold 4,000,000 domains and no more, whatever room the
+    /// configuration's budgets have left.
     #[test]
     fn geosite_entry_holds_four_million_domains() {
         let mut body = vec![0x0a, 0x04];
