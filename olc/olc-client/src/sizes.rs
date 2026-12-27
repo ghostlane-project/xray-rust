@@ -336,7 +336,7 @@ fn mtslink_rows() -> [Row; 6] {
     use olc_mtslink::readers::MAX_READERS;
     use olc_mtslink::session::{JOIN_HELD, REFRESH_HELD, RESEND_HELD};
     use olc_mtslink::signal::TAKE_BACK_HELD;
-    use olc_vp8channel::rtp_reader::{MAX_ASSEMBLED_FRAME, READER_HELD, REORDER_IDLE};
+    use olc_vp8channel::rtp_reader::{ALONE_HELD, MAX_ASSEMBLED_FRAME, READER_HELD, REORDER_IDLE};
     [
         Row {
             layer: "MTS Link published stream's resend cache",
@@ -350,15 +350,16 @@ fn mtslink_rows() -> [Row; 6] {
             cap: MAX_READERS * READER_HELD,
             // One publisher (the server), no gap in its video: a frame at
             // the bound being assembled, and what a reader keeps anyway.
-            burst: REORDER_IDLE + MAX_ASSEMBLED_FRAME,
+            burst: REORDER_IDLE + MAX_ASSEMBLED_FRAME + ALONE_HELD,
             formula: "MAX_READERS (9: one per receive slot, the one fed longest ago \
                       replaced) x olc_vp8channel's READER_HELD, in capacities: \
                       (REORDER_WINDOW + 1) (257) packet buffers of MAX_RETAINED_PAYLOAD \
                       (2 KiB each, whatever the packet; a longer packet is dropped before \
                       the reader) behind a gap, the two lists they are in (22 KiB), the \
-                      frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, and the one of \
-                      the frames handed on behind a gap, MAX_PASSED_ON (64 KiB). Between \
-                      frames with no gap a reader keeps READER_IDLE (81 KiB)",
+                      frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, the one of the \
+                      frames handed on behind a gap, MAX_PASSED_ON (64 KiB), and for each \
+                      of the two a packet read alone, ALONE_HELD (2 KiB). Between frames \
+                      with no gap a reader keeps READER_IDLE (83 KiB)",
         },
         Row {
             layer: "MTS Link join (only while a join runs)",
@@ -408,7 +409,7 @@ fn dion_rows() -> [Row; 3] {
     use olc_dion::auth::CREDENTIALS_HELD;
     use olc_dion::session::{GENERATION_HELD, RESEND_HELD};
     use olc_dion::signal::SIGNAL_HELD;
-    use olc_vp8channel::rtp_reader::{MAX_ASSEMBLED_FRAME, REORDER_IDLE};
+    use olc_vp8channel::rtp_reader::{ALONE_HELD, MAX_ASSEMBLED_FRAME, REORDER_IDLE};
     [
         Row {
             layer: "DION signalling socket",
@@ -426,7 +427,7 @@ fn dion_rows() -> [Row; 3] {
             cap: GENERATION_HELD,
             // The published stream's cache full and one frame being
             // assembled from the sharer's stream.
-            burst: RESEND_HELD + REORDER_IDLE + MAX_ASSEMBLED_FRAME,
+            burst: RESEND_HELD + REORDER_IDLE + MAX_ASSEMBLED_FRAME + ALONE_HELD,
             formula: "GENERATION_HELD: RESEND_HELD (RESEND_PACKETS (257) x RTP_OUTBOUND_MTU \
                       (1200)) + one track reader (olc_vp8channel's READER_HELD: the call \
                       forwards the sharer on one mid) + MAX_HELD_CANDIDATES (16) x \
@@ -485,8 +486,9 @@ fn vkcalls_rows() -> [Row; 8] {
                       MAX_RETAINED_PAYLOAD (2 KiB each; a longer packet is dropped before \
                       the reader) behind a gap, the two lists they are in (22 KiB), the \
                       frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, released over \
-                      FRAME_KEPT (64 KiB) once its frame was read, and the one of the \
-                      frames handed on behind a gap, MAX_PASSED_ON (64 KiB)",
+                      FRAME_KEPT (64 KiB) once its frame was read, the one of the frames \
+                      handed on behind a gap, MAX_PASSED_ON (64 KiB), and for each of the \
+                      two a packet read alone, ALONE_HELD (2 KiB)",
         },
         Row {
             layer: "VK Calls resend cache",
@@ -576,8 +578,9 @@ fn myteam_rows() -> [Row; 8] {
                       MAX_RETAINED_PAYLOAD (2 KiB each; a longer packet is dropped before \
                       the reader) behind a gap, the two lists they are in (22 KiB), the \
                       frame buffer, MAX_ASSEMBLED_FRAME (240 KiB) at most, released over \
-                      FRAME_KEPT (64 KiB) once its frame was read, and the one of the \
-                      frames handed on behind a gap, MAX_PASSED_ON (64 KiB)",
+                      FRAME_KEPT (64 KiB) once its frame was read, the one of the frames \
+                      handed on behind a gap, MAX_PASSED_ON (64 KiB), and for each of the \
+                      two a packet read alone, ALONE_HELD (2 KiB)",
         },
         Row {
             layer: "VK Teams resend cache",
@@ -750,7 +753,7 @@ mod tests {
         assert!(readers.cap <= 8 << 20, "{}", readers.cap);
         assert_eq!(
             readers.burst,
-            reader::REORDER_IDLE + reader::MAX_ASSEMBLED_FRAME
+            reader::REORDER_IDLE + reader::MAX_ASSEMBLED_FRAME + reader::ALONE_HELD
         );
         assert!(readers.burst <= 288 << 10, "{}", readers.burst);
         let join = row("MTS Link join");
@@ -990,17 +993,17 @@ mod tests {
         assert_eq!(row("VK Calls guests").cap, 2 * 4 * READ_LIMIT + (256 << 10));
 
         // Every bound of the session together, the guests' row apart (it
-        // is a join's): 15,086,656 bytes (14.39 MiB) in a call with every
+        // is a join's): 15,124,168 bytes (14.42 MiB) in a call with every
         // queue full at once, above the engine's 12 MiB. Not claimed to
-        // fit: what is held to 12 MiB is the burst. The readers are 7.38
-        // MiB of it; READERS_MAX at 6 would bring the call to 11.9 MiB
+        // fit: what is held to 12 MiB is the burst. The readers are 7.42
+        // MiB of it; READERS_MAX at 6 would bring the call to 12.0 MiB
         // (T3 says how many cameras a call forwards), the offer's 4 x
         // READ_LIMIT (2 MiB, while one is answered) is the next largest.
         let cap: usize = vk.iter().map(|r| r.cap).sum();
         assert!(cap <= 20 << 20, "{cap}");
         let in_a_call = cap - row("VK Calls guests").cap;
-        assert_eq!(in_a_call, 15_086_656);
-        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_505_912);
+        assert_eq!(in_a_call, 15_124_168);
+        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_530_920);
         let burst: usize = vk.iter().map(|r| r.burst).sum();
         assert!(burst <= 9 << 18, "{burst}");
 

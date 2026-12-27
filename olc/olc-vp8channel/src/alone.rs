@@ -118,7 +118,7 @@ fn shares_of_batch(
 /// itself, when it opens with the frame's address, or `None` for a share of a
 /// frame that has to be put together.
 pub(crate) fn read_alone(share: &[u8]) -> Option<[&[u8]; 4]> {
-    if !opens_with_address(share) {
+    if !reads_alone(share) {
         return None;
     }
     let (address, entries) = share.split_at(ADDRESS_ENTRY_LEN);
@@ -134,8 +134,17 @@ pub(crate) fn read_alone(share: &[u8]) -> Option<[&[u8]; 4]> {
     Some([&VP8_KEEPALIVE, address, magic, entries])
 }
 
+/// `readsAlone`: whether a share opens with the frame's address and holds whole
+/// entries behind it and nothing else. The address alone does not say so: a
+/// relay may put frames together and cut them anew, as VK Teams' does, and
+/// where one of its cuts falls on one of ours a packet opens with the address
+/// and ends inside an entry.
+pub(crate) fn reads_alone(share: &[u8]) -> bool {
+    opens_with_address(share) && whole_entries(&share[ADDRESS_ENTRY_LEN..])
+}
+
 /// `opensWithAddress`.
-pub(crate) fn opens_with_address(share: &[u8]) -> bool {
+fn opens_with_address(share: &[u8]) -> bool {
     let Some((said, address)) = share.split_first_chunk::<BATCH_LEN_LEN>() else {
         return false;
     };
@@ -149,15 +158,27 @@ pub(crate) fn opens_with_address(share: &[u8]) -> bool {
     crc32fast::hash(&address[..FIELDS]).to_be_bytes() == address[FIELDS..ADDRESS_LEN]
 }
 
-/// `firstReadsAlone`: whether the first share of a frame, in the transport's
-/// layout, holds whole entries and nothing else. It is handed on before the
-/// rest then. A sender that cuts where a packet is full gets there once in a
-/// while too, and those entries come again with the frame: KCP drops a segment
-/// it has, and a datagram may come twice.
-pub(crate) fn first_reads_alone(frame: &[u8]) -> bool {
-    let Some(mut entries) = frame.get(EPOCH_HDR_LEN..).and_then(batch_entries) else {
-        return false;
-    };
+/// `readFirst`: of the first share of a frame, in the transport's layout: the
+/// share itself where it holds whole entries and nothing else, and whether the
+/// frame has to be put together. With whole entries it is handed on before the
+/// rest. A sender that cuts where a packet is full gets there once in a while
+/// too, and those entries come again with the frame: KCP drops a segment it
+/// has, and a datagram may come twice. A share that ends where the entries
+/// begin has none: the first of them found no room in it.
+pub(crate) fn read_first(share: Option<&[u8]>) -> (Option<&[u8]>, bool) {
+    let entries = share
+        .and_then(|share| share.get(EPOCH_HDR_LEN..))
+        .and_then(batch_entries);
+    match entries {
+        Some(entries) if whole_entries(entries) => (share, false),
+        Some(entries) => (None, !entries.is_empty()),
+        None => (None, true),
+    }
+}
+
+/// `wholeEntries`: whether `entries` are one or more of a batch's and nothing
+/// else.
+fn whole_entries(mut entries: &[u8]) -> bool {
     if entries.is_empty() {
         return false;
     }
@@ -243,6 +264,25 @@ mod tests {
             });
         }
         out
+    }
+
+    /// What a packet carries of its frame.
+    fn share(carrier: Carrier, p: &RtpPacket) -> &[u8] {
+        let descriptor = match carrier {
+            Carrier::Vp8 => vp8_descriptor(&p.payload).unwrap().1,
+            Carrier::Vp9 if p.payload[0] & 0x02 != 0 => vp9::DESCRIPTOR_LEN + vp9::STRUCTURE_LEN,
+            Carrier::Vp9 => vp9::DESCRIPTOR_LEN,
+        };
+        &p.payload[descriptor..]
+    }
+
+    /// The frame that the packets carry, as it was cut.
+    fn whole(carrier: Carrier, packets: &[RtpPacket]) -> Vec<u8> {
+        packets
+            .iter()
+            .flat_map(|p| share(carrier, p))
+            .copied()
+            .collect()
     }
 
     fn entries_of(frame: &[u8]) -> Vec<Vec<u8>> {
@@ -393,15 +433,7 @@ mod tests {
         for carrier in CARRIERS {
             let entries = full_kcp_frame();
             let packets = send(carrier, 1, &batch_frame(KCP_BATCH_MAGIC, &entries), false);
-            let mut whole = Vec::new();
-            for (i, p) in packets.iter().enumerate() {
-                let descriptor = match carrier {
-                    Carrier::Vp8 => vp8_descriptor(&p.payload).unwrap().1,
-                    Carrier::Vp9 if i == 0 => vp9::DESCRIPTOR_LEN + vp9::STRUCTURE_LEN,
-                    Carrier::Vp9 => vp9::DESCRIPTOR_LEN,
-                };
-                whole.extend_from_slice(&p.payload[descriptor..]);
-            }
+            let mut whole = whole(carrier, &packets);
             assert!(whole.len() <= MAX_PASSED_ON, "{} bytes", whole.len());
             if carrier == Carrier::Vp9 {
                 whole = vp9::undress(&whole).unwrap().to_vec();
@@ -449,6 +481,107 @@ mod tests {
             let got = received(&mut reader(carrier), &packets);
             assert_eq!(got.len(), 3, "{carrier:?}");
             assert!(got[0] == entries[0] && got[1..] == entries[..]);
+        }
+    }
+
+    /// A frame as a relay forwards it that puts frames together and cuts them
+    /// into packets of its own `size`.
+    fn recut(carrier: Carrier, packets: &[RtpPacket], size: usize) -> Vec<RtpPacket> {
+        let whole = whole(carrier, packets);
+        let last = whole.len().div_ceil(size) - 1;
+        let shares = whole.chunks(size).enumerate();
+        shares
+            .map(|(i, share)| {
+                let mut payload = match carrier {
+                    Carrier::Vp8 => vec![0x80, 0x80, 0x85, 0xcd],
+                    Carrier::Vp9 => vec![0x91, 0x85, 0xcd],
+                };
+                payload[0] |= match carrier {
+                    Carrier::Vp8 => u8::from(i == 0) << 4,
+                    Carrier::Vp9 => u8::from(i == 0) << 3 | u8::from(i == last) << 2,
+                };
+                payload.extend_from_slice(share);
+                RtpPacket {
+                    seq: packets[0].seq.wrapping_add(i as u16),
+                    timestamp: packets[0].timestamp,
+                    marker: i == last,
+                    payload,
+                }
+            })
+            .collect()
+    }
+
+    /// The first of `entries` that a reader does not get from the packets; some
+    /// may come twice. With a `gap`, a packet from before them is missing.
+    fn missing(
+        carrier: Carrier,
+        packets: &[RtpPacket],
+        gap: bool,
+        entries: &[Vec<u8>],
+    ) -> Option<usize> {
+        let mut got = received(&mut reader_from(carrier, packets[0].seq, gap), packets);
+        got.retain(|e| e.len() != ADDRESS_LEN + WIRE_CRC_LEN);
+        assert!(got.iter().all(|e| entries.contains(e)), "none was sent so");
+        entries.iter().position(|e| !got.contains(e))
+    }
+
+    /// VK Teams' relay forwards whole frames in packets of its own size. Where
+    /// one of its cuts falls on one of ours, a packet opens with the frame's
+    /// address and is still only a part of it. Read alone it took the rest of
+    /// its frame along, and so did every repeat of that frame, which is cut in
+    /// the same places: a download in a room there stood still for up to ten
+    /// seconds. Whatever the relay's size, every entry comes.
+    #[test]
+    fn a_relay_that_cuts_frames_anew() {
+        let mut entries = full_kcp_frame();
+        entries.splice(20..20, [kcp_entry(90, 60), kcp_entry(91, 60)]);
+        for carrier in CARRIERS {
+            let sent = send(carrier, 100, &batch_frame(KCP_BATCH_MAGIC, &entries), false);
+            let mut on_ours = 0;
+            for size in 300..=PAYLOAD_MTU {
+                let packets = recut(carrier, &sent, size);
+                let mut behind = packets[1..].iter().map(|p| share(carrier, p));
+                on_ours += usize::from(behind.any(opens_with_address));
+                for gap in [false, true] {
+                    let lost = missing(carrier, &packets, gap, &entries);
+                    assert_eq!(lost, None, "{carrier:?}: every {size} bytes, {gap}");
+                }
+            }
+            assert!(on_ours >= 20, "{carrier:?}: {on_ours} show little");
+        }
+    }
+
+    /// The same relay when two of its cuts fall on ours, one after the other.
+    /// That packet can be read alone and the others of its frame cannot: they
+    /// need it.
+    #[test]
+    fn a_relay_that_cuts_out_one_of_our_packets() {
+        const SIZE: usize = 690;
+        const AROUND: usize = ADDRESS_ENTRY_LEN + BATCH_LEN_LEN + WIRE_CRC_LEN;
+        for carrier in CARRIERS {
+            // Our first packet, the second to twice the relay's size, the third
+            // as long as the relay's, and two more.
+            let first = kcp_entry(1, 700);
+            let probe = [first.clone(), kcp_entry(2, 1100)];
+            let probe = send(carrier, 1, &batch_frame(KCP_BATCH_MAGIC, &probe), false);
+            let begin = share(carrier, &probe[0]).len();
+            let entries = [
+                first,
+                kcp_entry(2, 2 * SIZE - begin - AROUND),
+                kcp_entry(3, SIZE - AROUND),
+                kcp_entry(4, 1000),
+                kcp_entry(5, 1000),
+            ];
+            let sent = send(carrier, 1, &batch_frame(KCP_BATCH_MAGIC, &entries), false);
+            let packets = recut(carrier, &sent, SIZE);
+            for (i, p) in packets.iter().enumerate() {
+                let alone = reads_alone(share(carrier, p));
+                assert_eq!(alone, i == 2, "{carrier:?}: packet {i}");
+            }
+            for gap in [false, true] {
+                let lost = missing(carrier, &packets, gap, &entries);
+                assert_eq!(lost, None, "{carrier:?}: a gap in front {gap}");
+            }
         }
     }
 

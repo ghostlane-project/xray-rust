@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::alone::{first_reads_alone, opens_with_address, read_alone};
+use crate::alone::{read_alone, read_first, reads_alone};
 use crate::channel::Carrier;
 use crate::vp9;
 use crate::wire::{EPOCH_HDR_LEN, MAX_PAYLOAD_SIZE};
@@ -86,12 +86,16 @@ pub const REORDER_HELD: usize = (REORDER_WINDOW + 1) * (MAX_RETAINED_PAYLOAD + S
 pub const REORDER_IDLE: usize = FREE_KEPT * (MAX_RETAINED_PAYLOAD + SLOTS);
 /// A slot in each of a reorder buffer's two lists.
 const SLOTS: usize = size_of::<Held>() + size_of::<Received>();
+/// What an assembler holds, under the same condition, for a packet that is
+/// read alone: the packet's entries behind the header of its frame.
+pub const ALONE_HELD: usize = MAX_RETAINED_PAYLOAD + EPOCH_HDR_LEN;
 /// What one [`TrackReader`] holds at most, in capacities, under the same
 /// condition: its reorder buffer full, a frame at the bound half built and
-/// the longest that is handed on behind a gap.
-pub const READER_HELD: usize = REORDER_HELD + MAX_ASSEMBLED_FRAME + MAX_PASSED_ON;
+/// the longest that is handed on behind a gap, and for each of the two a
+/// packet that is read alone.
+pub const READER_HELD: usize = REORDER_HELD + MAX_ASSEMBLED_FRAME + MAX_PASSED_ON + 2 * ALONE_HELD;
 /// What a [`TrackReader`] keeps between frames with nothing behind a gap.
-pub const READER_IDLE: usize = REORDER_IDLE + FRAME_KEPT;
+pub const READER_IDLE: usize = REORDER_IDLE + FRAME_KEPT + ALONE_HELD;
 /// `rtpBufSize`: pion's receive MTU, the largest packet the reader reads.
 pub const RTP_BUF_SIZE: usize = 8192;
 /// `mimeTypeRED`.
@@ -179,12 +183,14 @@ pub enum Place {
 }
 
 /// `frameEdges`: what a packet is to its frame: whether it opens it, whether
-/// it ends it, and whether it can be read alone.
+/// it ends it, whether it can be read alone, and, of one that opens a frame,
+/// whether that has to be put together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FrameEdges {
     opens: bool,
     ends: bool,
     alone: bool,
+    owed: bool,
 }
 
 impl FrameEdges {
@@ -194,6 +200,12 @@ impl FrameEdges {
             ends: pkt.marker,
             ..Self::default()
         }
+    }
+
+    /// `open`: takes a frame's first share, in the transport's layout.
+    fn open(&mut self, share: Option<&[u8]>) {
+        let (own, owed) = read_first(share);
+        (self.opens, self.alone, self.owed) = (true, own.is_some(), owed);
     }
 }
 
@@ -403,8 +415,8 @@ impl ReorderBuffer {
     }
 
     /// `waits`: the packet at `at` may only have overtaken others of its
-    /// frame: something is missing between it and the frame's start, and no
-    /// later frame has begun.
+    /// frame: no later frame has begun, and something is missing between it and
+    /// the frame's start, or that says the frame has to be put together.
     fn waits(&self, mut at: usize) -> bool {
         if self.held.range(at + 1..).any(|h| h.edges.opens) {
             return false;
@@ -415,7 +427,7 @@ impl ReorderBuffer {
             }
             at -= 1;
         }
-        false
+        self.held[at].edges.owed
     }
 
     /// `handOn`: hands on the packets held from `first` to `last`. Returns
@@ -597,15 +609,6 @@ impl FrameBuf {
         self.0.extend_from_slice(body);
     }
 
-    /// The frame of `parts` in place of what it held.
-    fn set(&mut self, parts: [&[u8]; 4]) -> &[u8] {
-        self.clear();
-        for part in parts {
-            self.extend(part);
-        }
-        &self.0
-    }
-
     /// Empties it; a buffer larger than [`FRAME_KEPT`] is released.
     fn clear(&mut self) {
         if self.0.capacity() > FRAME_KEPT {
@@ -616,33 +619,47 @@ impl FrameBuf {
     }
 }
 
-/// `vp8FrameState`: the packets of one VP8 track into frames. A packet that is
-/// read alone is one by itself. A sequence gap or a bad descriptor drops the
-/// frame being built; S starts one; the marker ends it; a frame shorter than
-/// an epoch header is not one.
+/// `frameShares`: puts the shares of one frame together, in the order of their
+/// packets.
 #[derive(Debug, Default)]
-pub struct Vp8Assembler {
+struct FrameShares {
     /// The frame being built while `valid`; otherwise the last one handed
     /// out, until [`Self::release`] or the next packet.
     buf: FrameBuf,
+    /// The last share that was read alone, as a frame of its own. Its capacity
+    /// is [`ALONE_HELD`], or once more what a longer packet needed.
+    own: Vec<u8>,
     last_seq: u16,
     have_last: bool,
+    /// `buf` holds the frame from its first share on.
     valid: bool,
+    /// A share of the frame was not read alone: what was in it comes with the
+    /// whole frame.
+    owed: bool,
 }
 
-impl Vp8Assembler {
-    /// The bytes its frame buffer holds, in capacity.
-    #[must_use]
-    pub fn held_bytes(&self) -> usize {
-        self.buf.0.capacity()
+/// What can be read with a packet's share of a frame.
+enum Read<'a> {
+    /// The share, as a frame of its own.
+    Alone(&'a [u8]),
+    /// The frame that is whole with it, as it was cut.
+    Whole(&'a [u8]),
+}
+
+impl FrameShares {
+    fn held_bytes(&self) -> usize {
+        self.buf.0.capacity() + self.own.capacity()
     }
 
-    /// The frame [`Self::process`] handed out was read: its buffer is
-    /// cleared, and released when it is larger than [`FRAME_KEPT`]. A
-    /// frame being built is left alone.
-    pub fn release(&mut self) {
+    /// What [`Self::add`] handed out was read: its buffer is cleared, and
+    /// released when it is larger than what is kept ([`FRAME_KEPT`],
+    /// [`ALONE_HELD`]). A frame being built is left alone.
+    fn release(&mut self) {
         if !self.valid {
             self.buf.clear();
+        }
+        if self.own.capacity() > ALONE_HELD {
+            self.own = Vec::new();
         }
     }
 
@@ -651,42 +668,107 @@ impl Vp8Assembler {
         self.buf.clear();
     }
 
-    /// `processRTPPacket`: a frame when `pkt` ends one or can be read alone. Go
-    /// swaps the frame into a second buffer to hand it out; here it stays in
-    /// the one buffer until it is released or the next packet comes.
-    pub fn process(&mut self, pkt: &Received) -> Option<&[u8]> {
+    /// `follow`: drops what there is of a frame when a packet is missing in
+    /// front of `seq`.
+    fn follow(&mut self, seq: u16) {
         self.release();
-        if self.have_last && pkt.seq != self.last_seq.wrapping_add(1) {
+        if self.have_last && seq != self.last_seq.wrapping_add(1) {
             self.drop_frame();
         }
-        self.last_seq = pkt.seq;
+        self.last_seq = seq;
         self.have_last = true;
-        let Some((start, hdr)) = vp8_descriptor(&pkt.payload) else {
+    }
+
+    /// `add`: takes a packet's share and gives what can be read with it.
+    /// `batch` is the share without what is behind the frame's batch, `first`
+    /// the transport's view of a frame's first share.
+    ///
+    /// A share that was read alone is kept for its frame all the same. A relay
+    /// that cuts frames anew can have cut out one such share, and the rest of
+    /// the frame has to be put together.
+    fn add(
+        &mut self,
+        share: &[u8],
+        batch: &[u8],
+        opens: bool,
+        ends: bool,
+        first: fn(&[u8]) -> Option<&[u8]>,
+    ) -> Option<Read<'_>> {
+        let own = read_alone(batch);
+        if opens {
+            self.buf.clear();
+            (self.valid, self.owed) = (true, false);
+        }
+        if !self.buf.takes(share.len()) {
             self.drop_frame();
+        }
+        if self.valid {
+            self.buf.extend(share);
+            if opens && !ends {
+                let (own, owed) = read_first(first(&self.buf.0));
+                self.owed = owed;
+                return own.map(Read::Alone);
+            }
+            self.owed |= own.is_none();
+            if ends {
+                self.valid = false;
+                if self.owed {
+                    return Some(Read::Whole(&self.buf.0));
+                }
+            }
+        }
+        let parts = own?;
+        let len = parts.iter().map(|part| part.len()).sum::<usize>();
+        self.own.clear();
+        if len > self.own.capacity() {
+            self.own = Vec::with_capacity(len.max(ALONE_HELD));
+        }
+        for part in parts {
+            self.own.extend_from_slice(part);
+        }
+        Some(Read::Alone(&self.own))
+    }
+}
+
+/// `vp8FrameState`: the packets of one VP8 track into frames. A packet that is
+/// read alone is one by itself. A sequence gap or a bad descriptor drops the
+/// frame being built; S starts one; the marker ends it; a frame shorter than
+/// an epoch header is not one.
+#[derive(Debug, Default)]
+pub struct Vp8Assembler {
+    shares: FrameShares,
+}
+
+impl Vp8Assembler {
+    /// The bytes its buffers hold, in capacity.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.shares.held_bytes()
+    }
+
+    /// The frame [`Self::process`] handed out was read: a buffer that is larger
+    /// than what is kept between frames is released. A frame being built is
+    /// left alone.
+    pub fn release(&mut self) {
+        self.shares.release();
+    }
+
+    /// `processRTPPacket`: a frame when `pkt` ends one or can be read alone. It
+    /// stays until it is released or the next packet comes.
+    pub fn process(&mut self, pkt: &Received) -> Option<&[u8]> {
+        self.shares.follow(pkt.seq);
+        let Some((opens, len)) = vp8_descriptor(&pkt.payload) else {
+            self.shares.drop_frame();
             return None;
         };
-        let body = &pkt.payload[hdr..];
-        if let Some(parts) = read_alone(body) {
-            self.valid = false;
-            return Some(self.buf.set(parts));
+        let share = &pkt.payload[len..];
+        match self
+            .shares
+            .add(share, share, opens, pkt.marker, |first| Some(first))?
+        {
+            Read::Alone(frame) => Some(frame),
+            Read::Whole(frame) => (frame.len() >= EPOCH_HDR_LEN).then_some(frame),
         }
-        if start {
-            self.buf.clear();
-            self.valid = true;
-        }
-        if !self.valid {
-            return None;
-        }
-        if !self.buf.takes(body.len()) {
-            self.drop_frame();
-            return None;
-        }
-        self.buf.extend(body);
-        if !pkt.marker {
-            return (start && first_reads_alone(body)).then_some(self.buf.0.as_slice());
-        }
-        self.valid = false;
-        (self.buf.0.len() >= EPOCH_HDR_LEN).then_some(self.buf.0.as_slice())
     }
 }
 
@@ -793,73 +875,39 @@ fn vp9_descriptor(p: &[u8], pdiffs: &mut usize) -> Option<Vp9Descriptor> {
 /// marker ending it, and the frame undressed ([`vp9::undress`]).
 #[derive(Debug, Default)]
 pub struct Vp9Assembler {
-    /// As [`Vp8Assembler`]'s.
-    buf: FrameBuf,
-    last_seq: u16,
-    have_last: bool,
-    valid: bool,
+    shares: FrameShares,
     pdiffs: usize,
 }
 
 impl Vp9Assembler {
-    /// The bytes its frame buffer holds, in capacity.
+    /// The bytes its buffers hold, in capacity.
     #[must_use]
     pub fn held_bytes(&self) -> usize {
-        self.buf.0.capacity()
+        self.shares.held_bytes()
     }
 
     /// As [`Vp8Assembler::release`].
     pub fn release(&mut self) {
-        if !self.valid {
-            self.buf.clear();
-        }
-    }
-
-    fn drop_frame(&mut self) {
-        self.valid = false;
-        self.buf.clear();
+        self.shares.release();
     }
 
     /// `processRTPPacket`.
     pub fn process(&mut self, pkt: &Received) -> Option<&[u8]> {
-        self.release();
-        if self.have_last && pkt.seq != self.last_seq.wrapping_add(1) {
-            self.drop_frame();
-        }
-        self.last_seq = pkt.seq;
-        self.have_last = true;
+        self.shares.follow(pkt.seq);
         let Some(d) = vp9_descriptor(&pkt.payload, &mut self.pdiffs) else {
-            self.drop_frame();
+            self.shares.drop_frame();
             return None;
         };
-        let body = &pkt.payload[d.len..];
-        let last = d.end || pkt.marker;
-        // The sample's trailer is not of the batch.
-        let trailer = if last { vp9::TRAILER_LEN } else { 0 };
-        if let Some(parts) = read_alone(&body[..body.len().saturating_sub(trailer)]) {
-            self.valid = false;
-            return Some(self.buf.set(parts));
+        let ends = d.end || pkt.marker;
+        let share = &pkt.payload[d.len..];
+        let batch = vp9::in_batch(share, ends);
+        match self
+            .shares
+            .add(share, batch, d.begin, ends, vp9::first_share)?
+        {
+            Read::Alone(frame) => Some(frame),
+            Read::Whole(frame) => vp9::undress(frame),
         }
-        if d.begin {
-            self.buf.clear();
-            self.valid = true;
-        }
-        if !self.valid {
-            return None;
-        }
-        if !self.buf.takes(body.len()) {
-            self.drop_frame();
-            return None;
-        }
-        self.buf.extend(body);
-        if !last {
-            if !d.begin {
-                return None;
-            }
-            return vp9::first_share(&self.buf.0).filter(|first| first_reads_alone(first));
-        }
-        self.valid = false;
-        vp9::undress(&self.buf.0)
     }
 }
 
@@ -890,7 +938,7 @@ impl Assembler {
         }
     }
 
-    /// The bytes its frame buffer holds, in capacity.
+    /// The bytes its buffers hold, in capacity.
     #[must_use]
     pub fn held_bytes(&self) -> usize {
         match self {
@@ -908,14 +956,15 @@ impl Assembler {
         }
     }
 
-    /// Its buffer goes, whatever its size.
+    /// Its buffers go, whatever their size.
     fn give_back(&mut self) {
-        let buf = match self {
-            Self::Vp8(a) => &mut a.buf,
-            Self::Vp9(a) => &mut a.buf,
+        let shares = match self {
+            Self::Vp8(a) => &mut a.shares,
+            Self::Vp9(a) => &mut a.shares,
         };
-        if buf.0.capacity() != 0 {
-            buf.0 = Vec::new();
+        if shares.held_bytes() != 0 {
+            shares.buf.0 = Vec::new();
+            shares.own = Vec::new();
         }
     }
 
@@ -928,23 +977,31 @@ impl Assembler {
                     return FrameEdges::unread(pkt);
                 };
                 let share = &pkt.payload[len..];
-                FrameEdges {
-                    opens,
+                let mut edges = FrameEdges {
                     ends: pkt.marker,
-                    alone: opens_with_address(share) || opens && first_reads_alone(share),
+                    alone: reads_alone(share),
+                    ..FrameEdges::default()
+                };
+                if opens {
+                    edges.open(Some(share));
                 }
+                edges
             },
             Self::Vp9(_) => |pkt| {
                 let Some(d) = vp9_descriptor(&pkt.payload, &mut 0) else {
                     return FrameEdges::unread(pkt);
                 };
                 let share = &pkt.payload[d.len..];
-                let first = || vp9::first_share(share).is_some_and(first_reads_alone);
-                FrameEdges {
-                    opens: d.begin,
-                    ends: d.end || pkt.marker,
-                    alone: opens_with_address(share) || d.begin && first(),
+                let ends = d.end || pkt.marker;
+                let mut edges = FrameEdges {
+                    ends,
+                    alone: reads_alone(vp9::in_batch(share, ends)),
+                    ..FrameEdges::default()
+                };
+                if d.begin {
+                    edges.open(vp9::first_share(share));
                 }
+                edges
             },
         }
     }
@@ -1594,8 +1651,8 @@ mod tests {
     /// the frame handed out.
     #[test]
     fn a_reader_holds_its_bound_in_capacities_and_little_between_frames() {
-        const { assert!(READER_HELD < 841 << 10) };
-        const { assert!(READER_IDLE < 81 << 10) };
+        const { assert!(READER_HELD < 845 << 10) };
+        const { assert!(READER_IDLE < 84 << 10) };
         for (carrier, mime) in [(Carrier::Vp8, MIME_VP8), (Carrier::Vp9, MIME_VP9)] {
             let t0 = Instant::now();
             let mut r = TrackReader::new(carrier, mime).unwrap();

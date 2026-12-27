@@ -91,6 +91,13 @@ pub(crate) fn first_share(share: &[u8]) -> Option<&[u8]> {
         })
 }
 
+/// `vp9InBatch`: a share without the sample's trailer, which the last one ends
+/// with.
+pub(crate) fn in_batch(share: &[u8], last: bool) -> &[u8] {
+    let trailer = if last { TRAILER_LEN } else { 0 };
+    &share[..share.len().saturating_sub(trailer)]
+}
+
 /// `vp9Undress`: the transport's view of a VP9 sample (the epoch header
 /// at [`TOKEN_OFF`] as in a VP8 frame), or `None` for a sample that is
 /// not one of ours.
