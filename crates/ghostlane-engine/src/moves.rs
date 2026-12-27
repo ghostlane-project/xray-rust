@@ -118,8 +118,9 @@ fn uptime() -> Duration {
     let mut now: libc::timespec = unsafe { std::mem::zeroed() };
     // SAFETY: `now` is valid for a write of a timespec.
     unsafe { libc::clock_gettime(CLOCK, &mut now) };
-    let part = |value| u64::try_from(value).unwrap_or(0);
-    Duration::from_secs(part(now.tv_sec)) + Duration::from_nanos(part(now.tv_nsec))
+    // The two are of different types where a `long` has 32 bits.
+    Duration::from_secs(u64::try_from(now.tv_sec).unwrap_or(0))
+        + Duration::from_nanos(u64::try_from(now.tv_nsec).unwrap_or(0))
 }
 
 /// The time since the computer started, its sleeps among it.

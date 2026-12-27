@@ -196,6 +196,37 @@ jobs:
           bash scripts/ghostlane/idle-engine-check.sh "$engine" enforce
           bash scripts/ghostlane/idle-engine-check.sh "$engine" record MIMALLOC_ARENA_EAGER_COMMIT=2
 
+  engine-32-bit:
+    # The engine also ships for 32-bit ARM, whose C types are other ones: a
+    # `long` has 32 bits and musl's time 64. Nothing else compiles it there on
+    # a pull request. Checked, not linked: the C compiler is only for the build
+    # scripts of the crates that hold C.
+    if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TARGET: armv7-unknown-linux-musleabihf
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal --target "$TARGET"
+
+      - name: Select pinned Rust toolchain
+        run: rustup default 1.96.0
+
+      - name: Install a C compiler for 32-bit ARM
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          echo "CC_${TARGET//-/_}=arm-linux-gnueabihf-gcc" >> "$GITHUB_ENV"
+
+      - name: Check the engine for 32-bit ARM
+        run: cargo check --locked -p ghostlane-engine --target "$TARGET"
+
   no-jitter-entropy:
     # AWS-LC's CPU jitter entropy collector runs once per process inside the
     # first TLS handshake and costs about 20 ms of CPU. `.cargo/config.toml`
