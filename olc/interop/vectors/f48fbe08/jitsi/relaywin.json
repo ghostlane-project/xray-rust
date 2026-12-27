@@ -1,5 +1,5 @@
 {
- "pin": "3ff4de88359d9deedc32ec41568d255b47e88148",
+ "pin": "f48fbe08d8dc01925486b93e048097c7b95a6f03",
  "generator": "internal/engine/jitsi/zz_vectors_test.go",
  "sources": [
   "internal/engine/jitsi/relaywindow.go",
