@@ -42,6 +42,9 @@ pub const DEFAULT_BATCH_SIZE: usize = 64;
 pub const MAX_FPS: u32 = 240;
 /// `defaultPeerRestartGrace`.
 pub const DEFAULT_PEER_RESTART_GRACE: Duration = Duration::from_secs(6);
+/// How long the bound peer has said nothing when a control frame of another
+/// epoch is taken. An idle server gives a sign of life ten times a second.
+pub const PEER_SILENT: Duration = Duration::from_secs(1);
 /// `kcpSndWnd`, `kcpRcvWnd`: the server profile's windows.
 pub const KCP_WND: i32 = 4096;
 /// `kcpConstrainedSndWnd`, `kcpConstrainedRcvWnd`: the phone's.
@@ -637,8 +640,16 @@ impl Channel {
             }
             // Once the handshake bound the peer, its control plane is the one
             // epoch the data plane's peer has: the headers are not signed, so
-            // another source is not taken.
-            if self.peer_confirmed && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG) {
+            // another source is not taken while the peer is heard. Once it is
+            // not, it may be a server whose call was rebuilt: it goes on under
+            // a new epoch, and the end of the sessions it had is said there
+            // (`readdressPeers`).
+            if self.peer_confirmed
+                && h.src != (self.peer_epoch | CONTROL_EPOCH_FLAG)
+                && self
+                    .last_peer_frame
+                    .is_some_and(|last| now.saturating_duration_since(last) < PEER_SILENT)
+            {
                 return Inbound::ControlOtherPeer;
             }
             deliver_kcp_payload(&mut self.control, payload, now, ns);
