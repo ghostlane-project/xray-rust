@@ -695,9 +695,6 @@ impl Peer {
             let Some(sh) = sh.upgrade() else { return };
             match dialled {
                 Ok(stream) => {
-                    // Go's default for a TCP connection: packets go as
-                    // they are written.
-                    let _ = stream.set_nodelay(true);
                     // Queued and out of the count in one step: see
                     // `Shared::tcp_dialing`.
                     let mut ready = lock(&sh.tcp_ready);

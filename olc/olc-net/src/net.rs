@@ -163,9 +163,17 @@ fn tcp_socket(addr: SocketAddr, send_buffer: Option<u32>) -> io::Result<TcpSocke
     Ok(socket)
 }
 
+/// Connects `socket` within [`DIAL_TIMEOUT`]. The connection sends what it is
+/// given at once, as every one of Go's does (`TCP_NODELAY`): left to itself
+/// the system keeps a small packet back until the one before it is
+/// acknowledged.
 async fn connect(socket: TcpSocket, addr: SocketAddr) -> io::Result<TcpStream> {
     match tokio::time::timeout(DIAL_TIMEOUT, socket.connect(addr)).await {
-        Ok(r) => r,
+        Ok(stream) => {
+            let stream = stream?;
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("dial tcp {addr}: i/o timeout"),
@@ -485,6 +493,18 @@ mod tests {
         assert_eq!(held(&known.hosts).len(), KNOWN_HOSTS - 1);
         known.clear();
         assert!(known.is_empty());
+    }
+
+    /// Whatever dials: the signalling's sockets, a media relay's and a direct
+    /// connection's all come from here.
+    #[tokio::test]
+    async fn a_dialled_connection_keeps_no_small_packet_back() {
+        let there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = there.local_addr().unwrap();
+        for buffer in [None, Some(64 * 1024)] {
+            let conn = dial_tcp_with(addr, buffer).await.unwrap();
+            assert!(conn.nodelay().unwrap(), "send buffer {buffer:?}");
+        }
     }
 
     use std::sync::Mutex;
