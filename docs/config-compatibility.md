@@ -862,9 +862,10 @@ Xray-core's `VMessAccount.Build` reads it, ignoring case: `aes-128-gcm` and
 string fails. `experiments` recognizes the exact names
 `AuthenticatedLength` and `NoTerminationSignal`, separated by `|`, without
 duplicates.
-VMess record counters stop before nonce reuse; see the record-count bound in
-the implementation evidence. No server-side proxy or response-command support
-is implied by these client additions.
+VMess numbers the records of a direction with two bytes, and the number starts
+over after 65,536 records, as every server's does: a long transfer goes on. No
+server-side proxy or response-command support is implied by these client
+additions.
 
 All three use the shared raw/WS/HTTPUpgrade/gRPC/XHTTP stream carrier and core
 routing, accounting, SOCKS/HTTP/TUN and DNS paths. SS2022 ordinary UDP uses a

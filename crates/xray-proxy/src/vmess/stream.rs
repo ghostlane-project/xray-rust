@@ -1132,32 +1132,60 @@ mod tests {
         }
     }
 
+    /// A server puts at most 8 KiB into a record, so 65,536 of them are half
+    /// a gigabyte of one download, or that many datagrams of one call.
     #[test]
-    fn vmess_second_record_nonce_exhaustion_discards_the_pair_and_fails_closed() {
-        let mut client = client(Cipher::Aes128Gcm, true, Network::Tcp);
-        let mut scratch = Vec::new();
-        for _ in 0..u16::MAX {
-            client.write.writer.seal_into(&[], &mut scratch).unwrap();
-            scratch.clear();
+    fn vmess_connections_go_on_past_65536_records_each_way() {
+        const RECORDS: u32 = u16::MAX as u32 + 4;
+        for auth in [false, true] {
+            let mut client = client(Cipher::Aes128Gcm, auth, Network::Tcp);
+            let keys = client.read.keys.as_ref().unwrap();
+            let marker = keys.response_marker;
+            let mut upload = Records::new(
+                Cipher::Aes128Gcm,
+                &keys.request_key,
+                &keys.request_iv,
+                auth.then_some((&*keys.request_key, &*keys.request_iv)),
+            );
+            let mut download = response_records(&client, Cipher::Aes128Gcm);
+            let header = response_header(&client, 4, marker);
+            client.inner.incoming.extend(header);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut sent = client.write.pending.len();
+            for index in 0..RECORDS {
+                let text = index.to_be_bytes();
+                client
+                    .inner
+                    .incoming
+                    .extend(download.seal(&text).unwrap().iter());
+                let mut out = [0; 8];
+                assert!(
+                    matches!(poll_read(&mut client, &mut out), Poll::Ready(Ok(4))),
+                    "record {index} down"
+                );
+                assert_eq!(out[..4], text);
+
+                assert!(
+                    matches!(
+                        Pin::new(&mut client).poll_write(&mut cx, &text),
+                        Poll::Ready(Ok(4))
+                    ),
+                    "record {index} up"
+                );
+                assert!(matches!(
+                    Pin::new(&mut client).poll_flush(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                let mut record = client.inner.outgoing.split_off(sent);
+                client.inner.outgoing.clear();
+                sent = 0;
+                let mut length = record.drain(..upload.size_bytes()).collect::<Vec<_>>();
+                let (size, padding) = upload.decode_length(&mut length).unwrap();
+                assert_eq!(size, record.len());
+                upload.open(&mut record, padding).unwrap();
+                assert_eq!(record, text);
+            }
         }
-        let mut cx = Context::from_waker(Waker::noop());
-        let header = client.write.pending.clone();
-        let payload = vec![42; 2 * client.write.writer.max_payload()];
-        assert!(matches!(
-            Pin::new(&mut client).poll_write(&mut cx, &payload),
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidData
-        ));
-        assert!(client.failed());
-        assert!(client.write.pending.is_empty());
-        assert_eq!(client.inner.outgoing, *header);
-        assert!(matches!(
-            Pin::new(&mut client).poll_flush(&mut cx),
-            Poll::Ready(Err(_))
-        ));
-        assert!(matches!(
-            Pin::new(&mut client).poll_write(&mut cx, b"retry"),
-            Poll::Ready(Err(_))
-        ));
     }
 
     #[test]
