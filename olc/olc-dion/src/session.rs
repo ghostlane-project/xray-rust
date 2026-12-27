@@ -810,7 +810,7 @@ impl Generation {
 
     /// The sample as RTP on the camera's line; dropped while no line is up,
     /// as pion's unbound track does.
-    fn write(&self, sample: &[u8], frame_ns: i64) {
+    fn write(&self, sample: &[u8]) {
         let Some(peer) = self.peer() else { return };
         let mut m = locked(&self.media);
         let m = &mut *m;
@@ -818,7 +818,7 @@ impl Generation {
         if !m.up || self.is_done() {
             return;
         }
-        let packets = m.packetizer.packetize(sample, frame_ns);
+        let packets = m.packetizer.frame(sample);
         let _ = line.write(
             &peer,
             Instant::now(),
@@ -922,8 +922,6 @@ pub struct Settings {
     pub credentials: Credentials,
     /// The address the peer's socket binds and its host candidate names.
     pub host_ip: IpAddr,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
     /// What the provider is asked again with before each rejoin; `None`
     /// for a session on direct credentials, which rejoins with the ones it
     /// has (Go: `cfg.Refresh == nil`).
@@ -940,7 +938,6 @@ pub struct Settings {
 pub struct Session {
     creds: Mutex<Held>,
     host_ip: IpAddr,
-    frame_ns: i64,
     waits: Waits,
     refresh: Option<Refresh>,
     max_joins: u32,
@@ -1000,7 +997,6 @@ impl Session {
         let session = Arc::new(Self {
             creds: Mutex::new(Held::of(&settings.credentials)),
             host_ip: settings.host_ip,
-            frame_ns: i64::try_from(settings.frame_interval.as_nanos()).unwrap_or(i64::MAX),
             waits: settings.waits,
             refresh: settings.refresh,
             max_joins: settings.max_joins,
@@ -1367,7 +1363,7 @@ impl Stream for Session {
     /// dropped while no line is up, as pion's unbound track does.
     fn write_sample(&self, sample: &[u8]) -> bool {
         if let Some(gen) = self.generation() {
-            gen.write(sample, self.frame_ns);
+            gen.write(sample);
         }
         true
     }
@@ -1440,8 +1436,6 @@ pub struct Join<'a> {
     /// The address ICE host candidates name; none takes the default
     /// route's.
     pub host_ip: Option<IpAddr>,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
     /// The most joins the run may start, rejoins included; 0 is no limit.
     pub max_joins: u32,
 }
@@ -1453,7 +1447,6 @@ impl std::fmt::Debug for Join<'_> {
             .field("via_provider", &self.via_provider)
             .field("name", &self.name)
             .field("host_ip", &self.host_ip)
-            .field("frame_interval", &self.frame_interval)
             .field("max_joins", &self.max_joins)
             .finish_non_exhaustive()
     }
@@ -1500,7 +1493,6 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
     let (session, events) = Session::new(Settings {
         credentials,
         host_ip,
-        frame_interval: j.frame_interval,
         refresh,
         max_joins: j.max_joins,
         waits: Waits::default(),

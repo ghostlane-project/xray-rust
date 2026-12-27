@@ -54,7 +54,6 @@ pub(crate) fn settings(fake: &FakeDion, waits: Waits) -> Settings {
     Settings {
         credentials: fake.credentials(),
         host_ip: LOOPBACK,
-        frame_interval: Duration::from_nanos(16_666_666),
         refresh: Some(fake.refresh()),
         max_joins: 0,
         waits,
@@ -808,7 +807,6 @@ async fn join_goes_through_the_provider_and_hands_the_engine_back() {
         provider_base: Some(fake.api.base.as_str()),
         name: "n",
         host_ip: Some(LOOPBACK),
-        frame_interval: Duration::from_nanos(16_666_666),
         max_joins: 0,
     }))
     .await
@@ -840,7 +838,6 @@ async fn join_with_direct_credentials_asks_nothing_of_the_provider() {
         provider_base: None,
         name: "n",
         host_ip: Some(LOOPBACK),
-        frame_interval: Duration::from_nanos(16_666_666),
         max_joins: 0,
     }))
     .await
@@ -859,7 +856,6 @@ async fn join_with_direct_credentials_asks_nothing_of_the_provider() {
         provider_base: None,
         name: "n",
         host_ip: Some(LOOPBACK),
-        frame_interval: Duration::from_nanos(16_666_666),
         max_joins: 0,
     }))
     .await
@@ -881,7 +877,6 @@ async fn join_budget_is_spent_before_anything_is_asked() {
         provider_base: Some(fake.api.base.as_str()),
         name: "n",
         host_ip: Some(LOOPBACK),
-        frame_interval: Duration::from_nanos(16_666_666),
         max_joins: max,
     };
     // The first join is made: it fails at connect/wss, and spent the one.
@@ -912,7 +907,6 @@ async fn debug_names_no_secret() {
         provider_base: Some("http://127.0.0.1:1"),
         name: "a-name",
         host_ip: None,
-        frame_interval: Duration::from_millis(40),
         max_joins: 3,
     };
     let text = format!("{j:?}");

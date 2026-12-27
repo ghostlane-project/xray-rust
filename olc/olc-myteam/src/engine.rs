@@ -372,8 +372,6 @@ pub struct Settings {
     pub host_ip: IpAddr,
     /// Relayed candidates only.
     pub relay_only: bool,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
     /// The most joins the process may start, rejoins included; 0 is no
     /// limit.
     pub max_joins: u32,
@@ -392,7 +390,6 @@ impl std::fmt::Debug for Settings {
             .field("issue", &self.issue.is_some())
             .field("host_ip", &self.host_ip)
             .field("relay_only", &self.relay_only)
-            .field("frame_interval", &self.frame_interval)
             .field("max_joins", &self.max_joins)
             .field("waits", &self.waits)
             .finish_non_exhaustive()
@@ -717,7 +714,6 @@ pub struct Session {
     issue: Option<Issue>,
     host_ip: IpAddr,
     relay_only: bool,
-    frame_ns: i64,
     max_joins: u32,
     headers: Headers,
     delays: Delays,
@@ -877,13 +873,11 @@ impl Session {
         }
         let (events, news) = mpsc::channel(EVENT_QUEUE);
         let reconnector = Arc::new(Reconnector::new(MAX_RECONNECTS, LIMIT_REASON));
-        let frame_ns = i64::try_from(settings.frame_interval.as_nanos()).unwrap_or(i64::MAX);
         let session = Arc::new(Session {
             creds: Mutex::new(Creds::of(&settings.credentials)),
             issue: settings.issue,
             host_ip: settings.host_ip,
             relay_only: settings.relay_only,
-            frame_ns,
             max_joins: settings.max_joins,
             headers: settings.headers,
             delays: settings.delays,
@@ -1697,7 +1691,7 @@ impl Stream for Session {
         if !media.up {
             return true;
         }
-        let packets = media.packetizer.packetize(sample, self.frame_ns);
+        let packets = media.packetizer.frame(sample);
         let written = negotiation.publish(
             Instant::now(),
             packets.into_iter().map(|p| RtpOut {
@@ -1802,8 +1796,6 @@ pub struct Join<'a> {
     pub relay_only: bool,
     /// The most joins the process may start; 0 is no limit.
     pub max_joins: u32,
-    /// The duration each sample the transport writes stands for.
-    pub frame_interval: Duration,
 }
 
 impl std::fmt::Debug for Join<'_> {
@@ -1816,7 +1808,6 @@ impl std::fmt::Debug for Join<'_> {
             .field("host_ip", &self.host_ip)
             .field("relay_only", &self.relay_only)
             .field("max_joins", &self.max_joins)
-            .field("frame_interval", &self.frame_interval)
             .finish_non_exhaustive()
     }
 }
@@ -1919,7 +1910,6 @@ pub async fn join(join: Join<'_>) -> Result<Joined, Error> {
         issue,
         host_ip,
         relay_only: join.relay_only,
-        frame_interval: join.frame_interval,
         max_joins: join.max_joins,
         headers: Headers::default(),
         delays: Delays::default(),
@@ -2610,7 +2600,6 @@ mod tests {
             issue,
             host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             relay_only: false,
-            frame_interval: Duration::from_millis(16),
             max_joins: 0,
             headers: Headers::default(),
             delays: Delays::default(),
@@ -3569,7 +3558,6 @@ mod tests {
             host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             relay_only: false,
             max_joins: 0,
-            frame_interval: Duration::from_millis(16),
         }
     }
 
@@ -4106,7 +4094,6 @@ mod tests {
                 host_ip: None,
                 relay_only: false,
                 max_joins: 0,
-                frame_interval: Duration::from_millis(16),
             };
             shown.push(format!("{asked:?}"));
             for text in &shown {
@@ -4145,7 +4132,6 @@ mod tests {
                     host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                     relay_only: false,
                     max_joins: 0,
-                    frame_interval: Duration::from_millis(16),
                 }
             }
             let Joined { engine, mut events } = join(asked(&endpoint)).await.unwrap();
@@ -4216,7 +4202,6 @@ mod tests {
                 host_ip: None,
                 relay_only: false,
                 max_joins: 0,
-                frame_interval: Duration::from_millis(16),
             });
             let first = issue().await.unwrap();
             let second = issue().await.unwrap();

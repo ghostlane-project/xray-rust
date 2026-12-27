@@ -9,6 +9,8 @@
 //! sends: the same descriptors, sizes, markers and timestamps. The cuts are
 //! the transport's own ([`crate::alone`]).
 
+use std::time::Duration;
+
 use crate::alone::{append_address_entry, shares, ADDRESS_ENTRY_LEN};
 use crate::wire::{EPOCH_HDR_LEN, TOKEN_OFF};
 
@@ -20,6 +22,11 @@ pub const RTP_HEADER_LEN: usize = 12;
 pub const PAYLOAD_MTU: usize = RTP_OUTBOUND_MTU - RTP_HEADER_LEN;
 /// The video clock.
 pub const CLOCK_RATE: f64 = 90_000.0;
+/// How much later than the one before it a frame says it is (`frameStep`): a
+/// tick of the video clock and a little, so that no two are of one time, and
+/// no more. What a frame carries is wanted at once: a relay that goes by the
+/// stamps hands on at once what is late, and keeps the rest until its time.
+pub const FRAME_STEP: Duration = Duration::from_micros(12);
 
 /// `vp8Payloader`: `codecs.VP8Payloader{EnablePictureID: true}` that cuts a
 /// batch between its entries.
@@ -141,6 +148,12 @@ impl Packetizer {
         Self::new(payloader, rand::random(), rand::random())
     }
 
+    /// The packets of `sample` as the track's next frame, [`FRAME_STEP`]
+    /// before the one after it.
+    pub fn frame(&mut self, sample: &[u8]) -> Vec<RtpPacket> {
+        self.packetize(sample, FRAME_STEP.as_nanos() as i64)
+    }
+
     /// `WriteSample(Sample{Data, Duration})`: the packets of one sample.
     /// An empty sample only moves the timestamp on (`SkipSamples`).
     pub fn packetize(&mut self, sample: &[u8], duration_ns: i64) -> Vec<RtpPacket> {
@@ -227,5 +240,24 @@ mod tests {
             k.timestamp > before,
             "an empty sample still moves the clock"
         );
+    }
+
+    /// An hour of frames, two a tick: each has a time of its own, and all of
+    /// them together take no time to speak of.
+    #[test]
+    fn a_frames_time_is_its_own_and_never_ahead_of_the_clock() {
+        const HOUR: u32 = 2 * 60 * 3600;
+        let mut k = Packetizer::new(Payloader::Vp8(Vp8Payloader::default()), 0, u32::MAX - 9);
+        let (first, mut last) = (k.frame(&[7])[0].timestamp, None);
+        for i in 0..HOUR {
+            let packets = k.frame(&[7; 2000]);
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0].timestamp, packets[1].timestamp, "one frame");
+            let step = packets[0].timestamp.wrapping_sub(last.unwrap_or(first));
+            assert!((1..=2).contains(&step), "frame {i}: {step} ticks on");
+            last = Some(packets[0].timestamp);
+        }
+        let went = f64::from(last.unwrap().wrapping_sub(first)) / CLOCK_RATE;
+        assert!(went < 6.0, "{went} s in an hour");
     }
 }
