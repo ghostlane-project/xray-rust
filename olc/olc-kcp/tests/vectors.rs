@@ -7,7 +7,8 @@
 //!   server, paced-server and phone profiles, at the engine's pin (`OLC_PIN`):
 //!   the interval grew after the port's;
 //! - `vp8/kcp.json` (W31, W33): the packets the engine's KCP writes for a
-//!   fixed script and what a phone-profile receiver answers, ts masked.
+//!   fixed script and what a phone-profile receiver answers, ts masked. At
+//!   both pins: the engine's cuts them shorter and its phone's window is wider.
 
 use std::time::{Duration, Instant};
 
@@ -132,13 +133,31 @@ impl Pair {
     }
 }
 
+/// The settings at the port's pin: a segment as long as an RTP packet and a
+/// phone's window of 512.
+fn at_the_port(window: i32) -> Config {
+    Config {
+        mtu: 1400,
+        ..Config::vp8channel(window, window)
+    }
+}
+
 #[test]
 fn the_engines_segments_and_a_phones_answers() {
-    let v = load("vp8/kcp.json");
+    let phone = Config::vp8channel_constrained();
+    replay(&load("vp8/kcp.json"), at_the_port(4096), at_the_port(512));
+    replay(
+        &load_engine("vp8/kcp.json"),
+        Config::vp8channel(4096, 4096),
+        phone,
+    );
+}
+
+fn replay(v: &Value, server: Config, phone: Config) {
     let start = Instant::now();
     let mut pair = Pair {
-        a: Session::new(Config::vp8channel(4096, 4096), start),
-        b: Session::new(Config::vp8channel_constrained(), start),
+        a: Session::new(server, start),
+        b: Session::new(phone, start),
         now: start,
         rec_a: Vec::new(),
         rec_b: Vec::new(),
@@ -146,12 +165,14 @@ fn the_engines_segments_and_a_phones_answers() {
     let mut first: Option<Vec<u8>> = None;
     let steps = v["steps"].as_array().expect("steps");
     assert_eq!(steps.len(), 6);
+    let mut sent = Vec::new();
     for step in steps {
         let name = step["name"].as_str().unwrap();
         if let Some(msg) = step.get("message") {
             let len = msg["len"].as_u64().unwrap() as usize;
             let seed = msg["seed"].as_u64().unwrap() as u8;
             message::send(&mut pair.a, &pattern(len, seed), pair.now).expect("send");
+            sent.push(len);
         } else if step.get("duplicate_of").is_some() {
             let p = first.clone().expect("the first packet");
             pair.b.input(&p, pair.now);
@@ -191,9 +212,6 @@ fn the_engines_segments_and_a_phones_answers() {
     while let Some(m) = r.next(&mut pair.b).expect("a sane length") {
         got.push(m.len());
     }
-    assert_eq!(
-        got,
-        [5, 3000, 40000, 477 * 1376 - 4],
-        "empty messages are skipped"
-    );
+    sent.retain(|len| *len > 0);
+    assert_eq!(got, sent, "empty messages are skipped");
 }

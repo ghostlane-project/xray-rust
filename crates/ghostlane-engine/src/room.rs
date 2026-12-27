@@ -18,7 +18,7 @@
 //!   "direct_rules": "...",
 //!   "dtls_profile": "chrome",
 //!   "channel": "...",
-//!   "vp8": {"fps": 30, "batch": 64},
+//!   "vp8": {"fps": 60, "batch": 64},
 //!   "debug": false
 //! }
 //! ```
@@ -606,7 +606,7 @@ mod carried {
                 .map_err(at("$.direct_rules"))?;
         }
         if let Some((fps, batch)) = half.vp8 {
-            let (default_fps, default_batch) = (30, 64);
+            let (default_fps, default_batch) = (60, 64);
             let fps = if fps == 0 { default_fps } else { fps };
             let batch = if batch == 0 { default_batch } else { batch };
             runtime.set_vp8_options(fps, batch).map_err(at("$.vp8"))?;

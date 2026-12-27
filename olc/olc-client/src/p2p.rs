@@ -90,10 +90,11 @@ pub const RESEND_AGE: Duration = REORDER_HOLD;
 /// (vp8channel's `carrier.go`, measured 2026-10-11): 1979 packets a second
 /// of 1200 bytes, 594 in 300 ms. The reader (Go's `reorderWindow`,
 /// [`REORDER_WINDOW`]) gives a gap up once 256 packets wait behind it, and
-/// the packets of a frame that is whole do not wait, so it may still ask for
-/// one older than the 257th. That one is not here: on a full lane (43 packets
-/// a frame, sixty a second) the cache is the newest 100 ms, which a resend
-/// asked for within 30 ms leaves to a round trip of 70. pion's responder
+/// packets that can be read by themselves do not wait, so it may still ask for
+/// one older than the 257th. That one is not here: on a full lane (53 packets
+/// a frame, sixty a second) the cache is the newest 80 ms, which a resend
+/// asked for within 30 ms leaves to a round trip of 50. What a relay further
+/// off asks for too late KCP sends again. pion's responder
 /// keeps 1024 by default, the Go engine's phone profile 256
 /// (`interceptors.go`, `constrainedNackResponderSize`), str0m 1000 for 3 s.
 pub const RESEND_PACKETS: usize = REORDER_WINDOW + 1;

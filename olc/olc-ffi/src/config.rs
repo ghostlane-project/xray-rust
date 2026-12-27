@@ -55,7 +55,7 @@ pub const DEFAULT_SOCKS_HOST: &str = "127.0.0.1";
 /// `defaultSOCKSPort`.
 pub const DEFAULT_SOCKS_PORT: u16 = 1080;
 /// `defaultVP8FPS`, `defaultVP8BatchSize`.
-pub const DEFAULT_VP8: (i64, i64) = (30, 64);
+pub const DEFAULT_VP8: (i64, i64) = (60, 64);
 /// `minTrafficPayloadSize`.
 pub const MIN_TRAFFIC_PAYLOAD: i64 = 53;
 /// The DTLS profiles accepted (`engine.ValidateDTLSProfile`): empty or

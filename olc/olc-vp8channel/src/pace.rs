@@ -97,16 +97,6 @@ impl Pace {
         true
     }
 
-    /// `cutTo`: caps the lane at what was delivered. Go reads `monoNow()`
-    /// inside; the caller's `now` is the same instant within the flush.
-    pub fn cut_to(&mut self, delivered: f64, now: i64) {
-        self.rate = delivered.max(MIN_PACE_RATE);
-        self.credit = 0.0;
-        self.credit_at = now;
-        self.held = false;
-        self.grown_at = now;
-    }
-
     /// `grow`: a quarter up after a whole interval in which the cap held
     /// data back, lifted at `full`; reports whether the cap changed.
     pub fn grow(&mut self, now: i64, every: i64, full: f64) -> bool {

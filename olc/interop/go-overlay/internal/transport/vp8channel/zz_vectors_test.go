@@ -178,8 +178,8 @@ func zzPump(t *testing.T, stop <-chan struct{}, out <-chan *packetBuffer, rec *z
 // W31 (and W33 on the stream): the segments the engine's KCP writes for a
 // fixed script, and what a receiver with the phone's windows answers, with
 // the two pumped to each other at once. A is startKCP itself, server
-// profile; B is zzBareKCP with the phone's 512/512 and never read, so its
-// window closes. ts is masked (kcp-go stamps the wall clock); everything
+// profile; B is zzBareKCP with the phone's windows and never read, so its
+// own closes. ts is masked (kcp-go stamps the wall clock); everything
 // else is the bytes.
 func zzKCPSegmentVectors(t *testing.T) {
 	t.Helper()
@@ -247,18 +247,26 @@ func zzKCPSegmentVectors(t *testing.T) {
 		dup   bool                   // B gets A's first packet again
 		fixed time.Duration          // a fixed wait instead of the quiet one
 	}
-	// B's queue holds 1 + 3 + 1 + 30 = 35 segments before "fill", whose one
-	// message is 477 segments (656,348 + 4 bytes = 477 × 1376): B's window
-	// closes, A probes once 500 ms later, B answers. The next probe is due
-	// 750 ms after that one, so 900 ms catches exactly one.
+	// "fill" is one message of as many segments as B's queue still holds: its
+	// window closes, A probes once 500 ms later, B answers. The next probe is
+	// due 750 ms after that one, so 900 ms catches exactly one.
+	const mss = kcpMTU - 24
 	steps := []step{
 		{name: "hello", msg: &zzvectors.PatternSpec{Len: 5, Seed: 1}},
 		{name: "three_segments", msg: &zzvectors.PatternSpec{Len: 3000, Seed: 2}},
 		{name: "empty", msg: &zzvectors.PatternSpec{Len: 0, Seed: 3}},
-		{name: "thirty_segments", msg: &zzvectors.PatternSpec{Len: 40000, Seed: 4}},
+		{name: "many_segments", msg: &zzvectors.PatternSpec{Len: 40000, Seed: 4}},
 		{name: "duplicate", dup: true},
-		{name: "fill", msg: &zzvectors.PatternSpec{Len: 477*1376 - kcpLenPrefix, Seed: 5}, fixed: 900 * time.Millisecond},
 	}
+	left := kcpConstrainedRcvWnd
+	for _, s := range steps {
+		if s.msg != nil {
+			left -= (s.msg.Len + kcpLenPrefix + mss - 1) / mss
+		}
+	}
+	steps = append(steps, step{
+		name: "fill", msg: &zzvectors.PatternSpec{Len: left*mss - kcpLenPrefix, Seed: 5}, fixed: 900 * time.Millisecond,
+	})
 	var first []byte
 	var out []map[string]any
 	for _, s := range steps {
@@ -289,14 +297,13 @@ func zzKCPSegmentVectors(t *testing.T) {
 		}
 		out = append(out, entry)
 	}
-	zzvectors.Write(t, "vp8/kcp.json", "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
+	zzvectors.WriteEngine(t, "vp8/kcp.json", "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
 		[]string{
-			"internal/transport/vp8channel/kcp.go:59,66,113-118,138-190,236-256",
-			"internal/transport/vp8channel/kcpconn.go:180-205,335-352",
+			"internal/transport/vp8channel/kcp.go", "internal/transport/vp8channel/kcpconn.go",
 			"kcp-go/v5@v5.6.72/kcp.go", "kcp-go/v5@v5.6.72/sess.go:366-451,970-1121",
 		}, map[string]any{
 			"a":     "startKCP, server profile (4096/4096)",
-			"b":     "startKCP's phone profile (512/512) without its read loop",
+			"b":     "startKCP's phone profile without its read loop",
 			"steps": out,
 		})
 }

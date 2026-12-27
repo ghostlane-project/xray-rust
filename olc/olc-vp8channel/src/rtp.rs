@@ -6,7 +6,11 @@
 //! packetizer (`rtp@v1.10.2/packetizer.go`) and the VP8 payloader with
 //! picture ids on (`codecs/vp8_packet.go`, `mediaengine.go:826`), so the RTP
 //! packets the Rust client hands its WebRTC stack are the ones a Go client
-//! sends: the same descriptors, sizes, markers and timestamps.
+//! sends: the same descriptors, sizes, markers and timestamps. The cuts are
+//! the transport's own ([`crate::alone`]).
+
+use crate::alone::{append_address_entry, shares, ADDRESS_ENTRY_LEN};
+use crate::wire::{EPOCH_HDR_LEN, TOKEN_OFF};
 
 /// `rtpOutboundMTU` (`webrtc/v4 constants.go:41`).
 pub const RTP_OUTBOUND_MTU: usize = 1200;
@@ -17,7 +21,8 @@ pub const PAYLOAD_MTU: usize = RTP_OUTBOUND_MTU - RTP_HEADER_LEN;
 /// The video clock.
 pub const CLOCK_RATE: f64 = 90_000.0;
 
-/// `codecs.VP8Payloader{EnablePictureID: true}`.
+/// `vp8Payloader`: `codecs.VP8Payloader{EnablePictureID: true}` that cuts a
+/// batch between its entries.
 #[derive(Debug, Clone, Default)]
 pub struct Vp8Payloader {
     picture_id: u16,
@@ -41,52 +46,36 @@ impl Vp8Payloader {
     /// `Payload`: picture id 0 has no id at all (a 1-byte descriptor), 1-127
     /// a 7-bit one (3 bytes), from 128 a 15-bit one (4 bytes); S on the
     /// first packet. The id moves on after every sample.
-    pub fn payload(&mut self, mtu: usize, payload: &[u8]) -> Vec<Vec<u8>> {
-        let header = match self.picture_id {
-            0 => 1,
-            1..=127 => 3,
-            _ => 4,
+    pub fn payload(&mut self, mtu: usize, sample: &[u8]) -> Vec<Vec<u8>> {
+        let [hi, lo] = self.picture_id.to_be_bytes();
+        let descriptor: &[u8] = match self.picture_id {
+            0 => &[0],
+            1..=127 => &[0x80, 0x80, lo],
+            _ => &[0x80, 0x80, 0x80 | hi, lo],
         };
-        let max_fragment = mtu.saturating_sub(header);
-        let mut out = Vec::new();
-        if max_fragment.min(payload.len()) == 0 {
+        let room = mtu.saturating_sub(descriptor.len());
+        if room.min(sample.len()) == 0 {
             // Go returns before moving the picture id on.
-            return out;
-        }
-        let mut rest = payload;
-        let mut first = true;
-        while !rest.is_empty() {
-            let n = max_fragment.min(rest.len());
-            let mut pkt = vec![0u8; header + n];
-            if first {
-                pkt[0] = 0x10;
-                first = false;
-            }
-            match header {
-                3 => {
-                    pkt[0] |= 0x80;
-                    pkt[1] |= 0x80;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let id = (self.picture_id & 0x7f) as u8;
-                    pkt[2] |= id;
-                }
-                4 => {
-                    pkt[0] |= 0x80;
-                    pkt[1] |= 0x80;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let hi = ((self.picture_id >> 8) & 0x7f) as u8;
-                    pkt[2] |= 0x80 | hi;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let lo = (self.picture_id & 0xff) as u8;
-                    pkt[3] |= lo;
-                }
-                _ => {}
-            }
-            pkt[header..].copy_from_slice(&rest[..n]);
-            out.push(pkt);
-            rest = &rest[n..];
+            return Vec::new();
         }
         self.picture_id = (self.picture_id + 1) & 0x7fff;
+        let batch = EPOCH_HDR_LEN.min(sample.len())..sample.len();
+        let (ends, alone) = shares(sample, batch, room, room);
+        let mut out = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for end in ends {
+            let len = descriptor.len() + ADDRESS_ENTRY_LEN + end - start;
+            let mut pkt = Vec::with_capacity(len);
+            pkt.extend_from_slice(descriptor);
+            if start == 0 {
+                pkt[0] |= 0x10;
+            } else if alone {
+                append_address_entry(&mut pkt, &sample[TOKEN_OFF..EPOCH_HDR_LEN]);
+            }
+            pkt.extend_from_slice(&sample[start..end]);
+            out.push(pkt);
+            start = end;
+        }
         out
     }
 }

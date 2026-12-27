@@ -42,9 +42,9 @@
 //! - output queue: `<= B` packets of at most `mtu` bytes;
 //! - the read buffer: `max(1500, largest segment)`.
 //!
-//! vp8channel's phone profile (W = R = 512, writes of at most 4 + 61,440
-//! bytes, M = 45, B = 2048, mtu 1400): `(556 + 1023) × 1476` = 2.33 MB of
-//! segments and 2.87 MB of output queue at the worst. Go's are the same
+//! vp8channel's phone profile (W = R = 1024, writes of at most 4 + 61,440
+//! bytes, M = 56, B = 2048, mtu 1136): `(1079 + 2047) × 1476` = 4.61 MB of
+//! segments and 2.33 MB of output queue at the worst. Go's are the same
 //! counts (its buffers are 1500 bytes). The windows are what the peer reads
 //! (`wnd` in every segment), so they stay Go's; see [`Session::stats`] for
 //! what a run actually held.
@@ -100,8 +100,9 @@ pub struct Config {
 impl Config {
     /// vp8channel's `kcpConvID` (`vp8channel/kcp.go:59`).
     pub const VP8CHANNEL_CONV: u32 = 0xC0FF_EE01;
-    /// vp8channel's `kcpMTU` (`vp8channel/kcp.go:66`): mss 1376.
-    pub const VP8CHANNEL_MTU: i32 = 1400;
+    /// vp8channel's `kcpMTU` (`vp8channel/kcp.go`): mss 1112, so that an RTP
+    /// packet takes one KCP packet whole and can be read by itself.
+    pub const VP8CHANNEL_MTU: i32 = 1136;
 
     /// vp8channel's `kcpInterval` (`vp8channel/kcp.go`), ms: the least KCP adds
     /// to the smoothed round trip before it takes a segment for lost.
@@ -124,10 +125,10 @@ impl Config {
 
     /// What `startKCPAcks` sets (`vp8channel/kcp.go`):
     /// `SetNoDelay(1, kcpInterval, 2, 1)`, the windows given,
-    /// MTU 1400, stream mode, ACK no-delay, no write delay.
+    /// [`Self::VP8CHANNEL_MTU`], stream mode, ACK no-delay, no write delay.
     ///
-    /// The windows are the host profile's (`vp8channel/kcp.go:17-36,76-106`):
-    /// the phone (constrained) profile is 512/512, a server's 4096/4096,
+    /// The windows are the host profile's (`vp8channel/kcp.go`): the phone
+    /// (constrained) profile is 1024/1024, a server's 4096/4096,
     /// and a paced writer's send window 512.
     #[must_use]
     pub fn vp8channel(snd_wnd: i32, rcv_wnd: i32) -> Self {
@@ -150,7 +151,7 @@ impl Config {
     /// The phone profile (`kcpConstrainedSndWnd`, `kcpConstrainedRcvWnd`).
     #[must_use]
     pub fn vp8channel_constrained() -> Self {
-        Self::vp8channel(512, 512)
+        Self::vp8channel(1024, 1024)
     }
 }
 

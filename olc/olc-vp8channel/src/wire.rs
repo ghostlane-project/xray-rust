@@ -45,8 +45,12 @@ pub const BATCH_LEN_LEN: usize = 2;
 /// `defaultMaxPayloadSize` (`transport.go:56`): the largest sample.
 pub const MAX_PAYLOAD_SIZE: usize = 60 * 1024;
 
-/// `kcpMTU` (`kcp.go:66`): the KCP packet size, mss 1376.
-pub const KCP_MTU: usize = 1400;
+/// `kcpMTU` (`kcp.go`): the KCP packet size, mss 1112. A frame's first RTP
+/// packet takes one behind the epoch header, and so does every other behind
+/// the frame's address ([`crate::alone`]): of pion's 1200 bytes 12 are the RTP
+/// header and up to 4 the payload descriptor, and a batch adds 6 to the packet
+/// and 40 in front of the first.
+pub const KCP_MTU: usize = 1136;
 /// `wireCRCLen` (`kcpconn.go:23`): the CRC-32C trailer of a KCP packet.
 pub const WIRE_CRC_LEN: usize = 4;
 

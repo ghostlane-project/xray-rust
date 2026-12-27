@@ -4,7 +4,8 @@
 //
 // Golden vectors of vp8channel's wire for the Rust port (olc/interop in the
 // xray-rust fork): W24-W30 under vp8/, W34-W35 under vp9/, W36 (what pion
-// makes of a sample) in vp8/rtp.json. An overlay file: regen.sh copies it
+// makes of a sample) in vp8/rtp.json, the packets that are read alone in
+// vp8/alone.json. An overlay file: regen.sh copies it
 // into a clean checkout of the pin. Nothing here reads the clock into a
 // vector or is random, so two runs write the same bytes.
 
@@ -49,6 +50,7 @@ func zzWireVectors(t *testing.T) {
 	zzInboundVectors(t)
 	zzVP9Vectors(t)
 	zzRTPVectors(t)
+	zzAloneVectors(t)
 	zzReaderVectors(t)
 }
 
@@ -795,5 +797,88 @@ func zzRTPVectors(t *testing.T) {
 			"sizes":        sizes,
 			"tracks":       tracks,
 			"vp9_keyframe": map[string]any{"picture_id": 0x1234, "seq": 100, "timestamp": 1000, "packets": vp9Pkts},
+		})
+}
+
+// zzAloneVectors: how a batch is cut into RTP packets that are read alone
+// (alone.go), and what a reader makes of each of them with none of the others.
+func zzAloneVectors(t *testing.T) {
+	t.Helper()
+	tok := bindingToken(zzChannel)
+	times := func(n, count int) []int {
+		lens := make([]int, count)
+		for i := range lens {
+			lens[i] = n
+		}
+		return lens
+	}
+	cases := []struct {
+		name      string
+		datagrams bool
+		keyframe  bool
+		lens      []int
+	}{
+		{name: "full", lens: times(kcpMTU, 53)},
+		{name: "answers_first", lens: append(times(48, 9), times(kcpMTU, 12)...)},
+		{name: "every_size", lens: []int{24, 1136, 500, 636, 700, 400, 1100, 30, 30, 1135, 24, 24, 24, 1112}},
+		{name: "one", lens: []int{kcpMTU}},
+		{name: "one_answer", lens: []int{24}},
+		{name: "too_long_for_a_packet", lens: []int{48, 1136, 1400, 48}},
+		{name: "too_long_and_first", lens: []int{1400, 48}},
+		{name: "none"},
+		{name: "keyframe", keyframe: true, lens: []int{48, 1136, 1136}},
+		{name: "keyframe_short", keyframe: true, lens: []int{24}},
+		{name: "datagrams", datagrams: true, lens: []int{1130, 40, 900, 1000, 1, 1, 1101, 0, 60}},
+	}
+	out := make([]map[string]any, 0, 2*len(cases))
+	for i, c := range cases {
+		entries := make([][]byte, 0, len(c.lens))
+		specs := make([]zzvectors.PatternSpec, 0, len(c.lens))
+		for k, n := range c.lens {
+			spec := zzvectors.PatternSpec{Len: n, Seed: byte(i*16 + k)} //nolint:gosec // G115: a seed
+			specs = append(specs, spec)
+			if c.datagrams {
+				entries = append(entries, append(append([]byte(nil), datagramMagic[:]...), zzvectors.Pattern(n, spec.Seed)...))
+			} else {
+				entries = append(entries, zzKCPPacket(n, spec.Seed))
+			}
+		}
+		magic := kcpBatchMagic
+		if c.datagrams {
+			magic = datagramBatchMagic
+		}
+		frame := zzFrame(tok, zzPeer, zzLocal, zzBatch(magic, entries...))
+		const id = 0x1234
+		for _, vp9 := range []bool{false, true} {
+			var pkts [][]byte
+			var read func(*rtp.Packet) []byte
+			if vp9 {
+				pkts = (&vp9Payloader{pictureID: id}).Payload(1188, vp9Dress(nil, frame, c.keyframe))
+				read = func(p *rtp.Packet) []byte { return (&vp9FrameState{}).processRTPPacket(p) }
+			} else {
+				pkts = (&vp8Payloader{pictureID: id}).Payload(1188, frame)
+				read = func(p *rtp.Packet) []byte { return (&vp8FrameState{}).processRTPPacket(p) }
+			}
+			alone := make([]any, 0, len(pkts))
+			for k, p := range pkts {
+				got := read(&rtp.Packet{Header: rtp.Header{Marker: k == len(pkts)-1}, Payload: p})
+				if got == nil {
+					alone = append(alone, nil)
+				} else {
+					alone = append(alone, zzBytes(got))
+				}
+			}
+			out = append(out, map[string]any{
+				"name": c.name, "vp9": vp9, "keyframe": c.keyframe, "datagrams": c.datagrams, "entries": specs,
+				"packets": zzPacketsDigest(pkts), "alone": alone,
+			})
+		}
+	}
+	zzvectors.WriteEngine(t, "vp8/alone.json", zzWireGen,
+		[]string{
+			"internal/transport/vp8channel/alone.go", "internal/transport/vp8channel/carrier.go",
+			"internal/transport/vp8channel/rtp_reader.go",
+		}, map[string]any{
+			"token": tok, "src": zzPeer, "dst": zzLocal, "picture_id": 0x1234, "payload_mtu": 1188, "cases": out,
 		})
 }

@@ -202,7 +202,7 @@ def main():
         if cfg.get(field):
             room.setdefault("socks", {})[name] = cfg[field]
     if cfg.get("vp8_fps") or cfg.get("vp8_batch"):
-        room["vp8"] = {"fps": cfg.get("vp8_fps") or 30, "batch": cfg.get("vp8_batch") or 64}
+        room["vp8"] = {"fps": cfg.get("vp8_fps") or 60, "batch": cfg.get("vp8_batch") or 64}
     # The namespace leg: the fake's sockets stay on this host's loopback,
     # the engine's leave by the named interface. Only the tests set these.
     host = os.environ.get("OLC_ENGINE_HOST")

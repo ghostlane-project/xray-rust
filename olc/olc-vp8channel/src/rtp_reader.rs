@@ -13,13 +13,20 @@
 //! ordered packets into frames in the transport's layout for
 //! [`crate::Channel::handle_incoming_frame`].
 //!
-//! Order is owed to the packets of one frame and not to the frames: each one
-//! carries whole KCP packets, and KCP puts them in order itself. So a frame
+//! Order is owed to the packets of one frame and not to the frames: what they
+//! carry are whole KCP packets, and KCP puts them in order itself. So a frame
 //! that is whole behind a gap is handed on at once ([`Place::Ahead`]), and
 //! the gap stays open for the packet it is missing. With every frame waiting
 //! for the lost one's repair, whatever was in flight came a repair late: more
 //! than the far end's KCP waits for an answer, so it sent the whole flight
 //! again.
+//!
+//! A packet that is read alone ([`crate::alone`]) needs no others, but its
+//! frame was sent in one go, and one missing in front of it may only have been
+//! overtaken: it waits until the next frame begins. The far end's KCP takes a
+//! packet for lost once later ones are answered before it: with nothing
+//! waiting, a way that shuffles each frame within a millisecond had a fifth of
+//! a full lane sent twice, and it carried 15 Mbit/s of its 28.
 //!
 //! Memory, where Go has a collector: every buffer here is allocated at a
 //! size that is its bound, never by a vector's doubling, so what a reader
@@ -34,16 +41,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::alone::{first_reads_alone, opens_with_address, read_alone};
 use crate::channel::Carrier;
 use crate::vp9;
 use crate::wire::{EPOCH_HDR_LEN, MAX_PAYLOAD_SIZE};
 
 /// `reorderWindow`: places held behind a gap before it is given up: a packet
-/// has one, and so has a run of them whose frames were handed on. The packets
-/// that wait are those of the frames other gaps broke, so on a full lane (43
-/// packets a frame, sixty a second) the places last some 210 ms where a
-/// packet in a hundred is lost and some 110 ms where three are; below that
-/// [`REORDER_HOLD`] is what ends a gap.
+/// has one, and so has a run of them that were handed on. What takes places
+/// are the packets of frames that have to be put together and that other gaps
+/// broke; packets that are read alone ([`crate::alone`]) are handed on when
+/// the next frame begins, and [`REORDER_HOLD`] is what ends a gap among them.
 pub const REORDER_WINDOW: usize = 256;
 /// `reorderHold`: how long a gap may hold packets back.
 pub const REORDER_HOLD: Duration = Duration::from_millis(300);
@@ -166,21 +173,42 @@ pub struct Received {
 pub enum Place {
     /// At the position: the one after the last.
     Next,
-    /// Behind a gap, in a frame that is whole. The frame with the gap may be
-    /// half built, so these go to an assembler of their own.
+    /// Behind a gap, read alone or in a frame that is whole. The frame with
+    /// the gap may be half built, so these go to an assembler of their own.
     Ahead,
 }
 
-/// Whether a packet opens a frame and whether it ends one (`edges`).
-type Edges = fn(&Received) -> (bool, bool);
+/// `frameEdges`: what a packet is to its frame: whether it opens it, whether
+/// it ends it, and whether it can be read alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FrameEdges {
+    opens: bool,
+    ends: bool,
+    alone: bool,
+}
+
+impl FrameEdges {
+    /// Of a packet whose payload descriptor cannot be read.
+    fn unread(pkt: &Received) -> Self {
+        Self {
+            ends: pkt.marker,
+            ..Self::default()
+        }
+    }
+}
+
+/// What reads them off a carrier's packet (`edges`).
+type Edges = fn(&Received) -> FrameEdges;
 
 /// `heldPacket`: a packet behind a gap or, with a `run`, the place of that
 /// many of them that were handed on: what comes for it again is dropped, and
-/// the position steps over it once it gets there.
+/// the position steps over it once it gets there. Of the edges a run keeps
+/// whether a frame opens in it.
 #[derive(Debug, Default)]
 struct Held {
     pkt: Received,
     run: u16,
+    edges: FrameEdges,
     /// When the gap in front of it was noticed.
     since: Option<Instant>,
 }
@@ -198,7 +226,7 @@ impl Held {
 }
 
 /// `reorderBuffer`: restores sequence order before assembly, so an SFU's
-/// reordering is not taken for loss (olcrtc#95), and hands on what is whole
+/// reordering is not taken for loss (olcrtc#95), and hands on what can be read
 /// behind a gap.
 #[derive(Debug, Default)]
 pub struct ReorderBuffer {
@@ -250,8 +278,8 @@ impl ReorderBuffer {
     }
 
     /// `push`: holds the packet (a copy) and delivers, in order, every packet
-    /// that is now next, and before them those of the frame it made whole
-    /// behind a gap. One older than the position, or handed on before, is
+    /// that is now next, and before them those it lets through behind a gap.
+    /// One older than the position, or handed on before, is
     /// dropped; a full window or a gap older than [`REORDER_HOLD`] goes on
     /// from the oldest held.
     pub fn push(
@@ -281,10 +309,12 @@ impl ReorderBuffer {
             return;
         }
         let pkt = self.copy(seq, marker, payload_type, payload);
+        let edges = self.edges.filter(|_| seq != next).map(|of| of(&pkt));
         if same {
             // The same number again: the later copy takes its place.
             at -= 1;
             let old = std::mem::replace(&mut self.held[at].pkt, pkt);
+            self.held[at].edges = edges.unwrap_or_default();
             self.recycle(old);
         } else {
             // A repair is in front of others: its gap is as old as it was.
@@ -292,10 +322,16 @@ impl ReorderBuffer {
             if self.held.len() == self.held.capacity() {
                 self.held.reserve_exact(more_slots(self.held.len()));
             }
-            self.held.insert(at, Held { pkt, run: 0, since });
+            let held = Held {
+                pkt,
+                run: 0,
+                edges: edges.unwrap_or_default(),
+                since,
+            };
+            self.held.insert(at, held);
         }
-        if let (Some(edges), true) = (self.edges, seq != self.next_seq) {
-            self.pass_on(at, edges, deliver);
+        if edges.is_some() {
+            self.pass_on(at, deliver);
         }
         self.drain(deliver);
         while let Some(h) = self.held.front() {
@@ -331,46 +367,101 @@ impl ReorderBuffer {
         pkt
     }
 
-    /// `passOn`: hands on the frame that the packet at `at` made whole,
-    /// whatever is missing in front of it.
-    fn pass_on(&mut self, at: usize, edges: Edges, deliver: &mut dyn FnMut(&Received, Place)) {
-        let Some((first, last)) = self.whole_frame(at, edges) else {
+    /// `passOn`: hands on what the packet at `at` lets through, whatever is
+    /// missing in front of it: the frame that is whole with it, or the packet
+    /// itself if it is read alone, and with it those that waited for it.
+    fn pass_on(&mut self, mut at: usize, deliver: &mut dyn FnMut(&Received, Place)) {
+        if self.held[at].edges.opens {
+            at = self.release(at, deliver);
+        }
+        if let Some((first, last)) = self.whole_frame(at) {
+            self.hand_on(first, last, deliver);
             return;
-        };
-        // Runs side by side are one.
-        let before = first > 0 && self.held[first - 1].run != 0 && self.adjoins(first);
-        let after = self.held.get(last + 1).is_some_and(|h| h.run != 0) && self.adjoins(last + 1);
-        let mut run = 0;
+        }
+        if self.held[at].edges.opens && !self.held[at].edges.alone {
+            at += 1; // it stays, and is what the next one may have waited for
+        }
+        while self.held.get(at).is_some_and(|h| h.edges.alone) && !self.waits(at) {
+            at = self.hand_on(at, at, deliver) + 1;
+        }
+    }
+
+    /// `release`: hands on the packets in front of `at` that waited for others
+    /// of their frames: a later frame has begun, so what is still missing from
+    /// theirs is lost. Returns where the one at `at` is then.
+    fn release(&mut self, mut at: usize, deliver: &mut dyn FnMut(&Received, Place)) -> usize {
+        let mut i = 0;
+        while i < at {
+            if self.held[i].edges.alone {
+                let behind = self.held.len() - at;
+                i = self.hand_on(i, i, deliver);
+                at = self.held.len() - behind;
+            }
+            i += 1;
+        }
+        at
+    }
+
+    /// `waits`: the packet at `at` may only have overtaken others of its
+    /// frame: something is missing between it and the frame's start, and no
+    /// later frame has begun.
+    fn waits(&self, mut at: usize) -> bool {
+        if self.held.range(at + 1..).any(|h| h.edges.opens) {
+            return false;
+        }
+        while !self.held[at].edges.opens {
+            if at == 0 || !self.adjoins(at) {
+                return true;
+            }
+            at -= 1;
+        }
+        false
+    }
+
+    /// `handOn`: hands on the packets held from `first` to `last`. Returns
+    /// where the run is that stands for them.
+    fn hand_on(
+        &mut self,
+        first: usize,
+        last: usize,
+        deliver: &mut dyn FnMut(&Received, Place),
+    ) -> usize {
         for i in first..=last {
             let seq = self.held[i].pkt.seq;
             let pkt = std::mem::take(&mut self.held[i].pkt);
             deliver(&pkt, Place::Ahead);
             self.recycle(pkt);
             self.held[i].pkt.seq = seq;
-            run += 1;
         }
+        // Runs side by side are one.
+        let before = first > 0 && self.held[first - 1].run != 0 && self.adjoins(first);
+        let after = self.held.get(last + 1).is_some_and(|h| h.run != 0) && self.adjoins(last + 1);
         let (first, last) = (first - usize::from(before), last + usize::from(after));
-        if before {
-            run += self.held[first].run;
+        let (mut run, mut opens) = (0, false);
+        for h in self.held.range(first..=last) {
+            run += h.count();
+            opens |= h.edges.opens;
         }
-        if after {
-            run += self.held[last].run;
-        }
-        self.held[first].run = run;
         self.held.drain(first + 1..=last);
+        self.held[first].run = run;
+        self.held[first].edges = FrameEdges {
+            opens,
+            ..FrameEdges::default()
+        };
+        first
     }
 
     /// `wholeFrame`: from where to where the frame is held that the packet
     /// at `at` is of; none while a part of it is missing.
-    fn whole_frame(&self, at: usize, edges: Edges) -> Option<(usize, usize)> {
+    fn whole_frame(&self, at: usize) -> Option<(usize, usize)> {
         let (mut first, mut last) = (at, at);
-        while !edges(&self.held[last].pkt).1 {
+        while !self.held[last].edges.ends {
             last += 1;
             if last == self.held.len() || !self.follows(last) {
                 return None;
             }
         }
-        while !edges(&self.held[first].pkt).0 {
+        while !self.held[first].edges.opens {
             if first == 0 || !self.follows(first) {
                 return None;
             }
@@ -506,6 +597,15 @@ impl FrameBuf {
         self.0.extend_from_slice(body);
     }
 
+    /// The frame of `parts` in place of what it held.
+    fn set(&mut self, parts: [&[u8]; 4]) -> &[u8] {
+        self.clear();
+        for part in parts {
+            self.extend(part);
+        }
+        &self.0
+    }
+
     /// Empties it; a buffer larger than [`FRAME_KEPT`] is released.
     fn clear(&mut self) {
         if self.0.capacity() > FRAME_KEPT {
@@ -516,9 +616,10 @@ impl FrameBuf {
     }
 }
 
-/// `vp8FrameState`: the packets of one VP8 track into frames. A sequence
-/// gap or a bad descriptor drops the frame being built; S starts one; the
-/// marker ends it; a frame shorter than an epoch header is not one.
+/// `vp8FrameState`: the packets of one VP8 track into frames. A packet that is
+/// read alone is one by itself. A sequence gap or a bad descriptor drops the
+/// frame being built; S starts one; the marker ends it; a frame shorter than
+/// an epoch header is not one.
 #[derive(Debug, Default)]
 pub struct Vp8Assembler {
     /// The frame being built while `valid`; otherwise the last one handed
@@ -550,9 +651,9 @@ impl Vp8Assembler {
         self.buf.clear();
     }
 
-    /// `processRTPPacket`: a whole frame when `pkt` ends one. Go swaps the
-    /// frame into a second buffer to hand it out; here it stays in the one
-    /// buffer until it is released or the next packet comes.
+    /// `processRTPPacket`: a frame when `pkt` ends one or can be read alone. Go
+    /// swaps the frame into a second buffer to hand it out; here it stays in
+    /// the one buffer until it is released or the next packet comes.
     pub fn process(&mut self, pkt: &Received) -> Option<&[u8]> {
         self.release();
         if self.have_last && pkt.seq != self.last_seq.wrapping_add(1) {
@@ -564,6 +665,11 @@ impl Vp8Assembler {
             self.drop_frame();
             return None;
         };
+        let body = &pkt.payload[hdr..];
+        if let Some(parts) = read_alone(body) {
+            self.valid = false;
+            return Some(self.buf.set(parts));
+        }
         if start {
             self.buf.clear();
             self.valid = true;
@@ -571,14 +677,13 @@ impl Vp8Assembler {
         if !self.valid {
             return None;
         }
-        let body = &pkt.payload[hdr..];
         if !self.buf.takes(body.len()) {
             self.drop_frame();
             return None;
         }
         self.buf.extend(body);
         if !pkt.marker {
-            return None;
+            return (start && first_reads_alone(body)).then_some(self.buf.0.as_slice());
         }
         self.valid = false;
         (self.buf.0.len() >= EPOCH_HDR_LEN).then_some(self.buf.0.as_slice())
@@ -727,6 +832,14 @@ impl Vp9Assembler {
             self.drop_frame();
             return None;
         };
+        let body = &pkt.payload[d.len..];
+        let last = d.end || pkt.marker;
+        // The sample's trailer is not of the batch.
+        let trailer = if last { vp9::TRAILER_LEN } else { 0 };
+        if let Some(parts) = read_alone(&body[..body.len().saturating_sub(trailer)]) {
+            self.valid = false;
+            return Some(self.buf.set(parts));
+        }
         if d.begin {
             self.buf.clear();
             self.valid = true;
@@ -734,14 +847,16 @@ impl Vp9Assembler {
         if !self.valid {
             return None;
         }
-        let body = &pkt.payload[d.len..];
         if !self.buf.takes(body.len()) {
             self.drop_frame();
             return None;
         }
         self.buf.extend(body);
-        if !d.end && !pkt.marker {
-            return None;
+        if !last {
+            if !d.begin {
+                return None;
+            }
+            return vp9::first_share(&self.buf.0).filter(|first| first_reads_alone(first));
         }
         self.valid = false;
         vp9::undress(&self.buf.0)
@@ -809,14 +924,27 @@ impl Assembler {
     fn edges(&self) -> Edges {
         match self {
             Self::Vp8(_) => |pkt| {
-                (
-                    pkt.payload.first().is_some_and(|b| b & 0x10 != 0),
-                    pkt.marker,
-                )
+                let Some((opens, len)) = vp8_descriptor(&pkt.payload) else {
+                    return FrameEdges::unread(pkt);
+                };
+                let share = &pkt.payload[len..];
+                FrameEdges {
+                    opens,
+                    ends: pkt.marker,
+                    alone: opens_with_address(share) || opens && first_reads_alone(share),
+                }
             },
             Self::Vp9(_) => |pkt| {
-                let first = pkt.payload.first().copied().unwrap_or_default();
-                (first & 0x08 != 0, first & 0x04 != 0 || pkt.marker)
+                let Some(d) = vp9_descriptor(&pkt.payload, &mut 0) else {
+                    return FrameEdges::unread(pkt);
+                };
+                let share = &pkt.payload[d.len..];
+                let first = || vp9::first_share(share).is_some_and(first_reads_alone);
+                FrameEdges {
+                    opens: d.begin,
+                    ends: d.end || pkt.marker,
+                    alone: opens_with_address(share) || d.begin && first(),
+                }
             },
         }
     }

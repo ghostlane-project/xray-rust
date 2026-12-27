@@ -32,9 +32,10 @@ use std::time::{Duration, Instant};
 use olc_kcp::kcp::IKCP_WND_RCV;
 use olc_kcp::{link, message, Config as KcpConfig, Session};
 
-use crate::frames::{stamps_of, DeliveryTrack};
-use crate::segment::{answers, pushes, window};
-use crate::wire::{EpochHeader, EPOCH_HDR_LEN, WIRE_CRC_LEN};
+use crate::channel::{KCP_CONSTRAINED_WND, KCP_OLD_PEER_RCV_WND};
+use crate::frames::{stamps_of, Delivery, DeliveryTrack};
+use crate::segment::{answers, ours, pushes, window};
+use crate::wire::{EpochHeader, EPOCH_HDR_LEN, KCP_MTU, WIRE_CRC_LEN};
 
 /// `outboundQueueSize`: data packets waiting for the writer (server profile).
 pub const OUTBOUND_QUEUE: usize = 1536;
@@ -119,16 +120,63 @@ pub struct Conn {
     /// segments; 0 until it has said anything. A narrower one says how much
     /// of it is taken just then.
     pub peer_window: usize,
+    /// `longest`: the longest packet the peer has sent, in bytes, which says
+    /// whether it has these lanes.
+    longest: usize,
+    /// The window the peer is named goes by that (`named`).
+    names_by_peer: bool,
 }
 
 /// `IKCP_WND_RCV`: what KCP takes the peer's window for until it names it.
 pub const UNNAMED_WINDOW: usize = IKCP_WND_RCV as usize;
 
 impl Conn {
-    /// `hold`: drop pushes but one per `every` (ns); 0 lets them through.
+    /// `hold`: drop pushes but one per `every` (ns); 0 lets them through, and
+    /// the push kept to probe with goes. Left for the next dark spell it went
+    /// out with the stamp of this one, and KCP took all the time between the
+    /// two for a round trip: its timer went to a minute, and one more loss left
+    /// the lane silent for as long.
     pub fn hold(&mut self, every: i64) {
         self.probe_at = 0;
         self.hold_every = every;
+        if every == 0 {
+            self.probe_buf.clear();
+        }
+    }
+
+    /// `rcvWindow`: the receive window a phone names its peer for data, by the
+    /// longest packet it has had from it ([`KCP_OLD_PEER_RCV_WND`]).
+    fn rcv_window(&self) -> i32 {
+        if self.longest == KCP_MTU {
+            KCP_CONSTRAINED_WND
+        } else {
+            KCP_OLD_PEER_RCV_WND
+        }
+    }
+
+    /// `notePeer`: what a packet of the peer's says of the pushes, of its
+    /// receive window and, by its length, of the lanes it has. Anyone in the
+    /// room can send one: a packet of another conversation goes no further than
+    /// KCP and says nothing here either.
+    fn note_peer(&mut self, body: &[u8], now: i64) {
+        if !ours(body) {
+            return;
+        }
+        if answers(body) {
+            self.last_ack = now;
+        }
+        self.peer_window = self.peer_window.max(window(body).unwrap_or(0));
+        let st = stamps_of(body);
+        if st.acked {
+            self.delivery.count(st.ack, Delivery::ACK);
+        }
+        if body.len() > self.longest {
+            self.longest = body.len();
+            if self.names_by_peer {
+                let window = self.rcv_window();
+                self.sess.set_window_size(0, window);
+            }
+        }
     }
 
     /// Whether pushes are held back.
@@ -221,6 +269,10 @@ impl Plane {
             // had all of it in line before the lane had looked.
             kcp.snd_wnd = kcp.snd_wnd.min(IKCP_WND_RCV as i32);
         }
+        let names_by_peer = self.acks.is_some() && kcp.rcv_wnd == KCP_CONSTRAINED_WND;
+        if names_by_peer {
+            kcp.rcv_wnd = KCP_OLD_PEER_RCV_WND;
+        }
         Conn {
             id,
             sess: Session::new(kcp, self.origin),
@@ -237,6 +289,8 @@ impl Plane {
             next_update: now,
             max_unsent: usize::from(self.acks.is_some()),
             peer_window: 0,
+            longest: 0,
+            names_by_peer,
         }
     }
 
@@ -359,14 +413,7 @@ impl Plane {
             rt.corrupt += 1;
             return;
         };
-        if answers(body) {
-            rt.last_ack = now_ns;
-        }
-        rt.peer_window = rt.peer_window.max(window(body).unwrap_or(0));
-        let st = stamps_of(body);
-        if st.acked {
-            rt.delivery.count(st.ack, 0, 1, 0);
-        }
+        rt.note_peer(body, now_ns);
         rt.sess.input(body, now);
         self.pump(now_ns);
     }
@@ -441,18 +488,15 @@ impl Plane {
 
     /// `probe`: the newest push held back, once per hold interval, so the
     /// peer has something to answer while the lane is dark. It waits for no
-    /// room.
+    /// room, and stays due while there is none held back.
     pub fn probe(&mut self, now_ns: i64) {
         let Some(rt) = self.rt.as_mut() else {
             return;
         };
-        if rt.hold_every == 0 || now_ns < rt.probe_at {
+        if rt.hold_every == 0 || now_ns < rt.probe_at || rt.probe_buf.is_empty() {
             return;
         }
         rt.probe_at = now_ns + rt.hold_every;
-        if rt.probe_buf.is_empty() {
-            return;
-        }
         let packet = Self::wrap(&mut self.free, &rt.hdr, &rt.probe_buf, now_ns);
         if self.out.len() < self.out_cap {
             self.out.push_back(packet);
@@ -601,6 +645,89 @@ mod tests {
         a.rt.as_mut().unwrap().hold(100);
         assert!(!a.rt.as_mut().unwrap().withheld(&ack));
         assert!(a.rt.as_mut().unwrap().withheld(&seg(CMD_PUSH, 1, 2)));
+    }
+
+    /// The push a dark spell kept to probe with goes out stamped with when it
+    /// was held back. In the next spell the peer's answer to it would tell KCP
+    /// of a round trip as long as the time between them, and KCP waits for
+    /// longer than that before it sends anything lost again.
+    #[test]
+    fn a_spell_probes_with_a_push_of_its_own() {
+        let (mut a, now) = plane(true);
+        let hold = |a: &mut Plane, every| a.rt.as_mut().unwrap().hold(every);
+        hold(&mut a, 100);
+        a.send(b"held", now, 1).unwrap();
+        hold(&mut a, 0);
+        hold(&mut a, 100);
+        a.probe(5);
+        assert!(a.out.is_empty(), "the push of the spell before");
+        a.send(b"held too", now, 6).unwrap();
+        a.probe(7);
+        assert_eq!(a.out.len(), 1, "the one the spell began with is due still");
+    }
+
+    /// A server from before the lanes had a rule for their window keeps under
+    /// way all it is named. What it is shows in the length of its packets.
+    #[test]
+    fn a_phone_names_an_older_server_half_the_window() {
+        let phone = KcpConfig::vp8channel_constrained();
+        let server = KcpConfig::vp8channel(4096, 4096);
+        let (old, new) = (KCP_OLD_PEER_RCV_WND, KCP_CONSTRAINED_WND);
+        for (name, with_acks, kcp, steps) in [
+            (
+                "a phone's data",
+                true,
+                phone,
+                &[
+                    (100, old),
+                    (KCP_MTU, new),
+                    (200, new),
+                    (1400, old),
+                    (KCP_MTU, old),
+                ][..],
+            ),
+            ("its control plane", false, phone, &[(100, new)]),
+            ("a server", true, server, &[(100, 4096), (1400, 4096)]),
+        ] {
+            let now = Instant::now();
+            let mut a = Plane::new(8, with_acks, kcp, now);
+            a.start(epoch_header(7, 1, 2), now);
+            for (sn, &(length, want)) in (0u32..).zip(steps) {
+                let mut push = seg(CMD_PUSH, 1, (length - 24) as u32);
+                push[12..16].copy_from_slice(&sn.to_le_bytes());
+                push[24..].fill(0); // empty messages
+                let mut wire = Vec::new();
+                link::wrap_into(&mut wire, &[], &push);
+                a.deliver(&wire, now, 1);
+                while a.read().is_some() {}
+                let answers = a.acks.as_mut().unwrap_or(&mut a.out);
+                let named = window(&answers.pop_back().unwrap().data[EPOCH_HDR_LEN..]).unwrap();
+                let want = want as usize; // what is not read yet takes room
+                assert!(
+                    (want - 1..=want).contains(&named),
+                    "{name}: {named} segments after a packet of {length}, want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_plane_takes_numbers_only_from_its_own_conversation() {
+        let (mut a, now) = plane(true);
+        let numbers = |a: &Plane| {
+            let rt = a.rt.as_ref().unwrap();
+            (rt.last_ack, rt.peer_window, rt.longest)
+        };
+        let before = numbers(&a);
+        let mut packet = seg(CMD_ACK, 1, 0);
+        packet[6..8].copy_from_slice(&900u16.to_le_bytes());
+        for (conv, want) in [(0xC0FF_EE02u32, before), (0xC0FF_EE01, (5, 900, 24))] {
+            packet[..4].copy_from_slice(&conv.to_le_bytes());
+            let mut wire = Vec::new();
+            link::wrap_into(&mut wire, &[], &packet);
+            a.deliver(&wire, now, 5);
+            assert_eq!(numbers(&a), want, "after a packet of {conv:x}");
+        }
     }
 
     #[test]
