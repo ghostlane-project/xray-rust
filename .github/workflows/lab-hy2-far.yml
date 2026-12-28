@@ -29,6 +29,6 @@ jobs:
           echo "365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115  /tmp/bin/hysteria" | sha256sum --check -
           chmod +x /tmp/bin/*
       - name: Measure
-        run: sudo python3 -I lab/hy2far.py /tmp/bin/before /tmp/bin/after /tmp/bin/hysteria 4
+        run: sudo python3 -I lab/hy2far.py /tmp/bin/before /tmp/bin/after /tmp/bin/hysteria 6
       - if: always()
         run: sudo tail -n 5 /tmp/hy2far/client.log /tmp/hy2far/server.log || true

@@ -138,7 +138,7 @@ def main():
 
 def near():
     names = list(BUILDS)
-    for title, rtt, rate, loss in (("40 ms, 200 Mbit/s", 40, 200, 0), ("80 ms, 100 Mbit/s", 80, 100, 0), ("120 ms, 100 Mbit/s, 0.5% loss", 120, 100, 0.5)):
+    for title, rtt, rate, loss in (("40 ms, 200 Mbit/s", 40, 200, 0), ("80 ms, 100 Mbit/s", 80, 100, 0), ("120 ms, 100 Mbit/s, 0.5% loss", 120, 100, 0.5), ("80 ms again", 80, 100, 0)):
         line(rtt, rate, loss)
         seen = {n: {"new": [], "busy": [], "mbit": [], "peak": []} for n in names}
         for r in range(ROUNDS):
@@ -149,8 +149,9 @@ def near():
                     d = Downloads(6)
                     time.sleep(3)
                     at, t = d.bytes, time.monotonic()
-                    seen[n]["busy"].append(statistics.median(first_bytes(20, 0.2)))
+                    time.sleep(12)
                     seen[n]["mbit"].append((d.bytes - at) * 8 / 1e6 / (time.monotonic() - t))
+                    seen[n]["busy"].append(statistics.median(first_bytes(20, 0.2)))
                     d.end()
                     seen[n]["peak"].append(peak(p))
                 finally:
