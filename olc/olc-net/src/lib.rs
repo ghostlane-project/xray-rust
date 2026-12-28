@@ -36,6 +36,7 @@ pub mod agent;
 pub mod cookies;
 pub mod fetch;
 pub mod form;
+pub mod guests;
 pub mod http;
 pub mod link;
 pub mod log;

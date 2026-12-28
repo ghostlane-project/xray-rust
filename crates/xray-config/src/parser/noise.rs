@@ -117,6 +117,7 @@ impl Parser<'_> {
         let mut xdns = None;
         let mut realm = None;
         let mut xicmp = None;
+        let mut relay = None;
         // mKCP takes any number of `mkcp-legacy` masks besides these, and
         // every carrier any number of filters, which wrap nothing on a
         // client.
@@ -124,10 +125,10 @@ impl Parser<'_> {
             let kind = mask.get("type").and_then(Value::as_str).map(go_lowercase);
             !matches!(kind.as_deref(), Some("mkcp-legacy" | "filter"))
         };
-        if masks.iter().filter(|mask| counted(mask)).count() > 8 {
+        if masks.iter().filter(|mask| counted(mask)).count() > 9 {
             self.error(
                 &path,
-                "at most one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm and one xicmp mask are supported",
+                "at most one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm, one xicmp and one relay mask are supported",
             );
             return None;
         }
@@ -168,6 +169,10 @@ impl Parser<'_> {
                 Some("realm") if realm.is_none() => {
                     realm = Some(i);
                 }
+                // Read by `parse_udp_relay`.
+                Some("relay") if relay.is_none() => {
+                    relay = Some(i);
+                }
                 // Read by `parse_udp_xicmp`.
                 Some("xicmp") if xicmp.is_none() => {
                     xicmp = Some(i);
@@ -177,7 +182,7 @@ impl Parser<'_> {
                 Some("mkcp-legacy") => self.error(&p, "mkcp-legacy requires mKCP"),
                 _ => self.error(
                     &p,
-                    "only one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm and one xicmp UDP mask are supported",
+                    "only one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm, one xicmp and one relay UDP mask are supported",
                 ),
             }
         }

@@ -70,6 +70,7 @@ the engine does not know is refused.
 | `key` | Required. 64 hex digits (32 bytes), the server's. |
 | `socks` | `port` (0 or left out: a free one), `user`, `password`. |
 | `device_id`, `dns`, `udp`, `direct_rules`, `dtls_profile`, `channel`, `vp8`, `debug` | The client's settings of the same names. |
+| `guest_store` | A file in a directory that exists, where a carrier that knows a guest again (`bitrix24`) keeps it between runs; `run` and the checks are two guests. Left out, every run is a new one. |
 
 A `bitrix24` room is `<portal>/<alias>` or the conference's whole link
 (`https://<portal>/video/<alias>`). The engine joins it as a guest: a host

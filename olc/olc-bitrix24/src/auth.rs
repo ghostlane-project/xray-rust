@@ -6,7 +6,12 @@
 //! join. A [`Refresh`] is one tunnel: it gives fresh credentials for the
 //! first join and every rejoin, and keeps between them the guest hash, which
 //! brings it back as the same portal user, and the conference page, which a
-//! rejoin does not need to load again. Neither is ever stored.
+//! rejoin does not need to load again. The page is never stored; the hash is,
+//! where the app has set a file for it ([`olc_net::guests`]), so that the next
+//! start of the program is the same portal user: a conference takes only so
+//! many different guests, and a guest registered anew at every start fills its
+//! list of people. A tunnel and a check ([`Refresh::probe`]) are two guests,
+//! since the media server puts out the first of two sessions of one user.
 //!
 //! The portal's calls share one cookie jar, a new one for every
 //! [`Refresh::issue`]; the load balancer gets none. A redirect is answered,
@@ -20,13 +25,15 @@
 //! [`FIELD_LIMIT`] bytes each.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use olc_net::cookies;
+use olc_net::guests::{self, GuestStore};
 use olc_net::http::{HttpError, HttpRequest, HttpResponse};
 use olc_net::net::{Known, Route};
 use olc_net::stream::{self, Target};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -73,6 +80,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HOST_RETRY: Duration = Duration::from_secs(3);
 /// And for this long (`hostWait`).
 pub const HOST_WAIT: Duration = Duration::from_secs(60);
+
+static REFUSAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z][A-Za-z_]{0,39}$|^[0-9]{1,3}$").expect("a literal pattern")
+});
 
 const STEP_PAGE: &str = "conference page";
 const STEP_REGISTER: &str = "register";
@@ -207,6 +218,10 @@ pub struct Refresh {
     portal_base: Option<String>,
     balancer_url: Option<String>,
     memory: Mutex<Memory>,
+    /// Where the hash is kept between starts, and under which of the room's
+    /// two guests: 0 the tunnel's, 1 a check's.
+    store: Option<Arc<GuestStore>>,
+    slot: u8,
     /// What the calls have learnt of their hosts' addresses; the session's
     /// socket shares it.
     known: Arc<Known>,
@@ -238,11 +253,27 @@ impl Refresh {
             portal_base: None,
             balancer_url: None,
             memory: Mutex::default(),
+            store: guests::guest_store(),
+            slot: 0,
             known: Arc::default(),
             stall: page::STALL,
             #[cfg(test)]
             clock: None,
         })
+    }
+
+    /// A check's or a ping's guest.
+    #[must_use]
+    pub fn probe(mut self) -> Refresh {
+        self.slot = 1;
+        self
+    }
+
+    /// The store this guest is kept in, in place of the process's.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<GuestStore>) -> Refresh {
+        self.store = Some(store);
+        self
     }
 
     /// For a test against a fake service only: `portal_base` replaces the
@@ -287,6 +318,11 @@ impl Refresh {
 
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The store's key of this guest.
+    fn store_key(&self) -> Zeroizing<String> {
+        Zeroizing::new(format!("bitrix24\n{}\n{}", self.room.id(), self.slot))
     }
 
     fn now(&self) -> Instant {
@@ -397,7 +433,7 @@ impl Refresh {
         } else {
             run.page = self.page(f).await?;
         }
-        run.user_token = self.register(f, &run.page).await?;
+        run.user_token = self.register(f, &run.page, !run.stale).await?;
         Ok(())
     }
 
@@ -497,11 +533,60 @@ impl Refresh {
         })
     }
 
+    /// The user token of a guest: the one the hash names, where there is one.
+    /// `fresh`: the page was read just now, so a refusal is not an old page's.
     async fn register(
         &self,
         f: &mut Flight,
         page: &GuestPage,
+        fresh: bool,
     ) -> Result<Zeroizing<String>, AuthError> {
+        let mut hash = self.memory().hash.clone();
+        if hash.is_empty() {
+            if let Some(stored) = self.store.as_ref().and_then(|s| s.get(&self.store_key())) {
+                hash = stored;
+            }
+        }
+        let mut answer = self.register_as(f, page, &hash).await;
+        let mut dropped = false;
+        if let Err((error, true)) = &answer {
+            if fresh && !hash.is_empty() {
+                olc_net::debug!(
+                    "bitrix24: register: once more as a new guest: {}",
+                    error.clone().masked(&f.secrets)
+                );
+                f.jar.retain(|pair| {
+                    pair.split_once('=').map(|(name, _)| name) != Some(guest::HASH_COOKIE)
+                });
+                answer = self.register_as(f, page, "").await;
+                // The hash goes only once the portal has taken a guest
+                // without it: else the refusal was not about the hash.
+                dropped = answer.is_ok();
+            }
+        }
+        let (token, given) = answer.map_err(|(error, _)| error)?;
+        let kept = given.or_else(|| (!dropped).then_some(hash));
+        let kept = kept.unwrap_or_default();
+        if let Some(store) = &self.store {
+            if !kept.is_empty() {
+                store.put(&self.store_key(), &kept);
+            } else if dropped {
+                store.forget(&self.store_key());
+            }
+        }
+        self.memory().hash = kept;
+        Ok(token)
+    }
+
+    /// One `call.user.register` with `hash`: the user token and the hash the
+    /// portal gives. The error says whether the portal refused, as against a
+    /// failure that says nothing about the guest.
+    async fn register_as(
+        &self,
+        f: &mut Flight,
+        page: &GuestPage,
+        hash: &str,
+    ) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>), (AuthError, bool)> {
         #[derive(Default, Deserialize)]
         struct Answer {
             result: Option<Result_>,
@@ -511,39 +596,45 @@ impl Refresh {
             #[serde(rename = "userToken")]
             user_token: Option<String>,
         }
-        let hash = self.memory().hash.clone();
-        f.hide(&hash);
-        let target = self.portal(STEP_REGISTER, guest::REGISTER_PATH)?;
+        let failed = |e| (e, false);
+        f.hide(hash);
+        let target = self
+            .portal(STEP_REGISTER, guest::REGISTER_PATH)
+            .map_err(failed)?;
         let mut headers = identity::headers(&self.room.origin(), true);
         if !f.jar.is_empty() {
             headers.push(("Cookie", cookies::header(&f.jar)));
         }
-        let body = guest::register_form(page, &hash, &self.name);
-        let got = self.post(STEP_REGISTER, &target, &headers, &body).await?;
+        let body = Zeroizing::new(guest::register_form(page, hash, &self.name));
+        let got = self
+            .post(STEP_REGISTER, &target, &headers, &body)
+            .await
+            .map_err(failed)?;
         f.remember(&got.headers);
         if got.status != 200 {
-            return Err(AuthError::Unreachable(status_cause(
-                STEP_REGISTER,
-                got.status,
-            )));
+            // 408 and 429 ask for patience, a 5xx is the portal's trouble.
+            let refused = (400..500).contains(&got.status) && !matches!(got.status, 408 | 429);
+            let cause = status_cause(STEP_REGISTER, got.status);
+            return Err((AuthError::Unreachable(cause), refused));
         }
-        let answer: Answer = decode(STEP_REGISTER, &got.body)?;
+        let answer: Answer = decode(STEP_REGISTER, &got.body).map_err(failed)?;
         let token = Zeroizing::new(answer.result.and_then(|r| r.user_token).unwrap_or_default());
         if token.is_empty() {
-            return Err(unreachable(STEP_REGISTER, BAD_ANSWER));
+            return Err((unreachable(STEP_REGISTER, BAD_ANSWER), true));
         }
         f.hide(&token);
         // `keepHash`.
+        let mut given = None;
         for pair in cookies::from_set_cookie(&got.headers) {
             if pair.len() > COOKIE_LIMIT {
                 continue;
             }
             if let Some((guest::HASH_COOKIE, value)) = pair.split_once('=') {
                 f.hide(value);
-                self.memory().hash = Zeroizing::new(value.to_owned());
+                given = Some(Zeroizing::new(value.to_owned()));
             }
         }
-        Ok(token)
+        Ok((token, given))
     }
 
     /// One `tryJoinCall`. An answer that is not the expected JSON is an error
@@ -591,7 +682,7 @@ impl Refresh {
             return Err(AuthError::Unreachable(status_cause(STEP_JOIN, status)));
         }
         if answer.status.as_deref() != Some("success") {
-            return Err(unreachable(STEP_JOIN, "refused"));
+            return Err(unreachable(STEP_JOIN, answer.refusal()));
         }
         let data = answer.data.unwrap_or_default();
         if data.success == Some(false) {
@@ -660,6 +751,24 @@ struct Call {
 }
 
 impl CallAnswer {
+    /// The portal's word for its refusal: a short name or a number, such as
+    /// `user_limit_reached`; anything else is not repeated.
+    fn refusal(&self) -> String {
+        let Some(first) = self.errors.as_ref().and_then(|e| e.first()) else {
+            return "refused".to_owned();
+        };
+        let code = match first.get("code") {
+            Some(Value::String(code)) => code.clone(),
+            Some(Value::Number(code)) => code.to_string(),
+            _ => String::new(),
+        };
+        if REFUSAL.is_match(&code) {
+            format!("refused: {code}")
+        } else {
+            "refused: an unknown code".to_owned()
+        }
+    }
+
     /// The token a CSRF refusal hands out.
     fn renewed_csrf(&self) -> Option<String> {
         let first = self.errors.as_ref()?.first()?;

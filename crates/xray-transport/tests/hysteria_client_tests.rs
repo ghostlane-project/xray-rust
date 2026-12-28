@@ -1,5 +1,7 @@
 #[path = "hysteria/support.rs"]
 mod support;
+#[path = "support/turn_server.rs"]
+mod turn_server;
 
 use std::future::{pending, poll_fn};
 use std::io;
@@ -1054,5 +1056,109 @@ async fn an_upload_buffers_at_most_the_send_window_floor() {
     assert!(
         (1024 * KIB - 4 * KIB..=1024 * KIB).contains(&written),
         "the upload buffered {written} bytes"
+    );
+}
+
+/// A Hysteria connection through the `relay` mask, a megabyte both ways.
+async fn through_relay(behaviour: turn_server::Behaviour, tcp: bool) -> turn_server::TurnServer {
+    let relay = turn_server::TurnServer::start(behaviour).await;
+    let (mut server, tls) = Mock::start(Mode::Echo);
+    let mut config = server.config();
+    let url = if tcp {
+        relay.tcp_url()
+    } else {
+        relay.udp_url()
+    };
+    config.carrier.relay = Some(Arc::new(xray_transport::relay::RelayConfig {
+        source: xray_transport::relay::RelaySource::Static {
+            servers: vec![url],
+            username: zeroize::Zeroizing::new(turn_server::USERNAME.into()),
+            password: zeroize::Zeroizing::new(turn_server::PASSWORD.into()),
+        },
+        resolvers: Vec::new(),
+    }));
+    config.relay = Some(xray_transport::relay::RelayEnv {
+        resolver: Arc::new(xray_transport::SystemDnsResolver),
+        protector: None,
+    });
+    let client = HysteriaClient::connect(config, &tls).await.unwrap();
+    let connection = server.connection().await;
+    let stream = client.open_tcp(&target()).await.unwrap();
+    let sent: Vec<u8> = (0..1_000_000u32).map(|i| (i % 253) as u8).collect();
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut received = vec![0; sent.len()];
+    timeout(Duration::from_secs(30), async {
+        tokio::join!(async { write.write_all(&sent).await.unwrap() }, async {
+            read.read_exact(&mut received).await.unwrap()
+        },)
+    })
+    .await
+    .expect("a megabyte both ways through the relay");
+    assert!(received == sent);
+    client.close();
+    // The close reaches the server through the relay, and then the
+    // allocation is given back.
+    timeout(DEADLINE, connection.closed()).await.unwrap();
+    timeout(DEADLINE, async {
+        while relay.released() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the allocation is released");
+    relay
+}
+
+#[tokio::test]
+async fn hysteria_runs_through_a_udp_relay() {
+    let relay = through_relay(turn_server::Behaviour::default(), false).await;
+    assert_eq!(relay.allocations(), 1);
+}
+
+#[tokio::test]
+async fn hysteria_runs_through_a_tcp_relay() {
+    let relay = through_relay(turn_server::Behaviour::default(), true).await;
+    assert_eq!(relay.allocations(), 1);
+}
+
+#[tokio::test]
+async fn a_relay_that_carries_nothing_is_replaced_by_a_new_allocation() {
+    let behaviour = turn_server::Behaviour {
+        swallow_first: true,
+        ..Default::default()
+    };
+    let relay = through_relay(behaviour, false).await;
+    assert_eq!(relay.allocations(), 2);
+}
+
+#[tokio::test]
+async fn a_refusing_relay_fails_the_dial_with_its_reason() {
+    let relay = turn_server::TurnServer::start(turn_server::Behaviour {
+        refuse_allocate: Some(508),
+        ..Default::default()
+    })
+    .await;
+    let (server, tls) = Mock::start(Mode::Good);
+    let mut config = server.config();
+    config.carrier.relay = Some(Arc::new(xray_transport::relay::RelayConfig {
+        source: xray_transport::relay::RelaySource::Static {
+            servers: vec![relay.udp_url()],
+            username: zeroize::Zeroizing::new(turn_server::USERNAME.into()),
+            password: zeroize::Zeroizing::new(turn_server::PASSWORD.into()),
+        },
+        resolvers: Vec::new(),
+    }));
+    config.relay = Some(xray_transport::relay::RelayEnv {
+        resolver: Arc::new(xray_transport::SystemDnsResolver),
+        protector: None,
+    });
+    let error = HysteriaClient::connect(config, &tls).await.unwrap_err();
+    assert_eq!(
+        error,
+        HysteriaError::Relay(xray_transport::relay::RelayError::Refused(508))
+    );
+    assert_eq!(
+        error.to_string(),
+        "the TURN relay refused the request (error 508)"
     );
 }

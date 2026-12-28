@@ -26,8 +26,12 @@ zeroize.workspace = true
 # runtime, and with `shared-runtime` the runtime itself. xray-transport
 # depends on it already (the byte budget), so it adds no crate.
 ghostlane-runtime = { path = "../ghostlane-runtime" }
+olc-dion = { path = "../../olc/olc-dion", optional = true }
 
 [features]
 # The core runs on the process's one runtime (`ghostlane-runtime`), which
 # ghostlane-core shares with the olcRTC client, instead of building its own.
 shared-runtime = []
+# The `relay` UDP mask's meeting service passes (olc-dion), installed with
+# the first core; ghostlane-core builds with it.
+relay-dion = ["dep:olc-dion"]

@@ -14,8 +14,10 @@
 //! Names are looked up by the [`crate::resolver`] ring when one is set, else
 //! by the system.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -94,8 +96,36 @@ pub fn set_peer_protector(p: Option<Arc<dyn PeerProtector>>) {
     *PROTECTOR.write().unwrap_or_else(PoisonError::into_inner) = p;
 }
 
+/// A lookup of names, in place of the resolver ring's.
+pub type Lookup = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> + Send + Sync,
+>;
+
+/// The protector and the lookup of one task's dials, in place of the
+/// process's: a request made for a caller that has its own.
+#[derive(Clone, Default)]
+pub struct Scope {
+    /// Without one, the process's protector is used.
+    pub protector: Option<Arc<dyn PeerProtector>>,
+    /// Without one, the resolver ring is used.
+    pub lookup: Option<Lookup>,
+}
+
+tokio::task_local! {
+    static SCOPE: Scope;
+}
+
+/// Runs `work` with `scope` for every dial its own task makes; a task it
+/// spawns has the process's again.
+pub async fn scoped<F: Future>(scope: Scope, work: F) -> F::Output {
+    SCOPE.scope(scope, work).await
+}
+
 /// The protector in force, if there is one.
 fn installed() -> Option<Arc<dyn PeerProtector>> {
+    if let Ok(Some(scoped)) = SCOPE.try_with(|scope| scope.protector.clone()) {
+        return Some(scoped);
+    }
     PROTECTOR
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -367,7 +397,7 @@ pub async fn dial_tcp_route(
     let (host, port) = split_host_port(host_port)?;
     let mut addrs = match route.known.and_then(|k| k.fixed(host_port)) {
         Some(addrs) => addrs,
-        None => crate::resolver::lookup(host).await?,
+        None => lookup(host).await?,
     };
     if let Some(known) = route.known {
         known.order(host_port, &mut addrs);
@@ -388,6 +418,15 @@ pub async fn dial_tcp_route(
     Err(why.unwrap_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"))
     }))
+}
+
+/// The scope's lookup, else the resolver ring's. A literal is itself.
+async fn lookup(host: &str) -> io::Result<Vec<IpAddr>> {
+    let scoped = SCOPE.try_with(|scope| scope.lookup.clone()).ok().flatten();
+    match scoped {
+        Some(scoped) if host.parse::<IpAddr>().is_err() => scoped(host.to_owned()).await,
+        _ => crate::resolver::lookup(host).await,
+    }
 }
 
 /// Which error to tell of a host whose addresses all failed: the last one. But

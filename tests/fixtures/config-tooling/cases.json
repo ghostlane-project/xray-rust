@@ -6507,6 +6507,52 @@
           ]
         }
       }
+    },
+    {
+      "name": "hysteria-relay-mask",
+      "accepted": true,
+      "config": {
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "hysteria",
+            "settings": {
+              "version": 2,
+              "address": "203.0.113.9",
+              "port": 443
+            },
+            "streamSettings": {
+              "network": "hysteria",
+              "security": "tls",
+              "hysteriaSettings": {
+                "version": 2,
+                "auth": "synthetic-auth"
+              },
+              "tlsSettings": {
+                "serverName": "example.com"
+              },
+              "finalmask": {
+                "udp": [
+                  {
+                    "type": "relay",
+                    "settings": {
+                      "service": "turn",
+                      "servers": [
+                        "turn:relay.example.com:3478"
+                      ],
+                      "username": "synthetic-user",
+                      "password": "synthetic-pass"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "objects": {
+        "RELAY_MASK": "/outbounds/0/streamSettings/finalmask/udp/0/settings"
+      }
     }
   ]
 }

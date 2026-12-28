@@ -2583,7 +2583,8 @@ another address, while QUIC migrates the path. The timer starts once the
 connection exists and stops with it; a failed hop keeps the current path until
 the next interval, as in Xray. Each pooled QUIC connection hops independently.
 H3 takes every UDP mask: noise, `header-custom`, Salamander with Gecko,
-`sudoku`, `xdns`, `realm` and `xicmp`, each in its own section. It rejects TCP
+`sudoku`, `xdns`, `realm` and `xicmp`, each in its own section (`relay` is
+Hysteria only). It rejects TCP
 masks, and the TCP fragment mask does not apply to it. H3 has hermetic mode, wire, pool, lifecycle, TLS, and protected
 UDP tests, and the ignored live Xray-core `packet-up`, `stream-up`, and
 `stream-one` interoperability cases pass. The current pool conservatively
@@ -3759,6 +3760,50 @@ without a port, nor on QUIC with sudoku, whose datagrams exceed what an echo
 carries. A QUIC carrier keeps its path MTU discovery off, as quic-go's is on
 a masked conn. `scripts/check-xicmp-interop.sh` compares the messages with
 Xray-core's own code and, on Linux, runs each carrier against its server.
+
+### relay mask
+
+`relay` is Ghostlane's own mask, in no Xray-core. It sends a Hysteria
+connection through a TURN relay (RFC 8656), for networks that reach the relay
+and not the server. The server changes nothing: it sees ordinary datagrams
+that come from the relay.
+
+```json
+"finalmask": {"udp": [{"type": "relay", "settings": {
+  "service": "turn",
+  "servers": ["turn:relay.example.com:3478?transport=udp",
+              "turn:relay.example.com:443?transport=tcp"],
+  "username": "user",
+  "password": "secret"
+}}]}
+```
+
+- `service: "turn"` takes `servers`, `turn:host[:port][?transport=udp|tcp]`
+  URLs (the port is 3478 and the transport UDP without them), with `username`
+  and `password`. `turns:` is not supported.
+- `service: "dion"` takes `room`, a slug or a link, instead: the program asks
+  the meeting service for a guest's pass and uses its relay. Only a build that
+  installs a pass provider (`xray_transport::relay::set_relay_pass_provider`)
+  dials it. The command line engine (built with `rooms`) and the phones'
+  library do. The pass of a room is kept in memory until ten minutes before it
+  ends and asked for one at a time; a pass the relay refuses is dropped.
+- `resolvers`, with either service, are the addresses of DNS servers, each with
+  a port when it is not 53. They are asked at once for the names on the way to
+  the relay, in place of the platform's resolver: inside a tunnel that one may
+  be the tunnel's own, which answers only once the relay is up.
+
+It is Hysteria's outermost mask, listed last; `salamander`, Gecko and `noise`
+stay before it, and it cannot be combined with `udphop`, `xdns`, `xicmp`,
+`header-custom`, `sudoku` or `realm`. The client tries the UDP servers, and
+after 1.5 seconds without an allocation the TCP ones too, counted from the
+moment the first UDP server's name has its address (6 seconds at most for
+that); the first that allocates, permits the server's address and binds a
+channel carries the connection, within 12 seconds. A handshake that gets no answer for 4 seconds
+is tried once more on a new allocation. The allocation, the permission and the
+channel are refreshed while the connection lives, and released when it
+closes. A change of network closes the connection, and the next dial
+allocates again. Over TCP the datagrams queue in order, and a full queue drops
+them for QUIC to send again.
 
 ### UDP masks on freedom and WireGuard
 

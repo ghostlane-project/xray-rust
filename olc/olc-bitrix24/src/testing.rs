@@ -52,6 +52,8 @@ pub(crate) struct Answer {
     pub(crate) stall: bool,
     /// Sends the body in this many pieces, a pause before each.
     pub(crate) drip: usize,
+    /// Sends half of the body and closes the connection.
+    pub(crate) cut: bool,
 }
 
 impl Answer {
@@ -203,6 +205,8 @@ async fn write_answer(s: &mut TcpStream, a: &Answer) {
     if a.stall {
         let _ = s.write_all(&a.body[..20.min(a.body.len())]).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
+    } else if a.cut {
+        let _ = s.write_all(&a.body[..a.body.len() / 2]).await;
     } else if let Some(piece_len) = a.body.len().checked_div(a.drip) {
         for piece in a.body.chunks(piece_len + 1) {
             tokio::time::sleep(Duration::from_millis(100)).await;

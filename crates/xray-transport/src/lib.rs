@@ -37,6 +37,7 @@ pub mod masque;
 pub use ghostlane_runtime::memory_budget;
 mod network_change;
 pub mod realm;
+pub mod relay;
 pub mod sudoku;
 pub mod xdns;
 pub mod xdrive;
@@ -418,6 +419,12 @@ pub struct SocketHandle {
 impl SocketHandle {
     pub fn raw(self) -> i64 {
         self.raw
+    }
+
+    /// The handle of a socket another crate of the process opened and hands
+    /// to a protector it was lent.
+    pub fn from_raw(raw: i64) -> Self {
+        Self { raw }
     }
 
     #[cfg(unix)]

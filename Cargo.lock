@@ -1355,6 +1355,7 @@ version = "0.12.0"
 dependencies = [
  "ghostlane-runtime",
  "libc",
+ "olc-dion",
  "olc-ffi",
  "olc-net",
  "olc-rtc",
@@ -2140,6 +2141,7 @@ dependencies = [
 name = "olc-dion"
 version = "0.12.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "flate2",
  "olc-interop",
@@ -2153,6 +2155,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "xray-transport",
  "zeroize",
 ]
 
@@ -2306,13 +2309,16 @@ dependencies = [
  "libc",
  "olc-interop",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "sha1",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "xray-h2",
  "xray-transport",
  "xray-utls",
+ "zeroize",
 ]
 
 [[package]]
@@ -4500,6 +4506,7 @@ dependencies = [
  "bytes",
  "ghostlane-runtime",
  "libc",
+ "olc-dion",
  "serde_json",
  "tokio",
  "xray-config",
@@ -4724,6 +4731,7 @@ dependencies = [
  "http",
  "idna",
  "libc",
+ "md-5 0.11.0",
  "ml-dsa",
  "num-bigint",
  "polyval",

@@ -212,6 +212,11 @@ pub struct Config {
     /// rooms to try (set by the supervisor).
     #[serde(default)]
     pub end_on_empty_room: bool,
+    /// The run is a check or a ping beside whatever tunnel is up: a carrier
+    /// that keeps its guest takes another one for it. No config file can set
+    /// it.
+    #[serde(skip)]
+    pub probe: bool,
     /// Where the SaluteJazz preconnect goes: [`olc_salutejazz::auth::API_BASE`]
     /// when unset. No config file can set it; a test points it at a loopback
     /// port, so no test reaches the service.
@@ -402,6 +407,7 @@ impl std::fmt::Debug for Config {
             .field("debug", &self.debug)
             .field("liveness_fallback_ms", &self.liveness_fallback_ms)
             .field("end_on_empty_room", &self.end_on_empty_room)
+            .field("probe", &self.probe)
             .finish()
     }
 }

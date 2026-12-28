@@ -19,7 +19,8 @@
 //!   "dtls_profile": "chrome",
 //!   "channel": "...",
 //!   "vp8": {"fps": 60, "batch": 64},
-//!   "debug": false
+//!   "debug": false,
+//!   "guest_store": "/path/to/guests.json"
 //! }
 //! ```
 //!
@@ -28,7 +29,11 @@
 //! carrier's own when absent (`vp8channel` for MTS Link and VK Calls,
 //! `datachannel` for the others) and must be that one when given. The SOCKS
 //! port is on loopback; 0 or no `socks` lets the system pick a free port,
-//! which `ready` prints. Every other field is the setter of the same name and
+//! which `ready` prints. `guest_store` is a file, in a directory that exists,
+//! where a carrier that knows a guest again (`bitrix24`) keeps it between
+//! runs (olc-ffi's `set_guest_store`): `run` is the tunnel's guest,
+//! `olc-check` and `olc-ping` another, so neither puts the tunnel out. Left
+//! out, every run is a new guest. Every other field is the setter of the same name and
 //! keeps the runtime's default when absent. A field not listed is refused.
 //!
 //! The room's sockets go through the session's way out (`bind`): olc-net's
@@ -168,6 +173,7 @@ mod carried {
         "channel",
         "vp8",
         "debug",
+        "guest_store",
         // The interop seam. All six are optional and empty on a shipped
         // session; only the gate's fake-carrier rooms name them.
         "engine",
@@ -195,6 +201,7 @@ mod carried {
         channel: Option<String>,
         vp8: Option<(i64, i64)>,
         debug: bool,
+        guest_store: Option<String>,
         // The interop seam, kept out of every shipped app's session.
         engine: Option<String>,
         token: Option<String>,
@@ -453,6 +460,7 @@ mod carried {
         let direct_rules = text(half, "direct_rules", &mut found);
         let dtls_profile = text(half, "dtls_profile", &mut found);
         let channel = text(half, "channel", &mut found);
+        let guest_store = text(half, "guest_store", &mut found);
         let udp = flag(half, "udp", &mut found);
         let debug = flag(half, "debug", &mut found).unwrap_or(false);
 
@@ -522,6 +530,7 @@ mod carried {
             channel,
             vp8,
             debug,
+            guest_store,
             engine,
             token,
             room_id,
@@ -688,6 +697,9 @@ mod carried {
             (true, 0) => free_port()?,
             (true, port) => port,
         };
+        if let Some(path) = &half.guest_store {
+            olc_ffi::set_guest_store(path.clone());
+        }
         let runtime = OlcrtcRuntime::new();
         apply(&half, &runtime, serves.then_some(port))
             .map_err(|(path, message)| refused(format!("{path}: {message}")))?;
@@ -1114,6 +1126,28 @@ mod carried {
             assert!(refused.iter().all(
                 |found| !found.message.contains("acme") && !found.message.contains("abcd1234")
             ));
+        }
+
+        /// `guest_store` reaches the store when a room is made ready to be
+        /// joined, and a config check sets nothing. No join: a debug
+        /// build's is deeper than a worker's stack.
+        #[test]
+        fn the_guest_store_is_set_from_the_room_half() {
+            let spec = json!({
+                "provider": "bitrix24",
+                "rooms": ["acme.bitrix24.ru/abcd1234"],
+                "key": "6b".repeat(32),
+                "guest_store": "/nowhere/guests.json"
+            });
+            let set = || olc_net::guests::guest_store().map(|s| s.path().to_owned());
+            assert!(check(&spec)
+                .iter()
+                .all(|found| found.severity != Severity::Error));
+            assert_eq!(set(), None);
+            assert!(prepare(&spec, false).is_ok());
+            assert_eq!(set().as_deref(), Some("/nowhere/guests.json".as_ref()));
+            olc_ffi::set_guest_store(String::new());
+            assert_eq!(set(), None);
         }
 
         #[test]

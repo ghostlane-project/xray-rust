@@ -5,7 +5,8 @@
 //! 95 127 with gzip, measured on two conferences), and some of the portal's addresses send 16 KiB of it and then
 //! nothing, the same ones every time (measured 12-24): once a read has been
 //! quiet for [`BESIDE`] another address is asked beside it, and the first
-//! whole page is taken; one quiet for [`STALL`] is given up. Six tries miss
+//! whole page is taken; one quiet for [`STALL`] is given up, and one that
+//! breaks off is asked again. Six tries miss
 //! once in about two thousand loads. A slow page that keeps coming is read to
 //! its end.
 //!
@@ -94,9 +95,16 @@ pub(crate) fn cause(e: HttpError) -> String {
     }
 }
 
+/// Why a try brought no page.
+struct Failed {
+    cause: String,
+    /// The answer broke off, which the next one may not.
+    again: bool,
+}
+
 /// One request for the page on a connection of its own.
 struct Try<'a> {
-    call: Pin<Box<dyn Future<Output = Result<HttpResponse, String>> + Send + 'a>>,
+    call: Pin<Box<dyn Future<Output = Result<HttpResponse, Failed>> + Send + 'a>>,
     heard: Heard,
     dialling: Arc<Mutex<Option<IpAddr>>>,
 }
@@ -116,7 +124,10 @@ impl<'a> Try<'a> {
             };
             let dialed = olc_net::retry::dial_for_route(target, Offer::Fetch, &route)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| Failed {
+                    cause: e.to_string(),
+                    again: false,
+                })?;
             let mut stream = Kicking {
                 inner: dialed.stream,
                 heard: ear,
@@ -126,7 +137,10 @@ impl<'a> Try<'a> {
             } else {
                 http::request(&mut stream, req).await
             }
-            .map_err(cause)
+            .map_err(|e| Failed {
+                again: matches!(e, HttpError::Io(_) | HttpError::Protocol(_)),
+                cause: cause(e),
+            })
         });
         Self {
             call,
@@ -147,7 +161,7 @@ impl<'a> Try<'a> {
 }
 
 /// The first of `tries` to end, taken out of them.
-async fn ended<'a>(tries: &mut Vec<Try<'a>>) -> (Try<'a>, Result<HttpResponse, String>) {
+async fn ended<'a>(tries: &mut Vec<Try<'a>>) -> (Try<'a>, Result<HttpResponse, Failed>) {
     let (i, got) = poll_fn(|cx| {
         for (i, t) in tries.iter_mut().enumerate() {
             if let Poll::Ready(got) = t.call.as_mut().poll(cx) {
@@ -235,8 +249,17 @@ pub(crate) async fn load(
             };
             let mut got = match got {
                 Ok(got) => got,
-                Err(_) if !tries.is_empty() => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if e.again {
+                        if let Some(ip) = done.at() {
+                            known.stalled(&name, ip);
+                        }
+                    }
+                    if !tries.is_empty() || (e.again && asked < TRIES) {
+                        continue;
+                    }
+                    return Err(e.cause);
+                }
             };
             // Any other status is read as itself, whatever it says of its
             // body.

@@ -95,6 +95,7 @@ impl Parser<'_> {
         let udp_xdns = self.parse_udp_xdns(stream, index);
         let udp_realm = self.parse_udp_realm(stream, index);
         let udp_xicmp = self.parse_udp_xicmp(stream, index);
+        let udp_relay = self.parse_udp_relay(stream, index);
         let socket_options = self.parse_socket_options(stream, index);
         if let Some(stream) = stream {
             self.validate_stream_settings_compatibility(stream, index);
@@ -300,6 +301,33 @@ impl Parser<'_> {
                 );
             }
         }
+        if udp_relay.is_some() {
+            let path = format!("$.outbounds[{index}].streamSettings.finalmask.udp");
+            if stream_network != StreamNetwork::Hysteria {
+                self.error(&path, "a relay UDP mask is only supported on Hysteria");
+            }
+            let hopping = quic_params.as_ref().is_some_and(|quic| {
+                quic.udp_hop.local || quic.udp_hop.remote || quic.udp_hop.remote_once
+            });
+            // Each of these sends somewhere else than the relay, keys the
+            // server's address, or grows datagrams past what one relayed
+            // packet carries.
+            for (other, set) in [
+                ("udphop", hopping),
+                ("xdns", udp_xdns.is_some()),
+                ("xicmp", udp_xicmp.is_some()),
+                ("header-custom", udp_header_custom.is_some()),
+                ("sudoku", udp_sudoku.is_some()),
+                ("realm", udp_realm.is_some()),
+            ] {
+                if set {
+                    self.error(
+                        &path,
+                        format!("a relay UDP mask cannot be combined with {other}"),
+                    );
+                }
+            }
+        }
         // Xray-core writes to 0.0.0.0:0 under udphop but reads from the hop's
         // address, so its standalone reply never completes and prefix
         // captures never match.
@@ -396,6 +424,7 @@ impl Parser<'_> {
             udp_xdns,
             udp_realm,
             udp_xicmp,
+            udp_relay,
             udp_noise,
             udp_salamander,
             socket_options,

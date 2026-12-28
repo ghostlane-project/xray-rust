@@ -17,6 +17,7 @@ mod masque;
 mod mux;
 mod noise;
 mod realm;
+mod relay;
 mod routing;
 mod shadowsocks;
 mod socks;

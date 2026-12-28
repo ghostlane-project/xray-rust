@@ -924,6 +924,32 @@ pub(super) fn realm_config(
     })
 }
 
+/// The `relay` mask's client settings.
+pub(super) fn relay_config(
+    relay: &xray_config::RelayMask,
+) -> Arc<xray_transport::relay::RelayConfig> {
+    use xray_transport::relay::{RelayConfig, RelaySource};
+    let source = match &relay.source {
+        xray_config::RelaySource::Turn {
+            servers,
+            username,
+            password,
+        } => RelaySource::Static {
+            servers: servers.clone(),
+            username: username.clone(),
+            password: password.clone(),
+        },
+        xray_config::RelaySource::Service { name, room } => RelaySource::Service {
+            name: name.clone(),
+            room: room.clone(),
+        },
+    };
+    Arc::new(RelayConfig {
+        source,
+        resolvers: relay.resolvers.clone(),
+    })
+}
+
 /// The `xicmp` mask's client settings.
 pub(super) fn xicmp_config(
     xicmp: &xray_config::XicmpMask,
@@ -1047,11 +1073,13 @@ pub(crate) fn direct_udp_masks(
         && stream.udp_xdns.is_none()
         && stream.udp_realm.is_none()
         && stream.udp_xicmp.is_none()
+        && stream.udp_relay.is_none()
         && stream.udp_salamander.is_none()
     {
         return Ok(None);
     }
     if stream.udp_realm.is_some()
+        || stream.udp_relay.is_some()
         || stream.quic_params.as_ref().is_some_and(|quic| {
             quic.udp_hop.local || quic.udp_hop.remote || quic.udp_hop.remote_once
         })
