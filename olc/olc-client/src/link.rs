@@ -203,6 +203,9 @@ fn bitrix24_config(cfg: &Config) -> Result<olc_bitrix24::Config, LinkError> {
     let name = cfg.participant_name();
     let mut guest = olc_bitrix24::Refresh::new(&cfg.url, &name, crate::names::generate)
         .map_err(olc_bitrix24::Error::Refresh)?;
+    if cfg.probe {
+        guest = guest.probe();
+    }
     if let Some(base) = base {
         let base = base.trim_end_matches('/');
         guest = guest.with_endpoints(base, &format!("{base}/v2/join"));

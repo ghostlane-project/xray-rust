@@ -941,3 +941,26 @@ fn interop_setters_default_empty_and_hold_what_is_set() {
     );
     assert_eq!(defaults.ice_transport_policy, "relay");
 }
+
+/// A check and a ping say what they are, so a carrier keeps another guest for
+/// them than for the tunnel.
+#[test]
+fn a_check_is_marked_as_a_probe_and_a_start_is_not() {
+    bounded(|| {
+        let (tx, seen) = mpsc::channel();
+        let rt = configured(runner(move |run: RoomRun| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(run.cfg.probe);
+                (run.on_ready)(addr());
+                run.stop.cancelled().await;
+                Err("context canceled".to_owned())
+            }
+        }));
+        check(&rt, 0, 1000).unwrap();
+        assert!(recv(&seen, "the probe"));
+        rt.start().unwrap();
+        assert!(!recv(&seen, "the start"));
+        rt.stop(1000).unwrap();
+    });
+}

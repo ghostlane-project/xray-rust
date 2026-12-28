@@ -1,5 +1,5 @@
 {
- "pin": "f48fbe08d8dc01925486b93e048097c7b95a6f03",
+ "pin": "a2131d942ac23a0acc0a24b367473b1a626d2be2",
  "generator": "internal/auth/ktalk/zz_vectors_test.go",
  "sources": [
   "internal/auth/ktalk/ktalk.go (parseLink, roomRE, labelRE)"

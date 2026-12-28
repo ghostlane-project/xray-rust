@@ -176,6 +176,24 @@ async fn a_page_that_always_stalls_is_given_up_after_six_tries() {
 }
 
 #[tokio::test]
+async fn a_page_that_breaks_off_is_asked_again() {
+    let fake = Fake::start().await;
+    let cut = Answer {
+        cut: true,
+        ..good(Step::Page)
+    };
+    fake.queue(Step::Page, vec![cut.clone(), cut.clone(), good(Step::Page)]);
+    bounded(fake.guest("Guest").issue()).await.unwrap();
+    assert_eq!(fake.counts(), [3, 1, 1, 1]);
+
+    let fake = Fake::start().await;
+    fake.queue(Step::Page, vec![cut]);
+    let err = bounded(fake.guest("Guest").issue()).await.unwrap_err();
+    assert!(matches!(err, AuthError::Unreachable(_)), "{err:?}");
+    assert_eq!(fake.counts(), [6, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn a_slow_page_that_keeps_coming_is_not_a_stall() {
     let fake = Fake::start().await;
     fake.queue(
@@ -557,4 +575,194 @@ async fn a_failed_call_clears_what_was_learnt() {
     let guest = fake.guest("Guest");
     bounded(guest.issue()).await.unwrap_err();
     assert!(guest.known().is_empty());
+}
+
+/// A guest file of one test's own, removed when dropped.
+struct GuestFile(std::path::PathBuf);
+
+impl GuestFile {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "olc-bitrix24-guests-{}-{name}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+
+    fn store(&self) -> std::sync::Arc<olc_net::guests::GuestStore> {
+        std::sync::Arc::new(olc_net::guests::GuestStore::new(&self.0))
+    }
+}
+
+impl Drop for GuestFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const SLOT_0: &str = "bitrix24\nacme.bitrix24.ru/abcd1234\n0";
+const SLOT_1: &str = "bitrix24\nacme.bitrix24.ru/abcd1234\n1";
+const HASH_2: &str = "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e";
+
+fn registered(hash: Option<&str>) -> Answer {
+    let answer = Answer::new(
+        200,
+        format!(r#"{{"result":{{"userToken":"{GUEST_TOKEN}"}}}}"#),
+    );
+    match hash {
+        Some(hash) => answer.header("Set-Cookie", &format!("BITRIX_CALL_HASH={hash}; Path=/")),
+        None => answer,
+    }
+}
+
+/// The `user_hash` of every register so far.
+fn sent(fake: &Fake) -> Vec<String> {
+    fake.of(Step::Register)
+        .iter()
+        .map(|r| {
+            let (_, rest) = r.body.split_once("&user_hash=").unwrap();
+            rest.split('&').next().unwrap().to_owned()
+        })
+        .collect()
+}
+
+fn kept(file: &GuestFile, key: &str) -> Option<String> {
+    file.store().get(key).map(|v| v.to_string())
+}
+
+/// The next start of the program is the same portal user.
+#[tokio::test]
+async fn a_second_start_sends_the_stored_hash() {
+    let file = GuestFile::new("start");
+    let fake = Fake::start().await;
+    bounded(fake.guest("Ann").with_store(file.store()).issue())
+        .await
+        .unwrap();
+    assert_eq!(kept(&file, SLOT_0).as_deref(), Some(HASH));
+    bounded(fake.guest("Ann").with_store(file.store()).issue())
+        .await
+        .unwrap();
+    assert_eq!(sent(&fake), ["", HASH]);
+}
+
+/// The media server puts out the first of two sessions of one user: a check
+/// beside a tunnel is another user.
+#[tokio::test]
+async fn a_check_uses_another_guest_than_the_tunnel() {
+    let file = GuestFile::new("check");
+    let fake = Fake::start().await;
+    fake.queue(
+        Step::Register,
+        vec![
+            registered(Some(HASH)),
+            registered(Some(HASH_2)),
+            registered(Some(HASH_2)),
+            registered(Some(HASH)),
+        ],
+    );
+    let tunnel = || fake.guest("Ann").with_store(file.store());
+    let check = || fake.guest("Ann").with_store(file.store()).probe();
+    bounded(tunnel().issue()).await.unwrap();
+    bounded(check().issue()).await.unwrap();
+    bounded(check().issue()).await.unwrap();
+    bounded(tunnel().issue()).await.unwrap();
+    assert_eq!(sent(&fake), ["", "", HASH_2, HASH]);
+    assert_eq!(kept(&file, SLOT_0).as_deref(), Some(HASH));
+    assert_eq!(kept(&file, SLOT_1).as_deref(), Some(HASH_2));
+}
+
+#[tokio::test]
+async fn a_refused_hash_is_dropped_and_the_join_goes_on() {
+    for (status, new) in [(401, Some(HASH_2)), (200, None)] {
+        let file = GuestFile::new("refused");
+        file.store().put(SLOT_0, "0ld0ld0ld");
+        let fake = Fake::start().await;
+        fake.queue(
+            Step::Register,
+            vec![
+                Answer::new(status, r#"{"error":"nope","error_description":"no"}"#),
+                registered(new),
+            ],
+        );
+        bounded(fake.guest("Ann").with_store(file.store()).issue())
+            .await
+            .unwrap();
+        assert_eq!(sent(&fake), ["0ld0ld0ld", ""]);
+        assert_eq!(kept(&file, SLOT_0).as_deref(), new);
+    }
+}
+
+/// A refusal that stands without the hash too, and a portal in trouble, say
+/// nothing about the hash: it stays.
+#[tokio::test]
+async fn a_hash_is_not_dropped_for_a_failure_that_is_not_its_own() {
+    for (status, body, asks) in [
+        (401, r#"{"error":"nope"}"#, 2),
+        (503, r#"{"error":"QUERY_LIMIT_EXCEEDED"}"#, 1),
+        (429, "slow down", 1),
+        (200, "<html>", 1),
+    ] {
+        let file = GuestFile::new("stays");
+        file.store().put(SLOT_0, HASH);
+        let fake = Fake::start().await;
+        fake.queue(Step::Register, vec![Answer::new(status, body)]);
+        let err = bounded(fake.guest("Ann").with_store(file.store()).issue())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::Unreachable(_)), "{err:?}");
+        assert_eq!(fake.of(Step::Register).len(), asks, "{status}");
+        assert_eq!(kept(&file, SLOT_0).as_deref(), Some(HASH), "{status}");
+    }
+}
+
+/// The portal's word for a refused join ends the error; anything that is not
+/// a short name or a number is not repeated.
+#[tokio::test]
+async fn a_refused_join_names_the_portals_code() {
+    for (errors, want) in [
+        (
+            r#"[{"code":"user_limit_reached","customData":[]}]"#,
+            "refused: user_limit_reached",
+        ),
+        (r#"[{"code":100,"customData":[]}]"#, "refused: 100"),
+        (
+            r#"[{"code":"see https://acme"}]"#,
+            "refused: an unknown code",
+        ),
+        (r#"[{"code":1234}]"#, "refused: an unknown code"),
+        (r#"[{}]"#, "refused: an unknown code"),
+        ("[]", "refused"),
+    ] {
+        let fake = Fake::start().await;
+        fake.queue(
+            Step::Call,
+            vec![Answer::new(
+                200,
+                format!(r#"{{"status":"error","data":null,"errors":{errors}}}"#),
+            )],
+        );
+        let err = bounded(fake.guest("Ann").issue()).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("bitrix24: service unreachable: join call: {want}")
+        );
+    }
+}
+
+/// A refusal on a kept page may be the page's: the page is read again before
+/// the guest is given up.
+#[tokio::test]
+async fn a_hash_is_kept_when_only_the_kept_page_was_refused() {
+    let file = GuestFile::new("kept-page");
+    let fake = Fake::start().await;
+    let guest = fake.guest("Ann").with_store(file.store());
+    bounded(guest.issue()).await.unwrap();
+    fake.queue(
+        Step::Register,
+        vec![Answer::new(400, ""), good(Step::Register)],
+    );
+    bounded(guest.issue()).await.unwrap();
+    assert_eq!(sent(&fake), ["", HASH, HASH]);
+    assert_eq!(fake.counts()[0], 2);
 }

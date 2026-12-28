@@ -8,7 +8,7 @@
 # are built only with the olcrtc_interop tag. olc_guard proves after every step
 # that no engine file was changed and that nothing but the overlay was added.
 
-OLC_PIN=f48fbe08d8dc01925486b93e048097c7b95a6f03
+OLC_PIN=a2131d942ac23a0acc0a24b367473b1a626d2be2
 OLC_REPO=https://github.com/ghostlane-project/olcrtc
 OLC_MODULE=github.com/openlibrecommunity/olcrtc
 OLC_GO_TAGS=olcrtc_interop
@@ -195,6 +195,12 @@ def main():
         value = cfg.get(field)
         if value not in (None, "", {}, []):
             room[field] = value
+    # The gate's guests of a Bitrix24 conference (OLCRTC_GATE_BITRIX24_GUESTS):
+    # the client comes back as one of them, not as one more of the few hundred
+    # a conference ever takes. Both engines read the same file.
+    guests = os.environ.get("OLCRTC_BITRIX24_GUEST_FILE")
+    if guests and room["provider"] == "bitrix24":
+        room["guest_store"] = guests
     port = int(os.environ.get("OLC_ENGINE_SOCKS_PORT") or socks_port(cfg))
     if port:
         room["socks"] = {"port": port}
