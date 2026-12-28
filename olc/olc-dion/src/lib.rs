@@ -9,7 +9,8 @@
 //! This crate is built in steps. What is here: the waits and limits the Go
 //! engine fixes ([`Waits`], [`MAX_RECONNECTS`], and the byte bounds), the
 //! carrier's errors ([`Error`]), the Chrome identity every request claims
-//! and the guest's registration.
+//! and the guest's registration. A guest's TURN pass without a call is
+//! [`relay`].
 //!
 //! The phone claims Chrome on every HTTP request and WebSocket handshake
 //! (the same identity as the web client's, on every OS). Nothing here names
@@ -24,6 +25,7 @@ use std::time::Duration;
 pub mod auth;
 pub mod identity;
 pub mod offer;
+pub mod relay;
 pub mod session;
 pub mod signal;
 #[cfg(test)]

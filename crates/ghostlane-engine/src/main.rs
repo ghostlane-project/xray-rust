@@ -37,6 +37,9 @@ const STOP_DEADLINE: Duration = Duration::from_millis(1500);
 const HALF_STOP: Duration = Duration::from_millis(1000);
 
 fn main() -> ExitCode {
+    // A `relay` mask of a core line asks a meeting service for its pass.
+    #[cfg(feature = "rooms")]
+    olc_dion::relay::install();
     let events = Events::parent();
     let arguments: Result<Vec<String>, _> = std::env::args_os()
         .skip(1)

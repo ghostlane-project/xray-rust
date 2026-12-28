@@ -8,9 +8,12 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-olc-net = { path = "../olc-net" }
+# `shaped-tls`: a relay pass asked without a room installs the signalling's
+# TLS itself (relay.rs).
+olc-net = { path = "../olc-net", features = ["shaped-tls"] }
 olc-rtc = { path = "../olc-rtc" }
 olc-vp8channel = { path = "../olc-vp8channel" }
 rand.workspace = true
@@ -19,6 +22,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+# The `relay` UDP mask's pass hook (relay.rs); olc-net depends on it already.
+xray-transport = { path = "../../crates/xray-transport" }
 zeroize.workspace = true
 
 [dev-dependencies]

@@ -421,6 +421,12 @@ impl SocketHandle {
         self.raw
     }
 
+    /// The handle of a socket another crate of the process opened and hands
+    /// to a protector it was lent.
+    pub fn from_raw(raw: i64) -> Self {
+        Self { raw }
+    }
+
     #[cfg(unix)]
     fn from_tcp_socket(socket: &TcpSocket) -> Self {
         Self {

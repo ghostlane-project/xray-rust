@@ -41,6 +41,35 @@ mod tests {
         );
     }
 
+    /// Making a core installs the `relay` mask's passes: a room that reads
+    /// as none is refused by the provider, before any request.
+    #[test]
+    fn a_core_of_this_library_has_the_relay_passes() {
+        use xray_transport::relay::{connect, RelayConfig, RelayEnv, RelaySource};
+        let mut error = std::ptr::null_mut();
+        let core = unsafe { xray_ffi::xray_core_new(&mut error) };
+        assert!(!core.is_null() && error.is_null());
+        let config = RelayConfig {
+            source: RelaySource::Service {
+                name: "dion".into(),
+                room: String::from("not a room").into(),
+            },
+        };
+        let env = RelayEnv {
+            resolver: std::sync::Arc::new(xray_transport::SystemDnsResolver),
+            protector: None,
+        };
+        let refused = ghostlane_runtime::handle()
+            .unwrap()
+            .block_on(connect(&config, "203.0.113.1:443".parse().unwrap(), &env))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "no relay pass: the room is not a room link or slug"
+        );
+        unsafe { xray_ffi::xray_core_free(core) };
+    }
+
     #[test]
     fn both_cores_take_bytes_of_one_budget() {
         use ghostlane_runtime::memory_budget::ByteBudget;

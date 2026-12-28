@@ -3784,7 +3784,9 @@ that come from the relay.
 - `service: "dion"` takes `room`, a slug or a link, instead: the program asks
   the meeting service for a guest's pass and uses its relay. Only a build that
   installs a pass provider (`xray_transport::relay::set_relay_pass_provider`)
-  dials it.
+  dials it. The command line engine (built with `rooms`) and the phones'
+  library do. The pass of a room is kept in memory until ten minutes before it
+  ends and asked for one at a time; a pass the relay refuses is dropped.
 
 It is Hysteria's outermost mask, listed last; `salamander`, Gecko and `noise`
 stay before it, and it cannot be combined with `udphop`, `xdns`, `xicmp`,

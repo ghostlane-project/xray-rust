@@ -14,7 +14,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 ghostlane-runtime = { path = "../ghostlane-runtime" }
 olc-ffi = { path = "../../olc/olc-ffi" }
-xray-ffi = { path = "../xray-ffi", features = ["shared-runtime"] }
+xray-ffi = { path = "../xray-ffi", features = ["relay-dion", "shared-runtime"] }
 
 [features]
 # olcRTC's DTLS from BoringSSL shaped as Chrome's (olc-ffi's `boring`); the
@@ -23,5 +23,6 @@ boring = ["olc-ffi/boring"]
 
 [dev-dependencies]
 serde_json.workspace = true
-# Already linked through xray-ffi: the test below holds both cores to one byte budget.
+# Already linked through xray-ffi: the tests below hold both cores to one byte
+# budget, and ask the relay hook the core installs.
 xray-transport = { path = "../xray-transport" }

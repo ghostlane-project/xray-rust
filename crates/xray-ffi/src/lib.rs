@@ -755,6 +755,8 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
     unsafe {
         clear_error(error);
     }
+    #[cfg(feature = "relay-dion")]
+    olc_dion::relay::install();
 
     let runtime = match FfiRuntime::new() {
         Ok(runtime) => runtime,
