@@ -223,6 +223,61 @@ test_default_mode_checks_both_platforms() {
   assert_output_contains "$output" "ready for Apple and Android artifact builds"
 }
 
+# Runs the adapter link check with stand-ins for Apple's tools over a library
+# that holds the architectures named, and prints what it said.
+run_stubbed_adapter_link() {
+  local test_root="$1"
+  local held="$2"
+  rm -rf -- "$test_root"
+  local library_dir="$test_root/target/mobile/apple/XrayRust.xcframework/macos-arm64_x86_64"
+  mkdir -p "$test_root/scripts" "$test_root/bin" "$library_dir"
+  cp "$REPOSITORY_ROOT/scripts/check-apple-adapter-link.sh" "$test_root/scripts/"
+  printf 'library\n' >"$library_dir/libxray_ffi.a"
+
+  # Every lipo answers -archs. To "<library> -verify_arch <arch>..." the one of
+  # Xcode 27 says only this.
+  cat >"$test_root/bin/lipo" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "-archs" && $# -eq 2 && -f "$2" ]]; then
+  echo "$HELD_ARCHS"
+  exit 0
+fi
+echo "lipo: -verify_arch requires exactly one input file" >&2
+exit 1
+STUB
+  printf '#!/usr/bin/env bash\necho /sdk\n' >"$test_root/bin/xcrun"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$test_root/bin/swift"
+  chmod +x "$test_root/bin/"*
+
+  env -u XCFRAMEWORK_PATH -u SWIFT_BIN PATH="$test_root/bin:$PATH" HELD_ARCHS="$held" \
+    OUT_DIR="$test_root/out" XRAY_USE_PREBUILT_ARTIFACTS=1 \
+    bash "$test_root/scripts/check-apple-adapter-link.sh" 2>&1
+}
+
+test_adapter_link_reads_the_architectures_with_every_lipo() {
+  local test_root="$TEST_TMP_ROOT/adapter-link"
+
+  local output
+  if ! output="$(run_stubbed_adapter_link "$test_root" "x86_64 arm64")"; then
+    echo "a universal macOS library was refused: $output" >&2
+    return 1
+  fi
+  assert_output_contains "$output" "checking Apple adapter link: macos-x86_64"
+
+  if output="$(run_stubbed_adapter_link "$test_root" "arm64")"; then
+    echo "a macOS library without x86_64 was accepted" >&2
+    return 1
+  fi
+  assert_output_contains "$output" "holds no x86_64"
+
+  # arm64e is another architecture, not arm64.
+  if output="$(run_stubbed_adapter_link "$test_root" "x86_64 arm64e")"; then
+    echo "a macOS library without arm64 was accepted" >&2
+    return 1
+  fi
+  assert_output_contains "$output" "holds no arm64"
+}
+
 test_missing_android_sdk_platform_is_reported
 test_android_build_rejects_mismatched_api_level
 test_android_build_uses_custom_cargo_target_and_debug_profile_dir
@@ -230,4 +285,5 @@ test_android_adapter_verifies_packaged_native_alignment
 test_apple_mode_checks_only_apple_prerequisites
 test_android_mode_checks_only_android_prerequisites
 test_default_mode_checks_both_platforms
+test_adapter_link_reads_the_architectures_with_every_lipo
 echo "check-mobile-toolchains tests passed"
