@@ -37,10 +37,11 @@ pub trait LogWriter: Send + Sync {
 
 /// Sets the file (process-wide) where a carrier that knows a guest again keeps
 /// it between starts of the program: without it every start, check and ping is
-/// a new guest of the conference, whose list of people is bounded. Set it once, before the first start or check, to a path
-/// in a directory that exists and is the app's own, the same in every process
-/// of the app; an empty one keeps guests in memory only. The file is made
-/// with mode 0600, names no room, and a broken one is started afresh.
+/// a new guest of the conference, whose list of people is bounded. Set it
+/// once, before the first start or check, to a path in a directory that exists
+/// and is the app's own, the same in every process of the app; an empty one
+/// keeps guests in memory only. The file is made with mode 0600, names no
+/// room, and a broken one is started afresh.
 #[uniffi::export]
 pub fn set_guest_store(path: String) {
     olc_net::guests::set_guest_store((!path.is_empty()).then(|| path.into()));
