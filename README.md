@@ -28,8 +28,8 @@
 
 [Ghostlane](https://github.com/ghostlane-project/ghostlane) is an open-source
 VPN client for Android, iOS, macOS, Windows and Linux. This repository is the
-core its apps are moving to: one Rust library, `ghostlane-core`, with two
-engines inside.
+core its apps run on: one Rust library, `ghostlane-core`, with two engines
+inside.
 
 - **A proxy core** for the ordinary protocols: VLESS with REALITY, Vision,
   XHTTP and Mux, VMess AEAD, Trojan, Shadowsocks, Hysteria 2 and WireGuard.
@@ -39,7 +39,17 @@ engines inside.
 
 Both run on one Tokio runtime, with one allocator that counts the heap and one
 budget for the bytes held in flight, because an iPhone packet tunnel extension
-gets about 50 MB. On the app's `main` branch that extension links this library.
+gets about 50 MB.
+
+## Versions
+
+The core carries the version of the app it ships in: Ghostlane 1.0.556 runs on
+core 1.0.556. When a release of the app keeps the core of the one before, the
+core gets no new version.
+
+The [releases](https://github.com/ghostlane-project/xray-rust/releases) say what
+changed in each and which xray-rust it is built on. The numbers begin with
+1.0.503, of 28 November 2026. The version in `Cargo.toml` is upstream's.
 
 ## Built on xray-rust
 
@@ -81,7 +91,8 @@ in this list are described under `Unreleased` in the [changelog](CHANGELOG.md).
 | --- | --- |
 | `main` | A mirror of upstream. We never commit to it |
 | `ghostlane` | Upstream plus our changes. The apps build from it, pinned by commit |
-| `gl/*` | Topic and lab branches |
+| `gl/*`, `p6/*`, `lab/*` | Work in progress, deleted once it is merged |
+| `p6/integ` | Where changes were gathered until December 2026 |
 
 ## Layout
 
@@ -125,11 +136,11 @@ is a complete build at a pinned commit.
 
 ## Status
 
-- In active development, and not a released library: no releases of ours (the
-  tags are upstream's) and no crates or packages published from here.
+- In active development. A version here is a commit that builds, the one an app
+  release was made from; no crates or packages are published.
 - What works in the Ghostlane apps today is what the
   [app repository](https://github.com/ghostlane-project/ghostlane) says.
-- The olcRTC client on this branch reaches six meeting services: Sber
+- The olcRTC client on this branch reaches eight meeting services: Jitsi, Sber
   SaluteJazz, VK Calls, VK Teams, MTS Link, DION, Kontur Talk and Bitrix24.
 - No independent security audit: upstream says so of the proxy core in its
   [security policy](SECURITY.md), and none is recorded here for what we added.
