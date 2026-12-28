@@ -5055,7 +5055,7 @@ mod tests {
                 (*handle).tun_runtime_options.hysteria_stream_limits,
                 xray_core_rs::HysteriaStreamLimits::new(1024, 128).unwrap()
             );
-            assert_eq!(set(handle, 256, 128, &mut error), XrayStatus::Ok);
+            assert_eq!(set(handle, 1024, 128, &mut error), XrayStatus::Ok);
             let selected = (*handle).tun_runtime_options.hysteria_stream_limits;
             for (tcp, udp) in [(0, 32), (1025, 32), (64, 0), (64, 129), (u32::MAX, 32)] {
                 assert_eq!(

@@ -6927,20 +6927,12 @@ fn tun_reality_blackhole_config(vless_addr: SocketAddr) -> String {
       "tag": "proxy",
       "protocol": "vless",
       "settings": {{
-        "vnext": [
-          {{
-            "address": "{}",
-            "port": {},
-            "users": [
-              {{
-                "id": "{TEST_VLESS_UUID_STRING}",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision",
-                "level": 0
-              }}
-            ]
-          }}
-        ]
+        "address": "{}",
+        "port": {},
+        "id": "{TEST_VLESS_UUID_STRING}",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "level": 0
       }},
       "streamSettings": {{
         "network": "tcp",
@@ -7053,18 +7045,10 @@ fn vless_udp_config(port: u16, vless_addr: SocketAddr) -> String {
       "tag": "proxy",
       "protocol": "vless",
       "settings": {{
-        "vnext": [
-          {{
-            "address": "{}",
-            "port": {},
-            "users": [
-              {{
-                "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
-                "encryption": "none"
-              }}
-            ]
-          }}
-        ]
+        "address": "{}",
+        "port": {},
+        "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+        "encryption": "none"
       }},
       "streamSettings": {{ "network": "tcp", "security": "none" }}
     }}
@@ -7107,19 +7091,11 @@ fn vision_xudp_config_with_tls_settings(
       "tag": "proxy",
       "protocol": "vless",
       "settings": {{
-        "vnext": [
-          {{
-            "address": "{}",
-            "port": {},
-            "users": [
-              {{
-                "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision"
-              }}
-            ]
-          }}
-        ]
+        "address": "{}",
+        "port": {},
+        "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       }},
       "streamSettings": {{
         "network": "tcp",
@@ -7160,19 +7136,11 @@ fn reality_vision_xudp_config_with_fingerprint(
       "tag": "proxy",
       "protocol": "vless",
       "settings": {{
-        "vnext": [
-          {{
-            "address": "{}",
-            "port": {},
-            "users": [
-              {{
-                "id": "{TEST_VLESS_UUID_STRING}",
-                "encryption": "none",
-                "flow": "xtls-rprx-vision"
-              }}
-            ]
-          }}
-        ]
+        "address": "{}",
+        "port": {},
+        "id": "{TEST_VLESS_UUID_STRING}",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
       }},
       "streamSettings": {{
         "network": "tcp",
@@ -7244,18 +7212,10 @@ fn vless_grpc_config(port: u16, vless_addr: SocketAddr) -> String {
       "tag": "proxy",
       "protocol": "vless",
       "settings": {{
-        "vnext": [
-          {{
-            "address": "{}",
-            "port": {},
-            "users": [
-              {{
-                "id": "{TEST_VLESS_UUID_STRING}",
-                "encryption": "none"
-              }}
-            ]
-          }}
-        ]
+        "address": "{}",
+        "port": {},
+        "id": "{TEST_VLESS_UUID_STRING}",
+        "encryption": "none"
       }},
       "streamSettings": {{
         "network": "grpc",
@@ -14108,7 +14068,7 @@ mod tests {
         assert_eq!(value["inbounds"][0]["protocol"], "socks");
         assert_eq!(value["outbounds"][0]["protocol"], "vless");
         assert_eq!(
-            value["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"],
+            value["outbounds"][0]["settings"]["flow"],
             "xtls-rprx-vision"
         );
         assert_eq!(
@@ -14123,7 +14083,7 @@ mod tests {
             value["outbounds"][0]["streamSettings"]["realitySettings"]["shortId"],
             REALITY_SHORT_ID_HEX
         );
-        assert_eq!(value["outbounds"][0]["settings"]["vnext"][0]["port"], 19092);
+        assert_eq!(value["outbounds"][0]["settings"]["port"], 19092);
     }
 
     #[test]
@@ -14215,14 +14175,14 @@ mod tests {
         assert_eq!(value["policy"]["levels"]["0"]["handshake"], 1);
         assert_eq!(value["outbounds"][0]["protocol"], "vless");
         assert_eq!(
-            value["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"],
+            value["outbounds"][0]["settings"]["flow"],
             "xtls-rprx-vision"
         );
         assert_eq!(
             value["outbounds"][0]["streamSettings"]["security"],
             "reality"
         );
-        assert_eq!(value["outbounds"][0]["settings"]["vnext"][0]["port"], 19095);
+        assert_eq!(value["outbounds"][0]["settings"]["port"], 19095);
     }
 
     #[test]
@@ -14336,7 +14296,7 @@ mod tests {
             assert_eq!(value["inbounds"][0]["protocol"], "socks");
             assert_eq!(value["inbounds"][0]["settings"]["udp"], false);
             assert_eq!(value["outbounds"][0]["protocol"], "vless");
-            assert_eq!(value["outbounds"][0]["settings"]["vnext"][0]["port"], 19096);
+            assert_eq!(value["outbounds"][0]["settings"]["port"], 19096);
             assert_eq!(value["outbounds"][0]["streamSettings"]["network"], "grpc");
             assert_eq!(value["outbounds"][0]["streamSettings"]["security"], "none");
             assert_eq!(
@@ -14351,9 +14311,7 @@ mod tests {
             // and the outbound logs `tunneling request to ...`
             // (`outbound.go:209`) before `Process` inspects the conn shape and
             // gives up.
-            assert!(value["outbounds"][0]["settings"]["vnext"][0]["users"][0]
-                .get("flow")
-                .is_none());
+            assert!(value["outbounds"][0]["settings"].get("flow").is_none());
         }
     }
 
