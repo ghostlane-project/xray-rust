@@ -42,6 +42,8 @@ enum Mode {
     Stream,
     /// Accepts the TCP stream and never reads it.
     Sink,
+    /// Answers every TCP request and keeps its stream until the connection ends.
+    Keep,
 }
 
 struct Mock {
@@ -71,6 +73,10 @@ impl Mock {
             // Credit beyond any send window, so the client's own window is
             // what stops its writes.
             transport.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+        }
+        if matches!(mode, Mode::Keep) {
+            // More than any client limit, so that limit is the one in force.
+            transport.max_concurrent_bidi_streams(4096u32.into());
         }
         server.transport_config(Arc::new(transport));
         let endpoint = quinn::Endpoint::server(server, support::localhost()).unwrap();
@@ -174,6 +180,13 @@ impl Mock {
                         Mode::Stream => streams.spawn(stream_out(send, recv)),
                         _ => streams.spawn(echo(send, recv)),
                     };
+                }
+            }
+            if matches!(mode, Mode::Keep) {
+                let mut kept = Vec::new();
+                while let Ok((mut send, recv)) = connection.accept_bi().await {
+                    send.write_all(b"\x00\x00\x00").await.unwrap();
+                    kept.push((send, recv));
                 }
             }
             connection.closed().await;
@@ -425,6 +438,36 @@ async fn a_new_flow_opens_beside_a_phones_worth_of_idle_ones() {
         .unwrap()
         .unwrap();
     assert_eq!(&answer, b"one more");
+}
+
+#[tokio::test]
+async fn largest_tcp_limit_is_admitted_and_one_past_it_is_refused() {
+    const LARGEST: usize = 1024;
+    let (server, tls) = Mock::start(Mode::Keep);
+    let mut config = server.config();
+    config.limits.max_tcp_streams = LARGEST + 1;
+    assert_eq!(
+        HysteriaClient::connect(config, &tls).await.err(),
+        Some(HysteriaError::Configuration)
+    );
+    let mut config = server.config();
+    config.limits.max_tcp_streams = LARGEST;
+    let client = HysteriaClient::connect(config, &tls).await.unwrap();
+    timeout(DEADLINE, async {
+        let mut streams = Vec::new();
+        for _ in 0..LARGEST {
+            streams.push(client.open_tcp(&target()).await.unwrap());
+        }
+        assert!(matches!(
+            client.open_tcp(&target()).await,
+            Err(HysteriaError::SessionLimit)
+        ));
+        drop(streams.pop());
+        streams.push(client.open_tcp(&target()).await.unwrap());
+    })
+    .await
+    .unwrap();
+    client.close();
 }
 
 #[tokio::test]

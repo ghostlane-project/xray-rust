@@ -81,6 +81,8 @@ mod access_log;
 mod blackhole;
 #[path = "runtime_data_path_tests/chain_udp_dns.rs"]
 mod chain_udp_dns;
+#[path = "runtime_data_path_tests/dns_outbound_burst.rs"]
+mod dns_outbound_burst;
 #[path = "runtime_data_path_tests/dns_use_system.rs"]
 mod dns_use_system;
 #[path = "runtime_data_path_tests/fake_dns_split.rs"]

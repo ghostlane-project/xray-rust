@@ -460,16 +460,20 @@ mod utls_tls_shaping_tests {
         Some(protocols)
     }
 
-    /// uTLS keeps a profile's ALPS whatever the ALPN, and so does Xray's
-    /// path: the websocket-ALPN oracle fixtures carry it beside `http/1.1`.
+    /// uTLS keeps a profile's ALPS whatever the ALPN. Xray's path takes it out
+    /// of a hello that offers `http/1.1` alone, since v26.12.22.
     #[test]
-    fn the_raw_path_keeps_the_profiles_alps_whatever_the_alpn() {
-        for alpn_list in [&[][..], &["h2", "http/1.1"][..], &["http/1.1"][..]] {
+    fn the_raw_path_keeps_the_profiles_alps_but_beside_http11_alone() {
+        for (alpn_list, alps) in [
+            (&[][..], alpn(&["h2"])),
+            (&["h2", "http/1.1"][..], alpn(&["h2"])),
+            (&["http/1.1"][..], None),
+        ] {
             let hello = plain_tls_client_hello_bytes(&config("chrome", alpn_list))
                 .expect("chrome ClientHello must be produced");
             assert_eq!(
                 alps_protocols(&hello, EXT_APPLICATION_SETTINGS),
-                alpn(&["h2"]),
+                alps,
                 "{alpn_list:?}"
             );
             assert_eq!(alps_protocols(&hello, EXT_APPLICATION_SETTINGS_OLD), None);
@@ -498,22 +502,24 @@ mod utls_tls_shaping_tests {
         assert_eq!(alps_protocols(&hello, EXT_APPLICATION_SETTINGS_OLD), None);
     }
 
-    /// Leaving ALPS out takes nothing else with it.
+    /// Both paths leave ALPS out beside `http/1.1` alone, and nothing else.
     #[test]
-    fn a_browsers_http11_hello_is_the_raw_one_without_alps() {
+    fn a_browsers_http11_hello_is_the_raw_one() {
         let raw = plain_tls_client_hello_bytes(&config("chrome", &["http/1.1"]))
             .expect("chrome ClientHello must be produced");
         let browser = browser_tls_client_hello_bytes(&config("chrome", &["http/1.1"]))
             .expect("chrome ClientHello must be produced");
-        let mut expected = extension_type_set(&raw);
-        assert!(expected.remove(&EXT_APPLICATION_SETTINGS));
-        assert_eq!(extension_type_set(&browser), expected);
+        assert_eq!(extension_type_set(&browser), extension_type_set(&raw));
+        let http11 = extension_type_set(&raw);
 
         let raw = plain_tls_client_hello_bytes(&config("chrome", &[]))
             .expect("chrome ClientHello must be produced");
         let browser = browser_tls_client_hello_bytes(&config("chrome", &[]))
             .expect("chrome ClientHello must be produced");
         assert_eq!(extension_type_set(&browser), extension_type_set(&raw));
+        let mut expected = extension_type_set(&raw);
+        assert!(expected.remove(&EXT_APPLICATION_SETTINGS));
+        assert_eq!(http11, expected);
     }
 
     /// The two assertions above state what the override *should* do; this one
@@ -854,9 +860,9 @@ mod utls_tls_shaping_tests {
     /// hand our whole user base one shared signature -- the opposite of what
     /// the name promises.
     ///
-    /// A thousand draws from eleven names leave a given name unseen with
-    /// probability `(10/11)^1000`, about `4e-42`, so requiring all eleven is
-    /// not a flaky assertion; it is how a stuck draw gets caught.
+    /// A thousand draws from five names leave a given name unseen with
+    /// probability `(4/5)^1000`, about `1e-97`, so requiring all five is not
+    /// a flaky assertion; it is how a stuck draw gets caught.
     #[test]
     fn the_random_draw_covers_every_modern_fingerprint() {
         let mut seen = std::collections::BTreeSet::new();
@@ -882,7 +888,7 @@ mod utls_tls_shaping_tests {
     ///
     /// Every modern fingerprint is checked rather than one representative,
     /// because which name exposes a per-connection field moves with the
-    /// profiles. `hellofirefox_120`'s ECH GREASE redraws a config id, an X25519
+    /// profiles. `hellofirefox_148`'s ECH GREASE redraws a config id, an X25519
     /// encapsulated key, a payload *and* the HPKE AEAD id per hello, so a
     /// signature that leaves any of the four alone differs between
     /// connections, whereas `chrome` cannot expose the AEAD at all --
@@ -893,12 +899,11 @@ mod utls_tls_shaping_tests {
     /// (`ECH_GREASE_BORING`), which Firefox's scheme of a single length never
     /// does; so naming either one blinds the guard to the other's field.
     ///
-    /// Only a handful of the eleven names carry ECH at all, so a field left
-    /// unblanked reaches
-    /// `random_names_are_stable_for_the_life_of_the_process` as a failure on
-    /// the few runs in eleven that draw an affected name. Repeating each draw
-    /// makes this guard itself deterministic instead: sixteen further hellos
-    /// agree with the first by chance with probability 2^-16.
+    /// A field left unblanked reaches
+    /// `random_names_are_stable_for_the_life_of_the_process` as a failure only
+    /// on the runs that draw an affected name. Repeating each draw makes this
+    /// guard itself deterministic instead: sixteen further hellos agree with
+    /// the first by chance with probability 2^-16.
     #[test]
     fn every_fingerprint_reduces_to_one_shape_across_connections() {
         for fingerprint in xray_utls::XRAY_MODERN_FINGERPRINTS {

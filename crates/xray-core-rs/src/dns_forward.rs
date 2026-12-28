@@ -155,7 +155,7 @@ async fn exchange_udp(
     match outbound {
         UdpOutbound::Freedom(freedom) => {
             // Direct DNS and dns.servers share this budget of UDP sockets.
-            let _udp_exchange_permit = executor.try_reserve_udp_exchange()?;
+            let _udp_exchange_permit = executor.reserve_udp_exchange().await?;
             let dialer = freedom.dialer(dialer);
             if freedom.has_udp_masks() {
                 return exchange_masked_freedom_udp(&freedom, server, query, &dialer).await;
