@@ -334,14 +334,20 @@ async fn serve_hysteria(connection: quinn::Connection) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
         tokio::spawn(async move {
             let mut wire = Vec::new();
-            while decode_tcp_request(&wire).is_err() {
+            let header = loop {
+                if let Ok((_, header)) = decode_tcp_request(&wire) {
+                    break header;
+                }
                 let mut bytes = [0; 1024];
                 match recv.read(&mut bytes).await {
                     Ok(Some(n)) => wire.extend_from_slice(&bytes[..n]),
                     _ => return,
                 }
-            }
-            if send.write_all(b"\x00\x00\x00").await.is_err() {
+            };
+            // The application's first bytes may have come with the request.
+            if send.write_all(b"\x00\x00\x00").await.is_err()
+                || send.write_all(&wire[header..]).await.is_err()
+            {
                 return;
             }
             let _ = tokio::io::copy(&mut recv, &mut send).await;
