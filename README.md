@@ -94,6 +94,10 @@ in this list are described under `Unreleased` in the [changelog](CHANGELOG.md).
 | `gl/*`, `p6/*`, `lab/*` | Work in progress, deleted once it is merged |
 | `p6/integ` | Where changes were gathered until December 2026 |
 
+`ghostlane` does not carry upstream's `website/`: nothing here is built from it,
+and its npm packages only filled the security alerts. When a merge from upstream
+stops at a file in that folder, delete it again.
+
 ## Layout
 
 - [`crates/`](crates): `xray-*` (the proxy core), `ghostlane-core`, `ghostlane-runtime`
@@ -102,7 +106,7 @@ in this list are described under `Unreleased` in the [changelog](CHANGELOG.md).
 - [`vendor/`](vendor): patched third-party crates
 - [`tests/`](tests), [`fuzz/`](fuzz): shared fixtures, cargo-fuzz targets
 - [`tools/`](tools), [`scripts/`](scripts): Go oracles; build, interop, benchmark and release checks
-- [`docs/`](docs), [`website/`](website): documentation, upstream's website source
+- [`docs/`](docs): documentation
 
 ## Building and testing
 
