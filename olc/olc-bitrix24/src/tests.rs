@@ -176,6 +176,24 @@ async fn a_page_that_always_stalls_is_given_up_after_six_tries() {
 }
 
 #[tokio::test]
+async fn a_page_that_breaks_off_is_asked_again() {
+    let fake = Fake::start().await;
+    let cut = Answer {
+        cut: true,
+        ..good(Step::Page)
+    };
+    fake.queue(Step::Page, vec![cut.clone(), cut.clone(), good(Step::Page)]);
+    bounded(fake.guest("Guest").issue()).await.unwrap();
+    assert_eq!(fake.counts(), [3, 1, 1, 1]);
+
+    let fake = Fake::start().await;
+    fake.queue(Step::Page, vec![cut]);
+    let err = bounded(fake.guest("Guest").issue()).await.unwrap_err();
+    assert!(matches!(err, AuthError::Unreachable(_)), "{err:?}");
+    assert_eq!(fake.counts(), [6, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn a_slow_page_that_keeps_coming_is_not_a_stall() {
     let fake = Fake::start().await;
     fake.queue(
