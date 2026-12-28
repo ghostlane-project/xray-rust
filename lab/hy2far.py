@@ -94,7 +94,7 @@ def client(binary):
     with open(WORK + "/client.json", "w") as f:
         json.dump(conf, f)
     log = open(WORK + "/client.log", "ab")
-    p = subprocess.Popen([binary, "run", "-c", WORK + "/client.json"], stdout=log, stderr=log)
+    p = subprocess.Popen([binary, "run", "-config", WORK + "/client.json"], stdout=log, stderr=log)
     for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", 10808), timeout=1).close()
