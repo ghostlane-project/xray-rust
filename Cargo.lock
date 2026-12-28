@@ -4724,6 +4724,7 @@ dependencies = [
  "http",
  "idna",
  "libc",
+ "md-5 0.11.0",
  "ml-dsa",
  "num-bigint",
  "polyval",

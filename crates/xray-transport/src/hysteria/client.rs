@@ -29,6 +29,9 @@ const MAX_AUTH_BYTES: usize = 4096;
 const QUIC_DATAGRAM_BUFFER: usize = 256 * 1024;
 // Match pinned Xray without shrinking Quinn's aggregate receive queue.
 const QUIC_DATAGRAM_FRAME_SIZE: u16 = 1200;
+/// How long the first handshake through a relay may stay unanswered before it
+/// is tried on a new allocation: some relays accept one and carry nothing.
+const RELAY_FIRST_ANSWER: Duration = Duration::from_secs(4);
 
 /// A constrained host's stream window: half the 2 MiB a stream of sing-box's
 /// quic-go starts with, so it takes three readers that stop to use up the
@@ -176,6 +179,8 @@ pub struct HysteriaConfig {
     pub receive_bytes_per_second: u64,
     /// What a `realm` mask in `carrier` takes from the dial.
     pub realm: Option<crate::realm::RealmEnv>,
+    /// What a `relay` mask in `carrier` takes from the dial.
+    pub relay: Option<crate::relay::RelayEnv>,
 }
 
 impl HysteriaConfig {
@@ -215,6 +220,7 @@ impl HysteriaConfig {
             },
             receive_bytes_per_second: 0,
             realm: None,
+            relay: None,
         }
     }
 }
@@ -268,6 +274,9 @@ pub enum HysteriaError {
     DatagramSize,
     #[error("Hysteria UDP send failed")]
     DatagramSend,
+    /// The `relay` mask's allocation could not be made.
+    #[error("{0}")]
+    Relay(crate::relay::RelayError),
 }
 
 type AuthSender = SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -365,6 +374,9 @@ impl Shared {
         {
             endpoint.close(VarInt::from_u32(0x100), b"");
         }
+        if let Some(relay) = &self.session.relay {
+            relay.release();
+        }
         if let Some(task) = self
             .rebind_driver
             .lock()
@@ -391,8 +403,9 @@ impl Shared {
             return Err(HysteriaError::Closed);
         }
         // The server's NAT opened for the realm socket alone; a new socket
-        // needs a new introduction, so the next dial makes one.
-        if self.carrier.realm.is_some() {
+        // needs a new introduction, so the next dial makes one. A relay
+        // allocation belongs to the network it was made on, likewise.
+        if self.carrier.realm.is_some() || self.carrier.relay.is_some() {
             return Err(HysteriaError::Connect);
         }
         let socket = UdpSocket::bind(self.bind_addr).map_err(|_| HysteriaError::Connect)?;
@@ -494,10 +507,13 @@ impl HysteriaClient {
         let mut auth = HeaderValue::from_bytes(config.auth.as_bytes())
             .map_err(|_| HysteriaError::Configuration)?;
         auth.set_sensitive(true);
-        // A realm introduction comes before the QUIC handshake.
+        // A realm introduction or a relay allocation comes before the QUIC
+        // handshake; a relay may be allocated twice.
         let deadline = config.limits.operation_timeout
             + if config.carrier.realm.is_some() {
                 crate::realm::ESTABLISH_BUDGET
+            } else if config.carrier.relay.is_some() {
+                2 * crate::relay::ESTABLISH_BUDGET
             } else {
                 Duration::ZERO
             };
@@ -514,54 +530,75 @@ impl HysteriaClient {
         let tls_config = tls
             .h3_client_config_for(&config.tls, b"h3", config.quic.chrome_parrot)
             .map_err(|_| HysteriaError::TlsConfiguration)?;
-        let mut session = super::carrier::CarrierSession::new(&config.carrier)
-            .map_err(|_| HysteriaError::Configuration)?;
-        session
-            .open_xdns(&config.carrier, tls.socket_protector_arc())
-            .await
-            .map_err(|_| HysteriaError::Connect)?;
-        // Opened with the session, so a rebind keeps the id the server
-        // knows.
-        session
-            .open_xicmp(
-                &config.carrier,
-                crate::canonicalize_socket_addr(config.remote_addr).ip(),
-                tls.socket_protector_arc(),
-            )
-            .await
-            .map_err(|_| HysteriaError::Connect)?;
-        // Xray's Hysteria dialer installs its controller after
-        // authentication: Brutal or BBR, in its default mode by the server's
-        // reply.
-        let switch = Arc::new(ControllerSwitch::default());
-        let (endpoint, connection, _, wire_peer) = connect_quic_transport_with_datagrams(
-            H3ConnectConfig {
-                remote_addr: config.remote_addr,
-                server_name: config.tls.server_name.clone(),
-                tls_config,
-                socket_protector: tls.socket_protector_arc(),
-                quic: config.quic.clone(),
-                realm: config.realm.clone(),
-                // The client rebinds its own endpoint.
-                network_changes: None,
-            },
-            b"h3",
-            Some((
-                QUIC_DATAGRAM_BUFFER,
-                QUIC_DATAGRAM_BUFFER,
-                QUIC_DATAGRAM_FRAME_SIZE,
-            )),
-            Some(&config.carrier),
-            session.clone(),
-            Some(&switch),
-        )
-        .await
-        .map_err(|error| match error {
-            H3Error::Transport(TransportError::SocketProtection(_)) => {
-                HysteriaError::SocketProtection
-            }
-            _ => HysteriaError::Connect,
-        })?;
+        let mut second = false;
+        let (session, switch, (endpoint, connection, _, wire_peer)) = loop {
+            let mut session = super::carrier::CarrierSession::new(&config.carrier)
+                .map_err(|_| HysteriaError::Configuration)?;
+            session
+                .open_xdns(&config.carrier, tls.socket_protector_arc())
+                .await
+                .map_err(|_| HysteriaError::Connect)?;
+            // Opened with the session, so a rebind keeps the id the server
+            // knows.
+            session
+                .open_xicmp(
+                    &config.carrier,
+                    crate::canonicalize_socket_addr(config.remote_addr).ip(),
+                    tls.socket_protector_arc(),
+                )
+                .await
+                .map_err(|_| HysteriaError::Connect)?;
+            session
+                .open_relay(&config.carrier, config.remote_addr, config.relay.as_ref())
+                .await
+                .map_err(|error| match error {
+                    crate::relay::RelayError::Protection => HysteriaError::SocketProtection,
+                    error => HysteriaError::Relay(error),
+                })?;
+            // Xray's Hysteria dialer installs its controller after
+            // authentication: Brutal or BBR, in its default mode by the
+            // server's reply.
+            let switch = Arc::new(ControllerSwitch::default());
+            let connecting = connect_quic_transport_with_datagrams(
+                H3ConnectConfig {
+                    remote_addr: config.remote_addr,
+                    server_name: config.tls.server_name.clone(),
+                    tls_config: tls_config.clone(),
+                    socket_protector: tls.socket_protector_arc(),
+                    quic: config.quic.clone(),
+                    realm: config.realm.clone(),
+                    // The client rebinds its own endpoint.
+                    network_changes: None,
+                },
+                b"h3",
+                Some((
+                    QUIC_DATAGRAM_BUFFER,
+                    QUIC_DATAGRAM_BUFFER,
+                    QUIC_DATAGRAM_FRAME_SIZE,
+                )),
+                Some(&config.carrier),
+                session.clone(),
+                Some(&switch),
+            );
+            let connected = if config.carrier.relay.is_some() && !second {
+                match timeout(RELAY_FIRST_ANSWER, connecting).await {
+                    Ok(connected) => connected,
+                    Err(_) => {
+                        second = true;
+                        continue;
+                    }
+                }
+            } else {
+                connecting.await
+            };
+            let connected = connected.map_err(|error| match error {
+                H3Error::Transport(TransportError::SocketProtection(_)) => {
+                    HysteriaError::SocketProtection
+                }
+                _ => HysteriaError::Connect,
+            })?;
+            break (session, switch, connected);
+        };
         connection.set_send_window(QUIC_SEND_WINDOW_FLOOR);
         let mut pending = Connecting {
             endpoint: Some(endpoint),

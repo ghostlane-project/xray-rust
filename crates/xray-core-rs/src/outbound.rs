@@ -6515,8 +6515,10 @@ pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreErro
         || stream.udp_xdns.is_some()
         || stream.udp_realm.is_some()
         || stream.udp_xicmp.is_some()
+        || stream.udp_relay.is_some()
         || stream.udp_salamander.is_some())
         && !udp_carrier
+        || stream.udp_relay.is_some() && !matches!(stream.transport, StreamTransport::Hysteria(_))
     {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
@@ -6625,6 +6627,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6654,6 +6657,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6695,6 +6699,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7027,6 +7032,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7080,6 +7086,7 @@ mod tests {
                     udp_xdns: None,
                     udp_realm: None,
                     udp_xicmp: None,
+                    udp_relay: None,
                     udp_salamander: None,
                     udp_sudoku: None,
                     udp_noise: None,
@@ -7128,6 +7135,7 @@ mod tests {
             udp_xdns: None,
             udp_realm: None,
             udp_xicmp: None,
+            udp_relay: None,
             udp_salamander: None,
             udp_sudoku: None,
             udp_noise: None,
@@ -7173,6 +7181,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7259,6 +7268,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7308,6 +7318,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7363,6 +7374,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7393,6 +7405,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7429,6 +7442,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7462,6 +7476,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_relay: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,

@@ -247,6 +247,16 @@ impl TransportDialer {
         }
     }
 
+    /// What a `relay` mask takes from this dialer, the resolver and the
+    /// protection [`Self::realm_env`] gives.
+    pub fn relay_env(&self) -> crate::relay::RelayEnv {
+        let env = self.realm_env();
+        crate::relay::RelayEnv {
+            resolver: env.resolver,
+            protector: env.protector,
+        }
+    }
+
     /// The signal this dialer's QUIC connections follow to a fresh socket
     /// when the OS network changes. Every dialer made from this one shares
     /// it, so one [`crate::NetworkChanges::notify`] reaches them all.

@@ -77,6 +77,9 @@ impl MaskedUdpSocket {
         if masks.realm.is_some() {
             return Err(invalid("realm needs a QUIC carrier"));
         }
+        if masks.relay.is_some() {
+            return Err(invalid("relay is a Hysteria mask"));
+        }
         masks
             .validate()
             .map_err(|_| invalid("invalid FinalMask UDP masks"))

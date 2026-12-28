@@ -155,6 +155,11 @@ impl HysteriaOutbound {
                 .udp_xicmp
                 .as_ref()
                 .map(super::carrier::xicmp_config),
+            relay: config
+                .stream
+                .udp_relay
+                .as_ref()
+                .map(super::carrier::relay_config),
             ..Default::default()
         };
         // The class of the core's profile: the core builds the outbounds it
@@ -192,6 +197,16 @@ impl HysteriaOutbound {
             .salamander_password
             .as_ref()
             .is_some_and(|p| !(4..=4096).contains(&p.len()))
+        {
+            return Err(CoreError::UnsupportedOutboundNetwork);
+        }
+        if carrier.relay.is_some()
+            && (carrier.udp_hop.is_active()
+                || carrier.xdns.is_some()
+                || carrier.xicmp.is_some()
+                || carrier.header_custom.is_some()
+                || carrier.sudoku.is_some()
+                || carrier.realm.is_some())
         {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
@@ -282,7 +297,7 @@ impl HysteriaOutbound {
         let dialer = self.socket_dialer(dialer);
         // One total deadline includes contention, endpoint DNS and candidate
         // attempts, and a realm introduction before them.
-        let deadline = tokio::time::Instant::now() + DIAL_DEADLINE + self.realm_budget();
+        let deadline = tokio::time::Instant::now() + DIAL_DEADLINE + self.carrier_budget();
         tokio::select! {
             biased;
             _ = shutdown.changed() => Err(HysteriaError::Closed.into()),
@@ -290,10 +305,13 @@ impl HysteriaOutbound {
         }
     }
 
-    /// How long a realm introduction may add to a dial.
-    fn realm_budget(&self) -> Duration {
+    /// How long a realm introduction or a relay allocation, made twice at
+    /// most, may add to a dial.
+    fn carrier_budget(&self) -> Duration {
         if self.inner.carrier.realm.is_some() {
             xray_transport::realm::ESTABLISH_BUDGET
+        } else if self.inner.carrier.relay.is_some() {
+            2 * xray_transport::relay::ESTABLISH_BUDGET
         } else {
             Duration::ZERO
         }
@@ -371,15 +389,22 @@ impl HysteriaOutbound {
             .realm
             .as_ref()
             .map(|_| dialer.realm_env());
+        let relay = self
+            .inner
+            .carrier
+            .relay
+            .as_ref()
+            .map(|_| dialer.relay_env());
         // Nor does an xicmp client, which sends to its own addresses or to
         // the one literal address it needs.
-        let attempts = if realm.is_some() || self.inner.carrier.xicmp.is_some() {
+        // A relay is allocated, and may be asked for a pass, once a dial.
+        let attempts = if realm.is_some() || relay.is_some() || self.inner.carrier.xicmp.is_some() {
             1
         } else {
             8
         };
         let attempts = candidates.len().min(attempts);
-        let realm_budget = self.realm_budget();
+        let carrier_budget = self.carrier_budget();
         for (index, candidate) in candidates.into_iter().take(attempts).enumerate() {
             let mut config = HysteriaConfig::new(candidate, self.inner.tls.clone(), String::new());
             config.auth = self.inner.auth.auth.clone();
@@ -388,12 +413,14 @@ impl HysteriaOutbound {
             config.quic = self.inner.quic.clone();
             config.receive_bytes_per_second = self.inner.receive_bytes_per_second;
             config.realm = realm.clone();
+            config.relay = relay.clone();
             // Give later DNS candidates a chance within the total operation
             // deadline, and the last one what is left of it.
             let generation = self.inner.network_generation.load(Ordering::Acquire);
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt = tokio::time::timeout(
-                attempt_timeout(attempts - index, left.saturating_sub(realm_budget)) + realm_budget,
+                attempt_timeout(attempts - index, left.saturating_sub(carrier_budget))
+                    + carrier_budget,
                 HysteriaClient::connect(config, dialer.tls_connector()),
             )
             .await;

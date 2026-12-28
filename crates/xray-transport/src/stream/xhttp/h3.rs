@@ -503,6 +503,8 @@ impl H3QuicConfig {
             sudoku: self.udp_sudoku.clone(),
             xdns: self.udp_xdns.clone(),
             realm: self.udp_realm.clone(),
+            // A Hysteria mask.
+            relay: None,
             xicmp: self.udp_xicmp.clone(),
         }
     }
@@ -1336,7 +1338,10 @@ pub(crate) fn move_udp_carrier(
     // A realm socket was introduced to the server and a new one needs a new
     // introduction; xdns and xicmp carry nothing over the UDP socket. The
     // next dial takes the new network.
-    let fixed = carrier.realm.is_some() || carrier.xdns.is_some() || carrier.xicmp.is_some();
+    let fixed = carrier.realm.is_some()
+        || carrier.xdns.is_some()
+        || carrier.xicmp.is_some()
+        || carrier.relay.is_some();
     let network = network_changes
         .filter(|_| !fixed)
         .map(crate::NetworkChanges::follow);

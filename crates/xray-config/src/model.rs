@@ -2218,6 +2218,9 @@ pub struct StreamSettings {
     /// The `xicmp` UDP mask, the outermost of mKCP's or a QUIC carrier's
     /// masks: it carries the datagrams in ICMP echo messages.
     pub udp_xicmp: Option<XicmpMask>,
+    /// The `relay` UDP mask, the outermost of Hysteria's masks: its
+    /// datagrams go through a TURN relay.
+    pub udp_relay: Option<RelayMask>,
     pub udp_noise: Option<UdpNoiseSettings>,
     /// The `salamander` UDP mask of mKCP, XHTTP over HTTP/3 or MASQUE over
     /// HTTP/3, at its place among the other masks; Hysteria keeps its own in
@@ -2419,6 +2422,38 @@ pub struct XicmpMask {
     /// The server addresses to send to, one drawn for each packet; the
     /// outbound's address when empty.
     pub ips: Vec<std::net::IpAddr>,
+}
+
+/// The `relay` mask: where the TURN relay of a Hysteria connection comes
+/// from.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RelayMask {
+    /// `turn:` URLs and their long-term credential.
+    Turn {
+        servers: Vec<String>,
+        username: zeroize::Zeroizing<String>,
+        password: zeroize::Zeroizing<String>,
+    },
+    /// A guest's pass of a meeting service, for a room of it.
+    Service {
+        name: String,
+        room: zeroize::Zeroizing<String>,
+    },
+}
+
+impl fmt::Debug for RelayMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Turn { servers, .. } => f
+                .debug_struct("RelayMask::Turn")
+                .field("servers", &servers.len())
+                .finish_non_exhaustive(),
+            Self::Service { name, .. } => f
+                .debug_struct("RelayMask::Service")
+                .field("name", name)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// The `realm` mask, as Xray-core v26.10.31's `Realm.Build` reads it: the

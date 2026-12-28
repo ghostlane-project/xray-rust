@@ -889,6 +889,7 @@ impl Core {
                 || outbound.stream.udp_xdns.is_some()
                 || outbound.stream.udp_realm.is_some()
                 || outbound.stream.udp_xicmp.is_some()
+                || outbound.stream.udp_relay.is_some()
                 || outbound.stream.udp_salamander.is_some())
                 && matches!(
                     outbound.settings,

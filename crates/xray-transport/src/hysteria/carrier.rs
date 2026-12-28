@@ -54,6 +54,9 @@ pub struct HysteriaCarrierConfig {
     /// The `xicmp` mask, the outermost: the datagrams go out in ICMP echo
     /// requests, never in UDP.
     pub xicmp: Option<Arc<crate::xicmp::XicmpConfig>>,
+    /// The `relay` mask, the outermost: the datagrams go to the server
+    /// through a TURN relay. Hysteria only.
+    pub relay: Option<Arc<crate::relay::RelayConfig>>,
 }
 
 /// A `salamander` UDP mask outside Hysteria, which keeps its own in
@@ -108,6 +111,7 @@ impl fmt::Debug for HysteriaCarrierConfig {
             .field("xdns", &self.xdns.is_some())
             .field("realm", &self.realm.is_some())
             .field("xicmp", &self.xicmp.is_some())
+            .field("relay", &self.relay.is_some())
             .finish()
     }
 }
@@ -133,6 +137,8 @@ pub(crate) struct CarrierSession {
     /// The xicmp client, whose id the server knows the connection by, as
     /// the xdns client's.
     pub(crate) xicmp: Option<Arc<crate::xicmp::XicmpClient>>,
+    /// The relay allocation the connection's datagrams go through.
+    pub(crate) relay: Option<Arc<crate::relay::RelayClient>>,
 }
 
 impl fmt::Debug for CarrierSession {
@@ -142,6 +148,7 @@ impl fmt::Debug for CarrierSession {
             .field("header", &self.header.is_some())
             .field("xdns", &self.xdns.is_some())
             .field("xicmp", &self.xicmp.is_some())
+            .field("relay", &self.relay.is_some())
             .finish()
     }
 }
@@ -162,7 +169,24 @@ impl CarrierSession {
                 .transpose()?,
             xdns: None,
             xicmp: None,
+            relay: None,
         })
+    }
+
+    /// Makes the relay allocation `config` asks for, towards `server`.
+    pub(crate) async fn open_relay(
+        &mut self,
+        config: &HysteriaCarrierConfig,
+        server: SocketAddr,
+        env: Option<&crate::relay::RelayEnv>,
+    ) -> Result<(), crate::relay::RelayError> {
+        if let (Some(relay), None) = (&config.relay, &self.relay) {
+            let env = env.ok_or(crate::relay::RelayError::Unreachable)?;
+            // Boxed: the allocation would otherwise grow every dial's future.
+            let client = Box::pin(crate::relay::connect(relay, server, env)).await?;
+            self.relay = Some(Arc::new(client));
+        }
+        Ok(())
     }
 
     /// Opens the xdns client `config` asks for, unless there is one. A
@@ -239,6 +263,19 @@ impl HysteriaCarrierConfig {
             // an echo carries.
             return Err(HysteriaError::Configuration);
         }
+        if self.relay.is_some()
+            && (self.udp_hop.is_active()
+                || self.xdns.is_some()
+                || self.xicmp.is_some()
+                || self.header_custom.is_some()
+                || self.sudoku.is_some()
+                || self.realm.is_some())
+        {
+            // Each of the others sends somewhere else than the relay, keys
+            // the server's address, or grows datagrams past what one relayed
+            // packet carries.
+            return Err(HysteriaError::Configuration);
+        }
         if let Some(realm) = &self.realm {
             // Its socket goes to the punched peer, never hops, and is no
             // resolver's; header-custom's state would key the server's
@@ -305,6 +342,7 @@ impl HysteriaCarrierConfig {
             || self.xdns.is_some()
             || self.realm.is_some()
             || self.xicmp.is_some()
+            || self.relay.is_some()
     }
 
     /// What the masks add to every QUIC datagram: Salamander's salt and a
@@ -320,7 +358,12 @@ impl HysteriaCarrierConfig {
             .as_ref()
             .and_then(|header| UdpHeader::new(header.config.clone()).ok())
             .map_or(0, |header| header.prefix_len());
-        salt + prefix
+        let channel = if self.relay.is_some() {
+            crate::relay::CHANNEL_OVERHEAD
+        } else {
+            0
+        };
+        salt + prefix + channel
     }
 
     /// The masks from the innermost, as `finalmask.udp` lists them: each
@@ -501,8 +544,8 @@ pub(crate) fn wrap(
     wrap_masks(socket, logical_peer, wire_peer, config, session)
 }
 
-/// The client that carries every datagram when the masks name xicmp or
-/// xdns. The UDP socket then goes unused: Xray-core dials none under
+/// The client that carries every datagram when the masks name xicmp, xdns
+/// or relay. The UDP socket then goes unused: Xray-core dials none under
 /// xicmp, and the one it dials under xdns stays idle.
 pub(crate) fn tunnel(
     config: &HysteriaCarrierConfig,
@@ -520,6 +563,13 @@ pub(crate) fn tunnel(
             io::Error::new(io::ErrorKind::NotConnected, "the xdns client is not open")
         })?;
         return Ok(Some(crate::xdns::quic::socket(client, wire_peer)));
+    }
+    if config.relay.is_some() {
+        let client = session
+            .relay
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the relay is not open"))?;
+        return Ok(Some(client.socket()));
     }
     Ok(None)
 }
@@ -1931,5 +1981,36 @@ mod tests {
             &bufs[0][..meta[0].len],
             [[b'c'; 35].as_slice(), b"d"].concat()
         );
+    }
+
+    #[test]
+    fn relay_is_alone_at_the_wire_and_counts_its_header() {
+        let relay = Arc::new(crate::relay::RelayConfig {
+            source: crate::relay::RelaySource::Static {
+                servers: vec!["turn:relay.example.com".into()],
+                username: Zeroizing::new("synthetic".into()),
+                password: Zeroizing::new("synthetic".into()),
+            },
+        });
+        let mut config = HysteriaCarrierConfig {
+            salamander_password: Some(Arc::new(Zeroizing::new("synthetic".into()))),
+            relay: Some(relay),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        assert!(config.enabled());
+        assert_eq!(config.wire_overhead(), SALT_LEN + 4);
+        config.udp_hop.local = true;
+        config.udp_hop.interval_min = Duration::from_secs(5);
+        config.udp_hop.interval_max = Duration::from_secs(5);
+        assert!(config.udp_hop.is_active());
+        assert_eq!(config.validate(), Err(HysteriaError::Configuration));
+        config.udp_hop = H3UdpHopConfig::default();
+        config.xdns = Some(Arc::new(crate::xdns::XdnsConfig {
+            domains: Vec::new(),
+            resolvers: Vec::new(),
+            extra_poll: 0,
+        }));
+        assert_eq!(config.validate(), Err(HysteriaError::Configuration));
     }
 }
