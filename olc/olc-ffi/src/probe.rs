@@ -85,6 +85,7 @@ pub(crate) fn run(defaults: &RuntimeConfig, runner: &Runner, p: Probe) -> Result
         .map_err(OlcrtcError::Probe)?;
     let mut cfg = t.client_config(device, olc_client::log::verbose());
     cfg.url.clone_from(&t.room);
+    cfg.probe = true;
     let fallback = if url.is_some() {
         DEFAULT_PING_TIMEOUT
     } else {
