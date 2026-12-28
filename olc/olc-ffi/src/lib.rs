@@ -32,7 +32,7 @@ pub mod memory;
 mod probe;
 pub mod runtime;
 
-pub use callbacks::{set_log_writer, LogWriter, SessionListener, SocketProtector};
+pub use callbacks::{set_guest_store, set_log_writer, LogWriter, SessionListener, SocketProtector};
 pub use error::OlcrtcError;
 pub use memory::{memory_stats, set_byte_budget, trim};
 pub use runtime::{OlcrtcRuntime, RoomRun, Runner};
