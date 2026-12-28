@@ -1075,6 +1075,7 @@ async fn through_relay(behaviour: turn_server::Behaviour, tcp: bool) -> turn_ser
             username: zeroize::Zeroizing::new(turn_server::USERNAME.into()),
             password: zeroize::Zeroizing::new(turn_server::PASSWORD.into()),
         },
+        resolvers: Vec::new(),
     }));
     config.relay = Some(xray_transport::relay::RelayEnv {
         resolver: Arc::new(xray_transport::SystemDnsResolver),
@@ -1145,6 +1146,7 @@ async fn a_refusing_relay_fails_the_dial_with_its_reason() {
             username: zeroize::Zeroizing::new(turn_server::USERNAME.into()),
             password: zeroize::Zeroizing::new(turn_server::PASSWORD.into()),
         },
+        resolvers: Vec::new(),
     }));
     config.relay = Some(xray_transport::relay::RelayEnv {
         resolver: Arc::new(xray_transport::SystemDnsResolver),

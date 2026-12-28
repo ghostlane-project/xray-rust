@@ -3787,6 +3787,10 @@ that come from the relay.
   dials it. The command line engine (built with `rooms`) and the phones'
   library do. The pass of a room is kept in memory until ten minutes before it
   ends and asked for one at a time; a pass the relay refuses is dropped.
+- `resolvers`, with either service, are the addresses of DNS servers, each with
+  a port when it is not 53. They are asked at once for the names on the way to
+  the relay, in place of the platform's resolver: inside a tunnel that one may
+  be the tunnel's own, which answers only once the relay is up.
 
 It is Hysteria's outermost mask, listed last; `salamander`, Gecko and `noise`
 stay before it, and it cannot be combined with `udphop`, `xdns`, `xicmp`,

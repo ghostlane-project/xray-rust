@@ -26,6 +26,7 @@ fn config(servers: Vec<String>, password: &str) -> RelayConfig {
             username: Zeroizing::new(USERNAME.into()),
             password: Zeroizing::new(password.into()),
         },
+        resolvers: Vec::new(),
     }
 }
 
@@ -157,6 +158,55 @@ async fn tcp_joins_when_udp_stays_silent() {
     assert!(took >= Duration::from_millis(1500), "{took:?}");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(server.seen().iter().all(|seen| seen.tcp));
+    transfer(&relay.socket(), peer, 4).await;
+}
+
+/// A DNS server that answers every A question with this host, and any other
+/// with no record.
+async fn name_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut query = [0_u8; 512];
+        while let Ok((read, from)) = socket.recv_from(&mut query).await {
+            // The question ends after the name's zero byte, its type and class.
+            let name = query[12..read].iter().position(|&byte| byte == 0).unwrap();
+            let question = &query[12..12 + name + 5];
+            let is_a = question[name + 1..name + 3] == [0, 1];
+            let mut answer = query[..2].to_vec();
+            answer.extend([0x81, 0x80, 0, 1, 0, u8::from(is_a), 0, 0, 0, 0]);
+            answer.extend(question);
+            if is_a {
+                answer.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            socket.send_to(&answer, from).await.unwrap();
+        }
+    });
+    (address, task)
+}
+
+/// Inside a tunnel the platform's resolver may be the tunnel's own, which
+/// answers nothing before the relay it waits for is up.
+#[tokio::test]
+async fn the_given_resolvers_are_asked_and_a_silent_one_is_not_waited_for() {
+    let (peer, _echo) = echo().await;
+    let server = TurnServer::start(Behaviour::default()).await;
+    let (answers, _names) = name_server().await;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("turn:relay.example.com:{}", server.udp.port());
+    let mut config = config(vec![url], PASSWORD);
+    config.resolvers = vec![silent.local_addr().unwrap(), answers];
+    let env = RelayEnv {
+        resolver: Arc::new(SlowNames(Duration::from_secs(60))),
+        protector: None,
+    };
+    let started = Instant::now();
+    let relay = connect(&config, peer, &env).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
     transfer(&relay.socket(), peer, 4).await;
 }
 
@@ -396,6 +446,7 @@ async fn a_service_without_a_provider_says_so() {
             name: "dion".into(),
             room: Zeroizing::new("synthetic-room".into()),
         },
+        resolvers: Vec::new(),
     };
     let error = connect(&config, "203.0.113.1:443".parse().unwrap(), &env())
         .await

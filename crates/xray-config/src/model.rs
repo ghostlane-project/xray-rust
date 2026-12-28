@@ -2424,10 +2424,18 @@ pub struct XicmpMask {
     pub ips: Vec<std::net::IpAddr>,
 }
 
-/// The `relay` mask: where the TURN relay of a Hysteria connection comes
-/// from.
+/// The `relay` mask: Hysteria through a TURN relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayMask {
+    pub source: RelaySource,
+    /// Who is asked for the names on the way to the relay, in place of the
+    /// platform's resolver; empty leaves it.
+    pub resolvers: Vec<std::net::SocketAddr>,
+}
+
+/// Where the TURN relay of a Hysteria connection comes from.
 #[derive(Clone, PartialEq, Eq)]
-pub enum RelayMask {
+pub enum RelaySource {
     /// `turn:` URLs and their long-term credential.
     Turn {
         servers: Vec<String>,
@@ -2441,15 +2449,15 @@ pub enum RelayMask {
     },
 }
 
-impl fmt::Debug for RelayMask {
+impl fmt::Debug for RelaySource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Turn { servers, .. } => f
-                .debug_struct("RelayMask::Turn")
+                .debug_struct("RelaySource::Turn")
                 .field("servers", &servers.len())
                 .finish_non_exhaustive(),
             Self::Service { name, .. } => f
-                .debug_struct("RelayMask::Service")
+                .debug_struct("RelaySource::Service")
                 .field("name", name)
                 .finish_non_exhaustive(),
         }

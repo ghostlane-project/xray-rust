@@ -1991,6 +1991,7 @@ mod tests {
                 username: Zeroizing::new("synthetic".into()),
                 password: Zeroizing::new("synthetic".into()),
             },
+            resolvers: Vec::new(),
         });
         let mut config = HysteriaCarrierConfig {
             salamander_password: Some(Arc::new(Zeroizing::new("synthetic".into()))),

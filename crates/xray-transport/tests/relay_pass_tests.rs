@@ -5,6 +5,7 @@
 mod turn_server;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
@@ -13,7 +14,7 @@ use xray_transport::relay::{
     connect, set_relay_pass_provider, RelayConfig, RelayEnv, RelayError, RelayPass, RelayPassError,
     RelayPassProvider, RelaySource,
 };
-use xray_transport::SystemDnsResolver;
+use xray_transport::{DnsResolver, SystemDnsResolver};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -21,6 +22,8 @@ struct Provider {
     /// Room to the pass it gives.
     passes: Mutex<HashMap<String, RelayPass>>,
     forgotten: Mutex<Vec<String>>,
+    /// Whether the last dial lent its own resolver.
+    own_resolver: Mutex<Option<bool>>,
 }
 
 #[async_trait]
@@ -29,9 +32,10 @@ impl RelayPassProvider for Provider {
         &self,
         service: &str,
         room: &str,
-        _env: &RelayEnv,
+        env: &RelayEnv,
     ) -> Result<RelayPass, RelayPassError> {
         assert_eq!(service, "dion");
+        *self.own_resolver.lock().unwrap() = Some(Arc::ptr_eq(&env.resolver, &resolver()));
         self.passes
             .lock()
             .unwrap()
@@ -56,15 +60,26 @@ fn provider() -> Arc<Provider> {
         .clone()
 }
 
+/// The resolver every dial here lends.
+fn resolver() -> Arc<dyn DnsResolver> {
+    static RESOLVER: OnceLock<Arc<dyn DnsResolver>> = OnceLock::new();
+    RESOLVER.get_or_init(|| Arc::new(SystemDnsResolver)).clone()
+}
+
 async fn dial(room: &str) -> Result<(), RelayError> {
+    dial_asking(room, Vec::new()).await
+}
+
+async fn dial_asking(room: &str, resolvers: Vec<SocketAddr>) -> Result<(), RelayError> {
     let config = RelayConfig {
         source: RelaySource::Service {
             name: "dion".into(),
             room: Zeroizing::new(room.into()),
         },
+        resolvers,
     };
     let env = RelayEnv {
-        resolver: Arc::new(SystemDnsResolver),
+        resolver: resolver(),
         protector: None,
     };
     connect(&config, "127.0.0.1:9".parse().unwrap(), &env)
@@ -89,6 +104,12 @@ async fn a_pass_is_used_and_a_refused_one_forgotten() {
         ("stale".to_owned(), pass(&server, "synthetic-old-password")),
     ]);
     dial("good").await.unwrap();
+    assert_eq!(*provider.own_resolver.lock().unwrap(), Some(true));
+    // The service is asked through the given resolvers too.
+    dial_asking("good", vec!["127.0.0.1:9".parse().unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(*provider.own_resolver.lock().unwrap(), Some(false));
     assert!(provider.forgotten.lock().unwrap().is_empty());
     assert_eq!(dial("stale").await, Err(RelayError::Credentials));
     assert_eq!(*provider.forgotten.lock().unwrap(), ["stale"]);

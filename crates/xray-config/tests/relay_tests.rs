@@ -1,6 +1,6 @@
 //! The `relay` mask's settings: Ghostlane's own mask, Hysteria only.
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, RelayMask};
+use xray_config::{parse_xray_json, RelayMask, RelaySource};
 
 fn hysteria(masks: Value) -> String {
     json!({"outbounds":[{"tag":"proxy","protocol":"hysteria",
@@ -39,11 +39,11 @@ fn dion() -> Value {
 
 #[test]
 fn both_sources_are_read_and_hide_their_secrets() {
-    let RelayMask::Turn {
+    let RelaySource::Turn {
         servers,
         username,
         password,
-    } = parse(json!([turn()])).unwrap()
+    } = parse(json!([turn()])).unwrap().source
     else {
         panic!("a turn relay");
     };
@@ -51,13 +51,48 @@ fn both_sources_are_read_and_hide_their_secrets() {
     assert_eq!(username.as_str(), "synthetic-user");
     assert_eq!(password.as_str(), "synthetic-pass");
     let mask = parse(json!([dion()])).unwrap();
-    let RelayMask::Service { name, room } = &mask else {
+    let RelaySource::Service { name, room } = &mask.source else {
         panic!("a service relay");
     };
     assert_eq!((name.as_str(), room.as_str()), ("dion", "synthetic-room"));
     let text = format!("{mask:?} {:?}", parse(json!([turn()])).unwrap());
     for secret in ["synthetic-room", "synthetic-user", "synthetic-pass"] {
         assert!(!text.contains(secret), "{text}");
+    }
+}
+
+#[test]
+fn it_may_name_who_is_asked_for_names() {
+    let with = |resolvers: Value| {
+        let mut mask = dion();
+        mask["settings"]["resolvers"] = resolvers;
+        json!([mask])
+    };
+    assert!(parse(json!([dion()])).unwrap().resolvers.is_empty());
+    let read = parse(with(json!([
+        "192.0.2.53",
+        "192.0.2.54:5353",
+        "2001:db8::53",
+        "[2001:db8::54]:53"
+    ])));
+    let expected = [
+        "192.0.2.53:53",
+        "192.0.2.54:5353",
+        "[2001:db8::53]:53",
+        "[2001:db8::54]:53",
+    ];
+    assert_eq!(
+        read.unwrap().resolvers,
+        expected.map(|address| address.parse().unwrap())
+    );
+    for bad in [
+        "",
+        "dns.example.com",
+        "192.0.2.53:0",
+        "192.0.2.53:x",
+        "tcp://192.0.2.53",
+    ] {
+        refused(with(json!([bad])), "a relay resolver is an IP address");
     }
 }
 

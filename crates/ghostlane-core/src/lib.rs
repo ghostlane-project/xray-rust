@@ -54,6 +54,7 @@ mod tests {
                 name: "dion".into(),
                 room: String::from("not a room").into(),
             },
+            resolvers: Vec::new(),
         };
         let env = RelayEnv {
             resolver: std::sync::Arc::new(xray_transport::SystemDnsResolver),

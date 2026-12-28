@@ -935,10 +935,11 @@
         "servers",
         "username",
         "password",
-        "room"
+        "room",
+        "resolvers"
       ],
       "id": "RELAY_MASK",
-      "notes": "Ghostlane's own, in no Xray-core. Hysteria only; the last UDP mask, never with udphop, xdns, xicmp, header-custom, sudoku or realm; salamander, gecko and noise stay. The datagrams go to the server through a TURN relay, over UDP or else TCP, so the network sees only the relay. service turn takes servers, turn:host[:port][?transport=udp|tcp] URLs (turns: is not supported), with username and password. service dion takes room, a room's slug or link, and asks that service for a guest's pass; only builds that carry the pass provider dial it."
+      "notes": "Ghostlane's own, in no Xray-core. Hysteria only; the last UDP mask, never with udphop, xdns, xicmp, header-custom, sudoku or realm; salamander, gecko and noise stay. The datagrams go to the server through a TURN relay, over UDP or else TCP, so the network sees only the relay. service turn takes servers, turn:host[:port][?transport=udp|tcp] URLs (turns: is not supported), with username and password. service dion takes room, a room's slug or link, and asks that service for a guest's pass; only builds that carry the pass provider dial it. resolvers are IP addresses, each with a port when it is not 53, asked at once over UDP for the names on the way to the relay; without them those are resolved like the outbound's server address."
     },
     {
       "context": "streamSettings.finalmask.tcp[].settings (xmc)",

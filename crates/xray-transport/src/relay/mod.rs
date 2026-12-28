@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use tokio::{sync::mpsc, time::Instant};
 use zeroize::Zeroizing;
 
-use crate::{DnsQueryStrategy, DnsResolver, SocketProtector};
+use crate::{ConfiguredDnsResolver, DnsQueryStrategy, DnsResolver, NameServer, SocketProtector};
 
 pub use socket::RelayClient;
 
@@ -64,6 +64,10 @@ pub enum RelaySource {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
     pub source: RelaySource,
+    /// Asked for the names on the way to the relay in place of the dial's
+    /// resolver, which inside a tunnel may be the tunnel's own: the relay
+    /// would then wait for the tunnel it is for.
+    pub resolvers: Vec<SocketAddr>,
 }
 
 impl fmt::Debug for RelayConfig {
@@ -138,6 +142,27 @@ fn provider() -> Option<Arc<dyn RelayPassProvider>> {
 pub struct RelayEnv {
     pub resolver: Arc<dyn DnsResolver>,
     pub protector: Option<Arc<dyn SocketProtector>>,
+}
+
+impl RelayEnv {
+    /// This environment with `servers` for its resolver, when there are any.
+    fn asking(&self, servers: &[SocketAddr]) -> Self {
+        if servers.is_empty() {
+            return self.clone();
+        }
+        let servers = servers.iter().copied().map(NameServer::Socket).collect();
+        let hosts = xray_routing::DomainHostIndex::default();
+        let resolver = ConfiguredDnsResolver::new(hosts, servers, self.resolver.clone())
+            .with_parallel_query(true);
+        let resolver = match &self.protector {
+            Some(protector) => resolver.with_socket_protector(protector.clone()),
+            None => resolver,
+        };
+        Self {
+            resolver: Arc::new(resolver),
+            protector: self.protector.clone(),
+        }
+    }
 }
 
 impl fmt::Debug for RelayEnv {
@@ -230,6 +255,7 @@ pub async fn connect(
 ) -> Result<RelayClient, RelayError> {
     let deadline = Instant::now() + ESTABLISH_BUDGET;
     let server = crate::canonicalize_socket_addr(server);
+    let env = &env.asking(&config.resolvers);
     let (pass, service) = match &config.source {
         RelaySource::Static {
             servers,

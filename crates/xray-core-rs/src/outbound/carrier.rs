@@ -929,8 +929,8 @@ pub(super) fn relay_config(
     relay: &xray_config::RelayMask,
 ) -> Arc<xray_transport::relay::RelayConfig> {
     use xray_transport::relay::{RelayConfig, RelaySource};
-    let source = match relay {
-        xray_config::RelayMask::Turn {
+    let source = match &relay.source {
+        xray_config::RelaySource::Turn {
             servers,
             username,
             password,
@@ -939,12 +939,15 @@ pub(super) fn relay_config(
             username: username.clone(),
             password: password.clone(),
         },
-        xray_config::RelayMask::Service { name, room } => RelaySource::Service {
+        xray_config::RelaySource::Service { name, room } => RelaySource::Service {
             name: name.clone(),
             room: room.clone(),
         },
     };
-    Arc::new(RelayConfig { source })
+    Arc::new(RelayConfig {
+        source,
+        resolvers: relay.resolvers.clone(),
+    })
 }
 
 /// The `xicmp` mask's client settings.

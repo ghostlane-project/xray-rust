@@ -1,7 +1,7 @@
 //! The `relay` UDP mask, Ghostlane's own: Hysteria through a TURN relay. No
 //! Xray-core has it.
 use super::*;
-use crate::{go_lowercase, RelayMask};
+use crate::{go_lowercase, RelayMask, RelaySource};
 
 impl Parser<'_> {
     /// The `relay` entry of `finalmask.udp`. The stream checks its carrier
@@ -41,7 +41,27 @@ impl Parser<'_> {
             None | Some(Value::Null) => Vec::new(),
             Some(_) => self.go_string_list_at(settings, "servers", format!("{path}.servers"))?,
         };
-        match service.as_str() {
+        let resolvers = match settings.get("resolvers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => {
+                self.go_string_list_at(settings, "resolvers", format!("{path}.resolvers"))?
+            }
+        };
+        let resolvers = resolvers
+            .iter()
+            .enumerate()
+            .filter_map(|(j, text)| {
+                let address = resolver_address(text);
+                if address.is_none() {
+                    self.error(
+                        format!("{path}.resolvers[{j}]"),
+                        "a relay resolver is an IP address, with a port when it is not 53",
+                    );
+                }
+                address
+            })
+            .collect();
+        let source = match service.as_str() {
             "turn" => {
                 if !room.is_empty() {
                     self.error(format!("{path}.room"), "relay service turn takes no room");
@@ -63,11 +83,11 @@ impl Parser<'_> {
                 if username.is_empty() || password.is_empty() {
                     self.error(&path, "relay service turn needs a username and a password");
                 }
-                Some(RelayMask::Turn {
+                RelaySource::Turn {
                     servers,
                     username,
                     password,
-                })
+                }
             }
             "dion" => {
                 if !servers.is_empty() || !username.is_empty() || !password.is_empty() {
@@ -79,17 +99,27 @@ impl Parser<'_> {
                 if room.is_empty() {
                     self.error(format!("{path}.room"), "relay service dion needs a room");
                 }
-                Some(RelayMask::Service {
+                RelaySource::Service {
                     name: service,
                     room,
-                })
+                }
             }
             _ => {
                 self.error(format!("{path}.service"), "relay service is turn or dion");
-                None
+                return None;
             }
-        }
+        };
+        Some(RelayMask { source, resolvers })
     }
+}
+
+/// `address`, `address:port` or `[address]:port`; the port is 53 without one.
+fn resolver_address(text: &str) -> Option<std::net::SocketAddr> {
+    let address = match text.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, 53),
+        Err(_) => text.parse().ok()?,
+    };
+    (address.port() != 0).then_some(address)
 }
 
 /// The shape of a server the transport reads.
