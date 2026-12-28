@@ -36,8 +36,11 @@ pub(crate) const CHANNEL_OVERHEAD: usize = codec::CHANNEL_HEADER;
 /// The longest a relay takes to be ready: every server tried, the pass
 /// included. Carriers add it to their dial deadlines.
 pub const ESTABLISH_BUDGET: Duration = Duration::from_secs(12);
-/// How long the UDP servers have alone before the TCP ones join them.
+/// How long the UDP servers have alone, from the first one's address on,
+/// before the TCP ones join them.
 const TCP_DELAY: Duration = Duration::from_millis(1500);
+/// How long the TCP servers wait for a UDP server's address.
+const LOOKUP_DELAY: Duration = Duration::from_secs(6);
 /// TURN's port when a URL names none.
 const DEFAULT_PORT: u16 = 3478;
 
@@ -256,9 +259,10 @@ pub async fn connect(
     RelayClient::new(result?, server).map_err(|_| RelayError::Unreachable)
 }
 
-/// The UDP servers at once, the TCP ones [`TCP_DELAY`] later or as soon as
-/// every UDP one has failed; the first allocation wins. One that completes
-/// later is dropped, which releases it.
+/// The UDP servers at once, the TCP ones [`TCP_DELAY`] after the first UDP
+/// server's name has its address, or as soon as every UDP one has failed; the
+/// first allocation wins. One that completes later is dropped, which releases
+/// it.
 async fn race(
     pass: &RelayPass,
     peer: SocketAddr,
@@ -274,15 +278,17 @@ async fn race(
         return Err(RelayError::NoServer);
     }
     let (sender, mut results) = mpsc::unbounded_channel();
+    let (found, mut addressed) = mpsc::unbounded_channel();
     let start = |tcp: bool| {
         let mut started = 0;
         for server in servers.iter().filter(|server| server.tcp == tcp) {
             let (server, env) = (server.clone(), env.clone());
             let (username, password) = (pass.username.clone(), pass.password.clone());
-            let sender = sender.clone();
+            let (sender, found) = (sender.clone(), found.clone());
             tokio::spawn(async move {
                 let attempt = async {
                     let address = resolve(&server, &env).await?;
+                    let _ = found.send(());
                     allocation::allocate(address, server.tcp, peer, username, password, &env).await
                 };
                 let result = tokio::time::timeout_at(deadline, attempt)
@@ -296,7 +302,8 @@ async fn race(
     };
     let mut running = start(false);
     let mut tcp_started = false;
-    let tcp_at = Instant::now() + TCP_DELAY;
+    let mut tcp_at = Instant::now() + LOOKUP_DELAY;
+    let mut head_start = false;
     let mut error = RelayError::Unreachable;
     loop {
         if running == 0 {
@@ -318,6 +325,10 @@ async fn race(
                 }
                 None => return Err(error),
             },
+            Some(()) = addressed.recv(), if !head_start => {
+                head_start = true;
+                tcp_at = tcp_at.min(Instant::now() + TCP_DELAY);
+            }
             () = tokio::time::sleep_until(tcp_at), if !tcp_started => {
                 running += start(true);
                 tcp_started = true;

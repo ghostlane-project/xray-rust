@@ -3791,9 +3791,10 @@ that come from the relay.
 It is Hysteria's outermost mask, listed last; `salamander`, Gecko and `noise`
 stay before it, and it cannot be combined with `udphop`, `xdns`, `xicmp`,
 `header-custom`, `sudoku` or `realm`. The client tries the UDP servers, and
-after 1.5 seconds without an allocation the TCP ones too; the first that
-allocates, permits the server's address and binds a channel carries the
-connection, within 12 seconds. A handshake that gets no answer for 4 seconds
+after 1.5 seconds without an allocation the TCP ones too, counted from the
+moment the first UDP server's name has its address (6 seconds at most for
+that); the first that allocates, permits the server's address and binds a
+channel carries the connection, within 12 seconds. A handshake that gets no answer for 4 seconds
 is tried once more on a new allocation. The allocation, the permission and the
 channel are refreshed while the connection lives, and released when it
 closes. A change of network closes the connection, and the next dial

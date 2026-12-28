@@ -16,7 +16,7 @@ use turn_server::{
     Behaviour, TurnServer, ALLOCATE, CHANNEL, PASSWORD, PERMISSION, REFRESH, USERNAME,
 };
 use xray_transport::relay::{connect, RelayConfig, RelayEnv, RelayError, RelaySource};
-use xray_transport::SystemDnsResolver;
+use xray_transport::{DnsResolver, SystemDnsResolver, TransportError};
 use zeroize::Zeroizing;
 
 fn config(servers: Vec<String>, password: &str) -> RelayConfig {
@@ -158,6 +158,48 @@ async fn tcp_joins_when_udp_stays_silent() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(server.seen().iter().all(|seen| seen.tcp));
     transfer(&relay.socket(), peer, 4).await;
+}
+
+/// Names take `.0` to be looked up, and stand for this host.
+struct SlowNames(Duration);
+
+#[async_trait::async_trait]
+impl DnsResolver for SlowNames {
+    async fn resolve(&self, _domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+        tokio::time::sleep(self.0).await;
+        Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+}
+
+/// UDP by a name that takes `lookup`, TCP by the address: what the race took
+/// and how long.
+async fn race_with_a_slow_name(lookup: Duration) -> (bool, Duration) {
+    let (peer, _echo) = echo().await;
+    let server = TurnServer::start(Behaviour::default()).await;
+    let udp = format!("turn:relay.example.com:{}", server.udp.port());
+    let env = RelayEnv {
+        resolver: Arc::new(SlowNames(lookup)),
+        protector: None,
+    };
+    let started = Instant::now();
+    let _relay = connect(&config(vec![udp, server.tcp_url()], PASSWORD), peer, &env)
+        .await
+        .unwrap();
+    (server.seen().iter().any(|seen| seen.tcp), started.elapsed())
+}
+
+#[tokio::test]
+async fn a_slow_name_lookup_does_not_eat_the_head_start_of_udp() {
+    let (tcp, took) = race_with_a_slow_name(Duration::from_secs(2)).await;
+    assert!(!tcp, "TCP was asked while the UDP server had no address");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[tokio::test]
+async fn tcp_does_not_wait_for_a_name_without_an_answer() {
+    let (tcp, took) = race_with_a_slow_name(Duration::from_secs(60)).await;
+    assert!(tcp);
+    assert!(took < Duration::from_secs(8), "{took:?}");
 }
 
 #[tokio::test]
