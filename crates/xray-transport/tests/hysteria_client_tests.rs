@@ -334,8 +334,10 @@ async fn disabled_udp_last_clone_and_explicit_close_release_connection() {
     .expect("closed connection releases socket while client handle remains");
 }
 
-/// Reads one TCP request and answers it with success.
-async fn answer_tcp(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream) {
+/// Reads one TCP request and answers it with success. Returns the
+/// application's bytes that came with it: the client does not wait for the
+/// answer before it sends them.
+async fn answer_tcp(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream) -> Vec<u8> {
     let mut wire = Vec::new();
     while decode_tcp_request(&wire).is_err() {
         let mut bytes = [0; 1024];
@@ -343,6 +345,15 @@ async fn answer_tcp(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream) 
         wire.extend_from_slice(&bytes[..n]);
     }
     send.write_all(b"\x00\x00\x00").await.unwrap();
+    let (_, header) = decode_tcp_request(&wire).unwrap();
+    wire.split_off(header)
+}
+
+/// Answers one TCP request and waits for the application's first byte.
+async fn answer_and_wait(send: &mut quinn::SendStream, recv: &mut quinn::RecvStream) {
+    if answer_tcp(send, recv).await.is_empty() {
+        recv.read_exact(&mut [0; 1]).await.unwrap();
+    }
 }
 
 async fn hold(
@@ -350,8 +361,7 @@ async fn hold(
     mut recv: quinn::RecvStream,
     held: mpsc::UnboundedSender<usize>,
 ) {
-    answer_tcp(&mut send, &mut recv).await;
-    recv.read_exact(&mut [0; 1]).await.unwrap();
+    answer_and_wait(&mut send, &mut recv).await;
     // A write takes what flow control allows at once, and waits for credit
     // only when there is none.
     let chunk = [0; 64 * 1024];
@@ -364,7 +374,8 @@ async fn hold(
 }
 
 async fn echo(mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
-    answer_tcp(&mut send, &mut recv).await;
+    let early = answer_tcp(&mut send, &mut recv).await;
+    send.write_all(&early).await.unwrap();
     tokio::io::copy(&mut recv, &mut send).await.unwrap();
     send.finish().unwrap();
 }
@@ -372,8 +383,7 @@ async fn echo(mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
 /// Writes for as long as the client reads: unlike [`hold`], a write that
 /// waits for credit does not end the stream.
 async fn stream_out(mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
-    answer_tcp(&mut send, &mut recv).await;
-    recv.read_exact(&mut [0; 1]).await.unwrap();
+    answer_and_wait(&mut send, &mut recv).await;
     let chunk = [0; 64 * 1024];
     while send.write_all(&chunk).await.is_ok() {}
 }
@@ -639,9 +649,14 @@ async fn a_constrained_host_holds_less_unread_and_still_moves_more_than_its_wind
     assert_eq!(written[..2], [MIB - 3; 2]);
     let http3 = 3 * MIB - 3 * 3 - written.iter().sum::<usize>();
     assert!((1..1024).contains(&http3), "{written:?}");
+    let mut fourth = client.open_tcp(&target()).await.unwrap();
+    let error = timeout(DEADLINE, fourth.read(&mut [0; 1]))
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(
-        client.open_tcp(&target()).await.err(),
-        Some(HysteriaError::Timeout),
+        hysteria_error(&error),
+        HysteriaError::Timeout,
         "a fourth response finds no connection credit"
     );
     client.close();
