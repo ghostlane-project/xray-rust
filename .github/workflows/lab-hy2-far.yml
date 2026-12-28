@@ -1,0 +1,34 @@
+name: Lab, a far Hysteria2 line
+# Not for merging: two builds of the core in turns over a far line made with netem on this machine.
+on:
+  push:
+    branches: [lab/hy2-far]
+permissions:
+  contents: read
+jobs:
+  far:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Build both
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bin
+          for pair in before:70f39c744129a1e16826393bcb2e01471c1983e0 after:ae51cc1047465b1a8a7f442972c562844e6886c3; do
+            git checkout -q "${pair#*:}"
+            cargo build --release --locked -p xray-cli
+            cp target/release/xray-rust "/tmp/bin/${pair%%:*}"
+          done
+          git checkout -q "$GITHUB_SHA"
+          curl -fsSL -o /tmp/bin/hysteria https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64
+          echo "365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115  /tmp/bin/hysteria" | sha256sum --check -
+          chmod +x /tmp/bin/*
+      - name: Measure
+        run: sudo python3 -I lab/hy2far.py /tmp/bin/before /tmp/bin/after /tmp/bin/hysteria 4
+      - if: always()
+        run: sudo tail -n 5 /tmp/hy2far/client.log /tmp/hy2far/server.log || true
