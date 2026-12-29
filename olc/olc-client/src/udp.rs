@@ -988,10 +988,7 @@ impl Inner {
         if self.try_dns_over_stream(reply, dg, assoc) {
             return;
         }
-        // A proxy question still belongs to the lane if the stream is full,
-        // even when the resolver address itself is on the direct list.
-        if target == Some(Action::Direct)
-            && question != Some(Action::Proxy)
+        if may_leave_here(target, question, dg.port)
             && self.try_direct_udp(owner, client, reply, dg, assoc).await
         {
             return;
@@ -1294,9 +1291,29 @@ fn datagram_actions(rules: Option<&Rules>, dg: &Datagram<'_>) -> (Option<Action>
     (target, question)
 }
 
+/// Whether a datagram may be sent from here, past the room. A question for a
+/// name may only when a rule sends that very name direct: no session, or a full
+/// stream, is no reason to ask this network's resolver for the others, even
+/// when the resolver's address itself is on the direct list.
+fn may_leave_here(target: Option<Action>, question: Option<Action>, port: u16) -> bool {
+    target == Some(Action::Direct) && (port != DNS_PORT || question == Some(Action::Direct))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_no_rule_sends_direct_never_leaves_the_room() {
+        let direct = Some(Action::Direct);
+        assert!(may_leave_here(direct, direct, DNS_PORT));
+        // No rule names it: its resolver is on the direct list all the same.
+        assert!(!may_leave_here(direct, None, DNS_PORT));
+        assert!(!may_leave_here(direct, Some(Action::Proxy), DNS_PORT));
+        assert!(!may_leave_here(None, direct, DNS_PORT));
+        assert!(may_leave_here(direct, None, 443));
+        assert!(!may_leave_here(None, None, 443));
+    }
 
     #[test]
     fn ordered_udp_destinations_and_dns_questions() {
