@@ -17,6 +17,9 @@ use crate::keys::LinkKeys;
 /// Why a datagram was not sealed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SealDatagramError {
+    /// No session is up: the welcome has not said what it runs on.
+    #[error("no session is up")]
+    NoSession,
     /// The frame is not one Go would encode.
     #[error("encode udp frame: {0}")]
     Encode(#[from] udpwire::Error),
@@ -71,6 +74,9 @@ impl DatagramLane {
         port: u16,
         payload: &[u8],
     ) -> Result<&[u8], SealDatagramError> {
+        if !self.keys.answered() {
+            return Err(SealDatagramError::NoSession);
+        }
         self.record.clear();
         self.record.resize(RECORD_HEADER_SIZE, 0);
         udpwire::encode(kind, flow_id, host, port, payload, &mut self.record)?;
@@ -99,8 +105,16 @@ mod tests {
     fn a_datagram_crosses_and_the_buffer_holds_the_largest() {
         let client = Arc::new(KeySet::new(&[3; 32], Role::Client).unwrap());
         let server = Arc::new(KeySet::new(&[3; 32], Role::Server).unwrap());
-        let mut tx = DatagramLane::new(LinkKeys::room(client));
-        let rx = DatagramLane::new(LinkKeys::room(server));
+        let (tx, rx) = (LinkKeys::room(client), LinkKeys::room(server));
+        rx.adopt(None);
+        let mut lane = DatagramLane::new(tx.clone());
+        assert_eq!(
+            lane.seal(FrameType::Packet, 1, b"a", 53, b"early"),
+            Err(SealDatagramError::NoSession)
+        );
+        tx.adopt(None);
+        let mut tx = lane;
+        let rx = DatagramLane::new(rx);
         let cap = tx.record.capacity();
         let host = [b'a'; 255];
         let mut record = tx

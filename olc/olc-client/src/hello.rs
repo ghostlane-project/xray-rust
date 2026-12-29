@@ -11,9 +11,11 @@
 //! would get the same one.
 //!
 //! Each hello offers a key share of its own ([`Offer`]). With a pinned
-//! server, what anyone holding the room key could have sent (a welcome that
-//! proves nothing, a rejection, another version) is passed over: the wait
-//! goes on, and is what the race reports only when nothing better came.
+//! server nothing but its proven welcome decides the race: anyone holding the
+//! room key can answer a hello, and end the stream it came on. The hellos go
+//! on at their interval, however soon the streams end, since hellos sent as
+//! fast as somebody ends them would be used up before the server has answered
+//! one. How they were answered is what the race reports when nobody won it.
 
 use std::io;
 use std::sync::Arc;
@@ -116,11 +118,9 @@ pub async fn open_control_stream(
         set: JoinSet::new(),
         streams: 0,
         pending: 0,
+        reason: HelloError::Timeout,
     };
     race.start(first);
-    // Kept past the stream it came on: the streams that end later, with
-    // nothing, must not hide that somebody answered without the proof.
-    let mut unproven = None;
     let mut resend = tokio::time::interval_at(
         Instant::now() + HELLO_RESEND_INTERVAL,
         HELLO_RESEND_INTERVAL,
@@ -134,7 +134,9 @@ pub async fn open_control_stream(
                 return Err(HelloError::Cancelled);
             }
             _ = resend.tick() => {
-                race.resend().await;
+                if !race.resend().await && race.pending == 0 {
+                    return Err(race.reason);
+                }
             }
             Some(joined) = race.set.join_next() => {
                 race.pending -= 1;
@@ -146,21 +148,21 @@ pub async fn open_control_stream(
                     }
                     Err(e) => {
                         drop(stream);
-                        if let HelloError::Reply(HandshakeError::Unproven(why)) = &e {
-                            unproven = Some(*why);
-                        }
                         if stop.is_cancelled() {
                             race.set.abort_all();
                             return Err(HelloError::Cancelled);
                         }
-                        if !e.answered() && (race.pending > 0 || race.resend().await) {
+                        let go_on = if race.pin.is_some() {
+                            race.pending > 0 || race.may_resend()
+                        } else {
+                            !e.answered() && (race.pending > 0 || race.resend().await)
+                        };
+                        race.note(e);
+                        if go_on {
                             continue;
                         }
                         race.set.abort_all();
-                        return Err(match unproven {
-                            Some(why) => HelloError::Reply(HandshakeError::Unproven(why)),
-                            None => e,
-                        });
+                        return Err(race.reason);
                     }
                 }
             }
@@ -176,6 +178,8 @@ struct Race<'a> {
     set: JoinSet<(Stream, Result<Welcome, HelloError>)>,
     streams: u32,
     pending: u32,
+    /// What the race ends with if nobody wins it.
+    reason: HelloError,
 }
 
 impl Race<'_> {
@@ -190,11 +194,29 @@ impl Race<'_> {
         ));
     }
 
-    /// Another hello when the cap and the deadline allow: one that would
-    /// time out within half an interval is not worth sending.
-    async fn resend(&mut self) -> bool {
+    /// Keeps what says most about a race nobody wins: that a server did not
+    /// prove itself, then that one refused, then how the last stream ended.
+    fn note(&mut self, e: HelloError) {
+        let unproven = |e: &HelloError| matches!(e, HelloError::Reply(HandshakeError::Unproven(_)));
+        let kept =
+            unproven(&self.reason) || self.pin.is_some() && self.reason.refused() && !unproven(&e);
+        if !kept {
+            self.reason = e;
+        }
+    }
+
+    /// Whether the cap, the deadline and the session allow another hello: one
+    /// that would time out within half an interval is not worth sending.
+    fn may_resend(&self) -> bool {
         let left = self.deadline.saturating_duration_since(Instant::now());
-        if self.streams >= MAX_HELLO_ATTEMPTS || left <= HELLO_RESEND_INTERVAL / 2 {
+        self.streams < MAX_HELLO_ATTEMPTS
+            && left > HELLO_RESEND_INTERVAL / 2
+            && !self.session.is_closed()
+    }
+
+    /// Another hello, if it may go.
+    async fn resend(&mut self) -> bool {
+        if !self.may_resend() {
             return false;
         }
         match self.session.open_stream().await {
@@ -273,10 +295,22 @@ mod race_tests {
 
     const DEVICE: &str = "device-1";
 
+    /// What a server does with a hello's stream once it has answered.
+    #[derive(Clone, Copy, PartialEq)]
+    enum After {
+        /// Holds it open.
+        Hold,
+        /// Ends it, as a server that has refused does.
+        Close,
+        /// Is gone, with the whole session.
+        Leave,
+    }
+
     /// A server that answers each hello with what `answers` makes of its
     /// challenge, one frame after another on the hello's stream.
     fn server(
         io: tokio::io::DuplexStream,
+        after: After,
         answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
     ) {
         let config = olc_smux::Config::client_data(12_288, false);
@@ -300,8 +334,16 @@ mod race_tests {
                     frame.extend_from_slice(body.as_bytes());
                     stream.write_all(&frame).await.unwrap();
                 }
-                // Held open: a closed stream would end the client's wait.
-                std::mem::forget(stream);
+                match after {
+                    After::Hold => std::mem::forget(stream),
+                    After::Close => drop(stream),
+                    After::Leave => {
+                        // The answer first.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let _ = server.close();
+                        return;
+                    }
+                }
             }
         });
     }
@@ -310,8 +352,16 @@ mod race_tests {
         pin: Option<ServerKey>,
         answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
     ) -> Result<Opened, HelloError> {
+        race_with(pin, After::Hold, answers).await
+    }
+
+    async fn race_with(
+        pin: Option<ServerKey>,
+        after: After,
+        answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    ) -> Result<Opened, HelloError> {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
-        server(theirs, answers);
+        server(theirs, after, answers);
         let config = olc_smux::Config::client_data(12_288, false);
         let (session, driver) = Session::client(ours, config).unwrap();
         tokio::spawn(async move {
@@ -348,6 +398,66 @@ mod race_tests {
         // A rejection alone is still what is said, once nothing better came.
         let err = race(pin, |c| vec![reject(c)]).await.unwrap_err();
         assert!(err.refused(), "{err}");
+    }
+
+    /// To a client that knows its server's key an answer that proves nothing
+    /// is no answer, whatever it says and however its stream ends: hellos go
+    /// on at their interval to the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_pinned_client_is_turned_away_by_nobody_else() {
+        type Answer = fn(&str) -> Vec<String>;
+        let answers: [(&str, Answer, bool); 6] = [
+            ("a rejection", |c| vec![reject(c)], true),
+            (
+                "another version",
+                |c| vec![unproven_welcome(c).replace(":3,", ":4,")],
+                true,
+            ),
+            (
+                "a hello",
+                |c| vec![unproven_welcome(c).replace("SERVER_WELCOME", "CLIENT_HELLO")],
+                false,
+            ),
+            (
+                "a field of another type",
+                |c| vec![unproven_welcome(c).replace("\"s\"", "7")],
+                false,
+            ),
+            ("no message", |_| vec!["{\"ve".to_owned()], false),
+            ("silence", |_| vec![], false),
+        ];
+        let pin = ServerKey::from_hex(&"17".repeat(32));
+        for (name, answer, refused) in answers {
+            let hellos = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let seen = hellos.clone();
+            let started = Instant::now();
+            let err = race_with(pin, After::Close, move |c| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                answer(c)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.refused(), refused, "{name}: {err}");
+            assert_eq!(
+                hellos.load(std::sync::atomic::Ordering::Relaxed),
+                7,
+                "{name}"
+            );
+            let took = started.elapsed();
+            assert!(took >= HELLO_RESEND_INTERVAL * 6, "{name}: {took:?}");
+        }
+    }
+
+    /// A session that is gone ends the wait there and then.
+    #[tokio::test(start_paused = true)]
+    async fn a_pinned_client_does_not_wait_on_a_session_that_is_gone() {
+        let pin = ServerKey::from_hex(&"17".repeat(32));
+        let started = Instant::now();
+        let err = race_with(pin, After::Leave, |c| vec![reject(c)])
+            .await
+            .unwrap_err();
+        assert!(err.refused(), "{err}");
+        assert!(started.elapsed() <= HELLO_RESEND_INTERVAL);
     }
 
     #[tokio::test(start_paused = true)]

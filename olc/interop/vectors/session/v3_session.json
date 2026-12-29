@@ -11,13 +11,13 @@
   "server_private": "2222222222222222222222222222222222222222222222222222222222222222",
   "server_share": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
   "shared": "9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056",
-  "transcript": "6f6c637274632076332077656c636f6d650a00000010000102030405060708090a0b0c0d0e0f000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13000000200faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f200000000c73657373696f6e2d3030303100000009706565722d303030310000000b6465766963652d30303031",
-  "salt": "0807410cf6b5c9057e14ef13926fba8c3402e3f761412718528317651a8b3980",
-  "proof": "7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b",
-  "client_to_server_key": "cd129822cc28cf02e16854e10a0065eea9cdf99b751e12184f464582d9e03df1",
-  "server_to_client_key": "1da6e7ff344182433c76345c7884dec7d7c56b5c102ad9ab226d8a2585a25737",
+  "transcript": "6f6c637274632076332077656c636f6d650a000000b57b2276657273696f6e223a332c2274797065223a22434c49454e545f48454c4c4f222c226465766963655f6964223a226465766963652d30303031222c226368616c6c656e6765223a223030303130323033303430353036303730383039306130623063306430653066222c22657068223a2237623465393039626265376666653434633436356132323030333764363038656533353839376433316566393732663037663734383932636230663733663133227d000000200faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f200000000c73657373696f6e2d3030303100000009706565722d30303031",
+  "salt": "154078110868d0fbb107a8ae65e7157ec4f49fd6a9719e69636a7c5d6560cbe4",
+  "proof": "837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902",
+  "client_to_server_key": "a53925f4c3a399cc6dc6452d7cbce45b46a2d0c86ed7364f33688ff092d90dde",
+  "server_to_client_key": "0067d6facec7072b75fff2a6baa4b2107b06bc1754160fd9a34c8290c7e893ef",
   "hello": "{\"version\":3,\"type\":\"CLIENT_HELLO\",\"device_id\":\"device-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\"}",
-  "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+  "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
   "zero_share_hello": "{\"version\":3,\"type\":\"CLIENT_HELLO\",\"device_id\":\"device-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
   "zero_share_reject": "{\"version\":3,\"type\":\"SERVER_REJECT\",\"reason\":\"invalid key share\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\"}",
   "records": [
@@ -28,7 +28,7 @@
       "prefix": "51515151515151515151515151515151",
       "counter": 1,
       "plaintext": "",
-      "record": "4f4c433200000000000000015151515151515151515151515151515197b30e899502dae01c7e69cab56215b9"
+      "record": "4f4c433200000000000000015151515151515151515151515151515153bf766025e92337c9c98424dc4bbf17"
     },
     {
       "direction": "server-to-client",
@@ -37,7 +37,7 @@
       "prefix": "51515151515151515151515151515151",
       "counter": 1,
       "plaintext": "",
-      "record": "4f4c4332000000000000000151515151515151515151515151515151dbfaaf0c5177a20d7a15ede566a21c20"
+      "record": "4f4c4332000000000000000151515151515151515151515151515151e38fe3e581396c10467f36ee4b74ceda"
     },
     {
       "direction": "client-to-server",
@@ -46,7 +46,7 @@
       "prefix": "52525252525252525252525252525252",
       "counter": 2,
       "plaintext": "0200000003000000",
-      "record": "4f4c4332000000000000000252525252525252525252525252525252e2f3b2b15a5b53cc5b1a25babb75c62e6b91298dd0bb95a5"
+      "record": "4f4c43320000000000000002525252525252525252525252525252528fccd4f10bb41ae7ef4e111cb8a332f9715a19d397909f2d"
     },
     {
       "direction": "server-to-client",
@@ -55,7 +55,7 @@
       "prefix": "52525252525252525252525252525252",
       "counter": 2,
       "plaintext": "0200000003000000",
-      "record": "4f4c4332000000000000000252525252525252525252525252525252ad133e74ed760035351b018d325e8a37b9ed62607dd3337f"
+      "record": "4f4c433200000000000000025252525252525252525252525252525299e7229507230b7711bbe353b787e3dc6876a0201fbd7463"
     },
     {
       "direction": "client-to-server",
@@ -64,20 +64,20 @@
       "prefix": "53535353535353535353535353535353",
       "counter": 3,
       "plaintext": "00",
-      "record": "4f4c43320000000000000003535353535353535353535353535353537c7d0c829d2daa44ae902b01e646b3515f"
+      "record": "4f4c43320000000000000003535353535353535353535353535353530bd1fc7bce890e0b21a7f645c2963c5da1"
     }
   ],
   "cases": [
     {
       "name": "the server's",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "session"
     },
     {
       "name": "the server's",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "session"
     },
     {
@@ -95,85 +95,97 @@
     {
       "name": "wrong proof",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"0d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"037268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "wrong proof",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"0d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"037268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "session"
     },
     {
       "name": "another identity",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"17643a965a60cd8119a639ac6eebc1d81e55c7775f1d081a63a10ea7eabd139ab09fd55ee204dc4cf33503ad5fecad1c400d4267dc061f54b48d462920ef130f\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"05fcafc5222b8625a31a02745529b328984f249ea7ed7f8e373fd6a701fe65a49c2b5abd40e6994e643c816435df58a3816a0853f59f85b793177e017cf5d30e\"}",
       "verdict": "passed-over"
     },
     {
       "name": "another identity",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"17643a965a60cd8119a639ac6eebc1d81e55c7775f1d081a63a10ea7eabd139ab09fd55ee204dc4cf33503ad5fecad1c400d4267dc061f54b48d462920ef130f\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"05fcafc5222b8625a31a02745529b328984f249ea7ed7f8e373fd6a701fe65a49c2b5abd40e6994e643c816435df58a3816a0853f59f85b793177e017cf5d30e\"}",
       "verdict": "session"
     },
     {
-      "name": "shares signed in the other order",
+      "name": "proof for a hello with other claims",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"3f4983e00f990dd27a9ad53f8ea51b8d7b72c642dbe198fabb28e07db671656fa9e66be8c631ff48061f326701a0b2ea0ca15f8b569660c3aaaaccf790df1808\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"2d3742c547ae56e174aa228b39469b62951cd1a51696c710212bae48c8c4f7d68ae3b92ba1452ea9e625d13872f040e267eadc5629fa55f9e77cd2d7a5a15002\"}",
       "verdict": "passed-over"
     },
     {
-      "name": "shares signed in the other order",
+      "name": "proof for a hello with other claims",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"3f4983e00f990dd27a9ad53f8ea51b8d7b72c642dbe198fabb28e07db671656fa9e66be8c631ff48061f326701a0b2ea0ca15f8b569660c3aaaaccf790df1808\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"2d3742c547ae56e174aa228b39469b62951cd1a51696c710212bae48c8c4f7d68ae3b92ba1452ea9e625d13872f040e267eadc5629fa55f9e77cd2d7a5a15002\"}",
+      "verdict": "session"
+    },
+    {
+      "name": "proof for a hello of other bytes",
+      "pinned": true,
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"6d4058b0401b3c71d1eb6fc15430e4acf85c23b1ab1ffa00d06228685336bd54f7a65ff6a1666e38101bcfa704518f7ab41211dcb06018c9ca852e3d23a59f0e\"}",
+      "verdict": "passed-over"
+    },
+    {
+      "name": "proof for a hello of other bytes",
+      "pinned": false,
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"6d4058b0401b3c71d1eb6fc15430e4acf85c23b1ab1ffa00d06228685336bd54f7a65ff6a1666e38101bcfa704518f7ab41211dcb06018c9ca852e3d23a59f0e\"}",
       "verdict": "session"
     },
     {
       "name": "session and peer id swapped",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"peer-0001\",\"peer_id\":\"session-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"peer-0001\",\"peer_id\":\"session-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "session and peer id swapped",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"peer-0001\",\"peer_id\":\"session-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"peer-0001\",\"peer_id\":\"session-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "session"
     },
     {
       "name": "another server share",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "another server share",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "session"
     },
     {
       "name": "zero server share",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "zero server share",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "short server share",
       "pinned": true,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"00\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"00\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {
       "name": "short server share",
       "pinned": false,
-      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"00\",\"proof\":\"7d6e8fa9caae745f4468afe90148d3e1d022230d9c5b75a41418da0352cbd6b3564af604ca1ac6c130af082d37d10f5c460ccc050795e06f7af924935af3c70b\"}",
+      "welcome": "{\"version\":3,\"type\":\"SERVER_WELCOME\",\"session_id\":\"session-0001\",\"peer_id\":\"peer-0001\",\"challenge\":\"000102030405060708090a0b0c0d0e0f\",\"eph\":\"00\",\"proof\":\"837268050b89db4b30df9009f29e34680b9fd21e0032c1d61ea426158a059d56605fbb677137fdcb64ab4dc91682604508d752bbede49469da5389639fa4a902\"}",
       "verdict": "passed-over"
     },
     {

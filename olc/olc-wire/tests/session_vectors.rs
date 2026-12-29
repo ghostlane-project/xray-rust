@@ -52,12 +52,10 @@ fn the_hello_is_gos() {
 fn the_transcript_the_salt_and_the_keys_are_gos() {
     let v = load();
     let signed = handshake::transcript(
-        &Challenge::from_bytes(array(&v, "challenge")),
-        &array(&v, "client_share"),
+        text(&v, "hello").as_bytes(),
         &array(&v, "server_share"),
         text(&v, "session_id"),
         text(&v, "peer_id"),
-        text(&v, "device_id"),
     );
     assert_eq!(signed, unhex(text(&v, "transcript")));
     let Ok(Reply::Welcome(w)) = offer(&v, true).read(text(&v, "welcome").as_bytes()) else {

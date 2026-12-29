@@ -228,24 +228,23 @@ impl std::fmt::Debug for Share {
 }
 
 /// The bytes a server's identity signs: the prefix, then each part as its
-/// length, four bytes big endian, and its bytes (session.go).
+/// length, four bytes big endian, and its bytes (session.go). `hello` is the
+/// JSON body of the client's message as it was sent, so everything the client
+/// said is in it, and two ends that read a text differently still have the
+/// same bytes.
 #[must_use]
 pub fn transcript(
-    challenge: &Challenge,
-    client_share: &[u8; SHARE_SIZE],
+    hello: &[u8],
     server_share: &[u8; SHARE_SIZE],
     session_id: &str,
     peer_id: &str,
-    device_id: &str,
 ) -> Vec<u8> {
     let mut out = TRANSCRIPT_PREFIX.to_vec();
     for part in [
-        &challenge.as_bytes()[..],
-        client_share,
+        hello,
         server_share,
         session_id.as_bytes(),
         peer_id.as_bytes(),
-        device_id.as_bytes(),
     ] {
         // Every part is within a frame of at most MAX_MESSAGE_SIZE.
         out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -328,20 +327,29 @@ impl Offer {
     /// # Errors
     /// [`FrameTooLarge`]; `out` is then unchanged.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameTooLarge> {
+        out.extend_from_slice(&self.frame()?);
+        Ok(())
+    }
+
+    /// The framed hello, the same bytes every time: what goes over the wire,
+    /// and what the server signs.
+    fn frame(&self) -> Result<Vec<u8>, FrameTooLarge> {
+        let mut out = Vec::with_capacity(256);
         write_hello(
             self.device_id.as_bytes(),
             &self.challenge,
             Some(&self.share),
-            out,
-        )
+            &mut out,
+        )?;
+        Ok(out)
     }
 
     /// Reads one reply body against this hello (`readReply`, session.go).
     ///
-    /// A welcome with a share gives the session's [`Share`]. With a pin, a
-    /// welcome that does not prove it, a rejection and another version are
-    /// [`Reply::PassedOver`]: anyone holding the room key can send them, so
-    /// the wait goes on for the server's own.
+    /// A welcome with a share gives the session's [`Share`]. With a pin only
+    /// the welcome that proves it is an answer; anything else is
+    /// [`Reply::PassedOver`]: anyone holding the room key can send it, so the
+    /// wait goes on for the server's own.
     ///
     /// # Errors
     /// The [`HandshakeError`] that ends the handshake.
@@ -349,11 +357,7 @@ impl Offer {
         let pinned = self.pin.is_some();
         let welcome = match parse_reply(body, &self.challenge) {
             Ok(Reply::Welcome(welcome)) => welcome,
-            Err(e @ (HandshakeError::Rejected(_) | HandshakeError::ProtocolVersion(_)))
-                if pinned =>
-            {
-                return Ok(Reply::PassedOver(e))
-            }
+            Err(e) if pinned => return Ok(Reply::PassedOver(e)),
             other => return other,
         };
         let w: WelcomeMsg =
@@ -408,13 +412,13 @@ impl Offer {
         if shared.iter().all(|&b| b == 0) {
             return Err(unproven("its key share gives no secret"));
         }
+        // The hello was sent, so it encodes.
+        let hello = self.frame().map_err(|_| HandshakeError::KeyShare)?;
         let signed = transcript(
-            &self.challenge,
-            &self.share,
+            &hello[framing::HEADER_SIZE..],
             &server,
             &welcome.session_id,
             &welcome.peer_id,
-            &self.device_id,
         );
         if let Some(pin) = self.pin {
             let proven = proof

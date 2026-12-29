@@ -545,7 +545,7 @@ impl Inner {
             } else {
                 olc_wire::record::Lane::Data
             };
-            keys.set_leaving(hello_lane, previous);
+            keys.set_leaving(hello_lane, &previous);
         }
         *self.join.lock().unwrap_or_else(PoisonError::into_inner) = keys.clone();
         self.datagram

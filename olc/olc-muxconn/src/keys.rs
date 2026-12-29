@@ -2,13 +2,16 @@
 //! half): the room key's set until a welcome agreed on a session, that
 //! session's set from then on.
 //!
-//! From the switch on everything is sealed under the session's keys, and what
-//! arrives is tried under them first. The server switches when it has a record
-//! of ours under them, so what it sent before that is still under the room
-//! key: each lane takes room-key records until a session record has opened on
-//! it, and none after. One that opens a smux stream is never taken after the
-//! switch, and the datagram lane takes none. So somebody else who holds the
-//! room key cannot put a record into the session.
+//! From the switch on everything is sealed under the session's keys, and
+//! nothing else is taken, on any lane, so somebody else who holds the room key
+//! cannot put a record into the session or end it. Nothing the session needs
+//! is lost by that: under the room key the server sends the one answer this
+//! switch follows. It switches when it has a record of ours under the
+//! session's keys, and what it may have sent before is a keepalive or a
+//! window update, which the next one repeats.
+//!
+//! No datagram goes or comes before the welcome has said what the session
+//! runs on.
 //!
 //! A record with nothing in it says the sender has switched ([`marker`]). A
 //! one-byte record `00` under the keys of the session being left, sent right
@@ -18,34 +21,24 @@
 //!
 //! [`marker`]: LinkKeys::marker
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use olc_wire::record::{KeySet, Lane, OpenError, SealError, RECORD_HEADER_SIZE, WIRE_OVERHEAD};
+use olc_wire::record::{KeySet, Lane, OpenError, SealError, WIRE_OVERHEAD};
 
 use crate::scan;
 
 /// The whole of the record sent under the keys being left.
 const FAREWELL: [u8; 1] = [0];
 
-const fn bit(lane: Lane) -> u8 {
-    match lane {
-        Lane::Data => 1,
-        Lane::Control => 2,
-        Lane::Udp => 4,
-    }
-}
-
 /// The keys the lanes of one join seal and open with.
 #[derive(Debug)]
 pub struct LinkKeys {
     room: Arc<KeySet>,
-    session: OnceLock<Arc<KeySet>>,
-    /// Lanes that take no room-key record any more.
-    closed: AtomicU8,
+    /// Set by the welcome; None in it leaves the session on the room key.
+    adopted: OnceLock<Option<Arc<KeySet>>>,
     /// The lane the hello goes on, and the keys of the session before this
     /// join, until a session is adopted.
-    leaving: Mutex<Option<(Lane, Arc<KeySet>)>>,
+    leaving: Mutex<Option<(Lane, KeySet)>>,
 }
 
 impl LinkKeys {
@@ -54,35 +47,40 @@ impl LinkKeys {
     pub fn room(set: Arc<KeySet>) -> Arc<Self> {
         Arc::new(Self {
             room: set,
-            session: OnceLock::new(),
-            closed: AtomicU8::new(0),
+            adopted: OnceLock::new(),
             leaving: Mutex::new(None),
         })
     }
 
-    /// What the welcome agreed on: from here on the lanes seal under the
-    /// session's keys, and no datagram is taken under the room key. None, from
-    /// a server that offered none, leaves them on the room key. Either way
-    /// there is no session to say farewell to any more. A join adopts one
-    /// session.
+    /// What the welcome agreed on: from here on the lanes run on the
+    /// session's keys alone. None, from a server that offered none, leaves
+    /// them on the room key. Either way there is no session to say farewell to
+    /// any more. A join adopts once.
     pub fn adopt(&self, session: Option<Arc<KeySet>>) {
         *self.leaving() = None;
-        let Some(session) = session else { return };
-        if self.session.set(session).is_ok() {
-            self.closed.fetch_or(bit(Lane::Udp), Ordering::AcqRel);
-        }
+        let _ = self.adopted.set(session);
+    }
+
+    fn session(&self) -> Option<&KeySet> {
+        self.adopted.get()?.as_deref()
+    }
+
+    /// Whether the welcome has come, so that a datagram may go.
+    #[must_use]
+    pub fn answered(&self) -> bool {
+        self.adopted.get().is_some()
     }
 
     /// Whether the lanes run on a session's own keys.
     #[must_use]
     pub fn switched(&self) -> bool {
-        self.session.get().is_some()
+        self.session().is_some()
     }
 
     /// What the lanes seal under now.
     #[must_use]
     pub fn sending(&self) -> &KeySet {
-        self.session.get().unwrap_or(&self.room)
+        self.session().unwrap_or(&self.room)
     }
 
     /// Seals `record` in place under [`LinkKeys::sending`].
@@ -97,14 +95,16 @@ impl LinkKeys {
     #[must_use]
     pub fn marker(&self, lane: Lane) -> Option<Vec<u8>> {
         let mut record = Vec::with_capacity(WIRE_OVERHEAD);
-        self.session.get()?.seal_into(lane, &[], &mut record).ok()?;
+        self.session()?.seal_into(lane, &[], &mut record).ok()?;
         Some(record)
     }
 
     /// Has every stream open sent on `lane` from now on preceded by a
-    /// farewell under `previous`, until a session is adopted.
-    pub fn set_leaving(&self, lane: Lane, previous: Arc<KeySet>) {
-        *self.leaving() = Some((lane, previous));
+    /// farewell under the keys of `previous`, until a session is adopted. The
+    /// farewell goes under a sender prefix of its own: the ones that session
+    /// ran under would tie this join to it.
+    pub fn set_leaving(&self, lane: Lane, previous: &KeySet) {
+        *self.leaving() = Some((lane, previous.renewed()));
     }
 
     /// The farewell to send right before `plaintext` goes out on `lane`, when
@@ -125,41 +125,28 @@ impl LinkKeys {
     /// switch marker and a farewell come back empty: nothing to deliver.
     ///
     /// # Errors
-    /// As [`KeySet::open_in_place`]; a room-key record the switch refuses is
-    /// [`OpenError::Authentication`].
+    /// As [`KeySet::open_in_place`]; a room-key record after the switch, and a
+    /// datagram before the welcome, is [`OpenError::Authentication`].
     pub fn open_in_place<'r>(
         &self,
         lane: Lane,
         record: &'r mut [u8],
     ) -> Result<&'r mut [u8], OpenError> {
-        let Some(session) = self.session.get() else {
+        let Some(session) = self.session() else {
+            if lane == Lane::Udp && !self.answered() {
+                return Err(OpenError::Authentication);
+            }
             return self.room.open_in_place(lane, record);
         };
-        // A record that fails the tag is left as it was, so the room key can
-        // still try it.
-        match session.open_in_place(lane, record).map(|p| p.len()) {
-            Ok(len) => {
-                if self.closed.load(Ordering::Relaxed) & bit(lane) == 0 {
-                    self.closed.fetch_or(bit(lane), Ordering::AcqRel);
-                }
-                let plaintext = &mut record[RECORD_HEADER_SIZE..RECORD_HEADER_SIZE + len];
-                let signal = *plaintext == FAREWELL;
-                Ok(if signal { &mut [] } else { plaintext })
-            }
-            Err(OpenError::Authentication)
-                if self.closed.load(Ordering::Acquire) & bit(lane) == 0 =>
-            {
-                let plaintext = self.room.open_in_place(lane, record)?;
-                if scan::opened_streams(plaintext).1 {
-                    return Err(OpenError::Authentication);
-                }
-                Ok(plaintext)
-            }
-            Err(e) => Err(e),
-        }
+        let plaintext = session.open_in_place(lane, record)?;
+        Ok(if *plaintext == FAREWELL {
+            &mut []
+        } else {
+            plaintext
+        })
     }
 
-    fn leaving(&self) -> std::sync::MutexGuard<'_, Option<(Lane, Arc<KeySet>)>> {
+    fn leaving(&self) -> std::sync::MutexGuard<'_, Option<(Lane, KeySet)>> {
         self.leaving.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -207,32 +194,35 @@ mod tests {
     }
 
     #[test]
-    fn each_lane_closes_to_the_room_key_on_its_own() {
+    fn no_lane_takes_the_room_key_once_a_session_is_adopted() {
         let e = ends();
-        let room = |lane, p: &[u8]| sealed(&e.server_room, lane, p);
-        // Before anything under the session's keys, what the server sent
-        // before it switched still opens, short of a stream open.
-        assert_eq!(
-            taken(&e.ours, Lane::Data, room(Lane::Data, &PSH)),
-            Some(PSH.to_vec())
-        );
-        assert_eq!(taken(&e.ours, Lane::Data, room(Lane::Data, &SYN)), None);
-        // No datagram goes before a session is up.
-        assert_eq!(taken(&e.ours, Lane::Udp, room(Lane::Udp, b"d")), None);
-        let data = sealed(&e.server, Lane::Data, &PSH);
-        assert_eq!(taken(&e.ours, Lane::Data, data), Some(PSH.to_vec()));
-        assert_eq!(taken(&e.ours, Lane::Data, room(Lane::Data, &PSH)), None);
-        // The control lane has not heard from the session yet.
-        assert_eq!(
-            taken(&e.ours, Lane::Control, room(Lane::Control, &PSH)),
-            Some(PSH.to_vec())
-        );
+        for lane in Lane::ALL {
+            for plaintext in [&SYN[..], &PSH, b"d"] {
+                let record = sealed(&e.server_room, lane, plaintext);
+                assert_eq!(taken(&e.ours, lane, record), None, "{lane:?}");
+            }
+            let record = sealed(&e.server, lane, &PSH);
+            assert_eq!(taken(&e.ours, lane, record), Some(PSH.to_vec()), "{lane:?}");
+        }
         let marker = sealed(&e.server, Lane::Control, &[]);
         assert_eq!(taken(&e.ours, Lane::Control, marker), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_datagram_needs_a_session() {
+        let server = KeySet::new(&PSK, Role::Server).unwrap();
+        let ours = LinkKeys::room(Arc::new(KeySet::new(&PSK, Role::Client).unwrap()));
+        // The hello and its answer go under the room key; no datagram does
+        // before the welcome has said what the session runs on.
+        assert!(taken(&ours, Lane::Data, sealed(&server, Lane::Data, &PSH)).is_some());
         assert_eq!(
-            taken(&e.ours, Lane::Control, room(Lane::Control, &PSH)),
+            taken(&ours, Lane::Udp, sealed(&server, Lane::Udp, b"d")),
             None
         );
+        // With a server of an earlier release that is the room key.
+        ours.adopt(None);
+        let record = sealed(&server, Lane::Udp, b"d");
+        assert_eq!(taken(&ours, Lane::Udp, record), Some(b"d".to_vec()));
     }
 
     #[test]
@@ -257,10 +247,13 @@ mod tests {
         );
         let next = LinkKeys::room(Arc::new(KeySet::new(&PSK, Role::Client).unwrap()));
         assert!(next.marker(Lane::Data).is_none());
-        next.set_leaving(Lane::Control, previous.clone());
+        next.set_leaving(Lane::Control, &previous);
         assert!(next.farewell(Lane::Control, &PSH).is_none());
         assert!(next.farewell(Lane::Data, &SYN).is_none());
         let mut bye = next.farewell(Lane::Control, &SYN).unwrap();
+        // Under a prefix of this join's own: the ones the session ran under
+        // would tie the two joins together.
+        assert_ne!(bye[12..28], previous.prefix(Lane::Control));
         assert_eq!(
             e.server.open_in_place(Lane::Control, &mut bye).unwrap(),
             [0]
@@ -273,14 +266,11 @@ mod tests {
     fn a_join_with_no_session_stays_under_the_room_key() {
         let ours = LinkKeys::room(Arc::new(KeySet::new(&PSK, Role::Client).unwrap()));
         let server = KeySet::new(&PSK, Role::Server).unwrap();
-        for lane in Lane::ALL {
+        for lane in [Lane::Data, Lane::Control] {
             let record = sealed(&server, lane, &SYN);
             assert_eq!(taken(&ours, lane, record), Some(SYN.to_vec()));
         }
-        ours.set_leaving(
-            Lane::Data,
-            Arc::new(server.session(&[1; 32], &[2; 32]).unwrap()),
-        );
+        ours.set_leaving(Lane::Data, &server.session(&[1; 32], &[2; 32]).unwrap());
         ours.adopt(None);
         assert!(ours.farewell(Lane::Data, &SYN).is_none());
         assert!(!ours.switched());
