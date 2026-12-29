@@ -118,6 +118,10 @@ fn configure(rt: &OlcrtcRuntime, cfg: &olc_client::Config) -> Result<SocketAddr,
     }
     rt.set_device_id(cfg.device_id.clone());
     rt.set_key(cfg.key.clone())?;
+    rt.set_server_key(cfg.server_key.clone())?;
+    for (room, key) in &cfg.room_server_keys {
+        rt.set_room_server_key(room.clone(), key.clone())?;
+    }
     let (host, port) = cfg
         .socks
         .rsplit_once(':')

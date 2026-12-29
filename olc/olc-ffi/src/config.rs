@@ -72,6 +72,10 @@ pub(crate) struct RuntimeConfig {
     pub failover_rooms: Vec<String>,
     pub channel: String,
     pub key_hex: String,
+    /// The server's public key (64 hex), and the rooms whose server has
+    /// another, by room; empty: not pinned.
+    pub server_key: String,
+    pub room_server_keys: BTreeMap<String, String>,
     pub dns: String,
     pub dtls_profile: String,
     pub socks_host: String,
@@ -116,6 +120,8 @@ impl Default for RuntimeConfig {
             failover_rooms: Vec::new(),
             channel: String::new(),
             key_hex: String::new(),
+            server_key: String::new(),
+            room_server_keys: BTreeMap::new(),
             dns: DEFAULT_DNS.to_owned(),
             dtls_profile: "off".to_owned(),
             socks_host: DEFAULT_SOCKS_HOST.to_owned(),
@@ -157,6 +163,8 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("failover_rooms", &self.failover_rooms)
             .field("channel", &self.channel)
             .field("key_hex", &hidden(&self.key_hex))
+            .field("server_key", &hidden(&self.server_key))
+            .field("room_server_keys", &self.room_server_keys.len())
             .field("dns", &self.dns)
             .field("dtls_profile", &self.dtls_profile)
             .field("socks", &(&self.socks_host, self.socks_port))
@@ -196,6 +204,14 @@ impl Drop for RuntimeConfig {
     }
 }
 
+/// A server key as a setter takes it: nothing, or 64 hex digits.
+pub(crate) fn validate_server_key(hex: &str) -> Result<(), OlcrtcError> {
+    if hex.is_empty() || olc_client::config::ServerKey::from_hex(hex).is_some() {
+        return Ok(());
+    }
+    Err(invalid("server key: 64 hex digits expected"))
+}
+
 fn zero(s: &mut String) {
     zeroize::Zeroize::zeroize(s);
 }
@@ -212,6 +228,11 @@ impl RuntimeConfig {
             }
         }
         out
+    }
+
+    /// The server key `room` is pinned to; empty when it is not.
+    pub fn server_key_for(&self, room: &str) -> &str {
+        self.room_server_keys.get(room).unwrap_or(&self.server_key)
     }
 
     /// `validateRuntimeConfig`, with this build's narrower lists.
@@ -282,6 +303,8 @@ impl RuntimeConfig {
         let mut cfg = olc_client::Config::from_json(br#"{"url":"","key":""}"#)
             .expect("the minimal config parses");
         cfg.key.clone_from(&self.key_hex);
+        self.server_key_for(&self.room)
+            .clone_into(&mut cfg.server_key);
         cfg.transport.clone_from(&self.transport);
         cfg.provider.clone_from(&self.provider);
         cfg.engine.clone_from(&self.engine);
