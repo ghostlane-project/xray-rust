@@ -24,6 +24,7 @@
 pub mod batch;
 pub mod conn;
 pub mod datagram;
+pub mod keys;
 pub mod scan;
 
 use std::time::Duration;
@@ -31,6 +32,7 @@ use std::time::Duration;
 pub use batch::{Append, Batch, Batcher, Turn};
 pub use conn::{DecryptStats, Features, Push, Receiver, SendError, Sender, Stats};
 pub use datagram::DatagramLane;
+pub use keys::LinkKeys;
 
 /// The inbound queue of a Go conn holds this many records (conn.go:76-82).
 /// [`conn::inbound_capacity`] turns it into bytes.

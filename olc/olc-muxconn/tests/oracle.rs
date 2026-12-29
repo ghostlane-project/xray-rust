@@ -10,7 +10,7 @@ use std::time::Duration;
 use olc_interop::{hex, unhex, Oracle, Rng};
 use olc_muxconn::conn::inbound_capacity;
 use olc_muxconn::scan::{opened_streams, stream_payload_len};
-use olc_muxconn::{Append, Batcher, Features, Push, Receiver, Sender};
+use olc_muxconn::{Append, Batcher, Features, LinkKeys, Push, Receiver, Sender};
 use olc_wire::record::{KeySet, Lane, Role};
 use serde_json::{json, Value};
 
@@ -105,7 +105,7 @@ fn seal(keys: &Arc<KeySet>, lane: Lane, features: &Features, frames: &[Vec<u8>])
     let mut records = Vec::new();
     match Batcher::new(features, features.max_frame()) {
         None => {
-            let mut tx = Sender::new(Arc::clone(keys), lane, features.max_frame());
+            let mut tx = Sender::new(LinkKeys::room(Arc::clone(keys)), lane, features.max_frame());
             for f in frames {
                 records.push(tx.seal(f).unwrap().to_vec());
             }
@@ -172,7 +172,11 @@ fn rust_lanes_feed_a_go_conn() {
             o.call(&json!({"op": "muxconn_new", "id": name, "lane": lane.name(), "keys": name, "max": max}));
             let server = Arc::new(KeySet::new(&psk, Role::Server).unwrap());
             let plaintext_cap = features.max_record_plaintext();
-            let mut rx = Receiver::new(server, lane, inbound_capacity(plaintext_cap));
+            let mut rx = Receiver::new(
+                LinkKeys::room(server),
+                lane,
+                inbound_capacity(plaintext_cap),
+            );
             let frames = session_frames(&mut rng, 300, features.max_frame());
             let mut records = seal(&client, lane, &features, &frames);
             if features.write_interval > Duration::ZERO {
@@ -186,7 +190,7 @@ fn rust_lanes_feed_a_go_conn() {
             // The replay is of a record the receivers have seen by then, so
             // the stream keeps its order.
             let replay = records[5].clone();
-            let wrong_key = Sender::new(Arc::clone(&other), lane, 64)
+            let wrong_key = Sender::new(LinkKeys::room(Arc::clone(&other)), lane, 64)
                 .seal(b"x")
                 .unwrap()
                 .to_vec();
@@ -195,7 +199,7 @@ fn rust_lanes_feed_a_go_conn() {
             } else {
                 Lane::Data
             };
-            let crossed = Sender::new(Arc::clone(&client), other_lane, 64)
+            let crossed = Sender::new(LinkKeys::room(Arc::clone(&client)), other_lane, 64)
                 .seal(&frame(3, 0, &[]))
                 .unwrap()
                 .to_vec();
@@ -301,7 +305,7 @@ fn go_records_feed_the_rust_receiver() {
     };
     let server = Arc::new(KeySet::new(&psk, Role::Server).unwrap());
     let mut rx = Receiver::new(
-        server,
+        LinkKeys::room(server),
         Lane::Data,
         inbound_capacity(features.max_record_plaintext()),
     );

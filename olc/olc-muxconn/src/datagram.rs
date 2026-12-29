@@ -8,9 +8,11 @@
 
 use std::sync::Arc;
 
-use olc_wire::record::{KeySet, Lane, OpenError, SealError, RECORD_HEADER_SIZE, TAG_SIZE};
+use olc_wire::record::{Lane, OpenError, SealError, RECORD_HEADER_SIZE, TAG_SIZE};
 use olc_wire::sizes::UDP_MAX_RECORD;
 use olc_wire::udpwire::{self, FrameType};
+
+use crate::keys::LinkKeys;
 
 /// Why a datagram was not sealed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -37,18 +39,23 @@ pub enum OpenDatagramError {
 /// Seals and opens the UDP lane's records.
 #[derive(Debug)]
 pub struct DatagramLane {
-    keys: Arc<KeySet>,
+    keys: Arc<LinkKeys>,
     record: Vec<u8>,
 }
 
 impl DatagramLane {
     /// The lane over the run's key set.
     #[must_use]
-    pub fn new(keys: Arc<KeySet>) -> Self {
+    pub fn new(keys: Arc<LinkKeys>) -> Self {
         Self {
             keys,
             record: Vec::with_capacity(UDP_MAX_RECORD),
         }
+    }
+
+    /// The keys of the join that is up, from here on.
+    pub fn set_keys(&mut self, keys: Arc<LinkKeys>) {
+        self.keys = keys;
     }
 
     /// Encodes the frame as Go's `udpwire.Encode` does (see
@@ -84,7 +91,7 @@ impl DatagramLane {
 
 #[cfg(test)]
 mod tests {
-    use olc_wire::record::Role;
+    use olc_wire::record::{KeySet, Role};
 
     use super::*;
 
@@ -92,8 +99,8 @@ mod tests {
     fn a_datagram_crosses_and_the_buffer_holds_the_largest() {
         let client = Arc::new(KeySet::new(&[3; 32], Role::Client).unwrap());
         let server = Arc::new(KeySet::new(&[3; 32], Role::Server).unwrap());
-        let mut tx = DatagramLane::new(client);
-        let rx = DatagramLane::new(server);
+        let mut tx = DatagramLane::new(LinkKeys::room(client));
+        let rx = DatagramLane::new(LinkKeys::room(server));
         let cap = tx.record.capacity();
         let host = [b'a'; 255];
         let mut record = tx

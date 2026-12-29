@@ -28,8 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use olc_muxconn::DatagramLane;
+use olc_muxconn::{DatagramLane, LinkKeys};
 use olc_smux::Session;
+use olc_wire::handshake::{ServerKey, Share};
 use olc_wire::record::{KeySet, Role};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -223,6 +224,7 @@ impl Client {
             KeySet::from_hex(&cfg.key, Role::Client)
                 .map_err(|e| ConfigError::Key(e.to_string()))?,
         );
+        let pin = cfg.server_pin()?;
         let rules = Rules::parse(&cfg.direct).map_err(ConfigError::Rule)?;
         // Checked before anything connects: an open relay never starts.
         let socks = cfg.socks_listen_addr()?;
@@ -239,7 +241,10 @@ impl Client {
             cfg.device_id.clone()
         };
         let inner = Arc::new(Inner {
-            datagram: Mutex::new(DatagramLane::new(keys.clone())),
+            datagram: Mutex::new(DatagramLane::new(LinkKeys::room(keys.clone()))),
+            join: Mutex::new(LinkKeys::room(keys.clone())),
+            previous: Mutex::new(None),
+            pin,
             keys,
             device_id,
             link,
@@ -334,7 +339,14 @@ pub fn random_device_id() -> String {
 /// The run's state, shared by every task of the run.
 pub(crate) struct Inner {
     pub(crate) cfg: Config,
-    pub(crate) keys: Arc<KeySet>,
+    /// The room key's set; each join seals with a renewed one.
+    keys: Arc<KeySet>,
+    /// The keys of the join that is up, or being made.
+    join: Mutex<Arc<LinkKeys>>,
+    /// The keys of the last session, to say farewell to it under.
+    previous: Mutex<Option<Arc<KeySet>>>,
+    /// The server's public key, when the settings name one.
+    pin: Option<ServerKey>,
     pub(crate) device_id: String,
     pub(crate) link: Link,
     /// The run: cancelled when it ends.
@@ -358,6 +370,16 @@ pub(crate) struct Inner {
     next_control: AtomicU64,
     on_session_open: Option<SessionListener>,
     pub(crate) rules: Option<Rules>,
+}
+
+/// What one join is made of, before its handshake.
+struct Join {
+    lane: SessLane,
+    /// The data session.
+    session: Session,
+    /// The control session, on a link with a control plane.
+    control: Option<Session>,
+    keys: Arc<LinkKeys>,
 }
 
 /// The session every request waits for.
@@ -404,6 +426,28 @@ impl Inner {
 
     fn recovery(&self) -> MutexGuard<'_, Recovery> {
         self.recovery.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The keys of the join that is up, or being made.
+    pub(crate) fn join_keys(&self) -> Arc<LinkKeys> {
+        self.join
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn previous(&self) -> MutexGuard<'_, Option<Arc<KeySet>>> {
+        self.previous.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the session the welcome agreed on into use; a server that
+    /// offered none leaves the lanes on the room key.
+    fn adopt(&self, keys: &LinkKeys, share: Option<&Share>) {
+        let session = share.and_then(|s| self.keys.session(&s.shared, &s.salt).map(Arc::new));
+        if let Some(session) = &session {
+            *self.previous() = Some(session.clone());
+        }
+        keys.adopt(session);
     }
 
     /// The session when one is established (`sessionSnapshot`).
@@ -489,8 +533,25 @@ impl Inner {
     /// records to the new lane from now on. A link with a control plane
     /// (vp8channel) gets a lane on each plane and a control session on the
     /// control one (`NewSessionPairWithConns`), returned second.
-    fn new_session(&self) -> Result<(SessLane, Session, Option<Session>), RunError> {
+    fn new_session(&self) -> Result<Join, RunError> {
         let smux_err = |e: olc_smux::Error| RunError::Smux(e.to_string());
+        // The keys of this join: new lane prefixes, so that nothing in the
+        // clear ties it to the last one.
+        let keys = LinkKeys::room(Arc::new(self.keys.renewed()));
+        if let Some(previous) = self.previous().clone() {
+            // The farewell goes on the lane the hello goes on.
+            let hello_lane = if self.link.vp8().is_some() {
+                olc_wire::record::Lane::Control
+            } else {
+                olc_wire::record::Lane::Data
+            };
+            keys.set_leaving(hello_lane, previous);
+        }
+        *self.join.lock().unwrap_or_else(PoisonError::into_inner) = keys.clone();
+        self.datagram
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_keys(keys.clone());
         if let Some(vp8) = self.link.vp8() {
             let features = olc_muxconn::Features {
                 max_payload_size: crate::vp8link::MAX_PAYLOAD_SIZE,
@@ -498,13 +559,13 @@ impl Inner {
             };
             let (data, dio) = PlaneLane::new(
                 vp8.clone(),
-                self.keys.clone(),
+                keys.clone(),
                 &features,
                 olc_wire::record::Lane::Data,
             );
             let (control, cio) = PlaneLane::new(
                 vp8.clone(),
-                self.keys.clone(),
+                keys.clone(),
                 &features,
                 olc_wire::record::Lane::Control,
             );
@@ -527,9 +588,14 @@ impl Inner {
             tokio::spawn(async move {
                 let _ = cdriver.await;
             });
-            return Ok((lane, session, Some(csession)));
+            return Ok(Join {
+                lane,
+                session,
+                control: Some(csession),
+                keys,
+            });
         }
-        let (lane, io) = Lane::new(self.link.clone(), self.keys.clone(), &DATACHANNEL)
+        let (lane, io) = Lane::new(self.link.clone(), keys.clone(), &DATACHANNEL)
             .map_err(|e| RunError::Smux(e.to_string()))?;
         let old = self.sess().lane.replace(SessLane::Batched(lane.clone()));
         if let Some(old) = old {
@@ -541,7 +607,12 @@ impl Inner {
         tokio::spawn(async move {
             let _ = driver.await;
         });
-        Ok((SessLane::Batched(lane), session, None))
+        Ok(Join {
+            lane: SessLane::Batched(lane),
+            session,
+            control: None,
+            keys,
+        })
     }
 
     /// The wait before a handshake's first hello: until the peer has settled
@@ -566,7 +637,12 @@ impl Inner {
     /// handshake.
     async fn bring_up(self: &Arc<Self>) -> Result<(), RunError> {
         let _g = self.reconnect_mu.lock().await;
-        let (lane, session, control) = self.new_session()?;
+        let Join {
+            lane,
+            session,
+            control,
+            keys,
+        } = self.new_session()?;
         let close = |session: &Session, control: &Option<Session>| {
             let _ = session.close();
             if let Some(c) = control {
@@ -575,18 +651,24 @@ impl Inner {
         };
         let hello_on = control.as_ref().unwrap_or(&session);
         let hello_remaining = self.hello_budget(DEFAULT_TIMEOUT, &self.run).await;
-        let opened =
-            match hello::open_control_stream(hello_on, &self.device_id, hello_remaining, &self.run)
-                .await
-            {
-                Ok(o) => o,
-                Err(err) => {
-                    let classified = self.classify(err, &lane);
-                    close(&session, &control);
-                    lane.close();
-                    return Err(RunError::Handshake(classified));
-                }
-            };
+        let opened = match hello::open_control_stream(
+            hello_on,
+            &self.device_id,
+            self.pin,
+            hello_remaining,
+            &self.run,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(err) => {
+                let classified = self.classify(err, &lane);
+                close(&session, &control);
+                lane.close();
+                return Err(RunError::Handshake(classified));
+            }
+        };
+        self.adopt(&keys, opened.welcome.share.as_ref());
         if let Err(e) = self.bind_peer(&opened.welcome.peer_id).await {
             close(&session, &control);
             lane.close();
@@ -595,6 +677,7 @@ impl Inner {
         let sid = opened.welcome.session_id.clone();
         crate::info!("session {sid} opened (device={})", self.device_id);
         self.install(session, control, sid.clone(), opened.stream);
+        lane.mark();
         self.notify_session_open(&sid);
         Ok(())
     }
@@ -616,6 +699,11 @@ impl Inner {
     fn classify(&self, err: HelloError, lane: &SessLane) -> Classified {
         let stats = lane.decrypt_stats();
         let kind = match &err {
+            // Somebody answered, and not the server the link names: said as
+            // it is, whatever else the lane saw.
+            HelloError::Reply(olc_wire::handshake::HandshakeError::Unproven(_)) => {
+                FailureKind::Other
+            }
             HelloError::Reply(olc_wire::handshake::HandshakeError::ProtocolVersion(_)) => {
                 FailureKind::ProtocolMismatch
             }
@@ -909,7 +997,12 @@ impl Inner {
 
     /// `tryReopenSession`.
     async fn try_reopen_session(self: &Arc<Self>, run: &CancellationToken, attempt: u32) -> Round {
-        let (lane, session, control) = match self.new_session() {
+        let Join {
+            lane,
+            session,
+            control,
+            keys,
+        } = match self.new_session() {
             Ok(x) => x,
             Err(e) => {
                 crate::info!("smux re-init failed (attempt {attempt}): {e}");
@@ -924,30 +1017,35 @@ impl Inner {
         };
         let hello_on = control.as_ref().unwrap_or(&session);
         let hello_remaining = self.hello_budget(DEFAULT_TIMEOUT, run).await;
-        let opened =
-            match hello::open_control_stream(hello_on, &self.device_id, hello_remaining, run).await
-            {
-                Ok(o) => o,
-                Err(err) => {
-                    let refused = err.refused();
-                    let classified = self.classify(err, &lane);
-                    if !run.is_cancelled() {
-                        crate::info!(
-                            "handshake on reconnect failed (attempt {attempt}): {classified}"
-                        );
-                    }
-                    close(&session);
-                    return if run.is_cancelled() {
-                        Round::Stopped
-                    } else if refused {
-                        Round::Refused
-                    } else if classified.kind == FailureKind::NoPeer {
-                        Round::Empty
-                    } else {
-                        Round::Silent
-                    };
+        let opened = match hello::open_control_stream(
+            hello_on,
+            &self.device_id,
+            self.pin,
+            hello_remaining,
+            run,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(err) => {
+                let refused = err.refused();
+                let classified = self.classify(err, &lane);
+                if !run.is_cancelled() {
+                    crate::info!("handshake on reconnect failed (attempt {attempt}): {classified}");
                 }
-            };
+                close(&session);
+                return if run.is_cancelled() {
+                    Round::Stopped
+                } else if refused {
+                    Round::Refused
+                } else if classified.kind == FailureKind::NoPeer {
+                    Round::Empty
+                } else {
+                    Round::Silent
+                };
+            }
+        };
+        self.adopt(&keys, opened.welcome.share.as_ref());
         if let Err(e) = self.link.confirm_peer(&opened.welcome.peer_id).await {
             crate::info!("peer confirmation on reconnect failed (attempt {attempt}): {e}");
             close(&session);
@@ -965,6 +1063,7 @@ impl Inner {
         let sid = opened.welcome.session_id.clone();
         crate::info!("session {sid} reopened (device={})", self.device_id);
         self.install(session, control, sid.clone(), opened.stream);
+        lane.mark();
         self.notify_session_open(&sid);
         self.failed_rounds.store(0, Ordering::Relaxed);
         Round::Opened
