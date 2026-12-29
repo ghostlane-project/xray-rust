@@ -45,6 +45,7 @@ type Config struct {
 	Token     string `json:"token,omitempty"`
 	Channel   string `json:"channel"`
 	Key       string `json:"key"`
+	ServerKey string `json:"server_key,omitempty"`
 	DNS       string `json:"dns"`
 	DeviceID  string `json:"device_id"`
 	VP8FPS    int    `json:"vp8_fps"`
@@ -83,7 +84,8 @@ func (c Config) Client() client.Config {
 	}
 	return client.Config{
 		Transport: c.Transport, Provider: provider, RoomURL: c.RoomURL, Engine: c.Engine, URL: c.URL, Token: c.Token,
-		ChannelID: c.Channel, KeyHex: c.Key, LocalAddr: "127.0.0.1:0", DNSServer: c.DNS, DeviceID: c.DeviceID,
+		ChannelID: c.Channel, KeyHex: c.Key, ServerKey: c.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: c.DNS,
+		DeviceID:         c.DeviceID,
 		TransportOptions: client.VP8Options{FPS: c.VP8FPS, BatchSize: c.VP8Batch},
 	}
 }

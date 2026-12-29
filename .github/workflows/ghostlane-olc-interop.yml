@@ -105,6 +105,16 @@ jobs:
           go-version: '1.26.5'
           cache: false
 
+      # The gate's servers all prove an identity. A key the shim or the
+      # engine dropped would leave every fake below green, and these red.
+      - name: The server's key reaches the engine
+        run: |
+          set -o pipefail
+          bash olc/interop/gate.sh "$RUNNER_TEMP/olc-engine-client" \
+            -run='^(TestRustConfigCarriesTheEndpoint|TestGoChildConfigCarriesTheEndpoint|TestRustE2E)$/^server_key' \
+            2>&1 | tee server-key.log
+          [ "$(grep -c '^ *--- PASS: TestRustE2E/server_key' server-key.log)" = 2 ]
+
       - name: SaluteJazz fake SFU, S0-S5
         run: |
           set -o pipefail
@@ -161,6 +171,7 @@ jobs:
         with:
           name: olc-interop-fakes
           path: |
+            server-key.log
             fakeroom.log
             vkcalls.log
             mtslink.log

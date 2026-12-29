@@ -110,14 +110,20 @@ func (t *FakeRoomTarget) Open(ctx context.Context, p Pair, _ string, _ OpenOptio
 	if err != nil {
 		return Endpoint{}, nil, err
 	}
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
 	var c fakeRoomCreds
-	if err := t.call(ctx, http.MethodPost, "/open", map[string]string{"key": key, "dns": defaultDNS}, &c); err != nil {
+	asked := map[string]string{"key": key, "identity": identity, "dns": defaultDNS}
+	if err := t.call(ctx, http.MethodPost, "/open", asked, &c); err != nil {
 		return Endpoint{}, nil, err
 	}
 	t.mu.Lock()
 	t.creds[c.URL] = c
 	t.mu.Unlock()
-	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: c.URL, Key: key, DNS: defaultDNS}
+	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: c.URL, Key: key, DNS: defaultDNS,
+		Identity: identity, ServerKey: serverKey}
 	stop := sync.OnceFunc(func() {
 		var st fakeRoomState
 		err := t.call(context.Background(), http.MethodPost, fmt.Sprintf("/close?id=%d", c.ID), nil, &st)
@@ -263,7 +269,7 @@ func (g goFakeRoomClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, erro
 	}
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: "none", Engine: fakeRoomEngine, URL: c.URL, Token: c.Password,
-		KeyHex: ep.Key, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		KeyHex: ep.Key, ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
 	}
 	cli := g.cli
 	cli.run = func(ctx context.Context, _ client.Config, onReady func(addr string)) error {

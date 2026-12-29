@@ -115,7 +115,7 @@ func (c goChildClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) 
 func goChildConfig(ep Endpoint, j goJoin, profile string) zzgoclient.Config {
 	return zzgoclient.Config{
 		Profile: profile, Transport: ep.Transport, Engine: j.Engine, URL: j.URL, Token: j.Token, Provider: j.Provider, RoomURL: j.RoomURL,
-		Channel: ep.Channel, Key: ep.Key, DNS: ep.DNS, DeviceID: "gate-cli", VP8FPS: ep.VP8FPS, VP8Batch: ep.VP8Batch,
+		Channel: ep.Channel, Key: ep.Key, ServerKey: ep.ServerKey, DNS: ep.DNS, DeviceID: "gate-cli", VP8FPS: ep.VP8FPS, VP8Batch: ep.VP8Batch,
 	}
 }
 
@@ -194,12 +194,38 @@ func TestGoGCLineReadsTheHeapOfATraceLine(t *testing.T) {
 	}
 }
 
+// TestRustConfigCarriesTheEndpoint: the Rust client is told the endpoint
+// whole under the keys it reads, the server's own among them: without that
+// one it takes any server that answers, and the gate would still be green.
+func TestRustConfigCarriesTheEndpoint(t *testing.T) {
+	ep := Endpoint{Provider: providerInterop, Transport: transportVP8, Room: "tcp://127.0.0.1:9/room",
+		Channel: "chan-1", Key: strings.Repeat("ab", 32), ServerKey: strings.Repeat("cd", 32), DNS: defaultDNS,
+		VP8FPS: p2pFPS, VP8Batch: p2pBatch}
+	raw, err := json.Marshal(rustConfigOf(ep))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for field, want := range map[string]any{
+		"url": ep.Room, "key": ep.Key, "server_key": ep.ServerKey, "transport": transportVP8, "dns": defaultDNS,
+		"channel": "chan-1", "vp8_fps": float64(p2pFPS), "vp8_batch": float64(p2pBatch),
+	} {
+		if got[field] != want {
+			t.Errorf("%s: the client is told %v, want %v", field, got[field], want)
+		}
+	}
+}
+
 // TestGoChildConfigCarriesTheEndpoint: what the child is run on is the
 // endpoint and the join, whole, under the keys the command reads (it
 // refuses one it does not know), in the profile asked for.
 func TestGoChildConfigCarriesTheEndpoint(t *testing.T) {
 	ep := Endpoint{Provider: providerInterop, Transport: transportVP8, Room: "tcp://127.0.0.1:9/room",
-		Channel: "chan-1", Key: strings.Repeat("ab", 32), DNS: defaultDNS, VP8FPS: p2pFPS, VP8Batch: p2pBatch}
+		Channel: "chan-1", Key: strings.Repeat("ab", 32), ServerKey: strings.Repeat("cd", 32), DNS: defaultDNS,
+		VP8FPS: p2pFPS, VP8Batch: p2pBatch}
 	j := goJoin{Engine: engineMTSLink, URL: "http://127.0.0.1:3/rtc/room/1", Token: `a=1; b="2"`}
 	for _, profile := range []string{zzgoclient.ProfilePhone, zzgoclient.ProfileServer} {
 		raw, err := json.Marshal(goChildConfig(ep, j, profile))
@@ -212,7 +238,8 @@ func TestGoChildConfigCarriesTheEndpoint(t *testing.T) {
 		}
 		want := zzgoclient.Config{
 			Profile: profile, Transport: transportVP8, Engine: engineMTSLink, URL: j.URL, Token: j.Token,
-			Channel: "chan-1", Key: ep.Key, DNS: defaultDNS, DeviceID: "gate-cli", VP8FPS: p2pFPS, VP8Batch: p2pBatch,
+			Channel: "chan-1", Key: ep.Key, ServerKey: ep.ServerKey, DNS: defaultDNS, DeviceID: "gate-cli",
+			VP8FPS: p2pFPS, VP8Batch: p2pBatch,
 		}
 		if got != want {
 			t.Errorf("%s: the command reads\n%+v\nwant\n%+v", profile, got, want)
