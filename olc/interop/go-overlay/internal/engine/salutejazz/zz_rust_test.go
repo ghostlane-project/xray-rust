@@ -58,6 +58,7 @@ import (
 	"time"
 
 	"github.com/openlibrecommunity/olcrtc/internal/app/session"
+	"github.com/openlibrecommunity/olcrtc/internal/crypto"
 	"github.com/openlibrecommunity/olcrtc/internal/engine"
 	enginebuiltin "github.com/openlibrecommunity/olcrtc/internal/engine/builtin"
 	"github.com/openlibrecommunity/olcrtc/internal/engine/salutejazz"
@@ -790,8 +791,10 @@ type roomServer struct {
 // TestServeFakeRoom serves fake rooms over loopback HTTP until its stdin
 // closes (the parent's end) or serveLifetime:
 //
-//	POST /open {"key","dns"}     a fresh fake room with a Go server holding
-//	                             key in it: {"id","url","room","password","server"}
+//	POST /open {"key","identity","dns"}
+//	                             a fresh fake room with a Go server holding
+//	                             key in it, which proves identity:
+//	                             {"id","url","room","password","server"}
 //	POST /close?id=N             the server stops, the room's participants end
 //	GET  /state?id=N             {"last_error","identities","queued","peak",
 //	                             "server_closed","server_opened"}
@@ -860,10 +863,16 @@ func TestServeFakeRoom(t *testing.T) {
 
 func (s *roomServer) open(w http.ResponseWriter, req *http.Request) {
 	var body struct {
-		Key string `json:"key"`
-		DNS string `json:"dns"`
+		Key      string `json:"key"`
+		Identity string `json:"identity"`
+		DNS      string `json:"dns"`
 	}
 	if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	identity, err := crypto.ParseIdentity(body.Identity)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -890,7 +899,7 @@ func (s *roomServer) open(w http.ResponseWriter, req *http.Request) {
 	r.cancel = cancel
 	go func() {
 		r.done <- server.Run(ctx, server.Config{
-			Transport: "datachannel", Provider: name, RoomURL: "room", KeyHex: body.Key,
+			Transport: "datachannel", Provider: name, RoomURL: "room", KeyHex: body.Key, Identity: identity,
 			DNSServer: body.DNS, UnsafeAllowPrivateTargets: true,
 			OnSessionOpen: func(string, string, map[string]any) {
 				r.mu.Lock()

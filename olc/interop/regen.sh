@@ -142,6 +142,16 @@ got=$(cd "$OLC_WORK/run1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
 want=$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
 [ "$got" = "$want" ] || olc_die "vector files: want $(echo $want), got $(echo $got)"
 
+# The session keys' vectors are the engine's own as well (olc-wire replays
+# them). They keep one path over every pin: the secret scan knows them by it.
+session=$OLC_INTEROP/vectors/session/v3_session.json
+if [ "$mode" = check ]; then
+	cmp "$engine/internal/handshake/testdata/v3_session.json" "$session" ||
+		olc_die "the committed session vectors differ from the engine's"
+else
+	cp "$engine/internal/handshake/testdata/v3_session.json" "$session"
+fi
+
 target=$OLC_INTEROP/vectors/${OLC_PIN:0:8}
 if [ "$mode" = check ]; then
 	diff -r "$OLC_WORK/run1" "$target" || olc_die "the committed vectors differ from the engine's"

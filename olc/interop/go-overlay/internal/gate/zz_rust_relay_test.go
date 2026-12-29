@@ -105,7 +105,7 @@ func runS8Rust(ctx context.Context, env *Env) (Metrics, error) {
 // the SOCKS port, and the relay-only policy.
 func rustRelayConfig(ep Endpoint, socksPort int) rustConfig {
 	return rustConfig{
-		URL: ep.Room, Key: ep.Key, Transport: ep.Transport, DNS: ep.DNS,
+		URL: ep.Room, Key: ep.Key, ServerKey: ep.ServerKey, Transport: ep.Transport, DNS: ep.DNS,
 		Socks: "127.0.0.1:" + strconv.Itoa(socksPort), DeviceID: "gate-rust-relay",
 		Provider: ep.Provider, ICETransportPolicy: "relay", Debug: true,
 	}

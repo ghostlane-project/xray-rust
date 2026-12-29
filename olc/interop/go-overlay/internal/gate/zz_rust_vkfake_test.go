@@ -193,6 +193,10 @@ func (t *VKFakeTarget) Open(ctx context.Context, p Pair, dir string, opt OpenOpt
 	if err != nil {
 		return Endpoint{}, nil, err
 	}
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
 	var room struct {
 		Room string `json:"room"`
 		URL  string `json:"url"`
@@ -212,7 +216,7 @@ func (t *VKFakeTarget) Open(ctx context.Context, p Pair, dir string, opt OpenOpt
 		t.mu.Unlock()
 	}
 	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: room.URL, Channel: channel, Key: key,
-		DNS: defaultDNS, VP8FPS: p2pFPS, VP8Batch: p2pBatch}
+		Identity: identity, ServerKey: serverKey, DNS: defaultDNS, VP8FPS: p2pFPS, VP8Batch: p2pBatch}
 	endpoint, err := t.guest(ctx, room.URL, "server")
 	if err != nil {
 		closeRoom(0)
@@ -275,7 +279,7 @@ func vkFakeServerConfig(ep Endpoint, endpoint string) string {
 		"mode: srv", "auth: { provider: none }",
 		"engine: { name: " + vkFakeEngine + ", url: " + strconv.Quote(endpoint) + " }",
 		"room: { channel: " + strconv.Quote(ep.Channel) + " }",
-		"crypto: { key: " + strconv.Quote(ep.Key) + " }",
+		cryptoLine(ep.Key, "identity", ep.Identity),
 		"net: { transport: " + ep.Transport + ", dns: " + strconv.Quote(ep.DNS) + " }",
 		fmt.Sprintf("vp8: { fps: %d, batch_size: %d }", ep.VP8FPS, ep.VP8Batch),
 		"udp: { enabled: true }", "debug: true",
@@ -300,7 +304,7 @@ func (g goVKFakeClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error)
 	}
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: "none", Engine: vkFakeEngine, URL: endpoint, ChannelID: ep.Channel,
-		KeyHex: ep.Key, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		KeyHex: ep.Key, ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
 		TransportOptions: client.VP8Options{FPS: ep.VP8FPS, BatchSize: ep.VP8Batch},
 	}
 	cli := g.cli

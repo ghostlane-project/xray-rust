@@ -8,7 +8,7 @@
 # are built only with the olcrtc_interop tag. olc_guard proves after every step
 # that no engine file was changed and that nothing but the overlay was added.
 
-OLC_PIN=a2131d942ac23a0acc0a24b367473b1a626d2be2
+OLC_PIN=fb28d43d690ae54bb929c13922ec31a00d06c37f
 OLC_REPO=https://github.com/ghostlane-project/olcrtc
 OLC_MODULE=github.com/openlibrecommunity/olcrtc
 OLC_GO_TAGS=olcrtc_interop
@@ -190,7 +190,7 @@ def main():
         "rooms": [cfg["url"]] + list(cfg.get("rooms") or []),
         "key": cfg["key"],
     }
-    for field in ("engine", "token", "room_id", "provider_base", "engine_extra",
+    for field in ("server_key", "engine", "token", "room_id", "provider_base", "engine_extra",
                   "ice_transport_policy", "dns", "device_id", "channel", "debug"):
         value = cfg.get(field)
         if value not in (None, "", {}, []):
