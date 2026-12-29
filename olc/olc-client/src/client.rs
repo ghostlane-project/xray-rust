@@ -175,6 +175,23 @@ pub enum Round {
     Empty,
 }
 
+impl Round {
+    /// How a round whose handshake failed ended (`handshakeOutcome`). A
+    /// refusal does not say whose it is, so with the server's key set
+    /// (`pinned`) it is no decision: the round goes on as after no answer.
+    fn failed(stopped: bool, pinned: bool, refused: bool, kind: FailureKind) -> Self {
+        if stopped {
+            Self::Stopped
+        } else if refused && !pinned {
+            Self::Refused
+        } else if kind == FailureKind::NoPeer {
+            Self::Empty
+        } else {
+            Self::Silent
+        }
+    }
+}
+
 /// The run's client.
 #[derive(Debug, Clone, Copy)]
 pub struct Client;
@@ -1034,15 +1051,12 @@ impl Inner {
                     crate::info!("handshake on reconnect failed (attempt {attempt}): {classified}");
                 }
                 close(&session);
-                return if run.is_cancelled() {
-                    Round::Stopped
-                } else if refused {
-                    Round::Refused
-                } else if classified.kind == FailureKind::NoPeer {
-                    Round::Empty
-                } else {
-                    Round::Silent
-                };
+                return Round::failed(
+                    run.is_cancelled(),
+                    self.pin.is_some(),
+                    refused,
+                    classified.kind,
+                );
             }
         };
         self.adopt(&keys, opened.welcome.share.as_ref());
@@ -1159,6 +1173,34 @@ mod tests {
     use crate::testhub::{self, TestHub};
     use crate::testing::bounded;
     use std::sync::Weak;
+
+    /// A refusal ends the round, but not for a client that knows its server's
+    /// key: a refusal does not say whose it is.
+    #[test]
+    fn only_a_refusal_ends_the_round_and_none_ends_a_pinned_clients() {
+        let other = FailureKind::Other;
+        for (stopped, pinned, refused, kind, want) in [
+            (false, false, true, other, Round::Refused),
+            (false, false, false, other, Round::Silent),
+            (false, false, false, FailureKind::NoPeer, Round::Empty),
+            (false, true, true, other, Round::Silent),
+            (
+                false,
+                true,
+                true,
+                FailureKind::ProtocolMismatch,
+                Round::Silent,
+            ),
+            (false, true, false, FailureKind::NoPeer, Round::Empty),
+            (true, true, true, other, Round::Stopped),
+        ] {
+            assert_eq!(
+                Round::failed(stopped, pinned, refused, kind),
+                want,
+                "stopped {stopped}, pinned {pinned}, refused {refused}, {kind:?}"
+            );
+        }
+    }
 
     /// Waits up to 2 s for every strong reference to go.
     async fn gone<T>(what: &str, weak: &Weak<T>) {
