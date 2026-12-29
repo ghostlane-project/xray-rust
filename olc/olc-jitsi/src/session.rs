@@ -46,8 +46,8 @@ use crate::seq::FrameMode;
 use crate::signal::Target;
 use crate::stanza;
 use crate::turnhosts::{
-    blame, ice_relay_turns443, next_host_text, turns_on_443_only, watch_relay_pair, watches,
-    Attempt, RelayProbe, TurnRotation, WatchEnd, DIRECT_PAIR_LOG, PATH_POLL, PATH_WAIT,
+    blame, ice_relay_turns443, next_host_text, stalled_text, turns_on_443_only, watch_relay_pair,
+    watches, Attempt, RelayProbe, TurnRotation, WatchEnd, DIRECT_PAIR_LOG, PATH_POLL, PATH_WAIT,
     RELAY_PAIR_LOG, RELAY_SCTP_DEADLINE,
 };
 use crate::withhold::{Withhold, QUIET_LEAVE_GRACE, QUIET_LEAVE_WAIT};
@@ -1276,7 +1276,7 @@ pub(crate) fn note_failed_ice(sh: &Sh, att: &Attempt) {
 /// What the relay watch asks of this attempt's peer connection.
 struct PeerProbe {
     peer: Peer,
-    open: Arc<AtomicBool>,
+    att: Arc<Attempt>,
 }
 
 impl RelayProbe for PeerProbe {
@@ -1285,7 +1285,11 @@ impl RelayProbe for PeerProbe {
     }
 
     fn bridge_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        self.att.bridge_open()
+    }
+
+    fn bridge_answered(&self) -> bool {
+        self.att.bridge_answered()
     }
 }
 
@@ -1295,7 +1299,7 @@ impl RelayProbe for PeerProbe {
 /// ends the attempt when it carries nothing by the deadline: the peer is
 /// closed, the bridge wait fails and the paths that handle a failed setup
 /// move on.
-async fn pair_task(sh: Arc<Sh>, peer: Peer, ice: Ice, open: Arc<AtomicBool>) {
+async fn pair_task(sh: Arc<Sh>, peer: Peer, ice: Ice) {
     let until = tokio::time::Instant::now() + PATH_WAIT;
     let kind = loop {
         if let Some(k) = peer.path_kind() {
@@ -1319,9 +1323,9 @@ async fn pair_task(sh: Arc<Sh>, peer: Peer, ice: Ice, open: Arc<AtomicBool>) {
     );
     let probe = PeerProbe {
         peer: peer.clone(),
-        open,
+        att: ice.att.clone(),
     };
-    if !watches(Some(kind), ice.signal, probe.bridge_open()) {
+    if !watches(Some(kind), ice.signal, probe.bridge_answered()) {
         return;
     }
     let ended = async {
@@ -1337,13 +1341,13 @@ async fn pair_task(sh: Arc<Sh>, peer: Peer, ice: Ice, open: Arc<AtomicBool>) {
     }
 }
 
-/// A relay pair that carried no SCTP by the deadline leaves its TURN host
-/// out of the next attempts, and says so once for the attempt.
+/// A relay pair the bridge did not answer over by the deadline leaves its TURN
+/// host out of the next attempts, and says so once for the attempt.
 pub(crate) fn relay_stalled(sh: &Sh, att: &Attempt) {
     if let Some((skipped, of)) = blame(&sh.turns, att) {
         olc_net::info!(
-            "jitsi: the relay pair carried no SCTP for {}s - {}",
-            RELAY_SCTP_DEADLINE.as_secs(),
+            "jitsi: {} - {}",
+            stalled_text(att.bridge_open()),
             next_host_text(skipped, of)
         );
     }
@@ -1363,7 +1367,6 @@ async fn peer_task(
     opened: oneshot::Sender<Result<(), String>>,
     ice: Ice,
 ) {
-    let bridge_open = Arc::new(AtomicBool::new(false));
     let mut opened = Some(opened);
     let mut gen: Option<u64> = None;
     let mut waiting: Vec<Message> = Vec::new();
@@ -1379,7 +1382,7 @@ async fn peer_task(
         };
         match ev {
             PeerEvent::ChannelOpen(id, label) if id == channel && label == CHANNEL_LABEL => {
-                bridge_open.store(true, Ordering::Release);
+                ice.att.mark_bridge_open();
                 if let Err(e) = peer.write(channel, false, CLIENT_HELLO.as_bytes()) {
                     if let Some(o) = opened.take() {
                         let _ = o.send(Err(format!("client hello: {e}")));
@@ -1398,6 +1401,7 @@ async fn peer_task(
                         sh.bridge.deliver_async(g, Some(&msg)).await;
                     }
                     None if msg.class == SERVER_HELLO_CLASS => {
+                        ice.att.mark_bridge_answered();
                         let wire = Arc::new(PeerWire {
                             peer: peer.clone(),
                             channel,
@@ -1441,12 +1445,7 @@ async fn peer_task(
                 IceConnectionState::Connected | IceConnectionState::Completed => {
                     ice.att.mark_connected();
                     if !ice.att.pair_logged() {
-                        let t = tokio::spawn(pair_task(
-                            sh.clone(),
-                            peer.clone(),
-                            ice.clone(),
-                            bridge_open.clone(),
-                        ));
+                        let t = tokio::spawn(pair_task(sh.clone(), peer.clone(), ice.clone()));
                         lock(&sh.live).peer_tasks.push(t);
                     }
                 }

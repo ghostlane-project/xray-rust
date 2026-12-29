@@ -339,7 +339,7 @@ pub(crate) async fn connect_plain(f: &Fake, times: RejoinTimes) -> Session {
 mod tests {
     use super::*;
     use crate::frame::{decode_raw, endpoint_message, parse_seq_frame, SeqFrame, SeqKind};
-    use crate::session_e2e::{accept_of, serve_bridge, take_jvb, Side};
+    use crate::session_e2e::{accept_of, serve_bridge, serve_silent_bridge, take_jvb, Side};
     use crate::testlog::Capture;
     use crate::turnhosts::DIRECT_PAIR_LOG;
 
@@ -554,6 +554,25 @@ mod tests {
             "{:?}",
             log.lines()
         );
+        session.close().await;
+    }
+
+    /// The channel's opening is not the bridge's answer: what the watch on a
+    /// relay pair waits for is the hello.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_attempt_is_answered_by_the_bridge_s_hello_and_not_by_the_channel() {
+        let (f, pool) = offering().await;
+        let (session, _r) = connect(&f, None, RejoinTimes::default()).await;
+        let accept = accept_of(&f, 0).await;
+        let side = serve_silent_bridge(take_jvb(&pool, 0), &accept).await;
+        until("the client's hello", || side.greeted()).await;
+        let att = session.attempts_for_test()[0].clone();
+        assert!(att.bridge_open());
+        assert!(!att.bridge_answered());
+        assert!(!session.can_send());
+        side.say_hello();
+        until("the bridge to open", || session.can_send()).await;
+        assert!(att.bridge_answered());
         session.close().await;
     }
 
