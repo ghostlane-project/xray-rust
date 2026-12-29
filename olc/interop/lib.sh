@@ -276,13 +276,17 @@ def main():
                     sys.stderr.write(line + "\n")
                     sys.stderr.flush()
             elif event.get("event") in ("error", "ended"):
-                # A code, never a message that could quote a room or a token.
-                sys.stderr.write(
-                    "engine: " + str(event.get("event")) + " " + str(event.get("code") or "") + "\n"
-                )
+                # A code, never a message that could quote a room or a token;
+                # of the message only whether it names a server without proof.
+                unproven = "the server did not prove itself"
+                said = str(event.get("code") or "")
+                if unproven in str(event.get("message") or ""):
+                    said += ": " + unproven
+                sys.stderr.write("engine: " + str(event.get("event")) + " " + said + "\n")
                 sys.stderr.flush()
 
-    threading.Thread(target=read_events, daemon=True).start()
+    reader = threading.Thread(target=read_events, daemon=True)
+    reader.start()
 
     def stop(_signum, _frame):
         for relay in relays:
@@ -292,6 +296,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     code = child.wait()
+    reader.join(2)  # why it ended is its last line
     for relay in relays:
         relay.terminate()
     sys.exit(code)

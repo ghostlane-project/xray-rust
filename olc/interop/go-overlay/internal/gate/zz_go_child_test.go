@@ -194,6 +194,31 @@ func TestGoGCLineReadsTheHeapOfATraceLine(t *testing.T) {
 	}
 }
 
+// TestRustConfigCarriesTheEndpoint: the Rust client is told the endpoint
+// whole under the keys it reads, the server's own among them: without that
+// one it takes any server that answers, and the gate would still be green.
+func TestRustConfigCarriesTheEndpoint(t *testing.T) {
+	ep := Endpoint{Provider: providerInterop, Transport: transportVP8, Room: "tcp://127.0.0.1:9/room",
+		Channel: "chan-1", Key: strings.Repeat("ab", 32), ServerKey: strings.Repeat("cd", 32), DNS: defaultDNS,
+		VP8FPS: p2pFPS, VP8Batch: p2pBatch}
+	raw, err := json.Marshal(rustConfigOf(ep))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for field, want := range map[string]any{
+		"url": ep.Room, "key": ep.Key, "server_key": ep.ServerKey, "transport": transportVP8, "dns": defaultDNS,
+		"channel": "chan-1", "vp8_fps": float64(p2pFPS), "vp8_batch": float64(p2pBatch),
+	} {
+		if got[field] != want {
+			t.Errorf("%s: the client is told %v, want %v", field, got[field], want)
+		}
+	}
+}
+
 // TestGoChildConfigCarriesTheEndpoint: what the child is run on is the
 // endpoint and the join, whole, under the keys the command reads (it
 // refuses one it does not know), in the profile asked for.
