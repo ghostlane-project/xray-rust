@@ -151,7 +151,7 @@ impl RelayClient {
                         state: Arc::clone(&state),
                         answer,
                         send: Mutex::new(Vec::with_capacity(2048)),
-                        receive: Mutex::new(Receive::new()),
+                        pending: Mutex::new(VecDeque::new()),
                     }),
                     To::Udp(Arc::clone(socket), *relay),
                 )
@@ -266,66 +266,46 @@ struct UdpRelaySocket {
     state: Arc<State>,
     answer: mpsc::Sender<Vec<u8>>,
     send: Mutex<Vec<u8>>,
-    receive: Mutex<Receive>,
+    /// Payloads the last read had no place for.
+    pending: Mutex<VecDeque<Vec<u8>>>,
 }
 
-struct Receive {
-    scratch: Box<[u8]>,
-    /// Payloads the last read had no buffer for.
-    pending: VecDeque<Vec<u8>>,
-}
-
-impl Receive {
-    fn new() -> Self {
-        Self {
-            scratch: vec![0; 65_536].into_boxed_slice(),
-            pending: VecDeque::new(),
+/// Takes the frames' heads out of what one buffer was filled with, in place,
+/// and leaves the server's datagrams end to end: their bytes in all, and the
+/// length of each but the last. One buffer holds datagrams of one length, the
+/// last of them possibly shorter. A relay that pads its frames can break that:
+/// what follows a shorter one then waits in `pending`.
+fn unframe(
+    wire: &mut [u8],
+    stride: usize,
+    answer: &mpsc::Sender<Vec<u8>>,
+    pending: &mut VecDeque<Vec<u8>>,
+) -> (usize, usize) {
+    let stride = stride.max(1);
+    let (mut kept, mut size) = (0usize, 1usize);
+    for at in (0..wire.len()).step_by(stride) {
+        let datagram = &wire[at..(at + stride).min(wire.len())];
+        if codec::is_stun(datagram) {
+            let _ = answer.try_send(datagram.to_vec());
+            continue;
         }
+        let length = codec::channel_payload(datagram, CHANNEL).map_or(0, <[u8]>::len);
+        if length == 0 {
+            continue;
+        }
+        let payload = at + CHANNEL_HEADER..at + CHANNEL_HEADER + length;
+        if kept == 0 {
+            size = length;
+        }
+        // Order is kept: once one waits, the rest wait too.
+        if !pending.is_empty() || length > size || !kept.is_multiple_of(size) {
+            pending.push_back(wire[payload].to_vec());
+            continue;
+        }
+        wire.copy_within(payload, kept);
+        kept += length;
     }
-}
-
-/// Quinn's buffers being filled: one holds datagrams of one length, the
-/// last of them possibly shorter.
-struct Filling<'a, 'b> {
-    bufs: &'a mut [IoSliceMut<'b>],
-    meta: &'a mut [udp::RecvMeta],
-    used: usize,
-}
-
-impl Filling<'_, '_> {
-    /// Takes `payload`, unless every buffer is taken.
-    fn push(&mut self, payload: &[u8], from: &udp::RecvMeta) -> bool {
-        if payload.is_empty() {
-            return true;
-        }
-        if let Some(last) = self.used.checked_sub(1) {
-            let meta = &mut self.meta[last];
-            if payload.len() <= meta.stride
-                && meta.len.is_multiple_of(meta.stride)
-                && meta.ecn == from.ecn
-                && meta.len + payload.len() <= self.bufs[last].len()
-            {
-                self.bufs[last][meta.len..meta.len + payload.len()].copy_from_slice(payload);
-                meta.len += payload.len();
-                return true;
-            }
-        }
-        if self.used >= self.bufs.len().min(self.meta.len()) {
-            return false;
-        }
-        // One longer than the buffer is lost, as the socket would lose it.
-        if payload.len() <= self.bufs[self.used].len() {
-            self.bufs[self.used][..payload.len()].copy_from_slice(payload);
-            self.meta[self.used] = udp::RecvMeta {
-                len: payload.len(),
-                stride: payload.len(),
-                dst_ip: None,
-                ..*from
-            };
-            self.used += 1;
-        }
-        true
-    }
+    (kept, size)
 }
 
 impl fmt::Debug for UdpRelaySocket {
@@ -369,47 +349,45 @@ impl AsyncUdpSocket for UdpRelaySocket {
         meta: &mut [udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         self.state.check(Some(cx))?;
-        let mut receive = self.receive.lock().unwrap_or_else(|e| e.into_inner());
-        let Receive { scratch, pending } = &mut *receive;
-        let mut out = Filling {
-            bufs,
-            meta,
-            used: 0,
-        };
-        let plain = udp::RecvMeta {
-            addr: self.peer,
-            ..Default::default()
-        };
-        while let Some(payload) = pending.front() {
-            if !out.push(payload, &plain) {
-                break;
-            }
-            pending.pop_front();
-        }
-        while out.used == 0 {
-            let mut wire = [IoSliceMut::new(scratch)];
-            let mut read = [udp::RecvMeta::default()];
-            let count = ready!(self.inner.poll_recv(cx, &mut wire, &mut read))?;
-            let read = read[0];
-            if count == 0 || crate::canonicalize_socket_addr(read.addr) != self.relay {
-                continue;
-            }
-            let from = udp::RecvMeta {
-                addr: self.peer,
-                ..read
-            };
-            for datagram in scratch[..read.len].chunks(read.stride.max(1)) {
-                if codec::is_stun(datagram) {
-                    let _ = self.answer.try_send(datagram.to_vec());
-                } else if let Some(payload) = codec::channel_payload(datagram, CHANNEL) {
-                    // Order is kept: once one waits, the rest wait too.
-                    if !pending.is_empty() || !out.push(payload, &from) {
-                        pending.push_back(payload.to_vec());
-                    }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !pending.is_empty() {
+                let room = bufs.len().min(meta.len()).min(pending.len());
+                for ((payload, buffer), meta) in pending.drain(..room).zip(bufs).zip(meta) {
+                    // One longer than the buffer is lost, as the socket would lose it.
+                    let length = if payload.len() <= buffer.len() {
+                        payload.len()
+                    } else {
+                        0
+                    };
+                    buffer[..length].copy_from_slice(&payload[..length]);
+                    *meta = udp::RecvMeta {
+                        addr: self.peer,
+                        len: length,
+                        stride: length.max(1),
+                        ..Default::default()
+                    };
                 }
+                return Poll::Ready(Ok(room));
+            }
+            let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            let mut carried = 0;
+            for (buffer, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
+                let wire = if crate::canonicalize_socket_addr(meta.addr) == self.relay {
+                    &mut buffer[..meta.len]
+                } else {
+                    &mut []
+                };
+                (meta.len, meta.stride) = unframe(wire, meta.stride, &self.answer, &mut pending);
+                meta.addr = self.peer;
+                meta.dst_ip = None;
+                carried += meta.len;
+            }
+            // Answers to the refreshing task alone are nothing for the carrier.
+            if carried > 0 {
+                return Poll::Ready(Ok(count));
             }
         }
-        Poll::Ready(Ok(out.used))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -424,8 +402,14 @@ impl AsyncUdpSocket for UdpRelaySocket {
         self.inner.max_transmit_segments()
     }
 
+    /// Two at least: the largest datagram has its frame's head beside it in
+    /// the buffer.
     fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
+        self.inner.max_receive_segments().max(2)
+    }
+
+    fn max_receive_batch(&self) -> usize {
+        self.inner.max_receive_batch()
     }
 }
 
@@ -524,5 +508,67 @@ impl AsyncUdpSocket for TcpRelaySocket {
 
     fn max_transmit_segments(&self) -> usize {
         TCP_SEGMENTS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(channel: u16, payload: &[u8], size: usize) -> Vec<u8> {
+        let mut frame = codec::channel_header(channel, payload.len()).to_vec();
+        frame.extend_from_slice(payload);
+        frame.resize(size, 0);
+        frame
+    }
+
+    /// Splits what a buffer holds as Quinn does.
+    fn split(wire: &[u8], (length, stride): (usize, usize)) -> Vec<&[u8]> {
+        wire[..length].chunks(stride).collect()
+    }
+
+    #[test]
+    fn one_read_gives_the_servers_datagrams_and_the_answers_apart() {
+        let (answer, mut answers) = mpsc::channel(ANSWERS);
+        let mut pending = VecDeque::new();
+        let mut request = vec![0; 24];
+        request[4..8].copy_from_slice(&codec::MAGIC.to_be_bytes());
+        let mut wire = [
+            frame(CHANNEL, &[1; 20], 24),
+            request.clone(),
+            frame(CHANNEL + 1, &[9; 20], 24),
+            frame(CHANNEL, &[], 24),
+            frame(CHANNEL, &[2; 20], 24),
+            frame(CHANNEL, &[3; 7], 11),
+        ]
+        .concat();
+        let taken = unframe(&mut wire, 24, &answer, &mut pending);
+        assert_eq!(split(&wire, taken), [&[1; 20][..], &[2; 20], &[3; 7]]);
+        assert_eq!(answers.try_recv().unwrap(), request);
+        assert!(answers.try_recv().is_err() && pending.is_empty());
+
+        let mut nothing = frame(CHANNEL + 1, &[9; 20], 24);
+        assert_eq!(unframe(&mut nothing, 24, &answer, &mut pending).0, 0);
+        assert_eq!(unframe(&mut [], 0, &answer, &mut pending).0, 0);
+    }
+
+    #[test]
+    fn padded_frames_of_several_lengths_keep_their_order() {
+        let (answer, _answers) = mpsc::channel(ANSWERS);
+        let mut pending = VecDeque::new();
+        let mut wire = [
+            frame(CHANNEL, &[1; 20], 24),
+            frame(CHANNEL, &[2; 18], 24),
+            frame(CHANNEL, &[3; 20], 24),
+            frame(CHANNEL, &[4; 17], 24),
+        ]
+        .concat();
+        let taken = unframe(&mut wire, 24, &answer, &mut pending);
+        assert_eq!(split(&wire, taken), [&[1; 20][..], &[2; 18]]);
+        assert_eq!(pending, [vec![3; 20], vec![4; 17]]);
+        // What the next buffer brings comes after them.
+        let mut next = frame(CHANNEL, &[5; 20], 24);
+        assert_eq!(unframe(&mut next, 24, &answer, &mut pending).0, 0);
+        assert_eq!(pending.back().unwrap(), &vec![5; 20]);
     }
 }

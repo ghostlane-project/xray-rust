@@ -141,6 +141,28 @@ async fn datagrams_cross_the_relay_over_udp_and_tcp() {
     }
 }
 
+/// The carrier offers a buffer for each of many datagrams: what waits in the
+/// socket comes with one read, and not one read a datagram.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_read_takes_the_datagrams_that_wait() {
+    let (peer, _echo) = echo().await;
+    let server = TurnServer::start(Behaviour::default()).await;
+    let relay = connect(&config(vec![server.udp_url()], PASSWORD), peer, &env())
+        .await
+        .unwrap();
+    let socket = relay.socket();
+    for index in 0..20u8 {
+        send(&socket, peer, &[index; 100], 100).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = timeout(Duration::from_secs(5), receive(&socket, 32))
+        .await
+        .expect("relayed datagrams")
+        .unwrap();
+    assert_eq!(first.len(), 20);
+}
+
 #[tokio::test]
 async fn tcp_joins_when_udp_stays_silent() {
     let (peer, _echo) = echo().await;
