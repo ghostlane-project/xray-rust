@@ -273,6 +273,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             this.failed = true;
             return Poll::Ready(Err(e));
         }
+        // What was sealed leaves now: a relay flushes a quiet writer 2 ms
+        // after its write, which every small request would wait. What the
+        // carrier does not take yet goes ahead of the next write.
+        if let Poll::Ready(Err(e)) = this.drain(cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -340,7 +346,7 @@ mod tests {
             let salt = unhex(case["salt"].as_str().unwrap());
             let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
             let mut stream = ClientStream::with_entropy(
-                tokio::io::sink(),
+                Vec::new(),
                 method,
                 &target,
                 &salt,
@@ -349,14 +355,15 @@ mod tests {
                 &unhex(case["payload"].as_str().unwrap()),
             )
             .unwrap();
-            assert_eq!(
-                *stream.pending,
-                unhex(case["request"].as_str().unwrap()),
-                "{}",
-                case["method"]
-            );
+            let request = unhex(case["request"].as_str().unwrap());
+            assert_eq!(*stream.pending, request, "{}", case["method"]);
+            // The record is on the wire with its write: nobody flushes here.
             stream.write_all(b"after-header").await.unwrap();
-            assert_eq!(*stream.pending, unhex(case["nextRecord"].as_str().unwrap()));
+            assert_eq!(stream.inner[..request.len()], request);
+            assert_eq!(
+                stream.inner[request.len()..],
+                unhex(case["nextRecord"].as_str().unwrap())
+            );
         }
     }
     fn response_header(
@@ -522,7 +529,7 @@ mod tests {
             let input: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
             let n = stream.write(&input).await.unwrap();
             assert_eq!(n, MAX_WRITE_PAYLOAD);
-            assert_eq!(stream.pending.len(), crate::write_batch::MAX_BATCH);
+            assert!(stream.pending.capacity() <= crate::write_batch::MAX_BATCH);
             stream.write_all(&input[n..]).await.unwrap();
             stream.flush().await.unwrap();
             assert!(stream.pending.capacity() <= crate::write_batch::MAX_KEPT);

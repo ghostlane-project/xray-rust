@@ -408,6 +408,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             this.failed = true;
             return Poll::Ready(Err(e));
         }
+        // What was sealed leaves now: a relay flushes a quiet writer 2 ms
+        // after its write, which every small request would wait. What the
+        // carrier does not take yet goes ahead of the next write.
+        if let Poll::Ready(Err(e)) = this.drain(cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -449,11 +455,15 @@ mod tests {
             let request = unhex(case["request"].as_str().unwrap());
             let salt = &request[..case["saltLength"].as_u64().unwrap() as usize];
             let mut stream =
-                ClientStream::with_salt(tokio::io::sink(), method(&case), &target(), salt).unwrap();
+                ClientStream::with_salt(Vec::new(), method(&case), &target(), salt).unwrap();
             assert_eq!(*stream.pending, request, "{}", case["method"]);
+            // The record is on the wire with its write: nobody flushes here.
             stream.write_all(b"after-header").await.unwrap();
-            assert_eq!(*stream.pending, unhex(case["nextRecord"].as_str().unwrap()));
-            stream.flush().await.unwrap();
+            assert_eq!(stream.inner[..request.len()], request);
+            assert_eq!(
+                stream.inner[request.len()..],
+                unhex(case["nextRecord"].as_str().unwrap())
+            );
             // Capture one 20000-byte write the way Xray's writer splits it.
             let (inner, mut peer) = tokio::io::duplex(1 << 16);
             let mut stream =
@@ -568,8 +578,8 @@ mod tests {
         let mut stream = ClientStream::new(tokio::io::sink(), method(case), &target()).unwrap();
         stream.flush().await.unwrap();
         stream.write_all(&[7; MAX_WRITE_PAYLOAD]).await.unwrap();
-        assert_eq!(stream.pending.len(), 2 + 2 * TAG_LENGTH + MAX_WRITE_PAYLOAD);
-        assert_eq!(stream.pending.len(), 8192);
+        assert_eq!(MAX_RECORD, 8192);
+        assert_eq!(stream.pending.capacity(), MAX_RECORD);
         let pointer = stream.pending.as_ptr();
         for size in [1, 1200, MAX_WRITE_PAYLOAD, 32] {
             stream.flush().await.unwrap();
@@ -594,7 +604,7 @@ mod tests {
             // One call takes at most the batch, sealed into one buffer.
             let n = stream.write(&input).await.unwrap();
             assert_eq!(n, WRITE_BATCH_RECORDS * MAX_WRITE_PAYLOAD);
-            assert_eq!(stream.pending.len(), WRITE_BATCH_RECORDS * MAX_RECORD);
+            assert!(stream.pending.capacity() <= WRITE_BATCH_RECORDS * MAX_RECORD);
             stream.write_all(&input[n..]).await.unwrap();
             stream.flush().await.unwrap();
             // A flushed flow keeps no more room than one record's.

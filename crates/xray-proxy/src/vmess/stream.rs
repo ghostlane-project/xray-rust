@@ -388,7 +388,6 @@ impl WriteState {
         inner: &mut S,
         cx: &mut Context<'_>,
         data: &[u8],
-        eager: bool,
     ) -> Poll<io::Result<usize>> {
         let this = self;
         if this.failed || this.closing {
@@ -413,14 +412,12 @@ impl WriteState {
         };
         match result {
             Ok(n) => {
-                // A reader cannot flush an independent writer. Finish a
-                // complete write promptly, including small RPCs. If this
-                // write accepted only part of the input, the next poll drains
-                // the record before encrypting more, as in the combined path.
-                if eager && n == data.len() {
-                    if let Poll::Ready(Err(error)) = this.drain(inner, cx) {
-                        return Poll::Ready(Err(error));
-                    }
+                // What was sealed leaves now: a relay flushes a quiet writer
+                // 2 ms after its write, which every small request would wait.
+                // What the carrier does not take yet goes ahead of the next
+                // write.
+                if let Poll::Ready(Err(error)) = this.drain(inner, cx) {
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(n))
             }
@@ -500,7 +497,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
         if this.read.failed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        this.write.poll_write(&mut this.inner, cx, data, false)
+        this.write.poll_write(&mut this.inner, cx, data)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -854,6 +851,7 @@ mod tests {
                 );
                 wire.extend_from_slice(&records.seal(b"response").unwrap());
                 let mut cx = Context::from_waker(Waker::noop());
+                client.inner.write_quota = client.write.pending.len();
                 assert!(matches!(
                     Pin::new(&mut client).poll_write(&mut cx, b"request"),
                     Poll::Ready(Ok(7))
@@ -1008,6 +1006,7 @@ mod tests {
                 let data: Vec<u8> = (0..batch + 17).map(|i| (i / max) as u8 ^ 0x31).collect();
                 let mut cx = Context::from_waker(Waker::noop());
                 let header_len = client.write.pending.len();
+                client.inner.write_quota = header_len;
                 assert!(matches!(
                     Pin::new(&mut client).poll_write(&mut cx, &data),
                     Poll::Ready(Ok(n)) if n == batch
@@ -1071,6 +1070,7 @@ mod tests {
                 let mut cx = Context::from_waker(Waker::noop());
                 let header_len = client.write.pending.len();
                 let (_, mut writer) = client.into_split_with(|wire| (tokio::io::empty(), wire));
+                writer.inner.write_quota = header_len;
                 assert!(matches!(
                     Pin::new(&mut writer).poll_write(&mut cx, &data),
                     Poll::Ready(Ok(n)) if n == batch
@@ -1193,6 +1193,21 @@ mod tests {
     }
 
     #[test]
+    fn vmess_small_write_is_on_the_wire_without_a_flush() {
+        for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
+            let mut client = client(cipher, true, Network::Tcp);
+            let header = client.write.pending.len();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut client).poll_write(&mut cx, b"request"),
+                Poll::Ready(Ok(7))
+            ));
+            assert!(client.write.pending.is_empty());
+            assert!(client.inner.outgoing.len() > header + 7);
+        }
+    }
+
+    #[test]
     fn vmess_partial_write_flush_and_shutdown_resume_without_duplicate_bytes() {
         let mut client = client(Cipher::Aes128Gcm, false, Network::Tcp);
         let request = client.write.pending.clone();
@@ -1201,7 +1216,7 @@ mod tests {
         assert!(Pin::new(&mut client)
             .poll_write(&mut cx, b"payload")
             .is_pending());
-        client.inner.write_quota = usize::MAX;
+        client.inner.write_quota = request.len() - 1;
         assert!(matches!(
             Pin::new(&mut client).poll_write(&mut cx, b"payload"),
             Poll::Ready(Ok(7))
@@ -1407,6 +1422,7 @@ mod tests {
             .unwrap();
             let mut cx = Context::from_waker(Waker::noop());
             let payload = vec![0x57; 2 * client.write.writer.max_payload()];
+            wire.lock().unwrap().write_quota = client.write.pending.len();
             assert!(
                 matches!(Pin::new(&mut client).poll_write(&mut cx,&payload),Poll::Ready(Ok(n)) if n==payload.len())
             );
