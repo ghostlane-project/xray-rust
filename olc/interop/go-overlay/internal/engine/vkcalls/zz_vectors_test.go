@@ -717,8 +717,9 @@ type zzEntry struct {
 	// Key is null when the key's bytes are not UTF-8.
 	Key       *string `json:"key"`
 	KeyHex    string  `json:"key_hex"`
-	Compact   uint8   `json:"compact"`
+	Compact   uint32  `json:"compact"`
 	ByCompact bool    `json:"by_compact"`
+	Stop      bool    `json:"stop,omitempty"`
 	Priority  int     `json:"priority"`
 	Width     int     `json:"width"`
 	Height    int     `json:"height"`
@@ -726,7 +727,7 @@ type zzEntry struct {
 
 func zzEntryOf(e LayoutEntry) zzEntry {
 	out := zzEntry{KeyHex: hex.EncodeToString([]byte(e.Key)), Compact: e.Compact, ByCompact: e.ByCompact,
-		Priority: e.Priority, Width: e.Width, Height: e.Height}
+		Stop: e.Stop, Priority: e.Priority, Width: e.Width, Height: e.Height}
 	if utf8.ValidString(e.Key) {
 		key := e.Key
 		out.Key = &key
@@ -760,7 +761,7 @@ type zzLayoutCase struct {
 type zzRegistryEntry struct {
 	Key    *string `json:"key"`
 	KeyHex string  `json:"key_hex"`
-	ID     uint8   `json:"id"`
+	ID     uint32  `json:"id"`
 }
 
 func zzRegistryOf(r Registry) []zzRegistryEntry {
@@ -846,7 +847,7 @@ func zzMsgpack(t *testing.T) {
 	compact := func(n int) []LayoutEntry {
 		out := make([]LayoutEntry, 0, n)
 		for i := range n {
-			out = append(out, LayoutEntry{Compact: uint8(i % 256), ByCompact: true, Priority: 1, Width: 640, Height: 360})
+			out = append(out, LayoutEntry{Compact: uint32(i), ByCompact: true, Priority: 1, Width: 640, Height: 360})
 		}
 		return out
 	}
@@ -865,10 +866,14 @@ func zzMsgpack(t *testing.T) {
 		{name: "compact and string keys together", sequence: 6, entries: []LayoutEntry{
 			{Key: "u1:sCAMERA", Compact: 3, ByCompact: true, Priority: 1, Width: 640, Height: 360},
 			{Key: "u2:sCAMERA", Priority: 1, Width: 640, Height: 360}}},
-		{name: "a compact id from 128 on is one raw byte", sequence: 7, entries: []LayoutEntry{
+		{name: "a compact id follows the integer rule", sequence: 7, entries: []LayoutEntry{
 			{Compact: 127, ByCompact: true, Priority: 1, Width: 640, Height: 360},
 			{Compact: 128, ByCompact: true, Priority: 1, Width: 640, Height: 360},
-			{Compact: 255, ByCompact: true, Priority: 1, Width: 640, Height: 360}}},
+			{Compact: 255, ByCompact: true, Priority: 1, Width: 640, Height: 360},
+			{Compact: 40000, ByCompact: true, Priority: 1, Width: 640, Height: 360}}},
+		{name: "a stop by compact id and one by key", sequence: 12, entries: []LayoutEntry{
+			{Key: "u1:sCAMERA", Compact: 300, ByCompact: true, Stop: true, Priority: 1, Width: 640, Height: 360},
+			{Key: "u2:sCAMERA", Stop: true}}},
 		{name: "a size with one side zero is no size", sequence: 8, entries: []LayoutEntry{
 			{Compact: 1, ByCompact: true, Priority: 1, Width: 640}, {Compact: 2, ByCompact: true, Priority: 1, Height: 360},
 			{Compact: 3, ByCompact: true, Priority: 1, Width: -1, Height: 360}}},
@@ -972,7 +977,10 @@ func zzMsgpack(t *testing.T) {
 		{"a key cut short", []byte{0x01, 0x81, 0xA5, 0x75, 0x31}},
 		{"no id behind the key", cat([]byte{0x01, 0x81}, mpStr("u1:"))},
 		{"the uint8 form cut short", cat([]byte{0x01, 0x81}, mpStr("u1:"), []byte{0xCC})},
-		{"an id in the uint16 form", cat([]byte{0x01, 0x81}, mpStr("u1"), []byte{0xCD, 0x00, 0x01})},
+		{"an id in the uint16 form", cat([]byte{0x01, 0x81}, mpStr("u1"), []byte{0xCD, 0x01, 0x02})},
+		{"an id in the uint32 form", cat([]byte{0x01, 0x81}, mpStr("u1"), []byte{0xCE, 0x01, 0x02, 0x03, 0x04})},
+		{"the uint16 form cut short", cat([]byte{0x01, 0x81}, mpStr("u1:"), []byte{0xCD, 0x01})},
+		{"the uint32 form cut short", cat([]byte{0x01, 0x81}, mpStr("u1:"), []byte{0xCE, 0x01, 0x02, 0x03})},
 		{"a negative id", cat([]byte{0x01, 0x81}, mpStr("u1"), []byte{0xFF})},
 		{"a nil id", cat([]byte{0x01, 0x81}, mpStr("u1"), []byte{0xC0})},
 		{"a map16 that names more entries than it holds", cat([]byte{0x01, 0xDE, 0x01, 0x00}, mpEntry("u1", 0x01))},
@@ -994,12 +1002,12 @@ func zzMsgpack(t *testing.T) {
 		parses = append(parses, c)
 	}
 
-	zzvectors.Write(t, "vkcalls/msgpack.json", zzGenerator,
+	zzvectors.WriteEngine(t, "vkcalls/msgpack.json", zzGenerator,
 		[]string{
-			"internal/engine/vkcalls/control.go:171-186 (appendMPInt), 123-169 (EncodeLayout), 39-103 (ParseRegistry)",
-			"internal/engine/vkcalls/control.go:188-234 (sortedStreams, cameraKey, layoutEntries, LayoutFor)",
+			"internal/engine/vkcalls/control.go:191-206 (appendMPInt), 129-189 (EncodeLayout, appendTile), 38-111 (ParseRegistry)",
+			"internal/engine/vkcalls/control.go:208-254 (sortedStreams, cameraKey, layoutEntries, LayoutFor)",
 			"internal/engine/vkcalls/stamp.go:82-121 (encodeChangeSimulcast, layerProfile, encodePerfStatReport)",
-			"internal/engine/vkcalls/vkcalls.go:33, 351-365, 554-561, 599-617 (the sequence counter and its modulus)",
+			"internal/engine/vkcalls/vkcalls.go:33, 413-452, 632-644, 649-682 (the sequence counter and its modulus), places.go:53-115",
 			"internal/engine/vkcalls/control_test.go (the frames of TestParseRegistry, the two golden layouts)",
 		},
 		struct {
@@ -1306,8 +1314,8 @@ func zzURL(t *testing.T) {
 
 	zzvectors.Write(t, "vkcalls/url.json", zzGenerator,
 		[]string{
-			"internal/engine/vkcalls/signaling.go:148-165 (signalingURL), 167-173 (selfParticipant), 58-62 (the capabilities value)",
-			"internal/engine/vkcalls/vkcalls.go:837-856 (iceServersOf)",
+			"internal/engine/vkcalls/signaling.go:231-255 (signalingURL), 269-275 (selfParticipant)",
+			"internal/engine/vkcalls/vkcalls.go:905-927 (iceServersOf)",
 			"internal/engine/vkcalls/signaling_test.go:168-181 (TestSignalingURL)",
 			"the link and the credentials of a join are in vkcalls/url_auth.json (the auth provider's package)",
 		},

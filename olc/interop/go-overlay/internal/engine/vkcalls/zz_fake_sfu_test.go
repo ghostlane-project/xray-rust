@@ -258,37 +258,41 @@ type fakeVKLeg struct {
 	perf        int
 	controlSeen map[int]bool
 	lastLayout  []string
-	layout      map[uint8]bool
-	registry    map[string]uint8
-	slots       []*fakeVKSlot
-	packets     int
-	rtx         int
-	otherPT     int
-	afterRR     int
-	reports     int
-	forwarded   int
-	stalled     int
-	pongs       int
-	twccSeq     uint16
-	probes      int
-	probeSeq    uint16
-	rtcpTypes   map[string]int
-	feedback    int
-	nacks       int
-	nacked      int
-	resent      int
-	dropped     int
-	camBlocks   int
-	rrs         int
-	sources     map[uint32]bool
-	pubSSRC     uint32
-	pubSeq      uint16
-	lost        int
-	offer       string
-	sessionID   string
-	offers      int
-	shapeID     int64
-	audioSSRC   uint32
+	// layout are the streams that hold one of the consumer's places: from
+	// the first layout that lists one until a layout stops it, whether its
+	// guest is in the room or not.
+	layout    map[uint32]bool
+	registry  map[string]uint32
+	stops     int
+	slots     []*fakeVKSlot
+	packets   int
+	rtx       int
+	otherPT   int
+	afterRR   int
+	reports   int
+	forwarded int
+	stalled   int
+	pongs     int
+	twccSeq   uint16
+	probes    int
+	probeSeq  uint16
+	rtcpTypes map[string]int
+	feedback  int
+	nacks     int
+	nacked    int
+	resent    int
+	dropped   int
+	camBlocks int
+	rrs       int
+	sources   map[uint32]bool
+	pubSSRC   uint32
+	pubSeq    uint16
+	lost      int
+	offer     string
+	sessionID string
+	offers    int
+	shapeID   int64
+	audioSSRC uint32
 
 	// twcc is when each transport-wide number went out and what the
 	// leg's feedback said of it (zz_fake_twcc_test.go); its own lock.
@@ -624,8 +628,8 @@ func (f *FakeVK) serveWS(w http.ResponseWriter, req *http.Request) {
 	}
 	conn.SetReadLimit(1 << 20)
 	leg := &fakeVKLeg{
-		room: room, guest: guest, conn: conn, channels: map[string]int{}, layout: map[uint8]bool{},
-		registry: map[string]uint8{}, sources: map[uint32]bool{}, done: make(chan struct{}),
+		room: room, guest: guest, conn: conn, channels: map[string]int{}, layout: map[uint32]bool{},
+		registry: map[string]uint32{}, sources: map[uint32]bool{}, done: make(chan struct{}),
 		controlSeen: map[int]bool{},
 		shapeID:     -1, audioSSRC: fakeVKSSRC(),
 	}
@@ -1739,7 +1743,7 @@ func (l *fakeVKLeg) channel(dc *datachannel.DataChannel) {
 	}
 	if label == "producerNotification" {
 		// The cameras in the room now are named unasked.
-		entries := map[string]uint8{}
+		entries := map[string]uint32{}
 		for _, o := range r.legs {
 			if !o.ended && o.guest != l.guest {
 				entries[cameraKey(o.guest.id)] = l.compactLocked(cameraKey(o.guest.id))
@@ -1772,17 +1776,17 @@ func (l *fakeVKLeg) channel(dc *datachannel.DataChannel) {
 
 // compactLocked is the compact id this consumer knows a stream by, given
 // out on first use; the caller holds room.mu.
-func (l *fakeVKLeg) compactLocked(key string) uint8 {
+func (l *fakeVKLeg) compactLocked(key string) uint32 {
 	if id, ok := l.registry[key]; ok {
 		return id
 	}
-	id := uint8(len(l.registry)) //nolint:gosec // a handful of streams
+	id := uint32(len(l.registry)) //nolint:gosec // a handful of streams
 	l.registry[key] = id
 	return id
 }
 
 // fakeVKRegistry is a kind-1 producerNotification frame (ParseRegistry).
-func fakeVKRegistry(entries map[string]uint8) []byte {
+func fakeVKRegistry(entries map[string]uint32) []byte {
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
 		keys = append(keys, key)
@@ -1792,9 +1796,23 @@ func fakeVKRegistry(entries map[string]uint8) []byte {
 	for _, key := range keys {
 		out = append(out, 0xA0|byte(len(key))) //nolint:gosec // a camera key is 21 bytes
 		out = append(out, key...)
-		out = append(out, entries[key])
+		out = append(out, fakeVKUint(entries[key])...)
 	}
 	return out
+}
+
+// fakeVKUint writes an id as the service's encoder does.
+func fakeVKUint(id uint32) []byte {
+	switch {
+	case id < 0x80:
+		return []byte{byte(id)}
+	case id < 1<<8:
+		return []byte{0xCC, byte(id)}
+	case id < 1<<16:
+		return binary.BigEndian.AppendUint16([]byte{0xCD}, uint16(id))
+	default:
+		return binary.BigEndian.AppendUint32([]byte{0xCE}, id)
+	}
 }
 
 func (l *fakeVKLeg) registryFrame(frame []byte) {
@@ -1852,13 +1870,22 @@ func fakeVKLayout(b []byte, pos int) (entries []LayoutEntry, err error) {
 		var e LayoutEntry
 		p := 0
 		switch {
-		case blob[0] < 0x80:
-			e.Compact, e.ByCompact, p = blob[0], true, 1
+		case blob[0] < 0x80, blob[0] == 0xD1, blob[0] == 0xD2:
+			id, next, readErr := fakeVKInt(blob, 0)
+			if readErr != nil || id < 0 {
+				return nil, errFakeVKShape
+			}
+			e.Compact, e.ByCompact, p = uint32(id), true, next //nolint:gosec // not negative, and 32 bits
 		case blob[0]&0xE0 == 0xA0:
 			p = 1 + int(blob[0]&0x1F)
 			e.Key = string(blob[1:p])
 		default:
 			return nil, errFakeVKShape
+		}
+		if blob[p] == 0x01 && p+1 == len(blob) {
+			e.Stop = true
+			entries = append(entries, e)
+			continue
 		}
 		if blob[p] != 0x00 {
 			return nil, errFakeVKShape
@@ -1941,7 +1968,7 @@ func fakeVKReadControl(frame []byte) (fakeVKControl, error) {
 			return out, err
 		}
 		for _, e := range out.entries {
-			if e.Priority != 1 || e.Width != 640 || e.Height != 360 {
+			if !e.Stop && (e.Priority != 1 || e.Width != 640 || e.Height != 360) {
 				return out, fmt.Errorf("a layout tile of priority %d at %dx%d, the engine asks priority 1 at 640x360",
 					e.Priority, e.Width, e.Height)
 			}
@@ -1955,6 +1982,32 @@ func fakeVKReadControl(frame []byte) (fakeVKControl, error) {
 	return out, nil
 }
 
+// placeLocked gives a stream one of the places this consumer asked for when
+// it joined, if it has none and one is left; the caller holds room.mu.
+func (l *fakeVKLeg) placeLocked(id uint32) bool {
+	if !l.layout[id] && len(l.layout) < consumerPlaces {
+		l.layout[id] = true
+	}
+	return l.layout[id]
+}
+
+// stopLocked takes a stream's place back; the caller holds room.mu. The
+// engine stops the streams of a guest who hung up, whom the room has
+// forgotten by then: a stop of a stream the consumer never knew is no fault.
+func (l *fakeVKLeg) stopLocked(e LayoutEntry) {
+	l.stops++
+	l.lastLayout = append(l.lastLayout, "stop")
+	id := e.Compact
+	if !e.ByCompact {
+		named, known := l.registry[e.Key]
+		if !known {
+			return
+		}
+		id = named
+	}
+	delete(l.layout, id)
+}
+
 // onControl takes one producerCommand frame.
 func (l *fakeVKLeg) onControl(frame []byte) {
 	l.signal("dc", frame)
@@ -1964,7 +2017,7 @@ func (l *fakeVKLeg) onControl(frame []byte) {
 		r.trip(l, "producerCommand: %v", err)
 		return
 	}
-	var named map[string]uint8
+	var named map[string]uint32
 	r.mu.Lock()
 	// One counter for every producer command: a number is used once. They
 	// need not arrive in order: the engine takes a number under its lock
@@ -1986,19 +2039,23 @@ func (l *fakeVKLeg) onControl(frame []byte) {
 		l.perfAt = time.Now()
 	case "layout":
 		l.layouts++
-		l.layout, l.lastLayout, named = map[uint8]bool{}, nil, map[string]uint8{}
-		known := map[uint8]bool{}
+		l.lastLayout, named = nil, map[string]uint32{}
+		known := map[uint32]bool{}
 		for _, id := range l.registry {
 			known[id] = true
 		}
 		for _, e := range cmd.entries {
+			if e.Stop {
+				l.stopLocked(e)
+				continue
+			}
 			if e.ByCompact {
 				l.lastLayout = append(l.lastLayout, "#"+strconv.Itoa(int(e.Compact)))
 				if !known[e.Compact] {
 					r.tripLocked(l, "a layout names stream %d, which no registry frame gave", e.Compact)
 					continue
 				}
-				l.layout[e.Compact] = true
+				l.placeLocked(e.Compact)
 				continue
 			}
 			l.keyAsks++
@@ -2008,8 +2065,10 @@ func (l *fakeVKLeg) onControl(frame []byte) {
 				r.tripLocked(l, "a layout asks for a stream key of %d bytes that is no camera of this room", len(e.Key))
 				continue
 			}
-			// A camera asked for by its key is named.
-			named[e.Key] = l.compactLocked(e.Key)
+			// A camera asked for by its key is named once it has a place.
+			if id := l.compactLocked(e.Key); l.placeLocked(id) {
+				named[e.Key] = id
+			}
 		}
 	}
 	r.mu.Unlock()

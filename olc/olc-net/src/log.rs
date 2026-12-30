@@ -6,7 +6,9 @@
 //!
 //! The lines are a contract: the apps restart the tunnel on some of them and
 //! the gate judges S4 by others (critique G1), so their texts are Go's, word
-//! for word. A host (the FFI, a test) can take the lines with [`set_sink`];
+//! for word. Go writes one for every connection; here the ordinary log gets
+//! the first of them (`olc-client`'s `spoken`), the detailed one all.
+//! A host (the FFI, a test) can take the lines with [`set_sink`];
 //! by default they go to stderr. Debug lines (`debug!`) are written only
 //! when [`set_verbose`] is on, as `logger.Debugf`.
 

@@ -78,7 +78,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::answer::{breached, ShapeError};
 use crate::auth::{self, Credentials};
-use crate::control::{ControlState, RegistryError, PARTICIPANTS_MAX, REGISTRY_MAX};
+use crate::control::{
+    ControlState, LayoutError, RegistryError, LEFT_MAX, PARTICIPANTS_MAX, REGISTRY_MAX,
+};
 use crate::negotiate::ViewError;
 use crate::recruit::{wait_connected, Delays, Headers, Issue, MAX_RECRUITS};
 use crate::session::{ice_servers_of, turn_servers, NegotiateError, Negotiation, Opened, TrackIds};
@@ -153,10 +155,10 @@ const RESEND_RATIO_CAP: Option<f32> = Some(0.15);
 /// What the resend cache holds, full.
 pub const RESEND_HELD: usize = RESEND_PACKETS * RTP_OUTBOUND_MTU;
 
-/// What the control route keeps: the registry and the participants (a key
-/// or an id of at most 31 bytes and its node, each), and one layout frame
-/// while it is written (a blob under 256 bytes per entry).
-pub const CONTROL_HELD: usize = (REGISTRY_MAX + PARTICIPANTS_MAX) * (64 + 256);
+/// What the control route keeps: the registry, the participants and who left
+/// lately (a key or an id of at most 31 bytes and its node, each), and one
+/// layout frame while it is written (a blob under 256 bytes per entry).
+pub const CONTROL_HELD: usize = (REGISTRY_MAX + PARTICIPANTS_MAX) * (64 + 256) + LEFT_MAX * 64;
 /// The texts alive while an offer is answered: the offer, its view, what
 /// the stack is given and the answer, each at most
 /// [`crate::signaling::READ_LIMIT`].
@@ -597,30 +599,50 @@ impl Generation {
     /// participant's camera. The counter advances whether or not anything
     /// goes out.
     fn subscribe_all(&self) {
-        let (frame, known, people) = {
-            let mut control = locked(&self.control);
+        let mut control = locked(&self.control);
+        let frame = control.layout();
+        self.send_layout("layout", &control, frame);
+    }
+
+    /// A participant hung up (`giveBack`): its streams are stopped, which
+    /// frees their places. Whoever is in the call and has no place yet (it
+    /// was full when they came) is asked for again.
+    fn give_back(&self, participant: &str) {
+        let mut control = locked(&self.control);
+        let frame = control.give_back(participant, Instant::now());
+        self.send_layout("stop", &control, frame);
+        if control.someone_waits() {
             let frame = control.layout();
-            (
-                frame,
-                control.registry().iter().count(),
-                control.participants().count(),
-            )
-        };
+            self.send_layout("layout", &control, frame);
+        }
+    }
+
+    /// Writes one `update-display-layout` command. The caller still holds
+    /// what it was built from: one built before a hang-up must not go out
+    /// behind the stop of it, which would take the place again.
+    fn send_layout(
+        &self,
+        what: &str,
+        control: &ControlState,
+        frame: Result<Option<Vec<u8>>, LayoutError>,
+    ) {
+        let (known, people) = (control.registry().len(), control.participants().count());
         match frame {
             Ok(None) => olc_net::debug!(
-                "myteam: layout: nothing to ask for ({known} streams, {people} participants known)"
+                "myteam: {what}: nothing to ask for ({known} streams, {people} participants known)"
             ),
             Ok(Some(frame)) => {
+                let open = self.command_open.load(Ordering::Acquire);
                 olc_net::debug!(
-                    "myteam: layout of {} bytes ({known} streams, {people} participants known), channel {}",
+                    "myteam: {what} of {} bytes ({known} streams, {people} participants known), channel {}",
                     frame.len(),
-                    if self.command_open.load(Ordering::Acquire) { "open" } else { "not open" }
+                    if open { "open" } else { "not open" }
                 );
-                if self.command_open.load(Ordering::Acquire) {
-                    self.send("layout", &frame);
+                if open {
+                    self.send(what, &frame);
                 }
             }
-            Err(e) => olc_net::debug!("myteam: layout encode: {e}"),
+            Err(e) => olc_net::debug!("myteam: {what} encode: {e}"),
         }
     }
 
@@ -1544,7 +1566,7 @@ async fn watch_peer(
                         olc_net::debug!(
                             "myteam: command reply, {} bytes: {}",
                             message.data.len(),
-                            String::from_utf8_lossy(&message.data[..message.data.len().min(160)])
+                            hex_bytes(&message.data[..message.data.len().min(160)])
                         );
                     }
                     _ => {}
@@ -1638,7 +1660,7 @@ async fn run(
             }
             "hungup" => {
                 if let Ok(id) = decimal_id(&note.participant_id) {
-                    locked(&gen.control).remove_stream(&id);
+                    gen.give_back(&id);
                 }
             }
             // No input is known to make this loop panic; a test names one.
@@ -3265,23 +3287,36 @@ mod tests {
             known.note_participant("89");
             assert_eq!(conn.commands()[3], expect(&known, 6));
 
-            // One hangs up: nothing is sent for it, and the next layout
-            // asks for it no more. The early participant never was asked
-            // for.
-            conn.notify(json!({
-                "type": "notification", "notification": "hungup", "participantId": 88,
-            }))
-            .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // One hangs up: its camera is stopped, by key since the registry
+            // never named it, and whoever the registry has not named either
+            // is asked for again. No later layout asks for it, and the early
+            // participant never was asked for.
+            let hangs_up = |id: u32| {
+                json!({
+                    "type": "notification", "notification": "hungup", "participantId": id,
+                })
+            };
+            conn.notify(hangs_up(88)).await;
+            until("the stop and a layout", || conn.commands().len() == 6).await;
+            let stops = known.remove_stream("88", Instant::now());
+            let stop = conn.commands()[4].clone();
+            assert_eq!(stop, encode_layout(7, &stops).unwrap());
+            assert!(stop.ends_with(b"u88:sCAMERA\x01\xc0"), "{stop:x?}");
+            assert_eq!(conn.commands()[5], expect(&known, 8));
             assert!(conn.sfu.write(notification, true, &registry).unwrap());
-            until("the fourth layout", || conn.commands().len() == 5).await;
-            known.remove_stream("88");
-            let fourth = conn.commands()[4].clone();
-            assert_eq!(fourth, expect(&known, 7));
+            until("the next layout", || conn.commands().len() == 7).await;
+            let next = conn.commands()[6].clone();
+            assert_eq!(next, expect(&known, 9));
+            assert!(!next.windows(3).any(|w| w == b"u88"));
+            // One the registry named is stopped by its compact id.
+            conn.notify(hangs_up(77)).await;
+            until("the second stop", || conn.commands().len() == 9).await;
+            known.remove_stream("77", Instant::now());
+            assert_eq!(conn.commands()[7], hex("00000ac091c4020501c0"));
+            assert_eq!(conn.commands()[8], expect(&known, 11));
             for frame in conn.commands() {
                 assert!(!frame.windows(3).any(|w| w == b"u99"), "{frame:x?}");
             }
-            assert!(!fourth.windows(3).any(|w| w == b"u88"));
             session.close().await;
         })
         .await;

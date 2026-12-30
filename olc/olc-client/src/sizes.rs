@@ -501,7 +501,7 @@ fn vkcalls_rows() -> [Row; 8] {
             cap: CONTROL_HELD,
             burst: 4 << 10,
             formula: "(REGISTRY_MAX (256) + PARTICIPANTS_MAX (256)) x (an entry of 64 bytes \
-                      + its blob of the layout frame, under 256)",
+                      + its blob of the layout frame, under 256) + LEFT_MAX (256) x 64",
         },
         Row {
             layer: "VK Calls guests and their credentials (only during a join)",
@@ -593,7 +593,7 @@ fn myteam_rows() -> [Row; 8] {
             cap: CONTROL_HELD,
             burst: 4 << 10,
             formula: "(REGISTRY_MAX (256) + PARTICIPANTS_MAX (256)) x (an entry of 64 bytes \
-                      + its blob of the layout frame, under 256)",
+                      + its blob of the layout frame, under 256) + LEFT_MAX (256) x 64",
         },
         Row {
             layer: "VK Teams guests and their credentials (only during a join)",
@@ -993,7 +993,7 @@ mod tests {
         assert_eq!(row("VK Calls guests").cap, 2 * 4 * READ_LIMIT + (256 << 10));
 
         // Every bound of the session together, the guests' row apart (it
-        // is a join's): 15,124,168 bytes (14.42 MiB) in a call with every
+        // is a join's): 15,140,552 bytes (14.44 MiB) in a call with every
         // queue full at once, above the engine's 12 MiB. Not claimed to
         // fit: what is held to 12 MiB is the burst. The readers are 7.42
         // MiB of it; READERS_MAX at 6 would bring the call to 12.0 MiB
@@ -1002,8 +1002,8 @@ mod tests {
         let cap: usize = vk.iter().map(|r| r.cap).sum();
         assert!(cap <= 20 << 20, "{cap}");
         let in_a_call = cap - row("VK Calls guests").cap;
-        assert_eq!(in_a_call, 15_124_168);
-        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_530_920);
+        assert_eq!(in_a_call, 15_140_552);
+        assert_eq!(in_a_call - 3 * reader::READER_HELD, 12_547_304);
         let burst: usize = vk.iter().map(|r| r.burst).sum();
         assert!(burst <= 9 << 18, "{burst}");
 
@@ -1043,7 +1043,7 @@ mod tests {
         // The hard bound of a call with every queue full at once is still
         // above the engine's 12 MiB, so it is not asserted to fit: the
         // readers' row apart (olc-vp8channel's bound on a reader), a call's
-        // rows are 7.01 MiB, and nine full readers are more than 5 MiB by
+        // rows are 7.02 MiB, and nine full readers are more than 5 MiB by
         // any count of them. What is held to 12 MiB is the burst.
         let beside_readers = in_a_call - readers.cap;
         assert_eq!(
@@ -1055,7 +1055,7 @@ mod tests {
                 + PEER_HELD
                 + KEPT_HELD
         );
-        assert!(beside_readers <= (7 << 20) + (16 << 10), "{beside_readers}");
+        assert!(beside_readers <= (7 << 20) + (32 << 10), "{beside_readers}");
     }
 
     fn phone() -> ByteBudgetSettings {

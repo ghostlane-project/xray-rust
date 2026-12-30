@@ -320,7 +320,7 @@ func TestFakeVKTripsOnWhatTheEngineDoesNotSend(t *testing.T) {
 	many := make([]LayoutEntry, 17)
 	for i := range many {
 		many[i] = tile
-		many[i].Compact = uint8(i)
+		many[i].Compact = uint32(i)
 	}
 	for _, c := range []struct {
 		name  string
@@ -336,6 +336,8 @@ func TestFakeVKTripsOnWhatTheEngineDoesNotSend(t *testing.T) {
 		{"a layout by compact id", layout(2, tile), "layout", ""},
 		{"a layout by key", layout(300, byKey, tile), "layout", ""},
 		{"a layout of seventeen", layout(3, many...), "layout", ""},
+		{"a layout that stops two streams", layout(4, LayoutEntry{Compact: 300, ByCompact: true, Stop: true},
+			LayoutEntry{Key: "u100000000001:sCAMERA", Stop: true}), "layout", ""},
 		{"a layout at priority 2", layout(2, LayoutEntry{Compact: 3, ByCompact: true, Priority: 2, Width: 640, Height: 360}), "", "priority 2"},
 		{"a layout with no size", layout(2, LayoutEntry{Key: "42:sCAMERA"}), "", "priority 0"},
 		{"a layout cut short", layout(2, tile)[:9], "", "not the shape"},
@@ -447,7 +449,7 @@ func TestFakeVKTripsOnWhatTheEngineDoesNotSend(t *testing.T) {
 	}
 
 	// A registry frame of the fake is one the engine reads.
-	reg, err := ParseRegistry(fakeVKRegistry(map[string]uint8{"u100000000002:sCAMERA": 1, "u100000000001:sCAMERA": 0}))
+	reg, err := ParseRegistry(fakeVKRegistry(map[string]uint32{"u100000000002:sCAMERA": 1, "u100000000001:sCAMERA": 0}))
 	if err != nil || len(reg) != 2 || reg["u100000000001:sCAMERA"] != 0 || reg["u100000000002:sCAMERA"] != 1 {
 		t.Errorf("the fake's registry frame read by the engine: %v, %v", reg, err)
 	}
@@ -455,8 +457,8 @@ func TestFakeVKTripsOnWhatTheEngineDoesNotSend(t *testing.T) {
 	// One counter for the producer commands: a number is used once, in
 	// whatever order the frames come.
 	room := &FakeVKRoom{guests: map[string]*fakeVKGuest{}}
-	leg := &fakeVKLeg{room: room, guest: &fakeVKGuest{id: "1", role: "x"}, layout: map[uint8]bool{},
-		registry: map[string]uint8{}, controlSeen: map[int]bool{}}
+	leg := &fakeVKLeg{room: room, guest: &fakeVKGuest{id: "1", role: "x"}, layout: map[uint32]bool{},
+		registry: map[string]uint32{}, controlSeen: map[int]bool{}}
 	leg.onControl(encodePerfStatReport(3, 1, 1))
 	leg.onControl(encodePerfStatReport(2, 1, 1))
 	if len(room.errs) != 0 || leg.perf != 2 {
