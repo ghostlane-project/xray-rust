@@ -1,9 +1,10 @@
-//! Reading a geodata entry in consecutive pieces of whole top-level fields,
-//! so that an entry of tens of megabytes is never held as one buffer. Every
-//! piece is a plain body by itself, which the readers of a whole body walk as
-//! it is.
+//! Reading a geodata entry in pieces, so that one of tens of megabytes is
+//! never held as one buffer. Its top-level fields are handed on one by one,
+//! each whole, wherever the borders of the pieces fall.
 
 use std::io::{self, Read};
+
+use crate::geodata_wire::Value;
 
 /// How much of an entry is held at a time; an entry no longer than this is
 /// read whole.
@@ -23,95 +24,175 @@ pub(crate) enum PieceError<E> {
     Visit(E),
 }
 
-/// Reads the `len` bytes of an entry from `reader` and hands them to `visit`
-/// in order, about `piece_size` bytes at a time, each call with whole
-/// top-level fields only. A field longer than `piece_size` makes its piece as
-/// long as it needs to be.
-pub(crate) fn for_each_piece<E>(
+/// A top-level field of an entry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Field<'a> {
+    pub(crate) number: u32,
+    pub(crate) value: Value<'a>,
+    /// Whether the value is known to be ASCII; one that is may still be said
+    /// not to be known.
+    pub(crate) ascii: bool,
+}
+
+/// Reads the `len` bytes of an entry from `reader` and hands its top-level
+/// fields to `visit` in order. About `piece_size` bytes are held at a time,
+/// and more only for a field that is longer.
+#[inline]
+pub(crate) fn for_each_field<E>(
     reader: &mut impl Read,
     len: usize,
     piece_size: usize,
-    mut visit: impl FnMut(&[u8]) -> Result<(), E>,
+    mut visit: impl FnMut(Field<'_>) -> Result<(), E>,
 ) -> Result<(), PieceError<E>> {
-    let mut piece = Vec::with_capacity(piece_size.min(len));
+    let mut piece = Vec::new();
+    // What is read and not visited yet, at the front of the piece.
+    let mut held = 0;
     let mut unread = len;
     // How long the piece has to be to hold its first field.
     let mut needed = 0;
     loop {
-        let wanted = piece_size.max(needed).saturating_sub(piece.len());
-        let more = wanted.min(unread);
-        let held = piece.len();
-        piece.reserve_exact(more);
-        piece.resize(held + more, 0);
+        let more = piece_size.max(needed).saturating_sub(held).min(unread);
+        if piece.len() < held + more {
+            piece.reserve_exact(held + more - piece.len());
+            piece.resize(held + more, 0);
+        }
         reader
-            .read_exact(&mut piece[held..])
+            .read_exact(&mut piece[held..held + more])
             .map_err(PieceError::Read)?;
+        held += more;
         unread -= more;
 
-        let mut whole = 0;
+        let mut at = 0;
+        let mut ascii = AsciiRun::default();
         needed = 0;
-        while whole < piece.len() {
-            let rest = &piece[whole..];
-            match field_size(rest).map_err(|()| PieceError::NotInPieces)? {
-                Some(size) if size > MAX_PIECE_FIELD_SIZE => return Err(PieceError::NotInPieces),
-                Some(size) if size <= rest.len() => whole += size,
-                Some(size) => {
-                    needed = size;
-                    break;
+        while at < held {
+            match first_field(&piece[at..held]).map_err(|()| PieceError::NotInPieces)? {
+                First::Whole {
+                    number,
+                    value,
+                    size,
+                } => {
+                    let end = at + size;
+                    visit(Field {
+                        number,
+                        value,
+                        ascii: ascii.covers(&piece[..held], at, end),
+                    })
+                    .map_err(PieceError::Visit)?;
+                    at = end;
                 }
-                // The head of the field is cut too: a key and a length take
-                // twenty bytes at most.
-                None => {
-                    needed = rest.len() + 20;
+                First::Cut { size } => {
+                    needed = size;
                     break;
                 }
             }
         }
-        if whole == 0 && unread == 0 && !piece.is_empty() {
+        if at == 0 && unread == 0 && held > 0 {
             return Err(PieceError::NotInPieces);
         }
-        if whole > 0 {
-            visit(&piece[..whole]).map_err(PieceError::Visit)?;
-            piece.drain(..whole);
-        }
-        if unread == 0 && piece.is_empty() {
+        piece.copy_within(at..held, 0);
+        held -= at;
+        if held == 0 && unread == 0 {
             return Ok(());
         }
     }
 }
 
-/// The length of the field `bytes` begins with, key included; `None` when
-/// `bytes` ends before the field says how long it is, and an error when it is
-/// not a field of a plain body.
-fn field_size(bytes: &[u8]) -> Result<Option<usize>, ()> {
+/// Which bytes of a piece are known to be ASCII, looked at a block at a time as
+/// the walk comes to them: nearly all of a list is, and a block takes no longer
+/// to look at than a name.
+#[derive(Default)]
+struct AsciiRun {
+    from: usize,
+    to: usize,
+}
+
+impl AsciiRun {
+    const BLOCK: usize = 4 * 1024;
+
+    /// Whether `piece[start..end]` is known to be ASCII. `start` never goes
+    /// back.
+    #[inline]
+    fn covers(&mut self, piece: &[u8], start: usize, end: usize) -> bool {
+        while self.to < end {
+            let next = piece.len().min(self.to + Self::BLOCK);
+            if !piece[self.to..next].is_ascii() {
+                self.from = next;
+            }
+            self.to = next;
+        }
+        self.from <= start
+    }
+}
+
+/// The field some bytes begin with.
+enum First<'a> {
+    Whole {
+        number: u32,
+        value: Value<'a>,
+        /// How many bytes it takes, key included.
+        size: usize,
+    },
+    /// The bytes end inside it: how many hold it, or its head when that is
+    /// cut too.
+    Cut { size: usize },
+}
+
+/// Reads the first field of `bytes`; an error when it is not one of a plain
+/// body, or a longer one than a piece takes.
+#[inline]
+fn first_field(bytes: &[u8]) -> Result<First<'_>, ()> {
+    // A key and a length take twenty bytes at most.
+    let head_cut = Ok(First::Cut {
+        size: bytes.len() + 20,
+    });
     let Some((key, key_size)) = varint(bytes)? else {
-        return Ok(None);
+        return head_cut;
     };
-    if key >> 3 == 0 {
+    let number = u32::try_from(key).map_err(drop)? >> 3;
+    if number == 0 {
         return Err(());
     }
     let rest = &bytes[key_size..];
-    let value_size = match key & 0x07 {
+    let (head, length) = match key & 0x07 {
         0 => match varint(rest)? {
-            Some((_, size)) => size,
-            None => return Ok(None),
+            Some((_, size)) => (key_size, size),
+            None => return head_cut,
         },
-        1 => 8,
+        1 => (key_size, 8),
         2 => match varint(rest)? {
-            Some((length, size)) => usize::try_from(length)
-                .ok()
-                .and_then(|length| length.checked_add(size))
-                .ok_or(())?,
-            None => return Ok(None),
+            Some((length, size)) => (key_size + size, usize::try_from(length).map_err(drop)?),
+            None => return head_cut,
         },
-        5 => 4,
+        5 => (key_size, 4),
         _ => return Err(()),
     };
-    key_size.checked_add(value_size).map(Some).ok_or(())
+    let size = head.checked_add(length).ok_or(())?;
+    if size > MAX_PIECE_FIELD_SIZE {
+        return Err(());
+    }
+    let Some(value) = bytes.get(head..size) else {
+        return Ok(First::Cut { size });
+    };
+    Ok(First::Whole {
+        number,
+        value: match key & 0x07 {
+            2 => Value::Bytes(value),
+            // What the number is nobody asks a site for.
+            0 => Value::Varint(varint(value)?.map_or(0, |(value, _)| value)),
+            _ => Value::Fixed,
+        },
+        size,
+    })
 }
 
 /// A varint and how many bytes it takes, `None` when `bytes` ends inside it.
+#[inline]
 fn varint(bytes: &[u8]) -> Result<Option<(u64, usize)>, ()> {
+    // The keys and lengths of nearly every record are one byte.
+    if let Some(byte @ 0..=0x7f) = bytes.first() {
+        return Ok(Some((u64::from(*byte), 1)));
+    }
     let mut value = 0_u64;
     for (index, byte) in bytes.iter().take(10).enumerate() {
         if index == 9 && *byte > 1 {
@@ -141,48 +222,110 @@ mod tests {
         bytes
     }
 
-    fn pieces(body: &[u8], piece_size: usize) -> Result<Vec<Vec<u8>>, PieceError<()>> {
-        let mut pieces = Vec::new();
-        for_each_piece(&mut &body[..], body.len(), piece_size, |piece| {
-            pieces.push(piece.to_vec());
+    /// The bytes of a body, and the most that was asked for at once.
+    struct Body<'a> {
+        rest: &'a [u8],
+        longest: usize,
+    }
+
+    impl Read for Body<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.longest = self.longest.max(output.len());
+            self.rest.read(output)
+        }
+    }
+
+    /// The fields of `body` as `(number, value)`, a varint as its bytes.
+    fn fields(body: &[u8], piece_size: usize) -> Result<Vec<(u32, Vec<u8>)>, PieceError<()>> {
+        let mut fields = Vec::new();
+        let mut reader = Body {
+            rest: body,
+            longest: 0,
+        };
+        for_each_field(&mut reader, body.len(), piece_size, |field| {
+            if let (true, Value::Bytes(value)) = (field.ascii, field.value) {
+                assert!(value.is_ascii());
+            }
+            fields.push((
+                field.number,
+                match field.value {
+                    Value::Bytes(value) => value.to_vec(),
+                    Value::Varint(value) => value.to_le_bytes().to_vec(),
+                    Value::Fixed => Vec::new(),
+                },
+            ));
             Ok::<_, ()>(())
         })?;
-        Ok(pieces)
+        // A piece is longer than asked only for a field that is.
+        assert!(reader.longest <= piece_size.max(MAX_PIECE_FIELD_SIZE.min(body.len())) + 20);
+        Ok(fields)
     }
 
     /// Fields of many lengths, a varint and fixed-size ones among them, read
     /// with every piece size up to the whole: the borders fall everywhere.
     #[test]
-    fn pieces_hold_whole_fields_wherever_the_borders_fall() {
-        let mut fields = vec![
-            field(1, b"CODE"),
-            vec![0x18, 0x96, 0x01],
-            vec![0x21, 1, 2, 3, 4, 5, 6, 7, 8],
-            vec![0x2d, 1, 2, 3, 4],
+    fn fields_are_whole_wherever_the_borders_fall() {
+        let mut body = [
+            &field(1, b"CODE")[..],
+            &[0x18, 0x96, 0x01],
+            &[0x21, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x2d, 1, 2, 3, 4],
+        ]
+        .concat();
+        let mut expected = vec![
+            (1, b"CODE".to_vec()),
+            (3, 150_u64.to_le_bytes().to_vec()),
+            (4, Vec::new()),
+            (5, Vec::new()),
         ];
         for length in [0, 1, 5, 30, 127, 128, 300] {
-            fields.push(field(2, &vec![b'x'; length]));
+            body.extend(field(2, &vec![b'x'; length]));
+            expected.push((2, vec![b'x'; length]));
         }
-        fields.push(field(1, b"LAST"));
-        let body = fields.concat();
-        let ends = fields
-            .iter()
-            .scan(0, |end, field| {
-                *end += field.len();
-                Some(*end)
-            })
-            .collect::<Vec<_>>();
+        body.extend(field(1, b"LAST"));
+        expected.push((1, b"LAST".to_vec()));
 
         for piece_size in 1..=body.len() + 1 {
-            let read = pieces(&body, piece_size).unwrap();
-            assert_eq!(read.concat(), body, "piece size {piece_size}");
-            let mut at = 0;
-            for piece in &read {
-                at += piece.len();
-                assert!(ends.contains(&at), "piece size {piece_size} cut at {at}");
-                // A piece is longer than asked only for a field that is.
-                assert!(piece.len() <= piece_size.max(303) + 20);
+            assert_eq!(
+                fields(&body, piece_size).unwrap(),
+                expected,
+                "piece size {piece_size}"
+            );
+        }
+    }
+
+    /// A byte above ASCII makes the names of its block unknown and no other's,
+    /// whichever block it is in and wherever the names lie.
+    #[test]
+    fn only_the_names_beside_a_byte_above_ascii_are_not_known_to_be_ascii() {
+        let names = 2_000;
+        let mut body = Vec::new();
+        for index in 0..names {
+            let mut name = vec![b'n'; 10 + index % 7];
+            if index == 0 || index == 900 || index == names - 1 {
+                name[index % 7] = 0xc3;
             }
+            body.extend(field(2, &name));
+        }
+        for piece_size in [100, 4_096, 10_000, body.len()] {
+            let (mut known, mut unknown) = (0, 0);
+            for_each_field(&mut &body[..], body.len(), piece_size, |field| {
+                let Value::Bytes(value) = field.value else {
+                    panic!("{field:?}");
+                };
+                assert!(value.is_ascii() || !field.ascii);
+                *if field.ascii {
+                    &mut known
+                } else {
+                    &mut unknown
+                } += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(known + unknown, names);
+            // Three blocks at most, of names of twelve bytes and more, and
+            // the two names across the borders of each.
+            assert!((3..=3 * (AsciiRun::BLOCK / 12 + 2)).contains(&unknown));
         }
     }
 
@@ -193,7 +336,7 @@ mod tests {
             for piece_size in [1, 8, 64] {
                 assert!(
                     matches!(
-                        pieces(&body[..cut], piece_size),
+                        fields(&body[..cut], piece_size),
                         Err(PieceError::NotInPieces)
                     ),
                     "cut {cut}, piece size {piece_size}"
@@ -206,7 +349,7 @@ mod tests {
     fn groups_and_field_zero_are_not_read_in_pieces() {
         for bad in [&[0x1b_u8, 0x1c][..], &[0x02, 0x00], &[0x16]] {
             let body = [&field(1, b"CODE")[..], bad].concat();
-            assert!(matches!(pieces(&body, 4), Err(PieceError::NotInPieces)));
+            assert!(matches!(fields(&body, 4), Err(PieceError::NotInPieces)));
         }
     }
 
@@ -215,18 +358,18 @@ mod tests {
         let longest = MAX_PIECE_FIELD_SIZE - 4;
         let body = field(2, &vec![b'x'; longest]);
         assert_eq!(body.len(), MAX_PIECE_FIELD_SIZE);
-        assert_eq!(pieces(&body, 16).unwrap(), [body]);
+        assert_eq!(fields(&body, 16).unwrap(), [(2, vec![b'x'; longest])]);
         let body = field(2, &vec![b'x'; longest + 1]);
         for piece_size in [16, 2 * MAX_PIECE_FIELD_SIZE] {
             assert!(matches!(
-                pieces(&body, piece_size),
+                fields(&body, piece_size),
                 Err(PieceError::NotInPieces)
             ));
         }
         // What the head claims is not read, let alone held.
         let claimed = [0x12, 0xff, 0xff, 0xff, 0xff, 0x0f];
         assert!(matches!(
-            for_each_piece(&mut &claimed[..], 1 << 30, 16, |_| Ok::<_, ()>(())),
+            for_each_field(&mut &claimed[..], 1 << 30, 16, |_| Ok::<_, ()>(())),
             Err(PieceError::NotInPieces) | Err(PieceError::Read(_))
         ));
     }
@@ -235,7 +378,7 @@ mod tests {
     fn a_file_shorter_than_its_entry_is_a_read_error() {
         let body = field(1, b"CODE");
         assert!(matches!(
-            for_each_piece(&mut &body[..], body.len() + 1, 64, |_| Ok::<_, ()>(())),
+            for_each_field(&mut &body[..], body.len() + 1, 64, |_| Ok::<_, ()>(())),
             Err(PieceError::Read(_))
         ));
     }

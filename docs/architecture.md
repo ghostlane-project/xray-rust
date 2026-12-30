@@ -247,9 +247,13 @@ keywords one Aho-Corasick automaton, and regexes a `Vec<Regex>` matched with
 whole set). A geosite category joins a rule's set as the cached, shared
 `DomainPatternSet` rather than as copies of its names, and a GeoIP category
 that is the only entry of its group keeps the cached ranges.
+A `.dat` file is indexed by the code each entry begins with, where Xray-core
+looks for it too, and the rest of an entry is passed over unread.
 Geodata entries are read in place from the entry body
 (`xray-config`'s `geodata_wire`), without a `String` per domain; a body that
 is not plain protobuf, such as one with groups, is decoded by prost as before.
+A long entry is walked twice, once to check and count and once to compile, and
+a walk looks at each record once.
 Static `dns.hosts` compile into `xray_routing::DomainHostIndex`, a hash map of
 DNS-normalized `full:` names that wins over the remaining matchers scanned in
 config order; the core converts it once and shares it with every configured

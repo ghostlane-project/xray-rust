@@ -17,7 +17,7 @@ use xray_routing::{
 
 use crate::geodata_cache::{FileIdentity, GeoIpEntry, GeodataCache, IpKey, SiteKey};
 use crate::geodata_pieces::{self, PieceError, PIECE_SIZE};
-use crate::geodata_wire::{self, Unsupported};
+use crate::geodata_wire::{self, SiteField, Unsupported};
 use crate::model::domain_matcher_set_error;
 use crate::{ConfigModelError, DomainMatcher, IpCidr, RegexMatcher};
 
@@ -716,6 +716,14 @@ impl OpenedGeodataFile {
     }
 }
 
+/// Where every entry of the file is, by the code it begins with.
+///
+/// Whatever writes these files puts the code first, and Xray-core looks for it
+/// nowhere else (`find` in `infra/conf`), so the rest of an entry is passed
+/// over unread: a public file is a hundred megabytes in millions of records.
+/// Only an entry that begins with another field is read to its end for its
+/// code. What reads the entry itself refuses one whose code is another after
+/// all.
 fn index_geodata_file(
     file: &File,
     path: &Path,
@@ -792,7 +800,16 @@ fn index_geodata_file(
                 path: path.to_path_buf(),
                 message: "geodata entry extends beyond the end of the file".to_owned(),
             })?;
-        if let Some(code) = scan_entry_code(&mut reader, body_len, path)? {
+        let mut remaining = body_len as u64;
+        let code = scan_entry_code(&mut reader, &mut remaining, path)?;
+        i64::try_from(remaining)
+            .map_err(|_| io::Error::from(ErrorKind::InvalidInput))
+            .and_then(|remaining| reader.seek_relative(remaining))
+            .map_err(|source| GeodataError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if let Some(code) = code {
             if let std::collections::hash_map::Entry::Vacant(entry) = entries.entry(code) {
                 indexed_code_bytes = indexed_code_bytes
                     .checked_add(entry.key().len())
@@ -817,16 +834,20 @@ fn index_geodata_file(
     }
 }
 
+/// The code of the entry `reader` is at the start of, `remaining` bytes long:
+/// the first field when that is a code, and what follows it is then left
+/// unread, and otherwise the last code in the entry.
 fn scan_entry_code(
     reader: &mut impl BufRead,
-    body_len: usize,
+    remaining: &mut u64,
     path: &Path,
 ) -> Result<Option<String>, GeodataError> {
-    let mut remaining = body_len as u64;
+    let body_len = *remaining;
     let mut code = None;
 
-    while remaining > 0 {
-        let key = read_bounded_varint(reader, &mut remaining, path)?;
+    while *remaining > 0 {
+        let begins = *remaining == body_len;
+        let key = read_bounded_varint(reader, remaining, path)?;
         let field = key >> 3;
         if field == 0 {
             return Err(invalid_geodata_file(
@@ -837,12 +858,12 @@ fn scan_entry_code(
 
         match key & 0x07 {
             0 => {
-                read_bounded_varint(reader, &mut remaining, path)?;
+                read_bounded_varint(reader, remaining, path)?;
             }
-            1 => skip_bounded(reader, &mut remaining, 8, path)?,
+            1 => skip_bounded(reader, remaining, 8, path)?,
             2 => {
-                let value_len = read_bounded_varint(reader, &mut remaining, path)?;
-                if value_len > remaining {
+                let value_len = read_bounded_varint(reader, remaining, path)?;
+                if value_len > *remaining {
                     return Err(invalid_geodata_file(
                         path,
                         "protobuf field extends beyond the geodata entry",
@@ -867,15 +888,18 @@ fn scan_entry_code(
                             path: path.to_path_buf(),
                             source,
                         })?;
-                    remaining -= value_len as u64;
+                    *remaining -= value_len as u64;
                     code = Some(String::from_utf8(bytes).map_err(|_| {
                         invalid_geodata_file(path, "geodata code is not valid UTF-8")
                     })?);
+                    if begins {
+                        break;
+                    }
                 } else {
-                    skip_bounded(reader, &mut remaining, value_len, path)?;
+                    skip_bounded(reader, remaining, value_len, path)?;
                 }
             }
-            5 => skip_bounded(reader, &mut remaining, 4, path)?,
+            5 => skip_bounded(reader, remaining, 4, path)?,
             wire_type => {
                 return Err(invalid_geodata_file(
                     path,
@@ -1015,27 +1039,34 @@ struct SiteLimits {
 
 impl SiteLimits {
     fn check(&mut self, body: &[u8]) -> Result<(), String> {
-        visit_length_delimited_fields(body, |field, value| {
-            match field {
-                1 if value.len() > MAX_GEODATA_CODE_SIZE => {
-                    return Err(format!(
-                        "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
-                        value.len()
-                    ));
-                }
-                2 => {
-                    self.domains = self.domains.saturating_add(1);
-                    if self.domains > MAX_GEODATA_DOMAINS {
-                        return Err(format!(
-                            "geosite contains more than {MAX_GEODATA_DOMAINS} domains"
-                        ));
-                    }
-                    validate_geo_domain_body(value, &mut self.attributes)?;
-                }
-                _ => {}
+        visit_length_delimited_fields(body, |field, value| match field {
+            1 => Self::check_code(value),
+            2 => {
+                self.count_domain()?;
+                validate_geo_domain_body(value, &mut self.attributes)
             }
-            Ok(())
+            _ => Ok(()),
         })
+    }
+
+    fn check_code(code: &[u8]) -> Result<(), String> {
+        if code.len() > MAX_GEODATA_CODE_SIZE {
+            return Err(format!(
+                "geodata code is {} bytes; maximum supported size is {MAX_GEODATA_CODE_SIZE} bytes",
+                code.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn count_domain(&mut self) -> Result<(), String> {
+        self.domains = self.domains.saturating_add(1);
+        if self.domains > MAX_GEODATA_DOMAINS {
+            return Err(format!(
+                "geosite contains more than {MAX_GEODATA_DOMAINS} domains"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1292,27 +1323,13 @@ impl PiecedSite {
             code: code.to_owned(),
             selection: SiteSelection::default(),
         };
-        let mut limits = SiteLimits::default();
         let mut selection = SiteSelection::default();
-        let walked = entry.walk(
-            path,
-            |piece| {
-                // The file is sound when only one entry is over a limit, so the
-                // message names that entry.
-                limits.check(piece).map_err(|message| {
-                    Stop::Failed(invalid_geodata_file(
-                        path,
-                        format!("entry `{code}`: {message}"),
-                    ))
-                })
-            },
-            |domain| {
-                if domain.has_attrs(attrs) {
-                    selection.add(domain);
-                }
-                Ok(())
-            },
-        );
+        let walked = entry.walk(path, |domain| {
+            if domain.has_attrs(attrs) {
+                selection.add(domain);
+            }
+            Ok(())
+        });
         match walked {
             Ok(decoded) => {
                 check_decoded_code(&decoded, code, path)?;
@@ -1328,30 +1345,56 @@ impl PiecedSite {
         }
     }
 
-    /// Walks the entry piece by piece, `piece` first and then `domain` for
-    /// every record, and returns the code, the last one winning as in
-    /// protobuf.
+    /// Walks the entry, checks every record and hands it to `domain`, and
+    /// returns the code, the last one winning as in protobuf. The largest list
+    /// has 1.8 million records, so a walk looks at each of them once.
     fn walk(
         &self,
         path: &Path,
-        mut piece: impl FnMut(&[u8]) -> Result<(), Stop>,
         mut domain: impl FnMut(&DomainRecord<'_>) -> Result<(), GeodataError>,
     ) -> Result<String, PieceError<Stop>> {
+        // The file is sound when only one entry is over a limit, so the
+        // message names that entry.
+        let over = |message: String| {
+            Stop::Failed(invalid_geodata_file(
+                path,
+                format!("entry `{}`: {message}", self.code),
+            ))
+        };
+        let mut limits = SiteLimits::default();
         let mut file = &self.file;
         file.seek(SeekFrom::Start(self.location.offset))
             .map_err(PieceError::Read)?;
         let mut code = String::new();
-        geodata_pieces::for_each_piece(&mut file, self.location.len, self.piece_size, |bytes| {
-            piece(bytes)?;
-            if let Some(found) =
-                geodata_wire::site_fields(bytes).map_err(|Unsupported| Stop::Unsupported)?
-            {
-                code.clear();
-                code.push_str(found);
-            }
-            for record in geodata_wire::site_domains(bytes) {
-                let record = record.map_err(|Unsupported| Stop::Failed(reread_error(path)))?;
-                domain(&DomainRecord::Wire(record)).map_err(Stop::Failed)?;
+        let len = self.location.len;
+        geodata_pieces::for_each_field(&mut file, len, self.piece_size, |field| {
+            let known = SiteField::new(field.number, field.value);
+            match known.map_err(|Unsupported| Stop::Unsupported)? {
+                SiteField::Code(found) => {
+                    SiteLimits::check_code(found.as_bytes()).map_err(over)?;
+                    code.clear();
+                    code.push_str(found);
+                }
+                SiteField::Domain(body) => {
+                    limits.count_domain().map_err(over)?;
+                    let short = if field.ascii {
+                        // SAFETY: the field is ASCII.
+                        unsafe { geodata_wire::Domain::short(body) }
+                    } else {
+                        None
+                    };
+                    let record = match short {
+                        // Within every limit but the number of them.
+                        Some(record) => record,
+                        None => {
+                            validate_geo_domain_body(body, &mut limits.attributes).map_err(over)?;
+                            geodata_wire::Domain::parse(body)
+                                .map_err(|Unsupported| Stop::Unsupported)?
+                        }
+                    };
+                    domain(&DomainRecord::Wire(record)).map_err(Stop::Failed)?;
+                }
+                SiteField::Unknown => {}
             }
             Ok(())
         })?;
@@ -1366,17 +1409,13 @@ impl PiecedSite {
         mut visit: impl FnMut(&DomainRecord<'_>) -> Result<(), GeodataError>,
     ) -> Result<(), GeodataError> {
         let mut selection = SiteSelection::default();
-        let walked = self.walk(
-            path,
-            |_| Ok(()),
-            |domain| {
-                if domain.has_attrs(attrs) {
-                    selection.add(domain);
-                    visit(domain)?;
-                }
-                Ok(())
-            },
-        );
+        let walked = self.walk(path, |domain| {
+            if domain.has_attrs(attrs) {
+                selection.add(domain);
+                visit(domain)?;
+            }
+            Ok(())
+        });
         match walked {
             Ok(code) if code == self.code && selection == self.selection => Ok(()),
             Ok(_) | Err(PieceError::NotInPieces | PieceError::Visit(Stop::Unsupported)) => {
@@ -1480,6 +1519,7 @@ struct SiteSelection {
 }
 
 impl SiteSelection {
+    #[inline]
     fn add(&mut self, domain: &DomainRecord<'_>) {
         self.count += 1;
         let len = domain.value().len();
@@ -1584,6 +1624,7 @@ impl DomainRecord<'_> {
     /// Adds the domain to `builder` as [`Self::to_matcher`]'s matcher would
     /// be added, and returns whether it is a `full:` or `domain:` name with
     /// a trailing dot, which the two name modes compile differently.
+    #[inline]
     fn insert_into(
         &self,
         builder: &mut DomainPatternSetBuilder,
@@ -1597,11 +1638,11 @@ impl DomainRecord<'_> {
             GeoDomainType::Regex => builder.insert_regex(&self.regex(file_name, code)?),
             GeoDomainType::Domain => {
                 builder.insert_suffix(value, mode);
-                return Ok(value.ends_with('.'));
+                return Ok(value.as_bytes().last() == Some(&b'.'));
             }
             GeoDomainType::Full => {
                 builder.insert_full(value, mode);
-                return Ok(value.ends_with('.'));
+                return Ok(value.as_bytes().last() == Some(&b'.'));
             }
         }
         Ok(false)
@@ -2074,21 +2115,65 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// An entry is found by the code it begins with, as Xray-core finds it.
+    /// Protobuf has the last of two codes count, so one that names another
+    /// further on is neither: loading it is refused.
     #[test]
-    fn duplicate_code_fields_use_last_value_like_protobuf_decode() {
-        let root = unique_temp_dir("duplicate-code");
-        let path = root.join("duplicate.dat");
-        let body = vec![0x0a, 0x01, b'A', 0x0a, 0x01, b'B'];
-        write_entry_file(&path, std::slice::from_ref(&body));
+    fn an_entry_that_changes_its_code_is_refused_when_loaded() {
+        for (body, found) in [
+            // Its first field is a code.
+            (&b"\x0a\x01A\x12\x00\x0a\x01B"[..], "A"),
+            // It is not, and the last code in the entry counts.
+            (&b"\x12\x00\x0a\x01A\x0a\x01B"[..], "B"),
+        ] {
+            let root = unique_temp_dir("two-codes");
+            write_entry_file(&root.join("geosite.dat"), &[body.to_vec()]);
+            let mut loader = pieced_loader(&root, usize::MAX);
+            for code in ["A", "B"] {
+                assert_eq!(
+                    loader.check_code("geosite.dat", code).is_ok(),
+                    code == found
+                );
+            }
+            let loaded = loader.load_site_matchers("geosite.dat", found, &[], usize::MAX);
+            let error = loaded.unwrap_err().to_string();
+            let expected = if found == "A" {
+                "does not match its index entry"
+            } else {
+                "domain value cannot be empty"
+            };
+            assert!(error.contains(expected), "{error}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
-        assert!(find_entry_body(fs::File::open(&path).unwrap(), &path, "A")
-            .unwrap()
-            .is_none());
-        let found = find_entry_body(fs::File::open(&path).unwrap(), &path, "B")
-            .unwrap()
-            .unwrap();
-        assert_eq!(GeoSite::decode(found.as_slice()).unwrap().code, "B");
+    /// What stands in the entries before the one that is asked for is not
+    /// read, so damage there does not keep it from loading.
+    #[test]
+    fn an_entry_is_found_behind_others_that_are_not_read() {
+        let root = unique_temp_dir("unread-entries");
+        let path = root.join("geosite.dat");
+        // A record that says it is longer than its entry.
+        let damaged = b"\x0a\x03BAD\x12\x7f\x0a".to_vec();
+        let mut wanted = Vec::new();
+        bytes_field(&mut wanted, 1, b"TEST");
+        bytes_field(
+            &mut wanted,
+            2,
+            &suffix_domain("kept.example", &[]).encode_to_vec(),
+        );
+        write_entry_file(&path, &[damaged, wanted]);
 
+        let mut loader = pieced_loader(&root, usize::MAX);
+        let mut load = |code| loader.load_site_matchers("geosite.dat", code, &[], usize::MAX);
+        assert_eq!(
+            load("TEST").unwrap(),
+            [DomainMatcher::Suffix("kept.example".to_owned())]
+        );
+        assert!(matches!(
+            load("BAD"),
+            Err(GeodataError::InvalidFile { message, .. }) if message.starts_with("entry `BAD`")
+        ));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2099,14 +2184,14 @@ mod tests {
             body.extend_from_slice(&[0x12, 0x00]);
         }
         body.extend_from_slice(&[0x0a, 0x04, b'T', b'E', b'S', b'T']);
-        let body_len = body.len();
+        let mut remaining = body.len() as u64;
         let mut reader = BufReader::with_capacity(64, CountingReader::new(body));
 
-        let code =
-            scan_entry_code(&mut reader, body_len, PathBuf::from("memory.dat").as_path()).unwrap();
+        let code = scan_entry_code(&mut reader, &mut remaining, Path::new("memory.dat")).unwrap();
         let counts = reader.into_inner();
 
         assert_eq!(code.as_deref(), Some("TEST"));
+        assert_eq!(remaining, 0);
         assert_eq!(
             counts.seeks, 0,
             "field skipping must consume the buffered stream rather than seek once per field"
@@ -2116,6 +2201,21 @@ mod tests {
             "buffered scanning should read in blocks, got {} reads",
             counts.reads
         );
+    }
+
+    /// A public file holds millions of records behind its codes.
+    #[test]
+    fn code_scan_ends_at_the_code_an_entry_begins_with() {
+        let mut body = b"\x0a\x04TEST".to_vec();
+        body.extend([0x12, 0x00].repeat(4_096));
+        let mut remaining = body.len() as u64;
+        let mut reader = BufReader::with_capacity(64, CountingReader::new(body));
+
+        let code = scan_entry_code(&mut reader, &mut remaining, Path::new("memory.dat")).unwrap();
+
+        assert_eq!(code.as_deref(), Some("TEST"));
+        assert_eq!(remaining, 2 * 4_096);
+        assert_eq!(reader.into_inner().reads, 1);
     }
 
     #[test]

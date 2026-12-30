@@ -21,7 +21,7 @@ use std::str;
 pub(crate) struct Unsupported;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
     Fixed,
@@ -68,7 +68,13 @@ impl<'a> Fields<'a> {
     }
 
     /// A varint as prost reads it: at most ten bytes, the tenth below 2.
+    #[inline]
     fn varint(&mut self) -> Result<u64, Unsupported> {
+        // The keys and lengths of nearly every record are one byte.
+        if let [byte @ 0..=0x7f, rest @ ..] = self.rest {
+            self.rest = rest;
+            return Ok(u64::from(*byte));
+        }
         let mut value = 0_u64;
         for (index, byte) in self.rest.iter().take(10).enumerate() {
             if index == 9 && *byte > 1 {
@@ -106,6 +112,30 @@ pub(crate) struct Domain<'a> {
 }
 
 impl<'a> Domain<'a> {
+    /// Reads an ASCII record as nearly every one is written: its type in a
+    /// byte, its name of fewer than 128 bytes, and nothing else. `None` is what
+    /// [`Self::parse`] is for.
+    ///
+    /// # Safety
+    ///
+    /// `body` is ASCII.
+    #[inline]
+    pub(crate) unsafe fn short(body: &'a [u8]) -> Option<Self> {
+        debug_assert!(body.is_ascii());
+        let [0x08, kind, 0x12, len, value @ ..] = body else {
+            return None;
+        };
+        if value.len() != usize::from(*len) {
+            return None;
+        }
+        Some(Self {
+            kind: i32::from(*kind),
+            // SAFETY: ASCII is UTF-8.
+            value: str::from_utf8_unchecked(value),
+            body,
+        })
+    }
+
     /// Reads `Domain { type = 1; value = 2; repeated attribute = 3 }`.
     pub(crate) fn parse(body: &'a [u8]) -> Result<Self, Unsupported> {
         let mut kind = 0;
@@ -153,25 +183,49 @@ fn attribute_key(body: &[u8]) -> Result<&str, Unsupported> {
     Ok(key)
 }
 
-/// Checks a whole `GeoSite { code = 1; repeated domain = 2 }` body, every
-/// domain record included, and returns its code.
-pub(crate) fn site_code(body: &[u8]) -> Result<&str, Unsupported> {
-    Ok(site_fields(body)?.unwrap_or(""))
+/// A field of `GeoSite { code = 1; repeated domain = 2 }`, a domain's record
+/// not yet read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiteField<'a> {
+    Code(&'a str),
+    Domain(&'a [u8]),
+    /// One the schema does not have.
+    Unknown,
 }
 
-/// [`site_code`] for a piece of a body: `None` when the piece holds no code,
-/// which in another piece must not be taken for an empty one.
-pub(crate) fn site_fields(body: &[u8]) -> Result<Option<&str>, Unsupported> {
-    let mut code = None;
+impl<'a> SiteField<'a> {
+    #[inline]
+    pub(crate) fn new(number: u32, value: Value<'a>) -> Result<Self, Unsupported> {
+        match (number, value) {
+            (2, Value::Bytes(record)) => Ok(Self::Domain(record)),
+            (1, Value::Bytes(code)) => utf8(code).map(Self::Code),
+            (1 | 2, _) => Err(Unsupported),
+            _ => Ok(Self::Unknown),
+        }
+    }
+}
+
+/// The fields of a body, in order. After an error there is nothing more to
+/// ask for.
+fn site_fields(body: &[u8]) -> impl Iterator<Item = Result<SiteField<'_>, Unsupported>> {
     let mut fields = Fields::new(body);
-    while let Some((field, value)) = fields.next_field()? {
-        match (field, value) {
-            (1, Value::Bytes(bytes)) => code = Some(utf8(bytes)?),
-            (2, Value::Bytes(bytes)) => {
-                Domain::parse(bytes)?;
+    std::iter::from_fn(move || {
+        let field = fields.next_field().transpose()?;
+        Some(field.and_then(|(number, value)| SiteField::new(number, value)))
+    })
+}
+
+/// Checks a whole `GeoSite` body, every domain record included, and returns
+/// its code, the last one winning.
+pub(crate) fn site_code(body: &[u8]) -> Result<&str, Unsupported> {
+    let mut code = "";
+    for field in site_fields(body) {
+        match field? {
+            SiteField::Code(found) => code = found,
+            SiteField::Domain(record) => {
+                Domain::parse(record)?;
             }
-            (1 | 2, _) => return Err(Unsupported),
-            _ => {}
+            SiteField::Unknown => {}
         }
     }
     Ok(code)
@@ -179,14 +233,10 @@ pub(crate) fn site_fields(body: &[u8]) -> Result<Option<&str>, Unsupported> {
 
 /// The domain records of a body that [`site_code`] accepted, in order.
 pub(crate) fn site_domains(body: &[u8]) -> impl Iterator<Item = Result<Domain<'_>, Unsupported>> {
-    let mut fields = Fields::new(body);
-    std::iter::from_fn(move || loop {
-        match fields.next_field() {
-            Ok(Some((2, Value::Bytes(bytes)))) => return Some(Domain::parse(bytes)),
-            Ok(Some(_)) => continue,
-            Ok(None) => return None,
-            Err(error) => return Some(Err(error)),
-        }
+    site_fields(body).filter_map(|field| match field {
+        Ok(SiteField::Domain(record)) => Some(Domain::parse(record)),
+        Ok(SiteField::Code(_) | SiteField::Unknown) => None,
+        Err(error) => Some(Err(error)),
     })
 }
 

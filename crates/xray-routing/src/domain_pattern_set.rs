@@ -272,11 +272,13 @@ impl DomainPatternSetBuilder {
         }
     }
 
+    #[inline]
     pub fn insert_full(&mut self, name: &str, mode: DomainNameMode) {
         self.hashed_source_count += self.full.push(mode.pattern(name));
         self.source_count += 1;
     }
 
+    #[inline]
     pub fn insert_suffix(&mut self, name: &str, mode: DomainNameMode) {
         let name = mode.pattern(name);
         self.suffix_leading_dot |= name.as_bytes().first() == Some(&b'.');
@@ -328,8 +330,8 @@ impl DomainPatternSetBuilder {
 #[derive(Debug)]
 enum Names {
     Listed(NameList),
-    /// Their hashes under the process's key.
-    Hashed(Vec<u64>),
+    /// Their hashes under the process's key, and that key.
+    Hashed(Vec<u64>, NameHashKey),
 }
 
 impl Default for Names {
@@ -345,22 +347,23 @@ impl Names {
             Self::Listed(list) if list.is_empty() && count >= DomainPatternSet::HASHED_FROM => {
                 let mut hashes = Vec::new();
                 hashes.reserve_exact(count);
-                *self = Self::Hashed(hashes);
+                *self = Self::Hashed(hashes, NameHashKey::process());
             }
             Self::Listed(list) => list.reserve(count, bytes),
-            Self::Hashed(hashes) => hashes.reserve_exact(count),
+            Self::Hashed(hashes, _) => hashes.reserve_exact(count),
         }
     }
 
     /// Returns how many names were kept as a hash: one or none.
+    #[inline]
     fn push(&mut self, name: &str) -> usize {
         match self {
             Self::Listed(list) => {
                 list.push_lowercase(name);
                 0
             }
-            Self::Hashed(hashes) => {
-                hashes.push(NameHashKey::process().hash(lowercase_ascii(name).as_bytes()));
+            Self::Hashed(hashes, key) => {
+                hashes.push(key.hash_lowercase(name.as_bytes()));
                 1
             }
         }
@@ -378,7 +381,7 @@ impl NameTable {
     fn build(names: Names) -> Result<Self, DomainMatcherSetError> {
         Ok(match names {
             Names::Listed(list) => Self::Packed(PackedNameTable::build(list)?),
-            Names::Hashed(hashes) => Self::Hashed(NameHashTable::build(hashes)?),
+            Names::Hashed(hashes, _) => Self::Hashed(NameHashTable::build(hashes)?),
         })
     }
 
