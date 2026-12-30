@@ -409,7 +409,7 @@ impl WriteState {
                 .seal_into(data, &mut this.pending)
                 .map(|()| data.len())
         } else {
-            this.writer.seal_pair_into(data, &mut this.pending)
+            this.writer.seal_batch_into(data, &mut this.pending)
         };
         match result {
             Ok(n) => {
@@ -442,6 +442,7 @@ impl WriteState {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(this.drain(inner, cx))?;
+        crate::write_batch::release(&mut this.pending);
         let result = ready!(Pin::new(&mut *inner).poll_flush(cx));
         if result.is_err() {
             this.failed = true;
@@ -518,6 +519,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::records::WRITE_BATCH_RECORDS;
     use super::*;
     use std::{collections::VecDeque, task::Waker};
 
@@ -1002,41 +1004,42 @@ mod tests {
                     auth.then_some((&*keys.request_key, &*keys.request_iv)),
                 );
                 let max = client.write.writer.max_payload();
-                let data = [vec![0x31; max], vec![0x72; max], vec![0x93; 17]].concat();
+                let batch = WRITE_BATCH_RECORDS * max;
+                let data: Vec<u8> = (0..batch + 17).map(|i| (i / max) as u8 ^ 0x31).collect();
                 let mut cx = Context::from_waker(Waker::noop());
                 let header_len = client.write.pending.len();
                 assert!(matches!(
                     Pin::new(&mut client).poll_write(&mut cx, &data),
-                    Poll::Ready(Ok(n)) if n == 2 * max
+                    Poll::Ready(Ok(n)) if n == batch
                 ));
-                assert!(client.write.pending.len() <= 16384);
-                assert!(client.write.pending.capacity() <= 16384);
-                let pair = client.write.pending.clone();
-                let allocation = client.write.pending.as_ptr();
+                assert!(client.write.pending.len() <= crate::write_batch::MAX_BATCH);
+                assert!(client.write.pending.capacity() <= crate::write_batch::MAX_BATCH);
+                let sealed = client.write.pending.clone();
                 client.inner.write_quota = 1;
                 assert!(Pin::new(&mut client).poll_flush(&mut cx).is_pending());
                 assert!(Pin::new(&mut client)
-                    .poll_write(&mut cx, &data[2 * max..])
+                    .poll_write(&mut cx, &data[batch..])
                     .is_pending());
                 client.inner.write_quota = usize::MAX;
                 assert!(matches!(
                     Pin::new(&mut client).poll_flush(&mut cx),
                     Poll::Ready(Ok(()))
                 ));
-                assert_eq!(&client.inner.outgoing[header_len..], pair.as_slice());
+                assert_eq!(&client.inner.outgoing[header_len..], sealed.as_slice());
                 assert!(matches!(
-                    Pin::new(&mut client).poll_write(&mut cx, &data[2 * max..]),
+                    Pin::new(&mut client).poll_write(&mut cx, &data[batch..]),
                     Poll::Ready(Ok(17))
                 ));
-                assert_eq!(allocation, client.write.pending.as_ptr());
+                assert!(client.write.pending.capacity() <= crate::write_batch::MAX_KEPT);
                 assert!(matches!(
                     Pin::new(&mut client).poll_shutdown(&mut cx),
                     Poll::Ready(Ok(()))
                 ));
                 let mut wire = &client.inner.outgoing[header_len..];
-                // Decode independently: two distinct authenticated records,
-                // the short tail, and exactly one authenticated termination.
-                for expected in [&data[..max], &data[max..2 * max], &data[2 * max..], &[]] {
+                // Decode independently: the batch's distinct authenticated
+                // records, the short tail, and exactly one authenticated
+                // termination.
+                for expected in data.chunks(max).chain([&[][..]]) {
                     let prefix = reader.size_bytes();
                     let mut length = wire[..prefix].to_vec();
                     let (size, padding) = reader.decode_length(&mut length).unwrap();
@@ -1063,42 +1066,43 @@ mod tests {
                     auth.then_some((&*keys.request_key, &*keys.request_iv)),
                 );
                 let max = client.write.writer.max_payload();
-                let data = [vec![0x31; max], vec![0x72; max], vec![0x93; 17]].concat();
+                let batch = WRITE_BATCH_RECORDS * max;
+                let data: Vec<u8> = (0..batch + 17).map(|i| (i / max) as u8 ^ 0x31).collect();
                 let mut cx = Context::from_waker(Waker::noop());
                 let header_len = client.write.pending.len();
                 let (_, mut writer) = client.into_split_with(|wire| (tokio::io::empty(), wire));
                 assert!(matches!(
                     Pin::new(&mut writer).poll_write(&mut cx, &data),
-                    Poll::Ready(Ok(n)) if n == 2 * max
+                    Poll::Ready(Ok(n)) if n == batch
                 ));
-                assert!(writer.state.pending.len() <= 16384);
-                assert!(writer.state.pending.capacity() <= 16384);
-                let pair = writer.state.pending.clone();
-                let allocation = writer.state.pending.as_ptr();
+                assert!(writer.state.pending.len() <= crate::write_batch::MAX_BATCH);
+                assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_BATCH);
+                let sealed = writer.state.pending.clone();
                 writer.inner.write_quota = 1;
                 assert!(Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
                 assert!(Pin::new(&mut writer)
-                    .poll_write(&mut cx, &data[2 * max..])
+                    .poll_write(&mut cx, &data[batch..])
                     .is_pending());
                 writer.inner.write_quota = usize::MAX;
                 assert!(matches!(
                     Pin::new(&mut writer).poll_flush(&mut cx),
                     Poll::Ready(Ok(()))
                 ));
-                assert_eq!(&writer.inner.outgoing[header_len..], pair.as_slice());
+                assert_eq!(&writer.inner.outgoing[header_len..], sealed.as_slice());
                 assert!(matches!(
-                    Pin::new(&mut writer).poll_write(&mut cx, &data[2 * max..]),
+                    Pin::new(&mut writer).poll_write(&mut cx, &data[batch..]),
                     Poll::Ready(Ok(17))
                 ));
-                assert_eq!(allocation, writer.state.pending.as_ptr());
+                assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_KEPT);
                 assert!(matches!(
                     Pin::new(&mut writer).poll_shutdown(&mut cx),
                     Poll::Ready(Ok(()))
                 ));
                 let mut wire = &writer.inner.outgoing[header_len..];
-                // Decode independently: two distinct authenticated records,
-                // the short tail, and exactly one authenticated termination.
-                for expected in [&data[..max], &data[max..2 * max], &data[2 * max..], &[]] {
+                // Decode independently: the batch's distinct authenticated
+                // records, the short tail, and exactly one authenticated
+                // termination.
+                for expected in data.chunks(max).chain([&[][..]]) {
                     let prefix = reader.size_bytes();
                     let mut length = wire[..prefix].to_vec();
                     let (size, padding) = reader.decode_length(&mut length).unwrap();
@@ -1425,7 +1429,7 @@ mod tests {
                 wire.lock().unwrap().outgoing,
                 [header.as_slice(), expected.as_slice()].concat()
             );
-            assert_eq!(allocation, writer.state.pending.as_ptr());
+            assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_KEPT);
         }
     }
 

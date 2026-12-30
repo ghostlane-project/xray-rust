@@ -80,7 +80,7 @@ impl Records {
             exhausted: false,
         }
     }
-    fn next(&mut self) -> io::Result<[u8; 12]> {
+    pub(super) fn next(&mut self) -> io::Result<[u8; 12]> {
         if self.exhausted {
             return Err(invalid("Shadowsocks 2022 nonce exhausted"));
         }

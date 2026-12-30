@@ -11,12 +11,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_routing::{Network, Target};
 use zeroize::{Zeroize, Zeroizing};
 
-/// The most records one write seals: 4 records of 8192 bytes, 32 KiB. Eight
-/// (64 KiB) cut 4 more points of instructions from 8 uploading flows and
-/// cost three times the peak memory.
-const WRITE_BATCH_RECORDS: usize = 4;
 /// A whole record as this stream writes it: sealed length, payload and tag.
 const MAX_RECORD: usize = 2 + 2 * TAG_LENGTH + MAX_WRITE_PAYLOAD;
+/// The most records one write seals.
+const WRITE_BATCH_RECORDS: usize = crate::write_batch::MAX_BATCH / MAX_RECORD;
 /// The largest record a peer may send: a 0x3FFF payload.
 const MAX_WIRE_RECORD: usize = 2 + 2 * TAG_LENGTH + MAX_PAYLOAD_LENGTH;
 /// The most plaintext one read delivers. A read takes records straight into
@@ -29,14 +27,6 @@ const MAX_WIRE_RECORD: usize = 2 + 2 * TAG_LENGTH + MAX_PAYLOAD_LENGTH;
 const READ_BOUND: usize = 64 * 1024;
 const _: () =
     assert!(READ_BOUND > (MAX_WIRE_RECORD + 2 + TAG_LENGTH).next_multiple_of(64) + MAX_WIRE_RECORD);
-
-thread_local! {
-    /// The batch room (32 KiB) a flush gave back on this thread, for the next
-    /// write that needs one: a stream that moves bulk holds a batch only
-    /// between its write and its flush, and the allocator is not asked for a
-    /// new one each time (freed blocks of this size stay in the footprint).
-    static SPARE_BATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -402,15 +392,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
         // record of one read to a single writev; each is the size it was.
         let n = input.len().min(WRITE_BATCH_RECORDS * MAX_WRITE_PAYLOAD);
         let records = n.div_ceil(MAX_WRITE_PAYLOAD);
-        let room = records * (2 + 2 * TAG_LENGTH) + n;
-        if room > this.pending.capacity() && records > 1 {
-            let spare = SPARE_BATCH
-                .try_with(std::cell::Cell::take)
-                .unwrap_or_default();
-            // Pending is empty here; either buffer held only ciphertext.
-            *this.pending = spare;
-        }
-        this.pending.reserve_exact(room);
+        crate::write_batch::reserve(&mut this.pending, records * (2 + 2 * TAG_LENGTH) + n);
         let result = input[..n].chunks(MAX_WRITE_PAYLOAD).try_for_each(|chunk| {
             let start = this.pending.len();
             this.pending
@@ -434,13 +416,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(this.drain(cx))?;
-        if this.pending.capacity() > MAX_RECORD {
-            // A batch's room is not kept past the flush that sent it: a flow
-            // that went quiet holds no more than one record's, as before.
-            // Ciphertext only, so it is handed on without a wipe.
-            let batch = std::mem::take(&mut *this.pending);
-            let _ = SPARE_BATCH.try_with(|spare| spare.set(batch));
-        }
+        crate::write_batch::release(&mut this.pending);
         let result = ready!(Pin::new(&mut this.inner).poll_flush(cx));
         if result.is_err() {
             this.failed = true;

@@ -10,6 +10,13 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// What a record adds to its payload: the sealed length and the payload's tag.
+const OVERHEAD: usize = 2 + 2 * TAG_LENGTH;
+/// The most plaintext one write seals, as one record: the protocol allows
+/// 0xFFFF bytes in one.
+const MAX_WRITE_PAYLOAD: usize = crate::write_batch::MAX_BATCH - OVERHEAD;
+const _: () = assert!(MAX_WRITE_PAYLOAD <= MAX_RECORD_LENGTH);
+
 /// One bounded stream, with no background tasks. A successful write owns its
 /// complete plaintext; cancellation cannot duplicate a nonce or a partial record.
 pub struct ClientStream<S> {
@@ -250,10 +257,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = input.len().min(8192);
+        let n = input.len().min(MAX_WRITE_PAYLOAD);
         // Reuse the owned pending frame. No plaintext temporary, growth during
-        // encryption, larger records, or eager per-connection buffer allocation.
-        this.pending.reserve_exact(2 + TAG_LENGTH + n + TAG_LENGTH);
+        // encryption, or eager per-connection buffer allocation.
+        crate::write_batch::reserve(&mut this.pending, OVERHEAD + n);
         this.pending.extend_from_slice(&(n as u16).to_be_bytes());
         let result = this.writer.seal(&mut this.pending).and_then(|_| {
             let start = this.pending.len();
@@ -274,6 +281,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(this.drain(cx))?;
+        crate::write_batch::release(&mut this.pending);
         let result = ready!(Pin::new(&mut this.inner).poll_flush(cx));
         if result.is_err() {
             this.failed = true;
@@ -306,11 +314,12 @@ mod tests {
             let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
             let mut stream = ClientStream::new(tokio::io::sink(), method, &target).unwrap();
             stream.flush().await.unwrap();
-            stream.write_all(&[7; 8192]).await.unwrap();
+            let most = crate::write_batch::MAX_KEPT - OVERHEAD;
+            stream.write_all(&vec![7; most]).await.unwrap();
             let pointer = stream.pending.as_ptr();
             let capacity = stream.pending.capacity();
-            assert!(capacity <= 8192 + 2 + 2 * TAG_LENGTH);
-            for size in [1, 1200, 8192, 0, 32, 8192] {
+            assert!(capacity <= crate::write_batch::MAX_KEPT);
+            for size in [1, 1200, most, 0, 32, most] {
                 stream.flush().await.unwrap();
                 stream.write_all(&vec![8; size]).await.unwrap();
                 assert_eq!(stream.pending.as_ptr(), pointer);
@@ -483,6 +492,59 @@ mod tests {
                     assert!(stream.read(&mut read).await.is_err());
                 }
             }
+        }
+    }
+    #[tokio::test]
+    async fn ss2022_seals_a_bulk_write_as_one_record_and_keeps_no_room_for_it() {
+        for case in fixtures() {
+            let method = Arc::new(
+                Method::new(
+                    case["method"].as_str().unwrap(),
+                    case["password"].as_str().unwrap(),
+                )
+                .unwrap(),
+            );
+            let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
+            let salt = vec![0x33; method.cipher.key_len()];
+            let (inner, mut peer) = tokio::io::duplex(1 << 20);
+            let mut stream = ClientStream::with_entropy(
+                inner,
+                method.clone(),
+                &target,
+                &salt,
+                now().unwrap(),
+                1,
+                &[],
+            )
+            .unwrap();
+            let header = stream.pending.len();
+            stream.flush().await.unwrap();
+            let input: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let n = stream.write(&input).await.unwrap();
+            assert_eq!(n, MAX_WRITE_PAYLOAD);
+            assert_eq!(stream.pending.len(), crate::write_batch::MAX_BATCH);
+            stream.write_all(&input[n..]).await.unwrap();
+            stream.flush().await.unwrap();
+            assert!(stream.pending.capacity() <= crate::write_batch::MAX_KEPT);
+            stream.shutdown().await.unwrap();
+
+            let mut wire = Vec::new();
+            peer.read_to_end(&mut wire).await.unwrap();
+            let mut records = Records::new(&method, &salt);
+            for _ in 0..2 {
+                records.next().unwrap(); // the request's two header records
+            }
+            let (mut rest, mut out) = (&mut wire[header..], Vec::new());
+            while !rest.is_empty() {
+                let (length, body) = rest.split_at_mut(2 + TAG_LENGTH);
+                records.open(length).unwrap();
+                let size = usize::from(u16::from_be_bytes([length[0], length[1]]));
+                let (body, next) = body.split_at_mut(size + TAG_LENGTH);
+                records.open(body).unwrap();
+                out.extend_from_slice(&body[..size]);
+                rest = next;
+            }
+            assert_eq!(out, input);
         }
     }
     #[tokio::test]

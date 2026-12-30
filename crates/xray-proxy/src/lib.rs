@@ -1,6 +1,7 @@
 mod aead;
 mod erase;
 mod record_buffer;
+mod write_batch;
 
 pub mod go_url;
 
