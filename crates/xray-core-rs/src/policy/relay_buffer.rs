@@ -719,7 +719,6 @@ impl<'p> RelayBuffer<'p> {
     /// caller that stops using the buffer while its reader goes on and must
     /// not lose what the reader already said. Taken, it is not told by the
     /// next read; a caller that does not take it gets it from there.
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn take_end(&mut self) -> Option<io::Result<()>> {
         match self.ended.take()? {
             Ended::Eof => Some(Ok(())),

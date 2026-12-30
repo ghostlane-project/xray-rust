@@ -304,6 +304,7 @@ where
         &activity,
         buffer_size,
         traffic.map(|traffic| &traffic.uplink_bytes),
+        to_the_end,
     ));
     let b_to_a = std::pin::pin!(copy_direction_with_counter(
         &mut b_read,
@@ -311,6 +312,7 @@ where
         &activity,
         buffer_size,
         traffic.map(|traffic| &traffic.downlink_bytes),
+        to_the_end,
     ));
     relay_until_done_or_idle(a_to_b, b_to_a, &activity, timeouts).await
 }
@@ -425,7 +427,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    copy_direction_with_counter(reader, writer, activity, buffer_size, None).await
+    copy_direction_with_counter(reader, writer, activity, buffer_size, None, to_the_end).await
 }
 
 trait CopyActivity {
@@ -438,12 +440,25 @@ impl CopyActivity for &RelayActivity {
     }
 }
 
+/// A direction nobody takes over: it is copied until its reader ends.
+fn to_the_end() -> bool {
+    false
+}
+
+/// Copies `reader` to `writer` until the reader ends, then ends the writer.
+///
+/// `taken_over` is asked before each read. Once it says so the copying stops
+/// between two reads: what the writer took is flushed, the reader and the
+/// writer stay open, and the caller moves the rest. An end that the last read
+/// met behind its bytes is not told then, so the caller's reader has to be
+/// one that tells its end again, as a socket does.
 async fn copy_direction_with_counter<R, W>(
     reader: &mut R,
     writer: &mut W,
     mut activity: impl CopyActivity,
     buffer_size: usize,
     counter: Option<&ghostlane_atomic64::AtomicU64>,
+    mut taken_over: impl FnMut() -> bool,
 ) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -466,6 +481,15 @@ where
     tokio::pin!(flush_deadline);
 
     loop {
+        if taken_over() {
+            if let Some(Err(error)) = buffer.take_end() {
+                return Err(error);
+            }
+            if buffer.unflushed() > 0 {
+                writer.flush().await?;
+            }
+            return Ok(total);
+        }
         // What the writer may still hold leaves no room within the budget
         // for even the smallest read: it gives those bytes up first.
         if buffer.must_flush() {

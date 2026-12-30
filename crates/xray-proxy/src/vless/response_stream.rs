@@ -31,6 +31,17 @@ impl<S> VlessResponseStream<S> {
         }
     }
 
+    /// The stream under this one, which every write goes to as it is.
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// Whether the response header is behind: every read is the stream's
+    /// under this one from there on.
+    pub fn is_past_header(&self) -> bool {
+        self.state == ResponseHeaderState::Done
+    }
+
     fn poll_read_one(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<u8>>
     where
         S: AsyncRead + Unpin,
@@ -175,7 +186,7 @@ where
 
     #[cfg(target_os = "linux")]
     fn raw_read_direct(&mut self) -> super::RawRead<'_> {
-        if self.state != ResponseHeaderState::Done {
+        if !self.is_past_header() {
             return super::RawRead::NotYet;
         }
         self.inner.raw_read_direct()
@@ -187,6 +198,12 @@ where
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().inner).poll_write_direct(cx, input)
+    }
+
+    /// The response header is the read side's alone.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> super::RawWrite<'_> {
+        self.inner.raw_write_direct()
     }
 
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

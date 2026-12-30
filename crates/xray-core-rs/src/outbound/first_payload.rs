@@ -78,6 +78,12 @@ impl HeldHeader {
         }
     }
 
+    /// Whether the header, or a part of it, still waits here.
+    #[cfg(target_os = "linux")]
+    fn holds(&self) -> bool {
+        self.capture || self.pending_pos < self.pending.len()
+    }
+
     /// The header is handed over: its copy goes, and writes pass through.
     fn merge_done(&mut self) {
         self.merged = true;
@@ -237,8 +243,29 @@ impl TransportStream for HeldHeader {
     }
 
     #[cfg(target_os = "linux")]
+    fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
+        self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
     fn raw_read_direct(&mut self) -> xray_transport::RawRead<'_> {
         self.inner.raw_read_direct()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        if self.holds() {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> xray_transport::RawWrite<'_> {
+        if self.holds() {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write_direct()
     }
 
     fn poll_write_direct(
@@ -371,6 +398,16 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
             return xray_transport::RawRead::NotYet;
         }
         self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        // The first write disarms the wait for a payload; a flush of what it
+        // sent on its own may still be under way.
+        if self.deadline.is_some() || self.flushing {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write()
     }
 
     fn poll_write_direct(

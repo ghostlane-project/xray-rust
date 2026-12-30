@@ -1,12 +1,12 @@
-//! Linux: the download of a TCP relay, moved in the kernel.
+//! Linux: a TCP relay's directions, moved in the kernel.
 //!
-//! Where what the outbound has yet to deliver is a bare TCP socket's bytes
-//! and the inbound is a TCP socket too, the bytes go from one to the other
-//! through a pipe with `splice(2)` and never enter this process, as
-//! Xray-core's `proxy.CopyRawConnIfExist` moves them. That is a freedom
-//! outbound from its first byte, and VLESS Vision once its download switched
-//! to direct mode. Upload is copied as everywhere else; Xray-core does not
-//! splice it either.
+//! Where what is left of a direction goes from one TCP socket to another
+//! unchanged, the bytes go through a pipe with `splice(2)` and never enter
+//! this process. The inbound is a TCP socket; the outbound is one from its
+//! first byte with freedom, and with VLESS Vision once that direction
+//! switched to direct mode: a direct upload leaves past the TLS session as a
+//! direct download arrives. Xray-core's `proxy.CopyRawConnIfExist` moves the
+//! same downloads this way and copies the uploads.
 //!
 //! Xray-core parks its idle timers for 24 hours while it splices and adds the
 //! transfer to its counters when it ends. Here every chunk that lands counts
@@ -17,35 +17,35 @@
 //! Xray-core's `xray.buf.splice` environment flag (`XRAY_BUF_SPLICE`) turns
 //! it off: unset, `auto` and `enable` splice, anything else copies. Xray-core
 //! reads the flag for its freedom outbound alone and splices Vision's direct
-//! download whatever it says; here it stops both, so one switch takes the
-//! kernel path out of a process that must not use it.
+//! download whatever it says; here it stops every direction, so one switch
+//! takes the kernel path out of a process that must not use it.
 
 use ghostlane_atomic64::AtomicU64;
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::io::{self, IoSlice, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
-use tokio::net::tcp::WriteHalf;
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use xray_transport::memory_budget::ByteBudget;
-use xray_transport::{BoxedTransportStream, RawRead};
+use xray_transport::{BoxedTransportStream, RawRead, RawWrite};
 
-use super::relay_buffer::{RelayBuffer, PROCESS_POOL};
 use super::{
     copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
-    RelayTimeouts, MAX_COPY_BUFFER_SIZE, MIN_COPY_BUFFER_SIZE,
+    RelayTimeouts, MIN_COPY_BUFFER_SIZE,
 };
 use crate::connection::ConnectionTraffic;
 
-/// What one `splice` may move, and the pipe size asked for: Go's
-/// `maxSpliceSize`, which Xray-core's splice runs with.
+/// The pipe size asked for: Go's `maxSpliceSize`, which Xray-core's splice
+/// runs with. A pipe counts what it holds in pieces, and a piece from a
+/// network card may be no more than one packet.
 const PIPE_CAPACITY: usize = 1024 * 1024;
 
 /// The least a pipe has to hold for splicing through it to beat copying: a
@@ -53,6 +53,16 @@ const PIPE_CAPACITY: usize = 1024 * 1024;
 /// of pipes for one user) a process without `CAP_SYS_RESOURCE` gets pipes of
 /// two pages, which would move a packet or two with each pair of calls.
 const MIN_PIPE_CAPACITY: libc::c_int = 64 * 1024;
+
+/// Empty pipes a thread keeps for the next bytes that come.
+const KEPT_PIPES: usize = 4;
+
+/// What a direction moves before the task lets the others of its thread run.
+/// A fast sender has the socket full again by the time the kernel moved this
+/// much: without a bound one download could hold the thread until the
+/// runtime's own budget is spent, tens of megabytes later, and whatever is
+/// asked for beside it would wait.
+const TURN: usize = 512 * 1024;
 
 /// Xray-core's `UseFreedomSplice` flag and the name `NormalizeEnvName` gives
 /// it; `EnvFlag.GetValue` looks the first up, then the second.
@@ -82,7 +92,7 @@ fn splice_flag_enables(value: Option<&OsStr>) -> bool {
 }
 
 /// [`copy_bidirectional_with_idle_timeout_and_traffic`] for a TCP inbound,
-/// with the download spliced for as long as the outbound reads a bare socket.
+/// with each direction spliced once the outbound carries it on a bare socket.
 ///
 /// [`copy_bidirectional_with_idle_timeout_and_traffic`]: super::copy_bidirectional_with_idle_timeout_and_traffic
 pub(crate) async fn copy_bidirectional_with_splice(
@@ -95,20 +105,22 @@ pub(crate) async fn copy_bidirectional_with_splice(
     let (mut inbound_read, mut inbound_write) = inbound.split();
     let outbound = SharedStream(Mutex::new(outbound));
     let activity = RelayActivity::default();
-    let mut upload_write = WriteSide(&outbound);
-    let upload = std::pin::pin!(copy_direction_with_counter(
+    let delivered = |counter| Delivered {
+        total: 0,
+        counter,
+        activity: &activity,
+    };
+    let upload = pin!(copy_upload(
         &mut inbound_read,
-        &mut upload_write,
-        &activity,
+        &outbound,
         buffer_size,
-        Some(&traffic.uplink_bytes),
+        delivered(&traffic.uplink_bytes),
     ));
-    let download = std::pin::pin!(copy_download(
+    let download = pin!(copy_download(
         &outbound,
         &mut inbound_write,
-        &activity,
         buffer_size,
-        &traffic.downlink_bytes,
+        delivered(&traffic.downlink_bytes),
     ));
     relay_until_done_or_idle(upload, download, &activity, timeouts).await
 }
@@ -122,23 +134,36 @@ impl<'a> SharedStream<'a> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn source(&self) -> Source {
+    /// Where the rest of the download comes from.
+    fn source(&self) -> Rest {
         if !splice_enabled() {
-            return Source::Decoded;
+            return Rest::Coded;
         }
         match self.lock().raw_read() {
-            RawRead::Never => Source::Decoded,
-            RawRead::NotYet => Source::Undecided,
-            RawRead::Socket(_) => Source::Socket,
+            RawRead::Never => Rest::Coded,
+            RawRead::NotYet => Rest::Undecided,
+            RawRead::Socket(_) => Rest::Socket,
+        }
+    }
+
+    /// Where the rest of the upload goes.
+    fn sink(&self) -> Rest {
+        if !splice_enabled() {
+            return Rest::Coded;
+        }
+        match self.lock().raw_write() {
+            RawWrite::Never => Rest::Coded,
+            RawWrite::NotYet => Rest::Undecided,
+            RawWrite::Socket(_) => Rest::Socket,
         }
     }
 }
 
-/// Where the rest of the download comes from.
-enum Source {
-    /// The stream's own reads, to the end.
-    Decoded,
-    /// The stream's reads for now.
+/// What carries the rest of a direction on the outbound's side.
+enum Rest {
+    /// The stream's own reads or writes, to the end.
+    Coded,
+    /// The stream's reads or writes for now.
     Undecided,
     /// The socket under the stream.
     Socket,
@@ -188,180 +213,265 @@ impl AsyncWrite for WriteSide<'_, '_> {
     }
 }
 
-/// What a download delivered so far, told to the connection's counter and
+/// What a direction delivered so far, told to the connection's counter and
 /// to the idle timer as it lands.
-struct Delivered<'c, A> {
+struct Delivered<'c> {
     total: u64,
     counter: &'c AtomicU64,
-    activity: A,
+    activity: &'c RelayActivity,
 }
 
-impl<A: CopyActivity> Delivered<'_, A> {
+impl Delivered<'_> {
     fn add(&mut self, bytes: usize) {
         self.total = self.total.saturating_add(bytes as u64);
         self.counter.fetch_add(bytes as u64, Ordering::Relaxed);
         self.activity.record(bytes);
     }
+}
 
-    /// Copies the rest of the download as a relay without splice does.
-    async fn copy_rest(
-        self,
-        reader: &mut ReadSide<'_, '_>,
-        inbound: &mut WriteHalf<'_>,
-        buffer_size: usize,
-    ) -> io::Result<u64> {
-        let counter = Some(self.counter);
-        let rest =
-            copy_direction_with_counter(reader, inbound, self.activity, buffer_size, counter)
-                .await?;
-        Ok(self.total.saturating_add(rest))
+/// The upload: copied until the stream settles on its socket, moved by the
+/// kernel from there on, and copied again where the kernel would not.
+async fn copy_upload(
+    inbound: &mut ReadHalf<'_>,
+    outbound: &SharedStream<'_>,
+    buffer_size: usize,
+    mut delivered: Delivered<'_>,
+) -> io::Result<u64> {
+    let mut writer = WriteSide(outbound);
+    let mut passage = Passage::new(Way::Up);
+    let mut sink = Rest::Undecided;
+    loop {
+        // What the stream took is flushed when the copying hands over, so
+        // nothing of it is behind what is spliced. The inbound is a socket:
+        // an end its last read met is there again for the kernel.
+        let copied = copy_direction_with_counter(
+            inbound,
+            &mut writer,
+            delivered.activity,
+            buffer_size,
+            Some(delivered.counter),
+            || {
+                if matches!(sink, Rest::Undecided) {
+                    sink = outbound.sink();
+                }
+                matches!(sink, Rest::Socket)
+            },
+        );
+        delivered.total += copied.await?;
+        if !matches!(sink, Rest::Socket) {
+            return Ok(delivered.total);
+        }
+        let passed = poll_fn(|cx| match outbound.lock().raw_write() {
+            RawWrite::Socket(sink) => passage.poll_pass(cx, inbound.as_ref(), sink, &mut delivered),
+            _ => Poll::Ready(Ok(Passed::Refused)),
+        });
+        if let Passed::End = passed.await? {
+            writer.shutdown().await?;
+            return Ok(delivered.total);
+        }
+        passage.rescue(&mut writer, &mut delivered).await?;
+        sink = Rest::Coded;
     }
 }
 
+/// [`copy_upload`] for the other direction. What the stream decoded before
+/// its socket took over leaves through its reads, ahead of what is spliced.
+/// A stream that settles in the middle of a read may have met its end in the
+/// same read: the socket tells it again.
 async fn copy_download(
     outbound: &SharedStream<'_>,
     inbound: &mut WriteHalf<'_>,
-    activity: impl CopyActivity,
     buffer_size: usize,
-    counter: &AtomicU64,
+    mut delivered: Delivered<'_>,
 ) -> io::Result<u64> {
     let mut reader = ReadSide(outbound);
-    let mut delivered = Delivered {
-        total: 0,
-        counter,
-        activity,
-    };
-
-    // Until the stream settles on its socket or on decoding to the end, read
-    // it as the copying path does, into the same kind of buffer. What it
-    // decoded before its socket took over leaves through these reads, ahead
-    // of anything spliced. The inbound is a socket, so a write needs no flush.
-    let buffer_cap = buffer_size.clamp(MIN_COPY_BUFFER_SIZE, MAX_COPY_BUFFER_SIZE);
-    let mut buffer = RelayBuffer::new(buffer_cap, &PROCESS_POOL, ByteBudget::process());
+    let mut passage = Passage::new(Way::Down);
+    let mut source = Rest::Undecided;
     loop {
-        let source = outbound.source();
-        if !matches!(source, Source::Undecided) {
-            // One read gathers more than one piece, so the stream can settle
-            // on its socket or on decoding in the middle of it, and meet its
-            // end or an error in the same read. The buffer kept that for the
-            // next read, which will not come: tell it here, and never use
-            // the reader again.
-            match buffer.take_end() {
-                Some(Ok(())) => {
-                    inbound.shutdown().await?;
-                    return Ok(delivered.total);
+        let copied = copy_direction_with_counter(
+            &mut reader,
+            inbound,
+            delivered.activity,
+            buffer_size,
+            Some(delivered.counter),
+            || {
+                if matches!(source, Rest::Undecided) {
+                    source = outbound.source();
                 }
-                Some(Err(error)) => return Err(error),
-                None => {}
-            }
+                matches!(source, Rest::Socket)
+            },
+        );
+        delivered.total += copied.await?;
+        if !matches!(source, Rest::Socket) {
+            return Ok(delivered.total);
         }
-        match source {
-            Source::Socket => break,
-            Source::Decoded => {
-                drop(buffer);
-                return delivered.copy_rest(&mut reader, inbound, buffer_size).await;
+        let passed = poll_fn(|cx| match outbound.lock().raw_read() {
+            RawRead::Socket(source) => {
+                passage.poll_pass(cx, source, inbound.as_ref(), &mut delivered)
             }
-            Source::Undecided => {}
-        }
-        let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader))).await?;
-        if len == 0 {
+            _ => Poll::Ready(Ok(Passed::Refused)),
+        });
+        if let Passed::End = passed.await? {
             inbound.shutdown().await?;
             return Ok(delivered.total);
         }
-        inbound.write_all(buffer.filled(len)).await?;
-        buffer.written(len);
-        buffer.flushed();
-        delivered.add(len);
+        passage.rescue(inbound, &mut delivered).await?;
+        source = Rest::Coded;
     }
-    // The socket takes over: what the process lent goes back to it. The
-    // buffer holds no end by now (it was taken above), so the copying below
-    // may use the reader again if the kernel refuses to splice.
-    drop(buffer);
-
-    // No pipe to be had: copy.
-    let Ok(pipe) = Pipe::new() else {
-        return delivered.copy_rest(&mut reader, inbound, buffer_size).await;
-    };
-    let mut in_pipe = 0;
-    loop {
-        let step = poll_fn(|cx| poll_move(cx, outbound, inbound.as_ref(), &pipe, &mut in_pipe));
-        match step.await? {
-            Step::Moved(bytes) => delivered.add(bytes),
-            Step::End => {
-                inbound.shutdown().await?;
-                return Ok(delivered.total);
-            }
-            Step::Refused => break,
-        }
-    }
-    // The kernel would not splice these sockets. What the pipe still holds
-    // was taken from the outbound socket already, so it goes out ahead of
-    // the copying that takes over.
-    let mut rescued = vec![0; in_pipe.min(buffer_cap)];
-    while in_pipe > 0 {
-        let want = rescued.len().min(in_pipe);
-        let len = (&pipe.read).read(&mut rescued[..want])?;
-        if len == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        inbound.write_all(&rescued[..len]).await?;
-        in_pipe -= len;
-        delivered.add(len);
-    }
-    drop((pipe, rescued));
-    delivered.copy_rest(&mut reader, inbound, buffer_size).await
 }
 
-enum Step {
-    /// This many bytes reached the inbound socket.
-    Moved(usize),
-    /// The outbound socket is at its end and the pipe is empty.
+/// Which direction a passage carries. Only the tests tell them apart.
+#[derive(Clone, Copy)]
+enum Way {
+    Up,
+    Down,
+}
+
+/// How a passage came to its end.
+enum Passed {
+    /// The source is at its end, and all of it reached the sink.
     End,
     /// The kernel would not splice; the pipe may hold bytes.
     Refused,
 }
 
-/// Fills the pipe from the outbound socket when it is empty, then moves what
-/// it holds into the inbound socket. The pipe is drained before it is filled
-/// again, so a fill that finds nothing means the socket has nothing.
-fn poll_move(
-    cx: &mut Context<'_>,
-    outbound: &SharedStream<'_>,
-    inbound: &TcpStream,
-    pipe: &Pipe,
-    in_pipe: &mut usize,
-) -> Poll<io::Result<Step>> {
-    loop {
-        if *in_pipe == 0 {
-            let mut outbound = outbound.lock();
-            let RawRead::Socket(source) = outbound.raw_read() else {
-                return Poll::Ready(Ok(Step::Refused));
+/// One direction's way through the kernel: a pipe while there are bytes in
+/// it. A connection that waits holds none, so what bounds the pipes is how
+/// many directions have bytes under way at one moment, not how many are open.
+struct Passage {
+    pipe: Option<Pipe>,
+    /// Bytes in the pipe.
+    holds: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    way: Way,
+}
+
+impl Passage {
+    fn new(way: Way) -> Self {
+        Self {
+            pipe: None,
+            holds: 0,
+            way,
+        }
+    }
+
+    /// Moves `source`'s bytes into `sink` until `source` ends, a turn at a
+    /// time. The pipe is drained before it is filled again, so a fill that
+    /// finds nothing means the source has nothing.
+    fn poll_pass(
+        &mut self,
+        cx: &mut Context<'_>,
+        source: &TcpStream,
+        sink: &TcpStream,
+        delivered: &mut Delivered<'_>,
+    ) -> Poll<io::Result<Passed>> {
+        let mut left = turn();
+        loop {
+            if self.holds == 0 {
+                if left == 0 {
+                    self.rest();
+                    return poll_give_way(cx);
+                }
+                match source.poll_read_ready(cx) {
+                    Poll::Ready(ready) => ready?,
+                    Poll::Pending => {
+                        self.rest();
+                        return Poll::Pending;
+                    }
+                }
+                if self.pipe.is_none() {
+                    self.pipe = take_pipe();
+                }
+                let Some(pipe) = &self.pipe else {
+                    // No pipe to be had: copy.
+                    return Poll::Ready(Ok(Passed::Refused));
+                };
+                let fill = || self.splice(source.as_fd(), pipe.write.as_fd(), left);
+                match source.try_io(Interest::READABLE, fill) {
+                    Ok(0) => {
+                        self.rest();
+                        return Poll::Ready(Ok(Passed::End));
+                    }
+                    Ok(filled) => {
+                        self.holds = filled;
+                        left = left.saturating_sub(filled);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(error) if refused(&error) => return Poll::Ready(Ok(Passed::Refused)),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            }
+            ready!(sink.poll_write_ready(cx))?;
+            let Some(pipe) = &self.pipe else {
+                unreachable!("what is held is held in the pipe");
             };
-            ready!(source.poll_read_ready(cx))?;
-            let fill = || splice(source.as_fd(), pipe.write.as_fd(), PIPE_CAPACITY);
-            match source.try_io(Interest::READABLE, fill) {
-                Ok(0) => return Poll::Ready(Ok(Step::End)),
-                Ok(filled) => *in_pipe = filled,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(error) if refused(&error) => return Poll::Ready(Ok(Step::Refused)),
+            let drain = || self.splice(pipe.read.as_fd(), sink.as_fd(), self.holds);
+            match sink.try_io(Interest::WRITABLE, drain) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(moved) => {
+                    #[cfg(test)]
+                    tests::count_spliced(self.way, moved);
+                    self.holds -= moved;
+                    delivered.add(moved);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if refused(&error) => return Poll::Ready(Ok(Passed::Refused)),
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
-        ready!(inbound.poll_write_ready(cx))?;
-        let drain = || splice(pipe.read.as_fd(), inbound.as_fd(), *in_pipe);
-        match inbound.try_io(Interest::WRITABLE, drain) {
-            Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-            Ok(moved) => {
-                *in_pipe -= moved;
-                #[cfg(test)]
-                tests::SPLICED.with(|spliced| spliced.set(spliced.get() + moved as u64));
-                return Poll::Ready(Ok(Step::Moved(moved)));
+    }
+
+    /// Writes what the pipe holds, after the kernel would not go on. It was
+    /// taken from the source already, so it goes ahead of what is copied.
+    async fn rescue<W>(&mut self, sink: &mut W, delivered: &mut Delivered<'_>) -> io::Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let Some(pipe) = self.pipe.take() else {
+            return Ok(());
+        };
+        let mut rescued = vec![0; self.holds.min(MIN_COPY_BUFFER_SIZE)];
+        while self.holds > 0 {
+            let want = rescued.len().min(self.holds);
+            let len = (&pipe.read).read(&mut rescued[..want])?;
+            if len == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if refused(&error) => return Poll::Ready(Ok(Step::Refused)),
-            Err(error) => return Poll::Ready(Err(error)),
+            sink.write_all(&rescued[..len]).await?;
+            self.holds -= len;
+            delivered.add(len);
+        }
+        Ok(())
+    }
+
+    fn splice(&self, from: BorrowedFd<'_>, to: BorrowedFd<'_>, len: usize) -> io::Result<usize> {
+        #[cfg(test)]
+        tests::before_splice(self.way)?;
+        splice(from, to, len)
+    }
+
+    /// Nothing is under way: the pipe is another direction's to use.
+    fn rest(&mut self) {
+        if let Some(pipe) = self.pipe.take() {
+            keep_pipe(pipe);
         }
     }
+}
+
+fn turn() -> usize {
+    #[cfg(test)]
+    if let Some(turn) = tests::TURN_SEEN.with(std::cell::Cell::get) {
+        return turn;
+    }
+    TURN
+}
+
+/// Waits until the thread's other tasks, and its sockets, had their turn.
+fn poll_give_way<T>(cx: &mut Context<'_>) -> Poll<T> {
+    // Its first poll asks to be woken once the runtime has looked around, and
+    // that is all of it that is needed.
+    let _ = pin!(tokio::task::yield_now()).poll(cx);
+    Poll::Pending
 }
 
 /// Whether the kernel declined to splice these descriptors at all, rather
@@ -375,8 +485,6 @@ fn refused(error: &io::Error) -> bool {
 }
 
 fn splice(from: BorrowedFd<'_>, to: BorrowedFd<'_>, len: usize) -> io::Result<usize> {
-    #[cfg(test)]
-    tests::before_splice()?;
     loop {
         // SAFETY: both descriptors stay open for the call, and a null offset
         // is the one a pipe and a socket take.
@@ -400,8 +508,31 @@ fn splice(from: BorrowedFd<'_>, to: BorrowedFd<'_>, len: usize) -> io::Result<us
     }
 }
 
-/// The pipe one download is spliced through: two descriptors for as long as
-/// the download lasts, and no memory of this process.
+thread_local! {
+    /// This thread's empty pipes, up to [`KEPT_PIPES`].
+    static IDLE_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+}
+
+/// An empty pipe worth splicing through: a kept one, or a new one. `None`
+/// when the kernel has none to give.
+fn take_pipe() -> Option<Pipe> {
+    IDLE_PIPES
+        .with(|idle| idle.borrow_mut().pop())
+        .or_else(|| Pipe::new().ok())
+}
+
+/// Keeps an empty pipe for the next bytes of any direction on this thread.
+fn keep_pipe(pipe: Pipe) {
+    IDLE_PIPES.with(|idle| {
+        let mut idle = idle.borrow_mut();
+        if idle.len() < KEPT_PIPES {
+            idle.push(pipe);
+        }
+    });
+}
+
+/// What bytes are spliced through: two descriptors, and no memory of this
+/// process.
 struct Pipe {
     read: File,
     write: OwnedFd,
@@ -459,10 +590,16 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// Bytes `splice` put into an inbound socket on this thread.
-        pub(super) static SPLICED: Cell<u64> = const { Cell::new(0) };
-        /// How many more `splice` calls succeed before each fails with EINVAL.
-        static SPLICES_ALLOWED: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Bytes `splice` put into the clients' and the servers' sockets on
+        /// this thread, the downloads' and the uploads'.
+        static SPLICED: [Cell<u64>; 2] = const { [Cell::new(0), Cell::new(0)] };
+        /// How many more `splice` calls of a download and of an upload
+        /// succeed before each fails with EINVAL.
+        static SPLICES_ALLOWED: [Cell<Option<usize>>; 2] =
+            const { [Cell::new(None), Cell::new(None)] };
+        /// What a direction moves in one turn on this thread, in place of
+        /// [`TURN`].
+        pub(super) static TURN_SEEN: Cell<Option<usize>> = const { Cell::new(None) };
         /// The size a new pipe reports on this thread, in place of its own.
         pub(super) static PIPE_CAPACITY_SEEN: Cell<Option<libc::c_int>> = const { Cell::new(None) };
         /// What the splice flag says on this thread, in place of the
@@ -470,19 +607,51 @@ mod tests {
         pub(super) static SPLICE_FLAG: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
-    pub(super) fn before_splice() -> io::Result<()> {
-        SPLICES_ALLOWED.with(|allowed| match allowed.get() {
+    const fn slot(way: Way) -> usize {
+        match way {
+            Way::Down => 0,
+            Way::Up => 1,
+        }
+    }
+
+    pub(super) fn before_splice(way: Way) -> io::Result<()> {
+        SPLICES_ALLOWED.with(|allowed| match allowed[slot(way)].get() {
             None => Ok(()),
             Some(0) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
             Some(left) => {
-                allowed.set(Some(left - 1));
+                allowed[slot(way)].set(Some(left - 1));
                 Ok(())
             }
         })
     }
 
+    fn allow_splices(way: Way, allowed: Option<usize>) {
+        SPLICES_ALLOWED.with(|left| left[slot(way)].set(allowed));
+    }
+
+    pub(super) fn count_spliced(way: Way, bytes: usize) {
+        SPLICED.with(|spliced| {
+            let spliced = &spliced[slot(way)];
+            spliced.set(spliced.get() + bytes as u64);
+        });
+    }
+
+    /// What was spliced of the downloads on this thread.
     fn spliced() -> u64 {
-        SPLICED.with(Cell::get)
+        SPLICED.with(|spliced| spliced[slot(Way::Down)].get())
+    }
+
+    /// What was spliced of the uploads on this thread.
+    fn spliced_up() -> u64 {
+        SPLICED.with(|spliced| spliced[slot(Way::Up)].get())
+    }
+
+    fn forget_spliced() {
+        SPLICED.with(|spliced| spliced.iter().for_each(|way| way.set(0)));
+    }
+
+    fn idle_pipes() -> usize {
+        IDLE_PIPES.with(|idle| idle.borrow().len())
     }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -602,8 +771,8 @@ mod tests {
         // 0 refuses the first fill; 1 refuses the first drain, with the bytes
         // already in the pipe; the others refuse further into the download.
         for allowed in [0, 1, 2, 3, 8] {
-            SPLICED.with(|spliced| spliced.set(0));
-            SPLICES_ALLOWED.with(|left| left.set(Some(allowed)));
+            forget_spliced();
+            allow_splices(Way::Down, Some(allowed));
             let (outbound, server) = tcp_pair().await;
             let response = pattern(3 * 1024 * 1024 + 17);
 
@@ -619,7 +788,7 @@ mod tests {
             assert!(spliced() < response.len() as u64, "after {allowed}");
             assert_eq!(spliced() == 0, allowed < 2, "after {allowed}");
         }
-        SPLICES_ALLOWED.with(|left| left.set(None));
+        allow_splices(Way::Down, None);
     }
 
     #[tokio::test]
@@ -637,6 +806,338 @@ mod tests {
         assert!(received == response, "download differs");
         assert_eq!(copied, (7, response.len() as u64));
         assert_eq!(spliced(), 0);
+    }
+
+    /// `request` up and a short answer down through a relay over `outbound`,
+    /// whose far end `server` is: the client closes after its request, and
+    /// the server answers what it received.
+    async fn upload(
+        outbound: BoxedTransportStream,
+        mut server: TcpStream,
+        request: Vec<u8>,
+    ) -> (Vec<u8>, (u64, u64), Arc<ConnectionTraffic>) {
+        let (mut client, inbound) = tcp_pair().await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let relay = spawn_relay(
+            inbound,
+            outbound,
+            timeouts(Duration::from_secs(20)),
+            traffic.clone(),
+        );
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            // The upload has to end while the download is still open.
+            tokio::time::timeout(Duration::from_secs(30), server.read_to_end(&mut received))
+                .await
+                .expect("the client's close reaches the server")
+                .unwrap();
+            server.write_all(b"answer").await.unwrap();
+            server.shutdown().await.unwrap();
+            received
+        });
+        client.write_all(&request).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, b"answer");
+        let received = server.await.unwrap();
+        (received, relay.await.unwrap().unwrap(), traffic)
+    }
+
+    #[tokio::test]
+    async fn upload_to_a_bare_socket_is_spliced_whole() {
+        let (outbound, server) = tcp_pair().await;
+        let request = pattern(5 * 1024 * 1024 + 123);
+
+        let (received, copied, traffic) = upload(Box::new(outbound), server, request.clone()).await;
+
+        assert!(received == request, "upload differs");
+        assert_eq!(copied, (request.len() as u64, 6));
+        assert_eq!(
+            traffic.uplink_bytes.load(Ordering::Relaxed),
+            request.len() as u64
+        );
+        assert_eq!(spliced_up(), request.len() as u64);
+        assert_eq!(spliced(), 6);
+    }
+
+    #[tokio::test]
+    async fn upload_into_a_stream_that_encodes_to_the_end_is_copied() {
+        let (outbound, mut far) = tokio::io::duplex(64 * 1024);
+        let (server, mut bridge) = tcp_pair().await;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut bridge).await;
+        });
+        let request = pattern(1024 * 1024 + 5);
+
+        let (received, copied, _) = upload(Box::new(outbound), server, request.clone()).await;
+
+        assert!(received == request, "upload differs");
+        assert_eq!(copied, (request.len() as u64, 6));
+        assert_eq!(spliced_up(), 0);
+    }
+
+    #[tokio::test]
+    async fn refused_upload_falls_back_to_copying_without_losing_or_reordering() {
+        for allowed in [0, 1, 2, 3, 8] {
+            forget_spliced();
+            allow_splices(Way::Up, Some(allowed));
+            let (outbound, server) = tcp_pair().await;
+            let request = pattern(3 * 1024 * 1024 + 17);
+
+            let (received, copied, traffic) =
+                upload(Box::new(outbound), server, request.clone()).await;
+
+            assert!(received == request, "upload differs after {allowed}");
+            assert_eq!(copied, (request.len() as u64, 6));
+            assert_eq!(
+                traffic.uplink_bytes.load(Ordering::Relaxed),
+                request.len() as u64
+            );
+            assert!(spliced_up() < request.len() as u64, "after {allowed}");
+            assert_eq!(spliced_up() == 0, allowed < 2, "after {allowed}");
+        }
+        allow_splices(Way::Up, None);
+    }
+
+    /// Inner TLS 1.3 as Vision's filter needs to see it: a ClientHello, the
+    /// ServerHello that answers it, and records of application data.
+    fn client_hello() -> Vec<u8> {
+        let mut hello = vec![0x16, 3, 1, 0, 40, 1, 0, 0, 36];
+        hello.resize(45, 7);
+        hello
+    }
+
+    fn server_hello() -> Vec<u8> {
+        // A 122-byte record: its session id is 32 bytes long, the suite
+        // TLS_AES_128_GCM_SHA256 follows, and supported_versions names 1.3.
+        let mut hello = vec![0x16, 3, 3, 0, 117, 2, 0, 0, 113, 3, 3];
+        hello.resize(43, 9);
+        hello.push(32);
+        hello.resize(76, 9);
+        hello.extend_from_slice(&[0x13, 0x01, 0]);
+        hello.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        hello.resize(122, 0);
+        hello
+    }
+
+    fn application_data(len: usize) -> Vec<u8> {
+        let mut records = Vec::new();
+        for piece in pattern(len).chunks(16_000) {
+            records.extend_from_slice(&[0x17, 3, 3]);
+            records.extend_from_slice(&(piece.len() as u16).to_be_bytes());
+            records.extend_from_slice(piece);
+        }
+        records
+    }
+
+    /// The next of Vision's frames that carries anything: its command and
+    /// what it carries.
+    async fn read_frame(server: &mut TcpStream) -> (u8, Vec<u8>) {
+        loop {
+            let mut head = [0; 5];
+            server.read_exact(&mut head).await.unwrap();
+            let mut content = vec![0; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+            server.read_exact(&mut content).await.unwrap();
+            let mut padding = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+            server.read_exact(&mut padding).await.unwrap();
+            if !content.is_empty() {
+                return (head[0], content);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn vision_upload_is_spliced_once_its_frame_that_says_direct_went() {
+        const USER: [u8; 16] = [7; 16];
+        let (carrier, mut server) = tcp_pair().await;
+        let outbound = crate::outbound::vision_stream_for_tests(Box::new(carrier), USER);
+        let (mut client, inbound) = tcp_pair().await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let relay = spawn_relay(
+            inbound,
+            outbound,
+            timeouts(Duration::from_secs(20)),
+            traffic.clone(),
+        );
+
+        // The inner handshake, which is padded both ways.
+        client.write_all(&client_hello()).await.unwrap();
+        let mut user = [0; 16];
+        server.read_exact(&mut user).await.unwrap();
+        assert_eq!(user, USER);
+        assert_eq!(
+            read_frame(&mut server).await,
+            (VisionCommand::Continue as u8, client_hello())
+        );
+        let mut answer = vec![0, 0];
+        answer.extend_from_slice(
+            &VisionPadding::new(USER, [0; 4])
+                .pad(
+                    BytesMut::from(&server_hello()[..]),
+                    VisionCommand::Continue,
+                    0,
+                )
+                .unwrap(),
+        );
+        server.write_all(&answer).await.unwrap();
+        let mut hello = vec![0; server_hello().len()];
+        client.read_exact(&mut hello).await.unwrap();
+        assert!(hello == server_hello());
+
+        // The first record of application data goes in the frame that says
+        // the rest is direct. An upload behind it is the socket's.
+        let request = application_data(100);
+        client.write_all(&request).await.unwrap();
+        assert_eq!(
+            read_frame(&mut server).await,
+            (VisionCommand::Direct as u8, request.clone())
+        );
+        let upload = application_data(6 * 1024 * 1024 + 77);
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            server.shutdown().await.unwrap();
+            received
+        });
+        client.write_all(&upload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        let received = server.await.unwrap();
+        let copied = relay.await.unwrap().unwrap();
+
+        assert!(received == upload, "upload differs");
+        let sent = (client_hello().len() + request.len() + upload.len()) as u64;
+        assert_eq!(copied.0, sent);
+        assert_eq!(traffic.uplink_bytes.load(Ordering::Relaxed), sent);
+        // The handshake and the request were copied, and so were the reads
+        // under way before the flush behind the frame was over.
+        let copied_first = sent - spliced_up();
+        assert!(
+            copied_first <= 64 * 1024,
+            "{copied_first} bytes were copied"
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_vless_is_spliced_both_ways_behind_its_headers() {
+        let (carrier, mut server) = tcp_pair().await;
+        let outbound = crate::outbound::plain_vless_for_tests(Box::new(carrier), b"header");
+        let (mut client, inbound) = tcp_pair().await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let relay = spawn_relay(
+            inbound,
+            outbound,
+            timeouts(Duration::from_secs(20)),
+            traffic.clone(),
+        );
+        client.write_all(b"request").await.unwrap();
+        let mut first = [0; 13];
+        server.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"headerrequest");
+        // The answer's header has three bytes of addons.
+        server.write_all(&[0, 3, 9, 9, 9, b'x']).await.unwrap();
+        let mut answer = [0; 1];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"x");
+
+        let sent = pattern(3 * 1024 * 1024 + 7);
+        let (mut client_read, mut client_write) = client.split();
+        let (mut server_read, mut server_write) = server.split();
+        let mut up = vec![0; sent.len()];
+        let mut down = vec![0; sent.len()];
+        let done = tokio::join!(
+            client_write.write_all(&sent),
+            server_write.write_all(&sent),
+            server_read.read_exact(&mut up),
+            client_read.read_exact(&mut down),
+        );
+        assert!(done.0.is_ok() && done.1.is_ok() && done.2.is_ok() && done.3.is_ok());
+        assert!(up == sent, "upload differs");
+        assert!(down == sent, "download differs");
+        assert!(sent.len() as u64 - spliced_up() <= 8 * 1024);
+        assert!(sent.len() as u64 - spliced() <= 8 * 1024);
+        assert_eq!(
+            traffic.uplink_bytes.load(Ordering::Relaxed),
+            sent.len() as u64 + 7
+        );
+        assert_eq!(
+            traffic.downlink_bytes.load(Ordering::Relaxed),
+            sent.len() as u64 + 1
+        );
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_waits_holds_no_pipe() {
+        let (outbound, mut server) = tcp_pair().await;
+        let (mut client, inbound) = tcp_pair().await;
+        let relay = spawn_relay(
+            inbound,
+            Box::new(outbound),
+            timeouts(Duration::from_secs(20)),
+            Arc::default(),
+        );
+        assert_eq!(idle_pipes(), 0);
+        let chunk = pattern(32 * 1024);
+        let mut received = vec![0; chunk.len()];
+        for _ in 0..3 {
+            server.write_all(&chunk).await.unwrap();
+            client.read_exact(&mut received).await.unwrap();
+            assert!(received == chunk);
+            client.write_all(&chunk).await.unwrap();
+            server.read_exact(&mut received).await.unwrap();
+            assert!(received == chunk);
+        }
+        // Both directions went through the kernel, one pipe after the other's
+        // use of it, and it waits for the next bytes of any connection.
+        tokio::task::yield_now().await;
+        assert_eq!(spliced(), 3 * chunk.len() as u64);
+        assert_eq!(spliced_up(), 3 * chunk.len() as u64);
+        assert_eq!(idle_pipes(), 1);
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_direction_gives_way_after_its_turn() {
+        TURN_SEEN.with(|turn| turn.set(Some(16 * 1024)));
+        let (source, mut far) = tcp_pair().await;
+        let (sink, mut client) = tcp_pair().await;
+        let sent = pattern(40 * 1024);
+        far.write_all(&sent).await.unwrap();
+        // All of it waits in the source's socket.
+        let mut seen = vec![0; sent.len()];
+        while source.peek(&mut seen).await.unwrap() < sent.len() {
+            tokio::task::yield_now().await;
+        }
+
+        let counter = AtomicU64::default();
+        let activity = RelayActivity::default();
+        let mut delivered = Delivered {
+            total: 0,
+            counter: &counter,
+            activity: &activity,
+        };
+        let mut passage = Passage::new(Way::Down);
+        let mut turns = Vec::new();
+        while delivered.total < sent.len() as u64 {
+            let before = delivered.total;
+            let passed =
+                poll_fn(|cx| Poll::Ready(passage.poll_pass(cx, &source, &sink, &mut delivered)));
+            assert!(passed.await.is_pending());
+            turns.push(delivered.total - before);
+            // Woken by itself: nothing else will.
+            tokio::task::yield_now().await;
+        }
+        TURN_SEEN.with(|turn| turn.set(None));
+
+        turns.retain(|moved| *moved > 0);
+        assert_eq!(turns, [16 * 1024, 16 * 1024, 8 * 1024]);
+        let mut received = vec![0; sent.len()];
+        client.read_exact(&mut received).await.unwrap();
+        assert!(received == sent);
     }
 
     /// Xray-core's `reloadEnvSettings`: only an unset flag, `auto` and
@@ -937,9 +1438,14 @@ mod tests {
             let (_read, mut write) = inbound.split();
             let counter = AtomicU64::default();
             let activity = RelayActivity::default();
+            let delivered = Delivered {
+                total: 0,
+                counter: &counter,
+                activity: &activity,
+            };
             tokio::time::timeout(
                 Duration::from_secs(10),
-                copy_download(&outbound, &mut write, &activity, 128 * 1024, &counter),
+                copy_download(&outbound, &mut write, 128 * 1024, delivered),
             )
             .await
             .expect("the download ends")

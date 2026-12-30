@@ -256,7 +256,7 @@ pub enum TransportError {
 }
 
 #[cfg(target_os = "linux")]
-pub use xray_proxy::vless::RawRead;
+pub use xray_proxy::vless::{RawRead, RawWrite};
 
 pub type ParallelRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type ParallelWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -313,6 +313,21 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
         RawRead::Never
     }
 
+    /// Whether what `poll_write` is given from now on reaches a TCP socket
+    /// unchanged, so that a relay may move it there in the kernel instead.
+    /// Only a stream that writes a bare socket, or one that has become such a
+    /// stream for good, answers anything but [`RawWrite::Never`].
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> RawWrite<'_> {
+        RawWrite::Never
+    }
+
+    /// [`raw_write`](Self::raw_write) for what `poll_write_direct` is given.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> RawWrite<'_> {
+        RawWrite::Never
+    }
+
     fn poll_write_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -342,6 +357,16 @@ impl TransportStream for TcpStream {
     #[cfg(target_os = "linux")]
     fn raw_read_direct(&mut self) -> RawRead<'_> {
         RawRead::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> RawWrite<'_> {
+        RawWrite::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> RawWrite<'_> {
+        RawWrite::Socket(self)
     }
 
     fn poll_read_direct(

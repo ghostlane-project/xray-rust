@@ -1,5 +1,5 @@
 //! Bounded, demand-driven parallelism for owned VMess codec halves.
-use super::{copy_direction_with_counter, CopyActivity, RelayTimeouts};
+use super::{copy_direction_with_counter, to_the_end, CopyActivity, RelayTimeouts};
 use crate::connection::ConnectionTraffic;
 use std::{io, time::Duration};
 #[cfg(test)]
@@ -160,6 +160,7 @@ where
             up_reporter,
             buffer_size,
             Some(&up_traffic.uplink_bytes),
+            to_the_end,
         )
         .await
     }));
@@ -170,6 +171,7 @@ where
             down_reporter,
             buffer_size,
             Some(&traffic.downlink_bytes),
+            to_the_end,
         )
         .await
     });

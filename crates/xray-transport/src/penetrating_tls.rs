@@ -15,12 +15,21 @@ pub(crate) trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {
     /// Whether the carrier's reads are a bare TCP socket's.
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_>;
+
+    /// Whether the carrier's writes are a bare TCP socket's.
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_>;
 }
 
 impl Carrier for TcpStream {
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         crate::RawRead::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        crate::RawWrite::Socket(self)
     }
 }
 
@@ -29,6 +38,11 @@ impl Carrier for crate::BoxedTransportStream {
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         TransportStream::raw_read(&mut **self)
     }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        TransportStream::raw_write(&mut **self)
+    }
 }
 
 impl Carrier for crate::fragment::FragmentStream {
@@ -36,6 +50,11 @@ impl Carrier for crate::fragment::FragmentStream {
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         crate::RawRead::Never
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        crate::RawWrite::Never
     }
 }
 
@@ -255,6 +274,17 @@ where
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(self.get_mut().stream_mut()?.carrier_mut()).poll_write(cx, input)
+    }
+
+    /// The carrier's socket, past the session, as the direct writes go. The
+    /// session may still decrypt the read side.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> crate::RawWrite<'_> {
+        match self.stream_mut() {
+            Ok(stream) => stream.carrier_mut().raw_write(),
+            // The next direct write reports the failure.
+            Err(_) => crate::RawWrite::NotYet,
+        }
     }
 
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -546,6 +576,53 @@ mod tests {
                 Err(error) => panic!("read raw bytes: {error}"),
             }
         }
+        assert_eq!(&raw, b"raw");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_write_direct_is_the_socket_while_the_session_still_reads() {
+        let (mut client, mut server) = connect_test_stream().await;
+        assert!(matches!(client.raw_write(), crate::RawWrite::Never));
+        client.write_all(b"tls").await.expect("write TLS plaintext");
+        client.flush().await.expect("flush TLS plaintext");
+        let mut plaintext = [0; 3];
+        server
+            .read_exact(&mut plaintext)
+            .await
+            .expect("read TLS plaintext");
+        assert_eq!(&plaintext, b"tls");
+
+        let crate::RawWrite::Socket(socket) = client.raw_write_direct() else {
+            panic!("a flushed session's direct write is the carrier's socket");
+        };
+        let mut sent = 0;
+        while sent < 3 {
+            socket.writable().await.expect("socket writable");
+            match socket.try_write(&b"raw"[sent..]) {
+                Ok(len) => sent += len,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("write raw bytes: {error}"),
+            }
+        }
+        // The server's half still speaks TLS, and is read as such.
+        server
+            .write_all(b"down")
+            .await
+            .expect("write TLS plaintext");
+        server.flush().await.expect("flush TLS plaintext");
+        let mut plaintext = [0; 4];
+        client
+            .read_exact(&mut plaintext)
+            .await
+            .expect("read TLS plaintext beside a direct upload");
+        assert_eq!(&plaintext, b"down");
+        let (mut raw_server, _) = server.into_inner();
+        let mut raw = [0; 3];
+        raw_server
+            .read_exact(&mut raw)
+            .await
+            .expect("read raw bytes");
         assert_eq!(&raw, b"raw");
     }
 

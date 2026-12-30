@@ -51,7 +51,7 @@ use crate::{
     VlessUdpFraming,
 };
 
-// On Linux the download of a TCP relay leaves user space where it can.
+// On Linux the bytes of a TCP relay stay out of user space where they can.
 #[cfg(not(target_os = "linux"))]
 use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 #[cfg(target_os = "linux")]

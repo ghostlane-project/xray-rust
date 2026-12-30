@@ -194,6 +194,19 @@ impl TransportStream for VlessOutboundStream {
     ) -> Poll<io::Result<usize>> {
         AsyncWrite::poll_write(self, cx, input)
     }
+
+    #[cfg(target_os = "linux")]
+    fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
+        if !self.inner.is_past_header() {
+            return xray_transport::RawRead::NotYet;
+        }
+        self.inner.get_mut().raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.get_mut().raw_write()
+    }
 }
 
 struct VisionTransportStream {
@@ -265,6 +278,11 @@ impl VisionStreamIo for VisionTransportStream {
         self.inner.raw_read_direct()
     }
 
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.raw_write_direct()
+    }
+
     fn poll_write_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -332,6 +350,11 @@ impl TransportStream for VisionOutboundStream {
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
         self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.raw_write()
     }
 
     fn poll_write_direct(
@@ -5997,12 +6020,17 @@ fn held_request_stream(
     // Without Vision there is no direct mode, so the transport never needs
     // record-aligned reads.
     stream.release_record_alignment();
+    Ok(plain_stream(stream))
+}
+
+/// A held request without Vision, as a TCP relay reads and writes it.
+fn plain_stream(stream: BoxedTransportStream) -> BoxedTransportStream {
     let stream = VlessResponseStream::new(stream);
-    Ok(Box::new(FirstPayloadDeadline::new(
+    Box::new(FirstPayloadDeadline::new(
         VlessOutboundStream::new(stream),
         VLESS_FIRST_PAYLOAD_WAIT,
         flush_header_alone,
-    )))
+    ))
 }
 
 /// What a Vision stream writes its frames through: the reader of the VLESS
@@ -6025,6 +6053,15 @@ fn vision_stream(
         VLESS_FIRST_PAYLOAD_WAIT,
         |stream| stream.inner.queue_empty_padding_frame(),
     ))
+}
+
+/// The stream a request without Vision gets over `carrier`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn plain_vless_for_tests(
+    carrier: BoxedTransportStream,
+    header: &[u8],
+) -> BoxedTransportStream {
+    plain_stream(Box::new(HeldHeader::new(carrier, header)))
 }
 
 /// The stream a Vision request gets over `carrier`, with no request header.
