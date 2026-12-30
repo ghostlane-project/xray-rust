@@ -1705,9 +1705,9 @@ mod stream_grpc_h2_tests {
             let taken = poll_fn(|cx| Pin::new(&mut writer).poll_write(cx, &payload))
                 .await
                 .expect("the write is accepted");
-            assert_eq!(
-                taken, MAX_HUNK_PAYLOAD_LEN,
-                "an over-long write is clamped, not framed whole"
+            assert!(
+                (1..=MAX_HUNK_PAYLOAD_LEN).contains(&taken),
+                "an over-long write is cut short, not framed whole: {taken}"
             );
 
             writer
@@ -1721,6 +1721,64 @@ mod stream_grpc_h2_tests {
         within_deadline(downlink)
             .await
             .expect("the downlink task finishes");
+    }
+
+    /// A write takes what the window has room for and is done; the next one,
+    /// with no room left, waits with one DATA frame's worth and not with all
+    /// the caller has. Whatever waits here is compared with the caller's bytes
+    /// at every retry, and an upload always has more than there is room for.
+    #[tokio::test]
+    async fn a_write_takes_what_the_window_has_room_for() {
+        let payload: Vec<u8> = (0..1usize << 20).map(|i| (i % 251) as u8).collect();
+        let (client_io, server_io) = duplex(64 * 1024);
+        tokio::spawn(serve_one_call(server_io, Script::Echo));
+        let mut stream = within_deadline(open(client_io)).await;
+        // The call has to be open before its window says anything.
+        within_deadline(async {
+            stream.write_all(b"open").await.expect("the first write");
+            stream.flush().await.expect("uplink flush");
+            let mut echoed = [0; 4];
+            stream.read_exact(&mut echoed).await.expect("the echo");
+        })
+        .await;
+
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let taken =
+            match poll_fn(|cx| Poll::Ready(Pin::new(&mut writer).poll_write(cx, &payload))).await {
+                Poll::Ready(taken) => taken.expect("the write is accepted"),
+                Poll::Pending => panic!("a write there was room for waited"),
+            };
+        // A stock peer opens a window of 65535 bytes, and "open" is out of it.
+        assert!((60_000..65_535).contains(&taken), "{taken}");
+        let waits = poll_fn(|cx| {
+            Poll::Ready(
+                Pin::new(&mut writer)
+                    .poll_write(cx, &payload[taken..])
+                    .is_pending(),
+            )
+        })
+        .await;
+        assert!(waits, "the window is used up");
+
+        let expected = payload.clone();
+        let downlink = tokio::spawn(async move {
+            let mut echoed = vec![0u8; expected.len()];
+            reader.read_exact(&mut echoed).await.expect("downlink read");
+            assert!(echoed == expected, "the payload arrives whole and in order");
+        });
+        within_deadline(async {
+            let next = poll_fn(|cx| Pin::new(&mut writer).poll_write(cx, &payload[taken..]))
+                .await
+                .expect("the write that waited");
+            assert_eq!(next, 16 * 1024 - 9 - 8, "one DATA frame's worth");
+            writer
+                .write_all(&payload[taken + next..])
+                .await
+                .expect("the rest");
+            writer.flush().await.expect("uplink flush");
+            downlink.await.expect("the downlink task finishes");
+        })
+        .await;
     }
 
     /// The read path's leftover buffer, which nothing else here reaches even

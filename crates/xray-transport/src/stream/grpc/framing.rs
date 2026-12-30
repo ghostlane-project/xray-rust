@@ -93,6 +93,10 @@ const MAX_RETAINED_DECODER_CAPACITY: usize = 64 * 1024;
 /// produces a body of exactly the cap.
 pub const MAX_HUNK_PAYLOAD_LEN: usize = MAX_RECEIVE_MESSAGE_SIZE - 5;
 
+/// The most that goes ahead of a `Hunk`'s payload: gRPC's prefix, and the tag
+/// and the length [`MAX_HUNK_PAYLOAD_LEN`] leaves room for.
+pub(super) const MAX_HUNK_HEAD: usize = GRPC_HEADER_LEN + 5;
+
 /// Writes `value` into `out` and reports how many bytes it took.
 ///
 /// The width is wanted before the message is assembled, because it is what

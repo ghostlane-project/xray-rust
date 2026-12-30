@@ -23,12 +23,17 @@ use h2::{RecvStream, SendStream};
 use http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::framing::{encode_hunk, HunkDecoder, HunkMode, MAX_HUNK_PAYLOAD_LEN};
+use super::framing::{encode_hunk, HunkDecoder, HunkMode, MAX_HUNK_HEAD, MAX_HUNK_PAYLOAD_LEN};
 use super::h2client::H2ConnectionDriver;
 use super::keepalive::OpenCall;
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_budget::SharedGate;
 use crate::{TransportError, TransportStream};
+
+/// What a write that finds less room than this is begun with all the same. Its
+/// `Hunk` fills one DATA frame of the smallest limit a peer may set, which with
+/// the frame's own head fills one TLS record.
+const LEAST_HUNK: usize = 16 * 1024 - 9 - 8;
 
 /// Where [`GrpcStream::poll_drain_uplink`] stopped.
 enum Uplink {
@@ -280,6 +285,20 @@ impl GrpcStream {
             self.pending_read_pos = 0;
         }
         true
+    }
+
+    /// How much of a write of `len` bytes its `Hunk` takes: what the stream
+    /// has room for now, or [`LEAST_HUNK`] of it where that is less.
+    ///
+    /// A `Hunk` says its length ahead of its bytes, so one that is begun waits
+    /// here for the window with all of them, and every retry of its write
+    /// compares them with the caller's. An upload always has more than there
+    /// is room for: taken whole, its writes were compared with themselves for
+    /// a tenth of what the upload cost.
+    fn hunk_for(&mut self, len: usize) -> usize {
+        self.uplink.reserve_capacity(MAX_HUNK_HEAD + len);
+        let room = self.uplink.capacity().saturating_sub(MAX_HUNK_HEAD);
+        len.min(room.max(LEAST_HUNK))
     }
 
     fn retries_accepted_input(&self, input: &[u8], accepted: usize) -> bool {
@@ -913,6 +932,7 @@ impl AsyncWrite for GrpcStream {
         // its write split across two `Hunk`s, which is the only framing a peer
         // capped at 4 MiB per message could have taken in the first place.
         let input = &input[..input.len().min(MAX_HUNK_PAYLOAD_LEN)];
+        let input = &input[..this.hunk_for(input.len())];
 
         // One write, one `Hunk`: `HunkReaderWriter.Write` hands the whole
         // buffer to a single `Send` (`hunkconn.go:131-141`), so the peer's
