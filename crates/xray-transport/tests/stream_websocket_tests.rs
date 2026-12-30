@@ -41,28 +41,29 @@ mod stream_websocket_tests {
     }
 
     #[test]
-    fn an_eight_kib_write_becomes_two_fragments_of_4096() {
-        let payload = vec![0x41u8; 8192];
+    fn a_write_goes_in_one_frame() {
+        let payload = vec![0x41u8; 16 * 1024];
         let frames = encode_client_frames(&payload);
 
-        // First fragment: FIN clear, opcode binary, 126 -> 16-bit length.
-        assert_eq!(frames[0], 0x02, "FIN clear on the first fragment");
-        assert_eq!(frames[1], 0x80 | 126);
-        assert_eq!(u16::from_be_bytes([frames[2], frames[3]]), 4096);
-
-        let second = 4 + 4 + 4096;
-        assert_eq!(frames[second], 0x80, "FIN set, opcode 0x0 (continuation)");
-        assert_eq!(frames[second + 1], 0x80 | 126);
-        assert_eq!(
-            u16::from_be_bytes([frames[second + 2], frames[second + 3]]),
-            4096
-        );
-        assert_eq!(frames.len(), second + 4 + 4 + 4096);
+        assert_eq!(frames[0], 0x82, "FIN set, opcode 0x2 (binary)");
+        assert_eq!(frames[1], 0x80 | 126, "16-bit length");
+        assert_eq!(u16::from_be_bytes([frames[2], frames[3]]), 16 * 1024);
+        assert_eq!(frames.len(), 4 + 4 + payload.len());
     }
 
     #[test]
-    fn the_fragment_size_matches_gorillas_write_buffer() {
-        assert_eq!(MAX_FRAME_PAYLOAD, 4096);
+    fn a_write_over_the_largest_frame_goes_on_in_a_second_one() {
+        let payload = vec![0x41u8; MAX_FRAME_PAYLOAD + 1];
+        let frames = encode_client_frames(&payload);
+
+        assert_eq!(frames[0], 0x02, "FIN clear on the first fragment");
+        assert_eq!(frames[1], 0x80 | 126);
+        assert_eq!(u16::from_be_bytes([frames[2], frames[3]]), u16::MAX);
+
+        let second = 4 + 4 + MAX_FRAME_PAYLOAD;
+        assert_eq!(frames[second], 0x80, "FIN set, opcode 0x0 (continuation)");
+        assert_eq!(frames[second + 1], 0x80 | 1);
+        assert_eq!(frames.len(), second + 2 + 4 + 1);
     }
 
     #[test]

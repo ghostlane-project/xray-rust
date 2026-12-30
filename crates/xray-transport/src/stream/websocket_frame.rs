@@ -1,9 +1,10 @@
-//! RFC 6455 client framing, sized to match gorilla/websocket.
+//! RFC 6455 client framing: a write is one message in one frame.
 //!
-//! Xray writes through gorilla with `WriteBufferSize: 4*1024`, so a message
-//! larger than 4096 payload bytes is split into continuation frames at exactly
-//! that boundary. The boundary is observable on the wire, so it is part of the
-//! shape rather than an implementation detail.
+//! A server reads frame by frame, and hands on what it read the same way: with
+//! small frames an upload is made of small writes on the server's side, and
+//! goes at the speed of those. Xray's own client cuts at 4096 bytes, the buffer
+//! it gives gorilla/websocket; that boundary is not kept here. Inside TLS
+//! nobody on the way sees a frame, and browsers put a message into one as well.
 //!
 //! On the read side message boundaries carry no meaning: the layer above is
 //! VLESS, which wants a byte stream, so text, binary and continuation payloads
@@ -13,8 +14,8 @@ use rand::RngCore;
 
 use crate::TransportError;
 
-/// Gorilla's write buffer, and therefore Xray's fragment size.
-pub const MAX_FRAME_PAYLOAD: usize = 4096;
+/// The most a frame's two-byte length can say. A longer write goes on in continuation frames.
+pub const MAX_FRAME_PAYLOAD: usize = u16::MAX as usize;
 
 pub(crate) const OPCODE_CONTINUATION: u8 = 0x0;
 pub(crate) const OPCODE_TEXT: u8 = 0x1;
@@ -34,7 +35,7 @@ const LENGTH_MASK: u8 = 0x7f;
 const MAX_CONTROL_PAYLOAD: usize = 125;
 const MAX_INBOUND_PAYLOAD: u64 = 64 * 1024 * 1024;
 
-/// Encodes one write as a masked binary message, fragmenting at 4096 bytes.
+/// Encodes one write as a masked binary message, in frames of [`MAX_FRAME_PAYLOAD`] at most.
 ///
 /// An empty payload still produces one empty frame, matching gorilla's
 /// `WriteMessage`.
