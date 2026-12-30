@@ -9,8 +9,14 @@
 //! The subset is written by hand because no MessagePack library writes it:
 //! an integer from 128 to 32,767 goes out as int16 (`D1`), never as uint8 or
 //! uint16, which is what the service's own encoder picks.
+//!
+//! The SFU forwards a consumer as many cameras as it asked for when it joined
+//! (36), and a camera's place is taken until a layout stops it: the
+//! participant's leaving does not free it. So a hang-up is followed by a
+//! layout that stops what its participant sent ([`ControlState::give_back`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// The leading byte of the one `producerNotification` kind that is read: a
 /// map of stream descriptions to the compact ids this consumer addresses
@@ -39,15 +45,23 @@ pub const TILE_WIDTH: i64 = 640;
 /// The tile height every layout entry asks for.
 pub const TILE_HEIGHT: i64 = 360;
 
-/// The most streams the registry keeps. Go keeps every key it is told; a
-/// compact id is one byte, so no more than this many streams can be
-/// addressed at once, and a key past the bound is not kept.
+/// The most streams the registry keeps. Go keeps every key it is told; the
+/// SFU forwards 36 cameras at a time, so a key past this bound is not kept.
 pub const REGISTRY_MAX: usize = 256;
 
 /// The most participants noted at once. Go has no bound; past this one a
 /// participant is not noted (its camera is asked for once the registry names
 /// it, or never).
 pub const PARTICIPANTS_MAX: usize = 256;
+
+/// How long a hung-up participant is remembered (`leftMemory`). A camera
+/// asked for just before the hang-up is named within a round trip of it, and
+/// must not be asked for again.
+pub const LEFT_MEMORY: Duration = Duration::from_secs(60);
+
+/// The most hung-up participants remembered at once. Go has no bound; past
+/// this one the one who left longest ago is forgotten.
+pub const LEFT_MAX: usize = PARTICIPANTS_MAX;
 
 /// Why a `producerNotification` frame gave no registry. The texts are Go's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -79,12 +93,13 @@ pub enum LayoutError {
 
 /// Stream descriptions and the compact ids this consumer must address them
 /// by in `update-display-layout`. Keys are kept as the bytes the service
-/// sent, in bytewise order (Go's `sort.Strings`).
+/// sent, in bytewise order (Go's `sort.Strings`). The ids only count up, one
+/// for every stream ever named to this consumer.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Registry(BTreeMap<Box<[u8]>, u8>);
+pub struct Registry(BTreeMap<Box<[u8]>, u32>);
 
-impl<K: AsRef<[u8]>, const N: usize> From<[(K, u8); N]> for Registry {
-    fn from(entries: [(K, u8); N]) -> Self {
+impl<K: AsRef<[u8]>, const N: usize> From<[(K, u32); N]> for Registry {
+    fn from(entries: [(K, u32); N]) -> Self {
         let mut out = Self::default();
         for (key, id) in entries {
             out.insert(key, id);
@@ -141,17 +156,17 @@ impl Registry {
     }
 
     /// The compact id of a stream description.
-    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<u8> {
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<u32> {
         self.0.get(key.as_ref()).copied()
     }
 
     /// Sets a stream's compact id.
-    pub fn insert(&mut self, key: impl AsRef<[u8]>, id: u8) {
+    pub fn insert(&mut self, key: impl AsRef<[u8]>, id: u32) {
         self.0.insert(key.as_ref().into(), id);
     }
 
     /// The streams in key order.
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], u8)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], u32)> {
         self.0.iter().map(|(key, id)| (&**key, *id))
     }
 
@@ -172,6 +187,7 @@ impl Registry {
                 key: key.to_vec(),
                 compact: *id,
                 by_compact: true,
+                stop: false,
                 priority: TILE_PRIORITY,
                 width: TILE_WIDTH,
                 height: TILE_HEIGHT,
@@ -193,31 +209,38 @@ fn read_registry_key(frame: &[u8], pos: usize) -> Result<(&[u8], usize), Registr
 }
 
 /// The compact id at `pos` and where it ends (`readRegistryID`): a positive
-/// fixint, or the uint8 form the service's encoder picks from 128 on.
-fn read_registry_id(frame: &[u8], pos: usize) -> Result<(u8, usize), RegistryError> {
-    match frame.get(pos) {
-        None => Err(RegistryError::Short),
-        Some(&id) if id < 0x80 => Ok((id, pos + 1)),
-        Some(0xCC) => match frame.get(pos + 1) {
-            Some(&id) => Ok((id, pos + 2)),
-            None => Err(RegistryError::Short),
-        },
-        Some(_) => Err(RegistryError::Shape),
-    }
+/// fixint, or the uint8, uint16 and uint32 forms the service's encoder picks
+/// from 128, 256 and 65,536 on.
+fn read_registry_id(frame: &[u8], pos: usize) -> Result<(u32, usize), RegistryError> {
+    let marker = *frame.get(pos).ok_or(RegistryError::Short)?;
+    let size = match marker {
+        0..0x80 => return Ok((u32::from(marker), pos + 1)),
+        0xCC => 1,
+        0xCD => 2,
+        0xCE => 4,
+        _ => return Err(RegistryError::Shape),
+    };
+    let end = pos + 1 + size;
+    let bytes = frame.get(pos + 1..end).ok_or(RegistryError::Short)?;
+    let id = bytes.iter().fold(0, |id, byte| id << 8 | u32::from(*byte));
+    Ok((id, end))
 }
 
 /// One stream subscription: the tile priority and the size the consumer
 /// displays it at, which the SFU uses to pick a simulcast layer.
 /// `by_compact` selects the compact-id addressing; otherwise the key goes
-/// out as a fixstr.
+/// out as a fixstr. `stop` asks the SFU to stop the stream and gives its
+/// place back; the size and the priority say nothing then.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LayoutEntry {
     /// The stream description.
     pub key: Vec<u8>,
     /// The compact id, read when `by_compact` is set.
-    pub compact: u8,
+    pub compact: u32,
     /// Address the stream by `compact`.
     pub by_compact: bool,
+    /// Stop the stream.
+    pub stop: bool,
     /// The tile priority.
     pub priority: i64,
     /// The tile width; 0 leaves the size unset.
@@ -245,7 +268,8 @@ pub fn append_mp_int(dst: &mut Vec<u8>, value: i64) {
 }
 
 /// The `update-display-layout` frame (`EncodeLayout`):
-/// `[0, 0, sequence, nil, [bin(layout)…], nil]`.
+/// `[0, 0, sequence, nil, [bin(layout)…], nil]`. A blob is the stream key,
+/// then variant 0 and the tile layout, or variant 1 alone for a stop.
 ///
 /// # Errors
 ///
@@ -275,7 +299,7 @@ pub fn encode_layout(sequence: i64, entries: &[LayoutEntry]) -> Result<Vec<u8>, 
         let length_at = out.len();
         out.push(0);
         if entry.by_compact {
-            out.push(entry.compact);
+            append_mp_int(&mut out, i64::from(entry.compact));
         } else if !entry.key.is_empty() {
             match u8::try_from(entry.key.len()) {
                 Ok(length) if length < 32 => out.push(0xA0 | length),
@@ -285,15 +309,7 @@ pub fn encode_layout(sequence: i64, entries: &[LayoutEntry]) -> Result<Vec<u8>, 
         } else {
             return Err(LayoutError::NoStream);
         }
-        out.push(0x00); // variant 0: set the tile layout
-        append_mp_int(&mut out, entry.priority);
-        if entry.width > 0 && entry.height > 0 {
-            append_mp_int(&mut out, entry.width);
-            append_mp_int(&mut out, entry.height);
-        } else {
-            out.extend_from_slice(&[0xC0, 0xC0]);
-        }
-        out.push(0x00); // fit=cv
+        append_tile(&mut out, entry);
         let blob = out.len() - length_at - 1;
         let Ok(length) = u8::try_from(blob) else {
             return Err(LayoutError::KeyLong(blob));
@@ -302,6 +318,24 @@ pub fn encode_layout(sequence: i64, entries: &[LayoutEntry]) -> Result<Vec<u8>, 
     }
     out.push(0xC0);
     Ok(out)
+}
+
+/// What is asked of the stream named before it (`appendTile`): variant 1
+/// stops it and is all there is, variant 0 sets its tile layout.
+fn append_tile(out: &mut Vec<u8>, entry: &LayoutEntry) {
+    if entry.stop {
+        out.push(0x01);
+        return;
+    }
+    out.push(0x00);
+    append_mp_int(out, entry.priority);
+    if entry.width > 0 && entry.height > 0 {
+        append_mp_int(out, entry.width);
+        append_mp_int(out, entry.height);
+    } else {
+        out.extend_from_slice(&[0xC0, 0xC0]);
+    }
+    out.push(0x00); // fit=cv
 }
 
 /// The `change-simulcast` frame (`encodeChangeSimulcast`): `07 00 seq 1 1`,
@@ -377,11 +411,20 @@ pub fn layout_entries<'a>(
         key: key.into_bytes(),
         compact: 0,
         by_compact: false,
+        stop: false,
         priority: TILE_PRIORITY,
         width: TILE_WIDTH,
         height: TILE_HEIGHT,
     }));
     entries
+}
+
+/// The numeric id in a stream description (`participantOf`): the registry's
+/// keys are typed with a participant-type prefix ("u" for USER) before the id
+/// and end with the kind of the stream.
+fn participant_of(key: &[u8]) -> &[u8] {
+    let id = key.split(|byte| *byte == b':').next().unwrap_or_default();
+    id.strip_prefix(b"u").unwrap_or(id)
 }
 
 /// A counter value as the integer the encoder takes.
@@ -396,6 +439,9 @@ fn as_int(value: u64) -> i64 {
 pub struct ControlState {
     registry: Registry,
     participants: BTreeSet<Box<str>>,
+    /// Who hung up lately, and when: a camera named after its participant
+    /// left is not kept.
+    left: BTreeMap<Box<str>, Instant>,
     seq: u64,
 }
 
@@ -423,27 +469,92 @@ impl ControlState {
         if self.participants.contains(id) || self.participants.len() >= PARTICIPANTS_MAX {
             return false;
         }
+        self.left.remove(id);
         self.participants.insert(id.into())
     }
 
-    /// Drops a hung-up participant and its streams (`removeStream`): the
-    /// keys `u<id>`, `u<id>:…` and `<id>:…`.
-    pub fn remove_stream(&mut self, participant: &str) {
-        self.participants.remove(participant);
-        self.registry.0.remove(format!("u{participant}").as_bytes());
-        let prefixes = [format!("u{participant}:"), format!("{participant}:")];
-        self.registry.0.retain(|key, _| {
-            !prefixes
-                .iter()
-                .any(|prefix| key.len() > prefix.len() && key.starts_with(prefix.as_bytes()))
+    /// Drops a hung-up participant and its streams (`removeStream`) and
+    /// returns the entries that stop them: by compact id where the registry
+    /// has one, and by its key for a camera asked for and not named yet.
+    pub fn remove_stream(&mut self, participant: &str, now: Instant) -> Vec<LayoutEntry> {
+        let camera = camera_key(participant);
+        let asked = self.participants.remove(participant) && self.registry.get(&camera).is_none();
+        self.remember(participant, now);
+        let stop = |key: &[u8], compact, by_compact| LayoutEntry {
+            key: key.to_vec(),
+            compact,
+            by_compact,
+            stop: true,
+            ..LayoutEntry::default()
+        };
+        let mut stops = Vec::new();
+        self.registry.0.retain(|key, id| {
+            let theirs = participant_of(key) == participant.as_bytes();
+            if theirs {
+                stops.push(stop(key, *id, true));
+            }
+            !theirs
         });
+        if asked {
+            stops.push(stop(camera.as_bytes(), 0, false));
+        }
+        stops
     }
 
-    /// Folds registry entries in and says how many were not kept because the
-    /// registry is at [`REGISTRY_MAX`].
+    /// Notes a hang-up and forgets the ones that are old (`remember`).
+    fn remember(&mut self, participant: &str, now: Instant) {
+        self.left
+            .retain(|_, at| now.saturating_duration_since(*at) <= LEFT_MEMORY);
+        if self.left.len() >= LEFT_MAX {
+            let first = self.left.iter().min_by_key(|(_, at)| **at);
+            if let Some(id) = first.map(|(id, _)| id.clone()) {
+                self.left.remove(&id);
+            }
+        }
+        self.left.insert(participant.into(), now);
+    }
+
+    /// The command that gives a hung-up participant's places back
+    /// (`giveBack`), `Ok(None)` when it held none. The counter advances
+    /// either way, as in [`ControlState::layout`].
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_layout`].
+    pub fn give_back(
+        &mut self,
+        participant: &str,
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, LayoutError> {
+        let stops = self.remove_stream(participant, now);
+        let sequence = self.next_seq();
+        if stops.is_empty() {
+            return Ok(None);
+        }
+        encode_layout(sequence, &stops).map(Some)
+    }
+
+    /// Whether the SFU has named no camera yet for one of the participants
+    /// (`someoneWaits`): the call was full when they came, and a place that
+    /// is given back is theirs.
+    #[must_use]
+    pub fn someone_waits(&self) -> bool {
+        self.participants()
+            .any(|id| self.registry.get(camera_key(id)).is_none())
+    }
+
+    /// Folds registry entries in (`nameStreams`) and says how many were not
+    /// kept because the registry is at [`REGISTRY_MAX`]. A stream of one who
+    /// has just left is not kept either: listing it would take a place
+    /// nobody gives back.
     pub fn merge(&mut self, entries: &Registry) -> usize {
         let mut dropped = 0;
         for (key, id) in entries.iter() {
+            let gone = std::str::from_utf8(participant_of(key))
+                .is_ok_and(|participant| self.left.contains_key(participant));
+            if gone {
+                continue;
+            }
             if let Some(known) = self.registry.0.get_mut(key) {
                 *known = id;
             } else if self.registry.0.len() < REGISTRY_MAX {
@@ -606,6 +717,27 @@ mod tests {
         );
     }
 
+    // The ids only count up: a session that stays in a call for days gets into
+    // the thousands, and the encoder takes a wider form each time.
+    #[test]
+    fn parse_registry_reads_the_wide_ids() {
+        let mut frame = vec![0x01, 0x83];
+        frame.extend(mp_str("u1:sCAMERA"));
+        frame.extend([0xCC, 0xFF]);
+        frame.extend(mp_str("u2:sCAMERA"));
+        frame.extend([0xCD, 0x01, 0x00]);
+        frame.extend(mp_str("u3:sCAMERA"));
+        frame.extend([0xCE, 0x00, 0x01, 0x02, 0x03]);
+        assert_eq!(
+            Registry::parse(&frame),
+            Ok(Registry::from([
+                ("u1:sCAMERA", 255),
+                ("u2:sCAMERA", 256),
+                ("u3:sCAMERA", 0x0001_0203),
+            ]))
+        );
+    }
+
     #[test]
     fn parse_registry_refuses_what_go_refuses() {
         // second entry truncated
@@ -636,16 +768,19 @@ mod tests {
             Registry::parse(&[0x01, 0x81, 0xA5, b'u']),
             Err(RegistryError::Short)
         );
-        // an id that is neither a fixint nor a uint8
+        // an id that is no unsigned integer
         assert_eq!(
-            Registry::parse(&[0x01, 0x81, 0xA1, b'u', 0xCD]),
+            Registry::parse(&[0x01, 0x81, 0xA1, b'u', 0xC0]),
             Err(RegistryError::Shape)
         );
-        // a uint8 id without its byte
-        assert_eq!(
-            Registry::parse(&[0x01, 0x81, 0xA1, b'u', 0xCC]),
-            Err(RegistryError::Short)
-        );
+        // an id without all of its bytes
+        for cut in [&[0xCC][..], &[0xCD, 0x01], &[0xCE, 0x01, 0x02, 0x03]] {
+            assert_eq!(
+                Registry::parse(&[&[0x01, 0x81, 0xA1, b'u'], cut].concat()),
+                Err(RegistryError::Short),
+                "{cut:x?}"
+            );
+        }
         // an empty map is a registry with nothing in it
         assert_eq!(
             Registry::parse(&[0x01, 0x80, 0x00, 0x00]),
@@ -676,6 +811,7 @@ mod tests {
                 priority: 1,
                 width: 640,
                 height: 360,
+                stop: false,
             }],
         )
         .unwrap();
@@ -697,6 +833,45 @@ mod tests {
         assert_eq!(
             hex(&frame),
             "000002c091c410aa34323a7343414d4552410000c0c000c0"
+        );
+    }
+
+    // A compact id goes out as any other integer of the command: the SFU
+    // skips a blob whose id is one raw byte from 128 on, and says nothing.
+    #[test]
+    fn encode_layout_writes_a_wide_id_as_an_integer() {
+        let of = |compact| LayoutEntry {
+            compact,
+            by_compact: true,
+            ..LayoutEntry::default()
+        };
+        let frame = encode_layout(1, &[of(127), of(128), of(40_000)]).unwrap();
+        assert_eq!(
+            hex(&frame),
+            "000001c093c4067f0000c0c000c408d100800000c0c000c40ad200009c400000c0c000c0"
+        );
+    }
+
+    // A stop is the stream and variant 1, whatever else the entry holds.
+    #[test]
+    fn encode_layout_stops_a_stream() {
+        let by_id = LayoutEntry {
+            compact: 300,
+            by_compact: true,
+            stop: true,
+            priority: 1,
+            width: 640,
+            height: 360,
+            ..LayoutEntry::default()
+        };
+        let by_key = LayoutEntry {
+            key: b"u42:sCAMERA".to_vec(),
+            stop: true,
+            ..LayoutEntry::default()
+        };
+        assert_eq!(
+            hex(&encode_layout(8, &[by_id, by_key]).unwrap()),
+            "000008c092c404d1012c01c40dab7534323a7343414d45524101c0"
         );
     }
 
@@ -737,7 +912,7 @@ mod tests {
     // TestEncodeLayoutManyEntries: sixteen streams and more take array16.
     #[test]
     fn encode_layout_many_entries() {
-        let entries: Vec<LayoutEntry> = (0..17u8)
+        let entries: Vec<LayoutEntry> = (0..17)
             .map(|i| LayoutEntry {
                 compact: i,
                 by_compact: true,
@@ -838,36 +1013,244 @@ mod tests {
         );
         state.note_participant("7");
         assert_eq!(keys(&state), "u7,u7:sCAMERA,u8:sCAMERA,u9:sCAMERA");
-        state.remove_stream("7");
-        state.remove_stream("9");
+        state.remove_stream("7", Instant::now());
+        state.remove_stream("9", Instant::now());
         assert_eq!(keys(&state), "u8:sCAMERA");
     }
 
-    // removeStream's prefixes: `u<id>:` and `<id>:` with something after
-    // them, and the bare `u<id>`; nothing of a participant whose id only
-    // starts the same.
+    // removeStream: every stream whose description names the participant, with
+    // the type prefix or without, and nothing of one whose id only starts the
+    // same.
     #[test]
-    fn remove_stream_takes_only_that_participants_keys() {
+    fn remove_stream_stops_only_that_participants_streams() {
         let mut state = ControlState::new();
         state.merge(&Registry::from([
             ("u7", 0),
             ("u7:sCAMERA", 1),
             ("7:sSCREEN", 2),
-            ("u7:", 3),
-            ("7", 4),
             ("u77:sCAMERA", 5),
             ("u77", 6),
             ("77:sCAMERA", 7),
         ]));
-        state.remove_stream("7");
+        let stops = state.remove_stream("7", Instant::now());
+        assert!(stops.iter().all(|e| e.stop && e.by_compact), "{stops:?}");
+        let ids: Vec<u32> = stops.iter().map(|e| e.compact).collect();
+        assert_eq!(ids, [2, 0, 1], "in key order");
         let left: Vec<String> = state
             .registry()
             .iter()
             .map(|(key, id)| format!("{}={id}", String::from_utf8_lossy(key)))
             .collect();
-        // Go's test is `len(key) > len(prefix)`: the bare "u7:" stays, and
-        // so does "7".
-        assert_eq!(left.join(","), "7=4,77:sCAMERA=7,u77=6,u77:sCAMERA=5,u7:=3");
+        assert_eq!(left.join(","), "77:sCAMERA=7,u77=6,u77:sCAMERA=5");
+        // One nobody knows has nothing to stop.
+        assert!(state.remove_stream("7", Instant::now()).is_empty());
+        assert_eq!(state.give_back("8", Instant::now()), Ok(None));
+    }
+
+    /// The SFU's side of the places, as it behaves live (2026-12-30; Go's
+    /// `placedSFU`): a stream takes one with the first entry that sets its
+    /// tile and holds it until an entry stops it, whether its participant is
+    /// there or not. With no place left the entry is refused. A stream asked
+    /// for by its key is named once it has a place, with an id that only
+    /// counts up; an entry whose key is no number and no text is skipped.
+    struct Sfu {
+        places: usize,
+        ids: BTreeMap<String, u32>,
+        held: BTreeSet<String>,
+        refused: usize,
+    }
+
+    impl Sfu {
+        fn new(places: usize) -> Self {
+            Sfu {
+                places,
+                ids: BTreeMap::new(),
+                held: BTreeSet::new(),
+                refused: 0,
+            }
+        }
+
+        /// Takes one layout and returns the registry frame it is answered
+        /// with, if a stream got its name.
+        fn layout(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+            assert_eq!(frame[..2], [0, 0]);
+            // The sequence, whose own bytes can be 0xC0, and the nil behind it.
+            let start = match frame[2] {
+                0xD1 => 6,
+                0xD2 => 8,
+                _ => 4,
+            };
+            assert_eq!(frame[start - 1], 0xC0);
+            let (count, mut at) = match frame[start] {
+                0xDC => (
+                    usize::from(u16::from_be_bytes([frame[start + 1], frame[start + 2]])),
+                    start + 3,
+                ),
+                few => (usize::from(few & 0x0F), start + 1),
+            };
+            let mut named = Vec::new();
+            for _ in 0..count {
+                assert_eq!(frame[at], 0xC4);
+                let end = at + 2 + usize::from(frame[at + 1]);
+                let Some((name, asked)) = self.stream(&frame[at + 2..end]) else {
+                    at = end;
+                    continue;
+                };
+                at = end;
+                if asked == 0x01 {
+                    self.held.remove(&name);
+                    continue;
+                }
+                if !self.held.contains(&name) {
+                    if self.held.len() == self.places {
+                        self.refused += 1;
+                        continue;
+                    }
+                    self.held.insert(name.clone());
+                }
+                if !self.ids.contains_key(&name) {
+                    let id = u32::try_from(self.ids.len()).unwrap();
+                    self.ids.insert(name.clone(), id);
+                    named.push((name, id));
+                }
+            }
+            assert_eq!(frame[at..], [0xC0]);
+            if named.is_empty() {
+                return None;
+            }
+            let count = u16::try_from(named.len()).unwrap().to_be_bytes();
+            let mut out = vec![REGISTRY_KIND, 0xDE, count[0], count[1]];
+            for (key, id) in named {
+                out.extend(mp_str(&key));
+                match id {
+                    0..0x80 => out.push(id as u8),
+                    0x80..0x100 => out.extend([0xCC, id as u8]),
+                    _ => {
+                        out.push(0xCD);
+                        out.extend(u16::try_from(id).unwrap().to_be_bytes());
+                    }
+                }
+            }
+            Some(out)
+        }
+
+        /// An entry's stream and the variant behind it.
+        fn stream(&self, blob: &[u8]) -> Option<(String, u8)> {
+            let (id, rest) = match blob[0] {
+                0xD1 => (u16::from_be_bytes([blob[1], blob[2]]).into(), 3),
+                small if small < 0x80 => (u32::from(small), 1),
+                text if text & 0xE0 == 0xA0 => {
+                    let end = 1 + usize::from(text & 0x1F);
+                    let key = String::from_utf8(blob[1..end].to_vec()).unwrap();
+                    return Some((key, blob[end]));
+                }
+                _ => return None,
+            };
+            let (name, _) = self.ids.iter().find(|(_, known)| **known == id)?;
+            Some((name.clone(), blob[rest]))
+        }
+
+        fn hears(&self, participant: &str) -> bool {
+            self.held.contains(&camera_key(participant))
+        }
+    }
+
+    /// The session's half: what it sends when someone comes, and when
+    /// someone leaves (`subscribe_all`, `give_back` of the engine).
+    fn asks(state: &mut ControlState, sfu: &mut Sfu) {
+        while let Some(frame) = state.layout().unwrap() {
+            match sfu.layout(&frame) {
+                Some(registry) => state.on_service_frame(&registry).unwrap(),
+                None => return,
+            };
+        }
+    }
+
+    fn comes(state: &mut ControlState, sfu: &mut Sfu, participant: &str) {
+        assert!(state.note_participant(participant));
+        asks(state, sfu);
+    }
+
+    fn leaves(state: &mut ControlState, sfu: &mut Sfu, participant: &str) {
+        if let Some(frame) = state.give_back(participant, Instant::now()).unwrap() {
+            assert_eq!(sfu.layout(&frame), None, "a stop names nothing");
+        }
+        if state.someone_waits() {
+            asks(state, sfu);
+        }
+    }
+
+    // TestAServerSeesEveryVisitorOfALongCall: far more people than places
+    // come and go, a few at a time, and each of them is heard.
+    #[test]
+    fn everyone_who_comes_is_heard_however_many_came_before() {
+        let (mut state, mut sfu) = (ControlState::new(), Sfu::new(36));
+        comes(&mut state, &mut sfu, "1");
+        for i in 0..400 {
+            let guest = (1_000 + i).to_string();
+            comes(&mut state, &mut sfu, &guest);
+            assert!(sfu.hears(&guest), "guest {i} has no place");
+            if i >= 8 {
+                leaves(&mut state, &mut sfu, &(1_000 + i - 8).to_string());
+            }
+        }
+        assert!(sfu.hears("1"), "the one who stayed");
+        assert_eq!((sfu.held.len(), sfu.refused), (9, 0));
+        assert_eq!(state.registry().len(), 9, "the registry does not grow");
+    }
+
+    // TestTheNextPlaceGoesToWhoeverWaits.
+    #[test]
+    fn the_next_place_goes_to_whoever_waits() {
+        let (mut state, mut sfu) = (ControlState::new(), Sfu::new(2));
+        for guest in ["1", "2", "3"] {
+            comes(&mut state, &mut sfu, guest);
+        }
+        assert!(!sfu.hears("3"), "the call is full");
+        leaves(&mut state, &mut sfu, "1");
+        assert!(sfu.hears("3") && sfu.hears("2"));
+    }
+
+    // TestAStreamNamedAfterItsPublisherLeftTakesNoPlace: a camera asked for
+    // by key is named a round trip later. When its participant hung up in
+    // between, the stop went by key, and the name must not be listed.
+    #[test]
+    fn a_stream_named_after_its_publisher_left_takes_no_place() {
+        let (mut state, mut sfu) = (ControlState::new(), Sfu::new(36));
+        assert!(state.note_participant("7"));
+        let ask = state.layout().unwrap().unwrap();
+        let registry = sfu.layout(&ask).unwrap();
+        let stop = state.give_back("7", Instant::now()).unwrap().unwrap();
+        assert!(stop.ends_with(&[b'A', 0x01, 0xC0]), "{}", hex(&stop));
+        sfu.layout(&stop);
+        assert_eq!(state.on_service_frame(&registry), Ok(1));
+        assert!(state.registry().is_empty());
+        asks(&mut state, &mut sfu);
+        assert!(sfu.held.is_empty(), "{:?}", sfu.held);
+        // The same guest again is asked for as anyone new.
+        comes(&mut state, &mut sfu, "7");
+        assert!(sfu.hears("7") && state.left.is_empty());
+    }
+
+    // The memory of who left: a minute, and a bounded number of them.
+    #[test]
+    fn who_left_is_forgotten_after_a_while() {
+        let start = Instant::now();
+        let named = Registry::from([("u5:sCAMERA", 1)]);
+        let mut state = ControlState::new();
+        state.remove_stream("5", start);
+        state.merge(&named);
+        assert!(state.registry().is_empty());
+        state.remove_stream("6", start + LEFT_MEMORY + Duration::from_secs(1));
+        state.merge(&named);
+        assert_eq!(state.registry().len(), 1);
+
+        let mut state = ControlState::new();
+        for i in 0..LEFT_MAX + 3 {
+            state.remove_stream(&i.to_string(), start + Duration::from_micros(i as u64));
+        }
+        assert_eq!(state.left.len(), LEFT_MAX);
+        assert!(!state.left.contains_key("2") && state.left.contains_key("3"));
     }
 
     // The change-simulcast bytes of stamp.go for sequence 1 and the declared
@@ -974,7 +1357,7 @@ mod tests {
         let mut state = ControlState::new();
         for i in 0..REGISTRY_MAX + 10 {
             let mut one = Registry::default();
-            one.insert(format!("u{i}:sCAMERA"), (i % 256) as u8);
+            one.insert(format!("u{i}:sCAMERA"), i as u32);
             let dropped = state.merge(&one);
             assert_eq!(dropped, usize::from(i >= REGISTRY_MAX), "entry {i}");
         }
@@ -982,7 +1365,7 @@ mod tests {
         assert_eq!(state.merge(&Registry::from([("u0:sCAMERA", 77)])), 0);
         assert_eq!(state.registry().get("u0:sCAMERA"), Some(77));
         // A hang-up makes room.
-        state.remove_stream("0");
+        state.remove_stream("0", Instant::now());
         assert_eq!(state.merge(&Registry::from([("u999:sCAMERA", 1)])), 0);
 
         for i in 0..PARTICIPANTS_MAX {
@@ -990,14 +1373,14 @@ mod tests {
         }
         assert!(!state.note_participant("more"));
         assert_eq!(state.participants().count(), PARTICIPANTS_MAX);
-        state.remove_stream("5");
+        state.remove_stream("5", Instant::now());
         assert!(state.note_participant("more"));
     }
 
     #[test]
     fn the_state_is_small() {
         assert!(
-            std::mem::size_of::<ControlState>() <= 64,
+            std::mem::size_of::<ControlState>() <= 88,
             "ControlState is {} bytes",
             std::mem::size_of::<ControlState>()
         );

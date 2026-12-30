@@ -8,7 +8,7 @@
 # are built only with the olcrtc_interop tag. olc_guard proves after every step
 # that no engine file was changed and that nothing but the overlay was added.
 
-OLC_PIN=6af6e95e9990a50195b6349afe32f738f591171a
+OLC_PIN=381cd5163f765c497849d949014ed6a6e469a367
 OLC_REPO=https://github.com/ghostlane-project/olcrtc
 OLC_MODULE=github.com/openlibrecommunity/olcrtc
 OLC_GO_TAGS=olcrtc_interop

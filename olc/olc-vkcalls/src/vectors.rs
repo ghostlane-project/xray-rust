@@ -7,6 +7,10 @@
 //! `internal/engine/vkcalls`): what the control channel, the answer shaper,
 //! the offer view and the signalling build and read is what Go's do.
 //!
+//! `msgpack.json` is read at the engine's own pin (`lib.sh`): the engine of
+//! v0.22.1 stops the streams of who has left and counts the compact ids past
+//! one byte, which the one at 2d4266af did not.
+//!
 //! Read here: `msgpack.json`, `shape.json`, `view.json`, `frames.json`, the
 //! `signaling_url` half of `url.json`, and the provider's `url_auth.json`
 //! and `requests_auth.json` (made by `internal/auth/vkcalls`' generator).
@@ -22,7 +26,7 @@
 //! headers the code names are compared: the rest of the request is
 //! `olc_net::ws`'s own (its header order is not Go's).
 
-use olc_interop::{hex, load, sha256_hex, unhex};
+use olc_interop::{hex, load, load_engine, sha256_hex, unhex};
 use serde_json::Value;
 
 use crate::answer::{self, ShapeState};
@@ -88,8 +92,9 @@ pub(crate) fn text_of(spec: &Value, table: &Value, name: &Value) -> String {
 fn entry_of(v: &Value) -> LayoutEntry {
     LayoutEntry {
         key: unhex(str_of(&v["key_hex"])),
-        compact: u8::try_from(usize_of(&v["compact"])).expect("a byte"),
+        compact: u32_of(&v["compact"]),
         by_compact: v["by_compact"] == true,
+        stop: v["stop"] == true,
         priority: i64_of(&v["priority"]),
         width: i64_of(&v["width"]),
         height: i64_of(&v["height"]),
@@ -97,25 +102,20 @@ fn entry_of(v: &Value) -> LayoutEntry {
 }
 
 /// A registry as the files list one: `(key, id)` in the keys' byte order.
-fn registry_list(registry: &Registry) -> Vec<(String, u8)> {
+fn registry_list(registry: &Registry) -> Vec<(String, u32)> {
     registry.iter().map(|(key, id)| (hex(key), id)).collect()
 }
 
-fn registry_want(v: &Value) -> Vec<(String, u8)> {
+fn registry_want(v: &Value) -> Vec<(String, u32)> {
     list(v)
         .iter()
-        .map(|e| {
-            (
-                str_of(&e["key_hex"]).to_owned(),
-                u8::try_from(usize_of(&e["id"])).expect("a byte"),
-            )
-        })
+        .map(|e| (str_of(&e["key_hex"]).to_owned(), u32_of(&e["id"])))
         .collect()
 }
 
 #[test]
 fn the_command_channels_integers_and_commands_are_gos() {
-    let file = load("vkcalls/msgpack.json");
+    let file = load_engine("vkcalls/msgpack.json");
     assert_eq!(
         usize_of(&file["sequence_modulus"]),
         usize::try_from(control::COMMAND_SEQ_MOD).unwrap()
@@ -164,17 +164,18 @@ fn the_command_channels_integers_and_commands_are_gos() {
 
 #[test]
 fn a_layout_is_encoded_as_go_encodes_it() {
-    let file = load("vkcalls/msgpack.json");
+    let file = load_engine("vkcalls/msgpack.json");
     let (mut refused, mut long) = (0, 0);
-    for case in cases(&file, "encode_layout", 17) {
+    for case in cases(&file, "encode_layout", 18) {
         let name = &case["name"];
         let entries: Vec<LayoutEntry> = match case.get("repeat") {
-            // Entry i by compact id i mod 256, priority 1, 640x360.
+            // Entry i by compact id i, priority 1, 640x360.
             Some(n) => (0..usize_of(n))
                 .map(|i| LayoutEntry {
                     key: Vec::new(),
-                    compact: u8::try_from(i % 256).unwrap(),
+                    compact: u32::try_from(i).unwrap(),
                     by_compact: true,
+                    stop: false,
                     priority: 1,
                     width: 640,
                     height: 360,
@@ -221,9 +222,9 @@ fn a_layout_is_encoded_as_go_encodes_it() {
 
 #[test]
 fn a_registry_frame_is_read_as_go_reads_it() {
-    let file = load("vkcalls/msgpack.json");
+    let file = load_engine("vkcalls/msgpack.json");
     let (mut refused, mut not_utf8) = (0, 0);
-    for case in cases(&file, "parse_registry", 33) {
+    for case in cases(&file, "parse_registry", 36) {
         let got = Registry::parse(&unhex(str_of(&case["frame_hex"])));
         let want = match case.get("error") {
             Some(error) => {

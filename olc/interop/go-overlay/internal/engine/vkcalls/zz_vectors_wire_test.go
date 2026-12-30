@@ -257,7 +257,7 @@ func zzFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The payloads of Session.Connect (vkcalls.go:158-187) and acceptOffer.
+	// The payloads of Session.Connect (vkcalls.go:209-219, 274-278) and acceptOffer.
 	allocate := map[string]any{"capabilities": referenceCapabilities()}
 	modifiers := map[string]any{"mediaModifiers": map[string]any{"denoise": true, "denoiseAnn": true}}
 	settings := map[string]any{
@@ -428,9 +428,9 @@ func zzFrames(t *testing.T) {
 
 	zzvectors.Write(t, "vkcalls/frames.json", zzGenerator,
 		[]string{
-			"internal/engine/vkcalls/signaling.go:233-262 (orderedCommandFrame), 197-231 (command), 311-317 (hangup), 46 (the frame bound)",
-			"internal/engine/vkcalls/signaling.go:107-146 (dialSignaling: the handshake's headers), 176-200 (the ping answered)",
-			"internal/engine/vkcalls/vkcalls.go:46-57, 158-187, 404-414 (the payloads: capabilities, modifiers, settings, acceptPayload)",
+			"internal/engine/vkcalls/signaling.go:421-451 (orderedCommandFrame), 382-419 (command), 474-481 (hangup), 47 (the frame bound)",
+			"internal/engine/vkcalls/signaling.go:178-229 (dialSignaling: the handshake's headers), 328-357 (the ping answered)",
+			"internal/engine/vkcalls/vkcalls.go:51-62, 209-219, 274-278, 483-490 (the payloads: capabilities, modifiers, settings, acceptPayload)",
 			"internal/engine/vkcalls/signaling_test.go:220-289 (TestSignalingLargeCommandIsOneFrame, TestOrderedCommandFrameIsJSON)",
 			"internal/engine/vkcalls/zz_vectors_wire_test.go (this generator's listener)",
 		},
