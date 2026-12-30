@@ -21,6 +21,10 @@
 //!   them the ring is dark for [`RING_DARK_WINDOW`]: a lookup asks the host
 //!   first then, and the ring after it; an exchange (the direct DNS path)
 //!   asks the ring all the same;
+//! - an address the host's resolver gives is dropped when a tunnel made it up
+//!   (`host_answer`): behind a tunnel that answers every name itself, the
+//!   host's first word would otherwise be a dial to nowhere for as long as
+//!   the ring is dark;
 //! - each attempt is bounded: [`QUERY_TIMEOUT`] a query,
 //!   [`CONFIGURED_LOOKUP_BUDGET`] the configured servers,
 //!   [`SYSTEM_LOOKUP_BUDGET`] the host's resolver.
@@ -477,6 +481,9 @@ pub struct Resolver {
     /// Whether the host's resolver is asked (Go's `system`; the tests turn
     /// it off).
     system: bool,
+    /// What the host's resolver says, in a test.
+    #[cfg(test)]
+    host_says: Vec<IpAddr>,
 }
 
 static DEFAULT: Resolver = Resolver::new();
@@ -494,17 +501,39 @@ impl Resolver {
         Self {
             ring: Mutex::new(None),
             system: true,
+            #[cfg(test)]
+            host_says: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn without_system(servers: &str) -> Self {
         let r = Self {
-            ring: Mutex::new(None),
             system: false,
+            ..Self::new()
         };
         r.set_servers(servers);
         r
+    }
+
+    /// One whose host answers every name with `says`.
+    #[cfg(test)]
+    pub(crate) fn with_host(servers: &str, says: IpAddr) -> Self {
+        let r = Self {
+            host_says: vec![says],
+            ..Self::new()
+        };
+        r.set_servers(servers);
+        r
+    }
+
+    /// What the host's resolver says of `host`.
+    async fn ask_host(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        #[cfg(test)]
+        if !self.host_says.is_empty() {
+            return host_answer(self.host_says.clone());
+        }
+        system_lookup(host).await
     }
 
     /// Replaces the servers (`SetServers`): lookups in flight finish on the
@@ -559,7 +588,7 @@ impl Resolver {
             if !self.system {
                 return Err(lookup_error(host, Some(&unreachable(None)), None));
             }
-            return match system_lookup(host).await {
+            return match self.ask_host(host).await {
                 Ok(ips) => Ok(ips),
                 Err(e) => Err(lookup_error(host, None, Some(&e))),
             };
@@ -575,7 +604,7 @@ impl Resolver {
                 return Err(lookup_error(host, configured.as_ref(), None));
             }
         }
-        let system = match system_lookup(host).await {
+        let system = match self.ask_host(host).await {
             Ok(ips) => return Ok(ips),
             Err(e) => e,
         };
@@ -607,6 +636,20 @@ fn lookup_error(
         io::ErrorKind::NotFound,
         format!("lookup {host}: {}", parts.join("; ")),
     )
+}
+
+/// Whether `ip` is of a block that a tunnel in front of this client makes
+/// addresses up in, one for every name it is asked for: 100.64.0.0/10 (hev on
+/// phones, Windows and Linux) and 198.18.0.0/15 (hev on a Mac, the core's
+/// FakeDNS).
+fn made_up(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            (a == 100 && b & 0xc0 == 64) || (a == 198 && b & 0xfe == 18)
+        }
+        IpAddr::V6(_) => false,
+    }
 }
 
 fn no_addresses() -> io::Error {
@@ -682,17 +725,24 @@ const RCODE_REFUSED: u8 = 5;
 /// packet tunnel it points into the tunnel itself.
 async fn system_lookup(host: &str) -> io::Result<Vec<IpAddr>> {
     match tokio::time::timeout(SYSTEM_LOOKUP_BUDGET, tokio::net::lookup_host((host, 0))).await {
-        Ok(Ok(addrs)) => {
-            let mut ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-            ips.sort_by_key(IpAddr::is_ipv6);
-            if ips.is_empty() {
-                Err(no_addresses())
-            } else {
-                Ok(ips)
-            }
-        }
+        Ok(Ok(addrs)) => host_answer(addrs.map(|a| a.ip()).collect()),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
+    }
+}
+
+/// The host's answer, IPv4 first. Where this client's sockets are let past a
+/// tunnel, the host's resolver may be that tunnel, and what the tunnel made
+/// up is no answer.
+fn host_answer(mut ips: Vec<IpAddr>) -> io::Result<Vec<IpAddr>> {
+    if net::has_protector() {
+        ips.retain(|ip| !made_up(*ip));
+    }
+    ips.sort_by_key(IpAddr::is_ipv6);
+    if ips.is_empty() {
+        Err(no_addresses())
+    } else {
+        Ok(ips)
     }
 }
 
@@ -1180,6 +1230,46 @@ mod tests {
                 (2, 2, 2)
             );
             assert!(!r.ring().unwrap().dark(Instant::now()));
+        })
+        .await;
+    }
+
+    /// Past a tunnel the host's resolver may be the tunnel itself, which has
+    /// an address of its own making for any name. Dialed past it, that
+    /// address is nobody's: the servers get their turn, those that just went
+    /// dark too. With no tunnel to get past the host's word stands.
+    #[tokio::test]
+    async fn an_address_a_tunnel_made_up_is_no_answer() {
+        crate::testing::bounded(async {
+            struct Lets;
+            impl net::PeerProtector for Lets {
+                fn allows(&self, _: net::RawFd, _: Option<SocketAddr>) -> bool {
+                    true
+                }
+            }
+            for says in ["100.64.0.7", "198.18.0.7", "198.19.255.254"] {
+                let says: IpAddr = says.parse().unwrap();
+                let server = FakeDns::start(Fake::Answer([10, 0, 0, 1])).await;
+                let r = Resolver::with_host(&server.addr, says);
+                let past_a_tunnel = net::Scope {
+                    protector: Some(Arc::new(Lets)),
+                    lookup: None,
+                };
+                for _ in 0..RING_DARK_AFTER {
+                    r.ring().unwrap().note_silence();
+                }
+                assert_eq!(
+                    r.lookup("space.example").await.unwrap(),
+                    vec![says],
+                    "nothing to get past: a dark ring is asked after the host"
+                );
+                assert_eq!(
+                    net::scoped(past_a_tunnel, r.lookup("space.example"))
+                        .await
+                        .unwrap(),
+                    vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]
+                );
+            }
         })
         .await;
     }
