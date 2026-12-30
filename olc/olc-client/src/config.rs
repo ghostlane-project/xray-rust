@@ -5,6 +5,7 @@
 //! carries, read from JSON (the gate's rust flavour writes it; the FFI will
 //! build it in place).
 
+pub use olc_wire::handshake::ServerKey;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -158,6 +159,15 @@ pub struct Config {
     pub rooms: Vec<String>,
     /// The 32-byte key, hex.
     pub key: String,
+    /// The server's public key, 64 hex digits, as a link names it: only its
+    /// holder is then taken for the server. Empty: any holder of the room key,
+    /// as before.
+    #[serde(default)]
+    pub server_key: String,
+    /// The public key of a room of `rooms` whose server is another one, by
+    /// room; a room not named here takes `server_key`.
+    #[serde(default)]
+    pub room_server_keys: std::collections::BTreeMap<String, String>,
     /// The transport: `datachannel` (the default) or `vp8channel`.
     #[serde(default = "datachannel")]
     pub transport: String,
@@ -288,6 +298,9 @@ pub enum ConfigError {
     /// The key is not 64 hex digits.
     #[error("setup key set: {0}")]
     Key(String),
+    /// A server key that is not one. The text holds no part of it.
+    #[error("server key: 64 hex digits expected")]
+    ServerKey,
     /// A transport the port does not carry yet.
     #[error("unsupported transport {0:?}: the Rust client carries datachannel and vp8channel")]
     Transport(String),
@@ -391,6 +404,8 @@ impl std::fmt::Debug for Config {
                     .collect::<Vec<_>>(),
             )
             .field("key", &hidden(&self.key))
+            .field("server_key", &hidden(&self.server_key))
+            .field("room_server_keys", &self.room_server_keys.len())
             .field("transport", &self.transport)
             .field("channel", &self.channel)
             .field("vp8_fps", &self.vp8_fps)
@@ -424,6 +439,9 @@ impl Drop for Config {
         for r in &mut self.rooms {
             wipe(r);
         }
+        for (mut room, _) in std::mem::take(&mut self.room_server_keys) {
+            wipe(&mut room);
+        }
         for v in self.engine_extra.values_mut() {
             wipe(v);
         }
@@ -437,6 +455,24 @@ fn wipe(s: &mut String) {
 }
 
 impl Config {
+    /// The public key the server of `url` must prove: the one named for that
+    /// room, else `server_key`; none when empty.
+    ///
+    /// # Errors
+    /// [`ConfigError::ServerKey`].
+    pub fn server_pin(&self) -> Result<Option<ServerKey>, ConfigError> {
+        let hex = self
+            .room_server_keys
+            .get(&self.url)
+            .unwrap_or(&self.server_key);
+        if hex.is_empty() {
+            return Ok(None);
+        }
+        ServerKey::from_hex(hex)
+            .map(Some)
+            .ok_or(ConfigError::ServerKey)
+    }
+
     /// How a log line names `room`. A SaluteJazz room (`<code>:<password>`)
     /// by its code alone, never its password (Go's mobile runtime prints the
     /// whole reference); a reference that does not split as one by none of
@@ -1335,5 +1371,28 @@ mod tests {
             Config::from_json(br#"{"url":"u","key":"k","sock":"x"}"#),
             Err(ConfigError::Parse(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod server_pin_tests {
+    use super::*;
+
+    #[test]
+    fn a_room_takes_its_own_server_key_else_the_common_one() {
+        let (a, b) = ("11".repeat(32), "22".repeat(32));
+        let mut cfg = Config::from_json(br#"{"url":"one","key":"k"}"#).unwrap();
+        assert_eq!(cfg.server_pin(), Ok(None));
+        cfg.server_key.clone_from(&a);
+        cfg.room_server_keys.insert("two".into(), b.clone());
+        assert_eq!(cfg.server_pin(), Ok(ServerKey::from_hex(&a)));
+        cfg.url = "two".into();
+        assert_eq!(cfg.server_pin(), Ok(ServerKey::from_hex(&b)));
+        cfg.room_server_keys.insert("two".into(), String::new());
+        assert_eq!(cfg.server_pin(), Ok(None));
+        cfg.room_server_keys.insert("two".into(), "zz".repeat(32));
+        assert_eq!(cfg.server_pin(), Err(ConfigError::ServerKey));
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains(&a) && !shown.contains(&b), "{shown}");
     }
 }

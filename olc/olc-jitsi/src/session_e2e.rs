@@ -16,7 +16,7 @@
 
 use ghostlane_atomic64::AtomicU64;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ use crate::relaywin::default_timing;
 use crate::session::{Session, SessionConfig, CHANNEL_LABEL, CHANNEL_PROTOCOL};
 
 const MIDS: [&str; 3] = ["audio", "video", "data"];
+
+/// The bridge's answer to the client's hello.
+const SERVER_HELLO: &[u8] = br#"{"colibriClass":"ServerHello"}"#;
 
 /// `sdp` with its sections' mids renamed to `to` in order, its group rewritten;
 /// the old mids come back.
@@ -138,11 +141,22 @@ pub(crate) struct Side {
     pub(crate) chan: Arc<Mutex<Option<ChannelId>>>,
     seen_cfg: Arc<Mutex<Option<(String, String)>>>,
     video_in: Arc<AtomicU64>,
+    hello_in: Arc<AtomicBool>,
 }
 
 /// Takes the client's `session-accept` as the answer of `jvb` and plays the
 /// bridge: the hello is answered, the client's frames are handed to the test.
-pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
+pub(crate) async fn serve_bridge(jvb: Jvb, accept: &str) -> Side {
+    play_bridge(jvb, accept, true).await
+}
+
+/// [`serve_bridge`] of a bridge that opens the channel and leaves the client's
+/// hello unanswered, until [`Side::say_hello`].
+pub(crate) async fn serve_silent_bridge(jvb: Jvb, accept: &str) -> Side {
+    play_bridge(jvb, accept, false).await
+}
+
+async fn play_bridge(mut jvb: Jvb, accept: &str, answers: bool) -> Side {
     let j = parse_stanza(accept).unwrap();
     let candidates: Vec<String> = j
         .contents
@@ -176,9 +190,10 @@ pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
     let (frames_tx, frames) = mpsc::unbounded_channel::<Message>();
     let seen_cfg: Arc<Mutex<Option<(String, String)>>> = Arc::default();
     let chan: Arc<Mutex<Option<ChannelId>>> = Arc::default();
+    let hello_in = Arc::new(AtomicBool::new(false));
     let (cc, ci, bp) = (seen_cfg.clone(), chan.clone(), jvb.peer.clone());
+    let greeted = hello_in.clone();
     tokio::spawn(async move {
-        let mut hello = false;
         while let Some(ev) = events.recv().await {
             match ev {
                 PeerEvent::ChannelOpen(id, label) if label == CHANNEL_LABEL => {
@@ -190,9 +205,10 @@ pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
                     let Ok(text) = std::str::from_utf8(&inb.data) else {
                         continue;
                     };
-                    if text == CLIENT_HELLO && !hello {
-                        hello = true;
-                        let _ = bp.write(inb.channel, false, br#"{"colibriClass":"ServerHello"}"#);
+                    if text == CLIENT_HELLO && !greeted.swap(true, Ordering::AcqRel) {
+                        if answers {
+                            let _ = bp.write(inb.channel, false, SERVER_HELLO);
+                        }
                     } else if let Some(m) = Message::parse(text) {
                         let _ = frames_tx.send(m);
                     }
@@ -207,10 +223,22 @@ pub(crate) async fn serve_bridge(mut jvb: Jvb, accept: &str) -> Side {
         chan,
         seen_cfg,
         video_in,
+        hello_in,
     }
 }
 
 impl Side {
+    /// Whether the client's hello arrived.
+    pub(crate) fn greeted(&self) -> bool {
+        self.hello_in.load(Ordering::Acquire)
+    }
+
+    /// The hello a silent bridge owes.
+    pub(crate) fn say_hello(&self) {
+        let id = self.chan.lock().unwrap().expect("the channel is open");
+        self.peer.write(id, false, SERVER_HELLO).unwrap();
+    }
+
     /// Reads the client's frames until one carries `want`.
     async fn expect_frame(&mut self, want: &[u8]) -> Vec<u8> {
         for _ in 0..100 {

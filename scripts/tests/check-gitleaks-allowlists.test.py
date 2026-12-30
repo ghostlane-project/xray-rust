@@ -46,6 +46,20 @@ class EvidenceAllowlists(unittest.TestCase):
         for path in outside:
             self.assertIn((path, "generic-api-key"), self.scan(outside))
 
+    def test_session_vector_exception_is_narrow(self):
+        # The room protocol's vectors: keys computed from the seeds 11.., 22.., 33.. and 44.. in the same file.
+        path = "olc/interop/vectors/session/v3_session.json"
+        vectors = json.loads((ROOT / path).read_text())
+        for seed, digit in (("client_private", "1"), ("server_private", "2"), ("identity_seed", "3"), ("room_key", "4")):
+            self.assertEqual(vectors[seed], digit * 64)
+        names = ("server_key", "client_to_server_key", "server_to_client_key")
+        reviewed = json.dumps({name: vectors[name] for name in names}, indent=2)
+        self.assertEqual(self.scan({path: reviewed}), set())
+        for name in names:
+            changed = json.dumps({name: hashlib.sha256(name.encode()).hexdigest()}, indent=2)
+            self.assertIn((path, "generic-api-key"), self.scan({path: changed}), name)
+        self.assertIn(("unreviewed.json", "generic-api-key"), self.scan({"unreviewed.json": reviewed}))
+
     def test_v0120_evidence_exceptions_are_narrow(self):
         base = "docs/device-results/2026-12-17-v0120-candidate/"
         feature = base + "performance-features/build-manifest.json"

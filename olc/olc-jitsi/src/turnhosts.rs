@@ -26,7 +26,8 @@ use olc_rtc::peer::PathKind;
 
 use crate::ice::IceServer;
 
-/// How long a relay pair may take to bring SCTP up (`relaySCTPDeadline`).
+/// How long a relay pair may take to bring SCTP up (`relaySCTPDeadline`), and
+/// how long the bridge may then take to answer over it.
 pub const RELAY_SCTP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The line (after `jitsi: `) written when ICE connected over a relay pair;
@@ -184,6 +185,18 @@ impl TurnRotation {
     }
 }
 
+/// What a stalled relay pair did (after `jitsi: `): the engine's words for one
+/// that never opened the bridge channel, our own for one that fell silent then.
+#[must_use]
+pub fn stalled_text(bridge_open: bool) -> String {
+    let secs = RELAY_SCTP_DEADLINE.as_secs();
+    if bridge_open {
+        format!("the relay pair opened the bridge channel and carried no answer for {secs}s")
+    } else {
+        format!("the relay pair carried no SCTP for {secs}s")
+    }
+}
+
 /// What the next attempt will do (`nextHostText`).
 #[must_use]
 pub fn next_host_text(skipped: usize, of: usize) -> String {
@@ -197,9 +210,10 @@ pub fn next_host_text(skipped: usize, of: usize) -> String {
 }
 
 /// One peer connection's try: the TURN host it was offered (`None` for
-/// none), whether its ICE ever connected, whether it has been blamed and
-/// whether its pair line was written. The ICE handling, the relay watch and
-/// the bridge wait of the attempt hold it, never the session's current one.
+/// none), whether its ICE ever connected, whether its bridge channel opened and
+/// was answered on, whether it has been blamed and whether its pair line was
+/// written. The ICE handling, the relay watch and the bridge wait of the attempt
+/// hold it, never the session's current one.
 #[derive(Debug)]
 pub struct Attempt {
     /// The TURN host the attempt was offered.
@@ -207,6 +221,8 @@ pub struct Attempt {
     blamed: AtomicBool,
     connected: AtomicBool,
     pair_logged: AtomicBool,
+    bridge_open: AtomicBool,
+    bridge_answered: AtomicBool,
 }
 
 impl Attempt {
@@ -218,6 +234,8 @@ impl Attempt {
             blamed: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             pair_logged: AtomicBool::new(false),
+            bridge_open: AtomicBool::new(false),
+            bridge_answered: AtomicBool::new(false),
         }
     }
 
@@ -241,6 +259,28 @@ impl Attempt {
     #[must_use]
     pub fn pair_logged(&self) -> bool {
         self.pair_logged.load(Ordering::Acquire)
+    }
+
+    /// The bridge channel opened.
+    pub fn mark_bridge_open(&self) {
+        self.bridge_open.store(true, Ordering::Release);
+    }
+
+    /// Whether the bridge channel opened.
+    #[must_use]
+    pub fn bridge_open(&self) -> bool {
+        self.bridge_open.load(Ordering::Acquire)
+    }
+
+    /// The bridge said its hello over the channel.
+    pub fn mark_bridge_answered(&self) {
+        self.bridge_answered.store(true, Ordering::Release);
+    }
+
+    /// Whether the bridge said its hello over the channel.
+    #[must_use]
+    pub fn bridge_answered(&self) -> bool {
+        self.bridge_answered.load(Ordering::Acquire)
     }
 }
 
@@ -266,28 +306,33 @@ pub trait RelayProbe: Sync {
     /// The bridge channel is open: the sign SCTP is up (str0m reports no
     /// SCTP state).
     fn bridge_open(&self) -> bool;
+    /// The bridge said its hello over the channel: the sign the pair carries.
+    /// A relay host can lose every packet once the channel is open.
+    fn bridge_answered(&self) -> bool;
 }
 
 /// How a relay watch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchEnd {
-    /// The bridge channel opened in time.
+    /// The bridge answered in time.
     BridgeUp,
-    /// The deadline passed with the bridge not open.
+    /// A deadline passed: the bridge channel did not open, or the bridge did
+    /// not answer over it.
     Stalled,
     /// The attempt ended first.
     Ended,
 }
 
 /// Whether the pair a signal session's ICE connected over is watched: a
-/// relay pair, of a signal session, whose bridge is not open yet.
+/// relay pair, of a signal session, whose bridge has not answered yet.
 #[must_use]
-pub fn watches(path: Option<PathKind>, signal_session: bool, bridge_open: bool) -> bool {
-    path == Some(PathKind::Relay) && signal_session && !bridge_open
+pub fn watches(path: Option<PathKind>, signal_session: bool, bridge_answered: bool) -> bool {
+    path == Some(PathKind::Relay) && signal_session && !bridge_answered
 }
 
-/// Waits for the bridge channel of a relay pair for `deadline`: how it ended.
-/// The bridge is looked at every [`PATH_POLL`]; `ended` is the attempt's end.
+/// Waits for the bridge over a relay pair: `deadline` for its channel to open,
+/// and as long again, from there, for its hello. How it ended. The bridge is
+/// looked at every [`PATH_POLL`]; `ended` is the attempt's end.
 pub async fn watch_relay_pair(
     p: &dyn RelayProbe,
     deadline: Duration,
@@ -296,15 +341,25 @@ pub async fn watch_relay_pair(
     let limit = tokio::time::sleep(deadline);
     tokio::pin!(limit);
     tokio::pin!(ended);
+    let mut open = false;
     loop {
-        if p.bridge_open() {
+        if p.bridge_answered() {
             return WatchEnd::BridgeUp;
+        }
+        if !open && p.bridge_open() {
+            open = true;
+            limit.as_mut().reset(tokio::time::Instant::now() + deadline);
         }
         tokio::select! {
             biased;
             () = &mut ended => return WatchEnd::Ended,
             () = &mut limit => {
-                return if p.bridge_open() { WatchEnd::BridgeUp } else { WatchEnd::Stalled };
+                if p.bridge_answered() {
+                    return WatchEnd::BridgeUp;
+                }
+                if open || !p.bridge_open() {
+                    return WatchEnd::Stalled;
+                }
             }
             () = tokio::time::sleep(PATH_POLL) => {}
         }
@@ -555,7 +610,8 @@ mod tests {
 
     struct Probe {
         path: Option<PathKind>,
-        bridge_after: Option<Duration>,
+        open_after: Option<Duration>,
+        answer_after: Option<Duration>,
         born: tokio::time::Instant,
     }
 
@@ -564,14 +620,19 @@ mod tests {
             self.path
         }
         fn bridge_open(&self) -> bool {
-            self.bridge_after.is_some_and(|d| self.born.elapsed() >= d)
+            self.open_after.is_some_and(|d| self.born.elapsed() >= d)
+        }
+        fn bridge_answered(&self) -> bool {
+            self.answer_after.is_some_and(|d| self.born.elapsed() >= d)
         }
     }
 
+    /// A bridge that answers as soon as its channel is open.
     fn probe(path: Option<PathKind>, bridge_after: Option<Duration>) -> Probe {
         Probe {
             path,
-            bridge_after,
+            open_after: bridge_after,
+            answer_after: bridge_after,
             born: tokio::time::Instant::now(),
         }
     }
@@ -581,7 +642,7 @@ mod tests {
         let rot = Mutex::new(TurnRotation::new());
         let a = Attempt::new(rot.lock().unwrap().offer(&list()).1);
         let p = probe(Some(PathKind::Relay), None);
-        assert!(watches(p.path(), true, p.bridge_open()));
+        assert!(watches(p.path(), true, p.bridge_answered()));
         let start = tokio::time::Instant::now();
         let end = watch_relay_pair(&p, RELAY_SCTP_DEADLINE, std::future::pending()).await;
         assert_eq!(end, WatchEnd::Stalled);
@@ -590,8 +651,8 @@ mod tests {
         let (skipped, of) = blame(&rot, &a).unwrap();
         assert_eq!(
             format!(
-                "the relay pair carried no SCTP for {}s - {}",
-                RELAY_SCTP_DEADLINE.as_secs(),
+                "{} - {}",
+                stalled_text(p.bridge_open()),
                 next_host_text(skipped, of)
             ),
             "the relay pair carried no SCTP for 5s - another TURN host next attempt (1 of 3 left out)"
@@ -612,12 +673,45 @@ mod tests {
         assert_eq!(end, WatchEnd::Ended);
     }
 
+    /// A relay host that loses everything once the channel is open is left as
+    /// one that never carried a thing.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_pair_that_falls_silent_after_the_channel_opened_is_stalled_too() {
+        let p = Probe {
+            answer_after: None,
+            ..probe(Some(PathKind::Relay), Some(Duration::from_secs(1)))
+        };
+        let start = tokio::time::Instant::now();
+        let end = watch_relay_pair(&p, RELAY_SCTP_DEADLINE, std::future::pending()).await;
+        assert_eq!(end, WatchEnd::Stalled);
+        let took = start.elapsed();
+        let from = Duration::from_secs(1) + RELAY_SCTP_DEADLINE;
+        assert!(took >= from && took <= from + PATH_POLL, "{took:?}");
+        assert_eq!(
+            stalled_text(p.bridge_open()),
+            "the relay pair opened the bridge channel and carried no answer for 5s"
+        );
+    }
+
+    /// The answer has the deadline to itself: a slow path that took most of
+    /// the first one to open the channel is not blamed for that.
+    #[tokio::test(start_paused = true)]
+    async fn the_bridge_s_answer_has_a_deadline_of_its_own() {
+        let p = Probe {
+            answer_after: Some(Duration::from_secs(9)),
+            ..probe(Some(PathKind::Relay), Some(Duration::from_millis(4_990)))
+        };
+        let end = watch_relay_pair(&p, RELAY_SCTP_DEADLINE, std::future::pending()).await;
+        assert_eq!(end, WatchEnd::BridgeUp);
+        assert!(p.born.elapsed() >= Duration::from_secs(9));
+    }
+
     #[test]
     fn a_direct_pair_is_not_watched() {
         assert!(!watches(Some(PathKind::DirectUdp), true, false));
         assert!(!watches(Some(PathKind::Tcp), true, false));
         assert!(!watches(None, true, false));
-        // A plain session is never watched, nor a bridge already open.
+        // A plain session is never watched, nor a bridge that has answered.
         assert!(!watches(Some(PathKind::Relay), false, false));
         assert!(!watches(Some(PathKind::Relay), true, true));
         assert!(watches(Some(PathKind::Relay), true, false));

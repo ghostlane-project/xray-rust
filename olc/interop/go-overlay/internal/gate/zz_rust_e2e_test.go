@@ -101,6 +101,17 @@ func (e *e2eEnv) room(key string) (string, Endpoint) {
 		Key: key, DNS: defaultDNS}
 }
 
+// proven is ep with a server identity of its own, and its public half for the
+// client.
+func (e *e2eEnv) proven(ep Endpoint) Endpoint {
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ep.Identity, ep.ServerKey = identity, serverKey
+	return ep
+}
+
 func (e *e2eEnv) key() string {
 	k, err := NewKey()
 	if err != nil {
@@ -192,6 +203,27 @@ func (e *e2eEnv) serverOn(engineName string, ep Endpoint, ring []string, allowPr
 	return stop
 }
 
+// start starts the Rust client on ep and leaves the waiting to the caller.
+func (e *e2eEnv) start(ep Endpoint) *rustChild {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), childLifetime)
+	e.t.Cleanup(cancel)
+	child, err := startRust(ctx, *gateRustBin, ep, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { child.halt(stopBudget, nil) })
+	return child
+}
+
+// waitServerLog waits until the server whose log is at path has written want.
+func (e *e2eEnv) waitServerLog(path, want string, within time.Duration) {
+	e.t.Helper()
+	if err := waitForLine(path, want, within, nil); err != nil {
+		e.t.Fatalf("the server has not said %q: %v", want, err)
+	}
+}
+
 // client starts the Rust client on ep and waits for its SOCKS address.
 func (e *e2eEnv) client(ep Endpoint, extra func(*rustConfig)) (string, *rustChild) {
 	e.t.Helper()
@@ -236,7 +268,7 @@ type goPeersClient struct{ cli cliClient }
 func (g goPeersClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: "none", Engine: interoppipe.PeersName, URL: ep.Room,
-		KeyHex: ep.Key, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		KeyHex: ep.Key, ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
 	}
 	c := g.cli
 	c.run = func(ctx context.Context, _ client.Config, onReady func(addr string)) error {
@@ -573,6 +605,54 @@ func TestRustE2E(t *testing.T) {
 		if log.Count("SOCKS5 server listening on ") != 1 {
 			t.Fatalf("only the ring's key may listen:\n%s", tail(log.Text(), 20))
 		}
+	})
+
+	// Another holder of the room key is in the room first and answers every
+	// hello. A client told the server's public key takes no session from it:
+	// it listens once its own server has come, and is served by that one with
+	// the other still in the room.
+	t.Run("server key: another server answers first", func(t *testing.T) {
+		env.t = t
+		_, ep := env.room(env.key())
+		other, own := env.proven(ep), env.proven(ep)
+		defer env.server(other, []string{ep.Key}, true)()
+		otherLog := env.serverLog
+		child := env.start(own)
+		env.waitServerLog(otherLog, "session opened", startBudget)
+		select {
+		case addr := <-child.ready:
+			t.Fatalf("a client told its server's key listens on %s behind another server", addr)
+		case <-time.After(2 * time.Second):
+		}
+		defer env.server(own, []string{ep.Key}, true)()
+		ownLog := env.serverLog
+		select {
+		case addr := <-child.ready:
+			env.pullSoon(addr, 10*time.Second)
+		case <-child.exited:
+			t.Fatalf("the client ended with its server in the room: %v", child.err)
+		case <-time.After(startBudget):
+			t.Fatalf("not served within %s of its server's coming", startBudget)
+		}
+		env.waitServerLog(ownLog, "session opened", time.Second)
+	})
+
+	// Nobody in the room proves the key the client was told: it says so and
+	// ends, without ever listening.
+	t.Run("server key: nobody proves it", func(t *testing.T) {
+		env.t = t
+		_, ep := env.room(env.key())
+		defer env.server(env.proven(ep), []string{ep.Key}, true)()
+		log := capture.Begin()
+		child := env.start(env.proven(ep))
+		select {
+		case addr := <-child.ready:
+			t.Fatalf("a server that did not prove itself was taken, the client listens on %s", addr)
+		case <-child.exited:
+		case <-time.After(startBudget):
+			t.Fatalf("the client neither listened nor gave up within %s", startBudget)
+		}
+		waitLog(t, log, "did not prove itself", 1, 5*time.Second)
 	})
 
 	t.Run("reconnects", func(t *testing.T) {

@@ -26,11 +26,11 @@ use std::time::Instant;
 
 use olc_muxconn::conn::inbound_capacity;
 use olc_muxconn::{
-    DecryptStats, Features, Push, Receiver, Sender, Stats, DECRYPT_LOG_INTERVAL,
+    DecryptStats, Features, LinkKeys, Push, Receiver, Sender, Stats, DECRYPT_LOG_INTERVAL,
     WRITE_READY_TIMEOUT,
 };
 use olc_net::link::{DataSink, OpenedFuture, SinkFuture};
-use olc_wire::record::{KeySet, Lane as RecordLane};
+use olc_wire::record::Lane as RecordLane;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -61,6 +61,10 @@ struct State {
     tx: Sender,
     /// The sealed record waiting for the sender task; `None` when free.
     out: Option<Vec<u8>>,
+    /// The farewell that goes ahead of `out`, when `out` opens a stream.
+    bye: Option<Vec<u8>>,
+    /// The switch marker waits to go.
+    mark: bool,
     /// The buffer the next record is copied into (the one the task gave
     /// back).
     spare: Vec<u8>,
@@ -79,7 +83,7 @@ impl PlaneLane {
     #[must_use]
     pub fn new(
         link: Arc<Vp8Link>,
-        keys: Arc<KeySet>,
+        keys: Arc<LinkKeys>,
         features: &Features,
         kind: RecordLane,
     ) -> (Arc<PlaneLane>, PlaneIo) {
@@ -97,6 +101,8 @@ impl PlaneLane {
                 rx,
                 tx: Sender::new(keys, kind, features.max_frame()),
                 out: None,
+                bye: None,
+                mark: false,
                 spare: Vec::new(),
                 read_waker: None,
                 write_waker: None,
@@ -120,6 +126,13 @@ impl PlaneLane {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the peer this side has switched to the session's keys; nothing
+    /// without one.
+    pub(crate) fn mark(&self) {
+        self.lock().mark = true;
+        self.kick.notify_one();
     }
 
     fn control(&self) -> bool {
@@ -266,16 +279,31 @@ fn note_decrypt_failure(st: &mut State, stats: &Stats, size: usize, err: &impl s
 
 /// Sends each sealed record as one message on the lane's plane.
 async fn send_loop(lane: Arc<PlaneLane>) {
+    let send = |record: Vec<u8>| {
+        let lane = &lane;
+        async move {
+            let sent = if lane.control() {
+                lane.link.control_send(&record).await
+            } else {
+                lane.link.send(&record).await
+            };
+            sent.map(|()| record)
+        }
+    };
     loop {
-        let record = loop {
+        let (bye, record) = loop {
             let kicked = lane.kick.notified();
             {
                 let mut st = lane.lock();
                 if st.closed {
                     return;
                 }
+                if st.mark {
+                    st.mark = false;
+                    break (None, None);
+                }
                 if let Some(r) = st.out.take() {
-                    break r;
+                    break (st.bye.take(), Some(r));
                 }
             }
             kicked.await;
@@ -285,16 +313,28 @@ async fn send_loop(lane: Arc<PlaneLane>) {
         if let Some(w) = w {
             w.wake();
         }
-        let sent = if lane.control() {
-            lane.link.control_send(&record).await
-        } else {
-            lane.link.send(&record).await
-        };
-        if let Err(e) = sent {
+        let failed = |e: &dyn std::fmt::Display| {
             crate::debug!("muxconn: send: {e}");
             lane.fail(io::ErrorKind::BrokenPipe);
-            return;
+        };
+        let Some(record) = record else {
+            let marker = lane.lock().tx.keys().marker(lane.kind);
+            if let Some(marker) = marker {
+                if let Err(e) = send(marker).await {
+                    return failed(&e);
+                }
+            }
+            continue;
+        };
+        if let Some(bye) = bye {
+            if let Err(e) = send(bye).await {
+                return failed(&e);
+            }
         }
+        let record = match send(record).await {
+            Ok(record) => record,
+            Err(e) => return failed(&e),
+        };
         let w = {
             let mut st = lane.lock();
             if st.spare.capacity() < record.capacity() {
@@ -403,6 +443,7 @@ impl AsyncWrite for PlaneIo {
             st.write_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        st.bye = st.tx.keys().farewell(lane.kind, frame);
         let mut out = std::mem::take(&mut st.spare);
         match st.tx.seal(frame) {
             Ok(record) => {
@@ -444,6 +485,18 @@ pub enum SessLane {
 }
 
 impl SessLane {
+    /// Sends the switch marker on every lane ([`olc_muxconn::LinkKeys`]);
+    /// nothing without a session's keys.
+    pub(crate) fn mark(&self) {
+        match self {
+            Self::Batched(l) => l.mark(),
+            Self::Planes { data, control } => {
+                data.mark();
+                control.mark();
+            }
+        }
+    }
+
     /// What the peer has sent in stream payload: the data lane's.
     pub fn payload_bytes(&self) -> u64 {
         match self {

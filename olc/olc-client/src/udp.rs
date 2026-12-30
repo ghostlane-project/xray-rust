@@ -1054,7 +1054,8 @@ impl Inner {
         if self.cfg.udp_disabled {
             return;
         }
-        let wire = match self.keys.open_in_place(RecordLane::Udp, record) {
+        let keys = self.join_keys();
+        let wire = match keys.open_in_place(RecordLane::Udp, record) {
             Ok(w) => w,
             Err(e) => {
                 crate::debug!("drop udp datagram decrypt failed: {e}");

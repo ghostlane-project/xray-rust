@@ -597,8 +597,10 @@ mod tests {
         use olc_wire::record::{KeySet, Lane as RecordLane, Role};
         bounded(async {
             let r = run(Carrier::Vp8, false);
-            let client = Arc::new(KeySet::new(&[7; 32], Role::Client).unwrap());
-            let server = Arc::new(KeySet::new(&[7; 32], Role::Server).unwrap());
+            let client =
+                olc_muxconn::LinkKeys::room(Arc::new(KeySet::new(&[7; 32], Role::Client).unwrap()));
+            let server =
+                olc_muxconn::LinkKeys::room(Arc::new(KeySet::new(&[7; 32], Role::Server).unwrap()));
             let features = olc_muxconn::Features {
                 max_payload_size: MAX_PAYLOAD_SIZE,
                 write_interval: Duration::ZERO,

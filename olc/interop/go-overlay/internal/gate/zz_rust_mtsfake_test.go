@@ -255,9 +255,13 @@ func (t *MTSFakeTarget) Open(ctx context.Context, p Pair, dir string, opt OpenOp
 	if err != nil {
 		return Endpoint{}, nil, err
 	}
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
 	room := t.hub.Open()
 	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: room.Link(), Channel: channel, Key: key,
-		DNS: defaultDNS, VP8FPS: appVP8FPS, VP8Batch: appVP8Batch}
+		Identity: identity, ServerKey: serverKey, DNS: defaultDNS, VP8FPS: appVP8FPS, VP8Batch: appVP8Batch}
 	t.mu.Lock()
 	t.rooms[ep.Room] = &mtsRoom{room: room}
 	t.mu.Unlock()
@@ -303,7 +307,7 @@ func mtsServerConfig(ep Endpoint, g mtslinkfake.Guest) string {
 		"mode: srv", "auth: { provider: none }",
 		"engine: { name: " + engineMTSLink + ", url: " + strconv.Quote(g.URL) + ", token: " + strconv.Quote(g.Token) + " }",
 		"room: { channel: " + strconv.Quote(ep.Channel) + " }",
-		"crypto: { key: " + strconv.Quote(ep.Key) + " }",
+		cryptoLine(ep.Key, "identity", ep.Identity),
 		"net: { transport: " + ep.Transport + ", dns: " + strconv.Quote(ep.DNS) + " }",
 		fmt.Sprintf("vp8: { fps: %d, batch_size: %d }", ep.VP8FPS, ep.VP8Batch),
 		"udp: { enabled: true }", "debug: true",
@@ -351,7 +355,8 @@ func (g goMTSClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 	}
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: "none", Engine: engineMTSLink, URL: guest.URL, Token: guest.Token,
-		ChannelID: ep.Channel, KeyHex: ep.Key, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		ChannelID: ep.Channel, KeyHex: ep.Key, ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS,
+		DeviceID:         "gate-cli",
 		TransportOptions: client.VP8Options{FPS: ep.VP8FPS, BatchSize: ep.VP8Batch},
 	}
 	c := g.cli

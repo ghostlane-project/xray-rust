@@ -388,7 +388,7 @@ fn read_replies(
             return (Err(e.into()), skipped);
         }
         match handshake::parse_reply(&buf, challenge) {
-            Ok(Reply::NotOurs) => skipped += 1,
+            Ok(Reply::NotOurs | Reply::PassedOver(_)) => skipped += 1,
             Ok(Reply::Welcome(w)) => return (Ok(w), skipped),
             Err(e) => return (Err(e), skipped),
         }

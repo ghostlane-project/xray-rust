@@ -112,7 +112,12 @@ func (t *InteropTarget) Open(ctx context.Context, p Pair, dir string, opt OpenOp
 	if err != nil {
 		return Endpoint{}, nil, err
 	}
-	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: t.hub.URL("gate-" + room), Key: key, DNS: defaultDNS}
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
+	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: t.hub.URL("gate-" + room), Key: key, DNS: defaultDNS,
+		Identity: identity, ServerKey: serverKey}
 	stop, err := t.startServer(ctx, ep, []string{key}, dir, opt)
 	if err != nil {
 		return Endpoint{}, nil, err
@@ -148,9 +153,9 @@ func interopServerConfig(ep Endpoint, ring []string) string {
 	for _, k := range ring {
 		keys = append(keys, strconv.Quote(k))
 	}
-	crypto := "crypto: { keys: [" + strings.Join(keys, ", ") + "] }"
-	if len(ring) == 1 {
-		crypto = "crypto: { key: " + strconv.Quote(ring[0]) + " }"
+	crypto := cryptoLine(ring[0], "identity", ep.Identity)
+	if len(ring) > 1 {
+		crypto = strings.Replace(crypto, "key: "+keys[0], "keys: ["+strings.Join(keys, ", ")+"]", 1)
 	}
 	return strings.Join([]string{
 		"mode: srv", "auth: { provider: none }",
@@ -167,8 +172,11 @@ type rustConfig struct {
 	// failover e2e, zz_rust_e2e_test.go); none runs the one room.
 	Rooms []string `json:"rooms,omitempty"`
 
-	URL       string `json:"url"`
-	Key       string `json:"key"`
+	URL string `json:"url"`
+	Key string `json:"key"`
+	// ServerKey is the public half of the identity the server proves; empty
+	// takes any member of the room that holds Key.
+	ServerKey string `json:"server_key,omitempty"`
 	Transport string `json:"transport"`
 	DNS       string `json:"dns"`
 	Socks     string `json:"socks"`
@@ -315,6 +323,12 @@ type rustChild struct {
 	overBOSH atomic.Bool
 }
 
+// rustConfigOf is what the client is run on: the endpoint whole.
+func rustConfigOf(ep Endpoint) rustConfig {
+	return rustConfig{URL: ep.Room, Key: ep.Key, ServerKey: ep.ServerKey, Transport: ep.Transport, DNS: ep.DNS,
+		Socks: "127.0.0.1:0", DeviceID: "gate-rust", Channel: ep.Channel, VP8FPS: ep.VP8FPS, VP8Batch: ep.VP8Batch}
+}
+
 func startRust(ctx context.Context, bin string, ep Endpoint, extra func(*rustConfig)) (*rustChild, error) {
 	if bin == "" {
 		return nil, errors.New("rust client: no binary: pass -olcrtc.gate-rust-bin or OLCRTC_GATE_RUST_BIN")
@@ -323,8 +337,7 @@ func startRust(ctx context.Context, bin string, ep Endpoint, extra func(*rustCon
 	if err != nil {
 		return nil, fmt.Errorf("rust client: %w", err)
 	}
-	cfg := rustConfig{URL: ep.Room, Key: ep.Key, Transport: ep.Transport, DNS: ep.DNS, Socks: "127.0.0.1:0",
-		DeviceID: "gate-rust", Channel: ep.Channel, VP8FPS: ep.VP8FPS, VP8Batch: ep.VP8Batch}
+	cfg := rustConfigOf(ep)
 	if extra != nil {
 		extra(&cfg)
 	}
@@ -538,7 +551,7 @@ func (goInteropClient) Name() string { return cliFlavour }
 func (g goInteropClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: "none", Engine: interoppipe.Name, URL: ep.Room,
-		KeyHex: ep.Key, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		KeyHex: ep.Key, ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
 	}
 	c := g.cli
 	c.run = func(ctx context.Context, _ client.Config, onReady func(addr string)) error {

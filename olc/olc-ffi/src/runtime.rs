@@ -270,6 +270,12 @@ async fn run_generation(shared: Arc<Shared>, gen: Arc<Generation>) {
                 |room, end_on_empty_room| {
                     let mut cfg = gen.cfg.clone();
                     cfg.url.clone_from(&room);
+                    // Read now, not at the start: the list may have changed.
+                    shared
+                        .lock()
+                        .defaults
+                        .server_key_for(&room)
+                        .clone_into(&mut cfg.server_key);
                     cfg.device_id.clone_from(&device_id);
                     cfg.end_on_empty_room = end_on_empty_room;
                     let on_ready: Box<dyn FnOnce(SocketAddr) + Send> = {
@@ -481,6 +487,45 @@ impl OlcrtcRuntime {
     pub fn set_key(&self, key_hex: String) -> Result<(), OlcrtcError> {
         config::validate_key(&key_hex)?;
         self.set(|d| d.key_hex = key_hex);
+        Ok(())
+    }
+
+    /// The server's public key, 64 hex digits, as the location's link names
+    /// it: only its holder is then taken for the server. Empty for a link
+    /// that names none. Settings persist, so a host sets it on every start;
+    /// it also forgets the rooms' own keys.
+    ///
+    /// # Errors
+    /// Neither empty nor 64 hex digits.
+    pub fn set_server_key(&self, server_key_hex: String) -> Result<(), OlcrtcError> {
+        config::validate_server_key(&server_key_hex)?;
+        self.set(|d| {
+            d.server_key = server_key_hex;
+            d.room_server_keys.clear();
+        });
+        Ok(())
+    }
+
+    /// The server's public key for one room of the list, where it is not
+    /// the one [`Self::set_server_key`] gave; empty pins nothing in that
+    /// room. Read at every hop, as the room list is.
+    ///
+    /// # Errors
+    /// An empty room, or a key that is neither empty nor 64 hex digits.
+    pub fn set_room_server_key(
+        &self,
+        room: String,
+        server_key_hex: String,
+    ) -> Result<(), OlcrtcError> {
+        let room = room.trim();
+        if room.is_empty() {
+            return Err(invalid("room is required"));
+        }
+        config::validate_server_key(&server_key_hex)?;
+        let room = room.to_owned();
+        self.set(|d| {
+            d.room_server_keys.insert(room, server_key_hex);
+        });
         Ok(())
     }
 

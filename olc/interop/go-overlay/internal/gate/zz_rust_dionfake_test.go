@@ -150,9 +150,13 @@ func (t *DionFakeTarget) Open(ctx context.Context, p Pair, dir string, opt OpenO
 	if err != nil {
 		return Endpoint{}, nil, err
 	}
+	identity, serverKey, err := NewIdentity()
+	if err != nil {
+		return Endpoint{}, nil, err
+	}
 	room := t.hub.Open()
 	ep := Endpoint{Provider: p.Provider, Transport: p.Transport, Room: room.Link(), Channel: channel, Key: key,
-		DNS: defaultDNS, VP8FPS: appVP8FPS, VP8Batch: appVP8Batch}
+		Identity: identity, ServerKey: serverKey, DNS: defaultDNS, VP8FPS: appVP8FPS, VP8Batch: appVP8Batch}
 	t.mu.Lock()
 	t.rooms[ep.Room] = &dionRoom{room: room}
 	t.mu.Unlock()
@@ -195,7 +199,7 @@ func dionServerConfig(ep Endpoint, room *dionfake.Room) string {
 	return strings.Join([]string{
 		"mode: srv", "auth: { provider: " + providerDionFake + " }",
 		"room: { id: " + strconv.Quote(room.ProviderLink()) + ", channel: " + strconv.Quote(ep.Channel) + " }",
-		"crypto: { key: " + strconv.Quote(ep.Key) + " }",
+		cryptoLine(ep.Key, "identity", ep.Identity),
 		"net: { transport: " + ep.Transport + ", dns: " + strconv.Quote(ep.DNS) + " }",
 		fmt.Sprintf("vp8: { fps: %d, batch_size: %d }", ep.VP8FPS, ep.VP8Batch),
 		"udp: { enabled: true }", "debug: true",

@@ -470,7 +470,7 @@ func (goJitsiClient) Name() string { return cliFlavour }
 func (g goJitsiClient) Start(ctx context.Context, ep Endpoint) (*Tunnel, error) {
 	cfg := client.Config{
 		Transport: ep.Transport, Provider: providerJitsi, RoomURL: ep.Room, ChannelID: ep.Channel, KeyHex: ep.Key,
-		LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
+		ServerKey: ep.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: ep.DNS, DeviceID: "gate-cli",
 	}
 	c := g.cli
 	c.run = func(ctx context.Context, _ client.Config, onReady func(addr string)) error {

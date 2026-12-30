@@ -11,6 +11,8 @@
 //!   "transport": "datachannel",
 //!   "rooms": ["tcp://hub.example:7000/name"],
 //!   "key": "<64 hex digits>",
+//!   "server_key": "<64 hex digits>",
+//!   "room_server_keys": {"tcp://hub.example:7000/other": "<64 hex digits>"},
 //!   "device_id": "...",
 //!   "dns": "192.0.2.53:53",
 //!   "socks": {"port": 0, "user": "...", "password": "..."},
@@ -35,6 +37,10 @@
 //! `olc-check` and `olc-ping` another, so neither puts the tunnel out. Left
 //! out, every run is a new guest. Every other field is the setter of the same name and
 //! keeps the runtime's default when absent. A field not listed is refused.
+//!
+//! `server_key` is the server's public key as the location's link names it:
+//! only its holder is then taken for the server. `room_server_keys` names it
+//! for the rooms of `rooms` whose server is another one. Both are optional.
 //!
 //! The room's sockets go through the session's way out (`bind`): olc-net's
 //! protector is the escape's [`Escape::bind`](crate::escape::Escape::bind),
@@ -164,6 +170,8 @@ mod carried {
         "transport",
         "rooms",
         "key",
+        "server_key",
+        "room_server_keys",
         "device_id",
         "dns",
         "socks",
@@ -190,6 +198,8 @@ mod carried {
         transport: String,
         rooms: Vec<String>,
         key: String,
+        server_key: Option<String>,
+        room_server_keys: BTreeMap<String, String>,
         device_id: Option<String>,
         dns: Option<String>,
         socks_port: u16,
@@ -425,6 +435,34 @@ mod carried {
             found.error("$.key", "must be 64 hex digits (32 bytes)");
         }
 
+        let is_key = |key: &str| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+        let server_key = text(half, "server_key", &mut found);
+        if server_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty() && !is_key(key))
+        {
+            found.error("$.server_key", "must be 64 hex digits (32 bytes)");
+        }
+        // No finding names a room: a room's reference can be a secret.
+        let mut room_server_keys = BTreeMap::new();
+        match half.get("room_server_keys") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(members)) => {
+                for (room, key) in members {
+                    match key.as_str().filter(|key| key.is_empty() || is_key(key)) {
+                        Some(key) if !room.trim().is_empty() => {
+                            room_server_keys.insert(room.trim().to_owned(), key.to_owned());
+                        }
+                        _ => found.error(
+                            "$.room_server_keys",
+                            "each member is a room and 64 hex digits",
+                        ),
+                    }
+                }
+            }
+            Some(_) => found.error("$.room_server_keys", "must be an object of rooms and keys"),
+        }
+
         let (mut socks_port, mut socks_user, mut socks_password) =
             (0, String::new(), String::new());
         if let Some(socks) = object(half, "socks", &["port", "user", "password"], &mut found) {
@@ -519,6 +557,8 @@ mod carried {
             transport,
             rooms,
             key,
+            server_key,
+            room_server_keys,
             device_id,
             dns,
             socks_port,
@@ -601,6 +641,15 @@ mod carried {
                 "must be 64 hex digits (32 bytes)".to_owned(),
             )
         })?;
+        // Set on every start, empty included: the runtime keeps settings.
+        runtime
+            .set_server_key(half.server_key.clone().unwrap_or_default())
+            .map_err(at("$.server_key"))?;
+        for (room, key) in &half.room_server_keys {
+            runtime
+                .set_room_server_key(room.clone(), key.clone())
+                .map_err(at("$.room_server_keys"))?;
+        }
         if let Some(dns) = &half.dns {
             runtime.set_dns(dns.clone()).map_err(at("$.dns"))?;
         }
@@ -1126,6 +1175,47 @@ mod carried {
             assert!(refused.iter().all(
                 |found| !found.message.contains("acme") && !found.message.contains("abcd1234")
             ));
+        }
+
+        /// The server's public key, the common one and a room's own, and a
+        /// refusal that quotes neither a key nor a room.
+        #[test]
+        fn a_server_key_is_64_hex_digits_common_or_by_room() {
+            let room = |server_key: Value, rooms: Value| {
+                json!({
+                    "provider": "none",
+                    "rooms": ["tcp://127.0.0.1:1/secretname"],
+                    "key": "6b".repeat(32),
+                    "server_key": server_key,
+                    "room_server_keys": rooms,
+                })
+            };
+            let errors = |spec: Value| {
+                check(&spec)
+                    .into_iter()
+                    .filter(|found| found.severity == Severity::Error)
+                    .collect::<Vec<_>>()
+            };
+            let key = "1a".repeat(32);
+            assert!(errors(room(
+                json!(key),
+                json!({"tcp://127.0.0.1:1/secretname": key})
+            ))
+            .is_empty());
+            assert!(errors(room(json!(""), Value::Null)).is_empty());
+            for (bad, path) in [
+                (room(json!("abc"), Value::Null), "$.server_key"),
+                (
+                    room(json!(key), json!({"tcp://127.0.0.1:1/secretname": "zz"})),
+                    "$.room_server_keys",
+                ),
+            ] {
+                let found = errors(bad);
+                assert!(found.iter().any(|f| f.path.as_deref() == Some(path)));
+                assert!(found
+                    .iter()
+                    .all(|f| !f.message.contains("secretname") && !f.message.contains("abc")));
+            }
         }
 
         /// `guest_store` reaches the store when a room is made ready to be

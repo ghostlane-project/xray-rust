@@ -33,10 +33,10 @@ use std::time::Instant;
 
 use olc_muxconn::conn::inbound_capacity;
 use olc_muxconn::{
-    Append, Batcher, DecryptStats, Features, Push, Receiver, Stats, Turn, DECRYPT_LOG_INTERVAL,
-    WRITE_READY_TIMEOUT,
+    Append, Batcher, DecryptStats, Features, LinkKeys, Push, Receiver, Stats, Turn,
+    DECRYPT_LOG_INTERVAL, WRITE_READY_TIMEOUT,
 };
-use olc_wire::record::{KeySet, Lane as RecordLane};
+use olc_wire::record::Lane as RecordLane;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
@@ -61,7 +61,7 @@ pub enum LaneError {
 /// One data lane: the half the link pushes into and the flusher sends from.
 #[derive(Debug)]
 pub struct Lane {
-    keys: Arc<KeySet>,
+    keys: Arc<LinkKeys>,
     link: Link,
     stats: Arc<Stats>,
     st: Mutex<State>,
@@ -78,6 +78,8 @@ struct State {
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
     closed: bool,
+    /// The switch marker waits to go.
+    mark: bool,
     /// What every write reports once the flusher gave up (`batcher.err`).
     failed: Option<(io::ErrorKind, String)>,
     decrypt_logged_at: Option<Instant>,
@@ -96,7 +98,7 @@ impl Lane {
     /// [`LaneError::NoBatching`].
     pub fn new(
         link: Link,
-        keys: Arc<KeySet>,
+        keys: Arc<LinkKeys>,
         features: &Features,
     ) -> Result<(Arc<Lane>, LaneIo), LaneError> {
         let batch = Batcher::new(features, features.max_frame()).ok_or(LaneError::NoBatching)?;
@@ -116,6 +118,7 @@ impl Lane {
                 read_waker: None,
                 write_waker: None,
                 closed: false,
+                mark: false,
                 failed: None,
                 decrypt_logged_at: None,
                 decrypt_logged: 0,
@@ -185,6 +188,13 @@ impl Lane {
             w.wake();
         }
         self.space.notify_one();
+        self.kick.notify_one();
+    }
+
+    /// Tells the peer this side has switched to the session's keys; nothing
+    /// without one.
+    pub(crate) fn mark(&self) {
+        self.lock().mark = true;
         self.kick.notify_one();
     }
 
@@ -290,6 +300,10 @@ async fn flush(lane: Arc<Lane>) {
                 if st.closed {
                     return;
                 }
+                if st.mark {
+                    st.mark = false;
+                    break None;
+                }
                 if st.batch.pending_len() == 0 {
                     None
                 } else {
@@ -301,7 +315,7 @@ async fn flush(lane: Arc<Lane>) {
                             if let Some(w) = w {
                                 w.wake();
                             }
-                            break batch;
+                            break Some(batch);
                         }
                         Turn::At(at) => Some(at),
                     }
@@ -317,6 +331,7 @@ async fn flush(lane: Arc<Lane>) {
                 }
             }
         };
+        // `None` is the switch marker's turn.
         // `writeRecord` (conn.go:731-743): `awaitLink`, whose wait that runs
         // out marks the lane stalled (conn.go:751-758), then the seal and
         // the send. What fails it fails the batcher, and the flusher ends
@@ -328,19 +343,35 @@ async fn flush(lane: Arc<Lane>) {
             return;
         }
         lane.stats.note_write_ready();
-        let sent = match batch.seal(&lane.keys, RecordLane::Data) {
-            Ok(record) => lane
-                .link
-                .send(record)
-                .await
-                .map_err(|e| io::Error::new(e.kind(), format!("send: {e}"))),
-            Err(e) => Err(io::Error::other(format!("encrypt: {e}"))),
+        let send_error = |e: io::Error| io::Error::new(e.kind(), format!("send: {e}"));
+        let sent = match batch.as_mut() {
+            None => match lane.keys.marker(RecordLane::Data) {
+                Some(marker) => lane.link.send(&marker).await.map_err(send_error),
+                None => Ok(()),
+            },
+            Some(batch) => {
+                // Ahead of a stream open, the farewell to the session before.
+                let bye = lane.keys.farewell(RecordLane::Data, batch.frames());
+                let said = match &bye {
+                    Some(bye) => lane.link.send(bye).await.map_err(send_error),
+                    None => Ok(()),
+                };
+                match said.and_then(|()| {
+                    batch
+                        .seal(lane.keys.sending(), RecordLane::Data)
+                        .map_err(|e| io::Error::other(format!("encrypt: {e}")))
+                }) {
+                    Ok(record) => lane.link.send(record).await.map_err(send_error),
+                    Err(e) => Err(e),
+                }
+            }
         };
         if let Err(e) = sent {
             crate::debug!("muxconn: {e}");
             lane.fail(&e);
             return;
         }
+        let Some(batch) = batch else { continue };
         last = Some(Instant::now());
         let w = {
             let mut st = lane.lock();
@@ -525,7 +556,7 @@ mod tests {
     use crate::pipe::{LinkEvent, PipeLink, KIND_DATA};
     use crate::testhub::TestHub;
     use crate::testing::bounded;
-    use olc_wire::record::Role;
+    use olc_wire::record::{KeySet, Role};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
@@ -536,7 +567,8 @@ mod tests {
         let (tx, _) = mpsc::channel::<LinkEvent>(4);
         let link = PipeLink::connect(&url, tx).await.unwrap();
         let keys = Arc::new(KeySet::from_hex(&"11".repeat(32), Role::Client).unwrap());
-        let (lane, io) = Lane::new(Link::Pipe(link.clone()), keys, &DATACHANNEL).unwrap();
+        let (lane, io) =
+            Lane::new(Link::Pipe(link.clone()), LinkKeys::room(keys), &DATACHANNEL).unwrap();
         (hub, link, lane, io)
     }
 
@@ -824,7 +856,8 @@ mod tests {
 
         fn lane_over(link: &Arc<PipeLink>, role: Role) -> (Arc<Lane>, LaneIo) {
             let keys = Arc::new(KeySet::from_hex(&"11".repeat(32), role).unwrap());
-            let (lane, io) = Lane::new(Link::Pipe(link.clone()), keys, &DATACHANNEL).unwrap();
+            let (lane, io) =
+                Lane::new(Link::Pipe(link.clone()), LinkKeys::room(keys), &DATACHANNEL).unwrap();
             link.set_data(Some(lane.clone()));
             (lane, io)
         }

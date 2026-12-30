@@ -15,8 +15,8 @@ import (
 func sample() Config {
 	return Config{
 		Profile: ProfilePhone, Transport: "vp8channel", Engine: "mtslink", URL: "http://127.0.0.1:3/rtc/room/1",
-		Token: `a=1; b="2"`, Channel: "chan-1", Key: strings.Repeat("ab", 32), DNS: "127.0.0.1:53",
-		DeviceID: "gate-cli", VP8FPS: 60, VP8Batch: 64,
+		Token: `a=1; b="2"`, Channel: "chan-1", Key: strings.Repeat("ab", 32), ServerKey: strings.Repeat("cd", 32),
+		DNS: "127.0.0.1:53", DeviceID: "gate-cli", VP8FPS: 60, VP8Batch: 64,
 	}
 }
 
@@ -29,7 +29,8 @@ func TestClientIsTheInProcessBaselinesConfig(t *testing.T) {
 	c := sample()
 	want := client.Config{
 		Transport: "vp8channel", Provider: "none", Engine: "mtslink", URL: c.URL, Token: c.Token,
-		ChannelID: "chan-1", KeyHex: c.Key, LocalAddr: "127.0.0.1:0", DNSServer: "127.0.0.1:53", DeviceID: "gate-cli",
+		ChannelID: "chan-1", KeyHex: c.Key, ServerKey: c.ServerKey, LocalAddr: "127.0.0.1:0", DNSServer: "127.0.0.1:53",
+		DeviceID:         "gate-cli",
 		TransportOptions: client.VP8Options{FPS: 60, BatchSize: 64},
 	}
 	if got := c.Client(); !reflect.DeepEqual(got, want) {

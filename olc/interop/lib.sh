@@ -8,7 +8,7 @@
 # are built only with the olcrtc_interop tag. olc_guard proves after every step
 # that no engine file was changed and that nothing but the overlay was added.
 
-OLC_PIN=a2131d942ac23a0acc0a24b367473b1a626d2be2
+OLC_PIN=6af6e95e9990a50195b6349afe32f738f591171a
 OLC_REPO=https://github.com/ghostlane-project/olcrtc
 OLC_MODULE=github.com/openlibrecommunity/olcrtc
 OLC_GO_TAGS=olcrtc_interop
@@ -190,7 +190,7 @@ def main():
         "rooms": [cfg["url"]] + list(cfg.get("rooms") or []),
         "key": cfg["key"],
     }
-    for field in ("engine", "token", "room_id", "provider_base", "engine_extra",
+    for field in ("server_key", "engine", "token", "room_id", "provider_base", "engine_extra",
                   "ice_transport_policy", "dns", "device_id", "channel", "debug"):
         value = cfg.get(field)
         if value not in (None, "", {}, []):
@@ -276,13 +276,17 @@ def main():
                     sys.stderr.write(line + "\n")
                     sys.stderr.flush()
             elif event.get("event") in ("error", "ended"):
-                # A code, never a message that could quote a room or a token.
-                sys.stderr.write(
-                    "engine: " + str(event.get("event")) + " " + str(event.get("code") or "") + "\n"
-                )
+                # A code, never a message that could quote a room or a token;
+                # of the message only whether it names a server without proof.
+                unproven = "the server did not prove itself"
+                said = str(event.get("code") or "")
+                if unproven in str(event.get("message") or ""):
+                    said += ": " + unproven
+                sys.stderr.write("engine: " + str(event.get("event")) + " " + said + "\n")
                 sys.stderr.flush()
 
-    threading.Thread(target=read_events, daemon=True).start()
+    reader = threading.Thread(target=read_events, daemon=True)
+    reader.start()
 
     def stop(_signum, _frame):
         for relay in relays:
@@ -292,6 +296,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     code = child.wait()
+    reader.join(2)  # why it ended is its last line
     for relay in relays:
         relay.terminate()
     sys.exit(code)

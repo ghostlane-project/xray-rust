@@ -10,11 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use olc_wire::record::{
-    KeySet, Lane, OpenError, ReorderStats, SealError, RECORD_HEADER_SIZE, TAG_SIZE, WIRE_OVERHEAD,
+    Lane, OpenError, ReorderStats, SealError, RECORD_HEADER_SIZE, TAG_SIZE, WIRE_OVERHEAD,
 };
 use olc_wire::sizes;
 
 use crate::batch::batch_limit;
+use crate::keys::LinkKeys;
 use crate::scan::{self, SMUX_HEADER_SIZE};
 
 /// What a transport tells the lanes (`transport.Features`, the parts muxconn
@@ -68,7 +69,7 @@ pub enum SendError {
 /// conn.go:724-738), in one buffer of `WIRE_OVERHEAD + max_frame` bytes.
 #[derive(Debug)]
 pub struct Sender {
-    keys: Arc<KeySet>,
+    keys: Arc<LinkKeys>,
     lane: Lane,
     max_frame: usize,
     record: Vec<u8>,
@@ -78,7 +79,7 @@ impl Sender {
     /// A sender of `lane` for frames of at most `max_frame` bytes
     /// ([`Features::max_frame`]).
     #[must_use]
-    pub fn new(keys: Arc<KeySet>, lane: Lane, max_frame: usize) -> Self {
+    pub fn new(keys: Arc<LinkKeys>, lane: Lane, max_frame: usize) -> Self {
         Self {
             keys,
             lane,
@@ -89,7 +90,7 @@ impl Sender {
 
     /// The key set it seals with.
     #[must_use]
-    pub const fn keys(&self) -> &Arc<KeySet> {
+    pub const fn keys(&self) -> &Arc<LinkKeys> {
         &self.keys
     }
 
@@ -246,7 +247,7 @@ pub enum Push {
 /// (`Push` and `Read`, conn.go:326-418, 632-692).
 #[derive(Debug)]
 pub struct Receiver {
-    keys: Arc<KeySet>,
+    keys: Arc<LinkKeys>,
     lane: Lane,
     stats: Arc<Stats>,
     queue: VecDeque<u8>,
@@ -257,7 +258,7 @@ impl Receiver {
     /// A receiver of `lane` whose queue holds `capacity` bytes, allocated now
     /// ([`inbound_capacity`]).
     #[must_use]
-    pub fn new(keys: Arc<KeySet>, lane: Lane, capacity: usize) -> Self {
+    pub fn new(keys: Arc<LinkKeys>, lane: Lane, capacity: usize) -> Self {
         Self {
             keys,
             lane,
@@ -277,7 +278,7 @@ impl Receiver {
     /// conn.go:420-435).
     #[must_use]
     pub fn reorder_stats(&self) -> ReorderStats {
-        self.keys.reorder_stats(self.lane)
+        self.keys.sending().reorder_stats(self.lane)
     }
 
     /// Bytes waiting to be read.
@@ -340,7 +341,7 @@ impl Receiver {
 
 #[cfg(test)]
 mod tests {
-    use olc_wire::record::Role;
+    use olc_wire::record::{KeySet, Role};
 
     use super::*;
 
@@ -350,8 +351,8 @@ mod tests {
         let client = Arc::new(KeySet::new(&PSK, Role::Client).unwrap());
         let server = Arc::new(KeySet::new(&PSK, Role::Server).unwrap());
         (
-            Sender::new(client, Lane::Data, 64),
-            Receiver::new(server, Lane::Data, capacity),
+            Sender::new(LinkKeys::room(client), Lane::Data, 64),
+            Receiver::new(LinkKeys::room(server), Lane::Data, capacity),
         )
     }
 

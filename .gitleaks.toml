@@ -1312,3 +1312,18 @@ paths = [
   '''^crates/xray-transport/tests/httpupgrade_key_fallback_tests\.rs$''',
 ]
 regexes = ['''^\s*("headers":\{|&\[\()"Sec-WebSocket-Key"[:,] ?"dGhlIHNhbXBsZSBub25jZQ=="''']
+
+# The room protocol's session vectors: a server's public key and the keys of
+# one made-up session, computed from the seeds 11.., 22.., 33.. and 44.. that
+# stand beside them. The first commit's transcript gave other session keys.
+[[allowlists]]
+description = "Public key and session keys in the room protocol's test vectors"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^olc/interop/vectors/session/v3_session\.json$''']
+regexes = [
+  '''^\s*"server_key": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",?\s*$''',
+  '''^\s*"client_to_server_key": "(a53925f4c3a399cc6dc6452d7cbce45b46a2d0c86ed7364f33688ff092d90dde|cd129822cc28cf02e16854e10a0065eea9cdf99b751e12184f464582d9e03df1)",?\s*$''',
+  '''^\s*"server_to_client_key": "(0067d6facec7072b75fff2a6baa4b2107b06bc1754160fd9a34c8290c7e893ef|1da6e7ff344182433c76345c7884dec7d7c56b5c102ad9ab226d8a2585a25737)",?\s*$''',
+]

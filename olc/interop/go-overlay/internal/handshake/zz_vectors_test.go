@@ -104,7 +104,7 @@ func zzVerdict(err error) string {
 	}
 }
 
-// zzHello frames a hello exactly as Client does (handshake.go:117-124).
+// zzHello frames a hello exactly as Client does (Offer.encode, without a share).
 func zzHello(deviceID, challenge string) ([]byte, error) {
 	var buf bytes.Buffer
 	err := writeFrame(&buf, Hello{
@@ -187,8 +187,8 @@ func zzHelloVectors(t *testing.T) {
 		file.Cases = append(file.Cases, hc)
 	}
 	zzvectors.Write(t, "handshake/hello.json", "internal/handshake/zz_vectors_test.go zzHelloVectors",
-		[]string{"internal/handshake/handshake.go:32-69", "internal/handshake/handshake.go:110-126",
-			"internal/handshake/handshake.go:263-268", "internal/framing/framing.go:23-52"}, file)
+		[]string{"internal/handshake/handshake.go:32-73", "internal/handshake/handshake.go:117-183",
+			"internal/handshake/handshake.go:349-354", "internal/framing/framing.go:23-52"}, file)
 }
 
 func zzServerVectors(t *testing.T) {
@@ -235,21 +235,23 @@ func zzServerVectors(t *testing.T) {
 		out = append(out, sc)
 	}
 	zzvectors.Write(t, "handshake/server.json", "internal/handshake/zz_vectors_test.go zzServerVectors",
-		[]string{"internal/handshake/handshake.go:203-261"}, out)
+		[]string{"internal/handshake/handshake.go:270-342"}, out)
 }
 
-// zzClientRun is Client's reply loop (handshake.go:128-135) over recorded
-// replies: replies to another challenge are skipped.
+// zzClientRun is Client's reply loop (exchangeHello) over recorded replies,
+// for a client that knows no server's key and offered no share: replies to
+// another challenge are skipped.
 func zzClientRun(input []byte, challenge string) (string, string, int, error) {
 	r := bytes.NewReader(input)
+	offer := &Offer{challenge: challenge}
 	skipped := 0
 	for {
-		sessionID, peerID, matched, err := readReply(r, challenge)
+		answer, matched, err := readReply(r, offer)
 		if !matched {
 			skipped++
 			continue
 		}
-		return sessionID, peerID, skipped, err
+		return answer.SessionID, answer.PeerID, skipped, err
 	}
 }
 
@@ -299,5 +301,5 @@ func zzClientVectors(t *testing.T) {
 		out = append(out, cc)
 	}
 	zzvectors.Write(t, "handshake/client.json", "internal/handshake/zz_vectors_test.go zzClientVectors",
-		[]string{"internal/handshake/handshake.go:110-192"}, out)
+		[]string{"internal/handshake/handshake.go:117-262"}, out)
 }

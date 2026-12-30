@@ -2421,6 +2421,7 @@ dependencies = [
 name = "olc-wire"
 version = "0.12.0"
 dependencies = [
+ "aws-lc-rs",
  "chacha20poly1305 0.11.0",
  "ghostlane-atomic64",
  "hkdf",

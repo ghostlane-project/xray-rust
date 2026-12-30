@@ -18,13 +18,19 @@
 //! for at most 1024 senders over all lanes, the least recently used forgotten
 //! first (chacha.go:291-382). A record that fails any check changes nothing.
 //!
-//! One [`KeySet`] serves every lane of one role for as long as the process
-//! runs: its prefixes and counters must survive a reconnect, or the server's
-//! replay window rejects the new session's records (W06).
+//! One room-key [`KeySet`] serves every lane of one role for as long as the
+//! process runs. A client draws new prefixes at each join
+//! ([`KeySet::renewed`]), so that two joins carry nothing in the clear that
+//! says they come from one client; the replay windows stay, so a counter that
+//! starts over under a new prefix is a new sender to them.
+//!
+//! A handshake that agreed on a session ([`crate::handshake`]) gives each side
+//! a second set for that session alone ([`KeySet::session`]): the same record,
+//! under keys a later holder of the room key cannot derive.
 
 use ghostlane_atomic64::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::{AeadInOut, Key, KeyInit, Tag, XChaCha20Poly1305, XNonce};
@@ -50,6 +56,10 @@ pub const WIRE_OVERHEAD: usize = RECORD_HEADER_SIZE + TAG_SIZE;
 pub const REPLAY_WINDOW_SIZE: u64 = 64;
 /// Senders remembered over all lanes (chacha.go:37-41).
 pub const MAX_REPLAY_SENDERS: usize = 1024;
+/// HKDF info of a session's client-to-server key (session.go).
+pub const SESSION_CLIENT_TO_SERVER_LABEL: &str = "olcrtc v3 session client-to-server";
+/// HKDF info of a session's server-to-client key (session.go).
+pub const SESSION_SERVER_TO_CLIENT_LABEL: &str = "olcrtc v3 session server-to-client";
 /// The pre-shared key is 32 bytes (chacha.go:157; runtime.go:95).
 pub const PSK_SIZE: usize = 32;
 
@@ -280,20 +290,35 @@ pub fn derive_keys(psk: &[u8; PSK_SIZE]) -> DirectionalKeys {
     let mut prk = Zeroizing::new([0u8; 32]);
     hmac_sha256(&[0; 32], &[psk], &mut prk);
     // Expand: a 32-byte key is T(1) = HMAC(PRK, info | 0x01) (RFC 5869 2.3).
+    expand_keys(&prk, CLIENT_TO_SERVER_LABEL, SERVER_TO_CLIENT_LABEL)
+}
+
+/// Derives one session's two keys (`KeySet.Session`): HKDF-SHA256 with `salt`
+/// (the digest of the handshake's transcript) over the X25519 secret followed
+/// by the room key, and each session label as the info.
+#[must_use]
+pub fn derive_session_keys(
+    shared: &[u8; 32],
+    psk: &[u8; PSK_SIZE],
+    salt: &[u8; 32],
+) -> DirectionalKeys {
+    let mut prk = Zeroizing::new([0u8; 32]);
+    hmac_sha256(salt, &[shared, psk], &mut prk);
+    expand_keys(
+        &prk,
+        SESSION_CLIENT_TO_SERVER_LABEL,
+        SESSION_SERVER_TO_CLIENT_LABEL,
+    )
+}
+
+/// The expand step for two 32-byte keys: T(1) = HMAC(PRK, info | 0x01).
+fn expand_keys(prk: &[u8; 32], client: &str, server: &str) -> DirectionalKeys {
     let mut keys = DirectionalKeys {
         client_to_server: [0; 32],
         server_to_client: [0; 32],
     };
-    hmac_sha256(
-        &prk,
-        &[CLIENT_TO_SERVER_LABEL.as_bytes(), &[1]],
-        &mut keys.client_to_server,
-    );
-    hmac_sha256(
-        &prk,
-        &[SERVER_TO_CLIENT_LABEL.as_bytes(), &[1]],
-        &mut keys.server_to_client,
-    );
+    hmac_sha256(prk, &[client.as_bytes(), &[1]], &mut keys.client_to_server);
+    hmac_sha256(prk, &[server.as_bytes(), &[1]], &mut keys.server_to_client);
     keys
 }
 
@@ -342,6 +367,21 @@ impl SealState {
             .map(|previous| previous + 1)
             .map_err(|_| SealError::CounterExhausted)
     }
+}
+
+fn seal_state(prefix: [u8; NONCE_PREFIX_SIZE]) -> SealState {
+    SealState {
+        prefix,
+        counter: AtomicU64::new(0),
+    }
+}
+
+fn random_prefixes() -> [[u8; NONCE_PREFIX_SIZE]; 3] {
+    let mut prefixes = [[0u8; NONCE_PREFIX_SIZE]; 3];
+    for prefix in &mut prefixes {
+        rand::rngs::OsRng.fill_bytes(prefix);
+    }
+    prefixes
 }
 
 /// One sender's window on one lane (chacha.go:111-126). 64 bytes.
@@ -457,7 +497,11 @@ pub struct KeySet {
     send: XChaCha20Poly1305,
     receive: XChaCha20Poly1305,
     lanes: [SealState; 3],
-    replay: Mutex<ReplayCache>,
+    /// Shared with the sets [`KeySet::renewed`] makes of a room-key set.
+    replay: Arc<Mutex<ReplayCache>>,
+    /// The room key, which a session's keys also derive from; none in a
+    /// session's own set.
+    psk: Option<Zeroizing<[u8; PSK_SIZE]>>,
 }
 
 impl std::fmt::Debug for KeySet {
@@ -475,11 +519,7 @@ impl KeySet {
     /// # Errors
     /// [`KeyError::Size`] when `psk` is not 32 bytes.
     pub fn new(psk: &[u8], role: Role) -> Result<Self, KeyError> {
-        let mut prefixes = [[0u8; NONCE_PREFIX_SIZE]; 3];
-        for prefix in &mut prefixes {
-            rand::rngs::OsRng.fill_bytes(prefix);
-        }
-        Self::with_prefixes(psk, role, prefixes)
+        Self::with_prefixes(psk, role, random_prefixes())
     }
 
     /// [`KeySet::new`] from the 64 hex digits the apps hold
@@ -511,22 +551,64 @@ impl KeySet {
     ) -> Result<Self, KeyError> {
         let psk: &[u8; PSK_SIZE] = psk.try_into().map_err(|_| KeyError::Size(psk.len()))?;
         let keys = derive_keys(psk);
+        let mut set = Self::of(&keys, role, prefixes);
+        set.psk = Some(Zeroizing::new(*psk));
+        Ok(set)
+    }
+
+    /// The set of `role` over `keys`, with a replay window of its own and no
+    /// room key.
+    fn of(keys: &DirectionalKeys, role: Role, prefixes: [[u8; NONCE_PREFIX_SIZE]; 3]) -> Self {
         let (send, receive) = match role {
             Role::Client => (&keys.client_to_server, &keys.server_to_client),
             Role::Server => (&keys.server_to_client, &keys.client_to_server),
         };
-        let lane = |prefix| SealState {
-            prefix,
-            counter: AtomicU64::new(0),
-        };
         let [data, control, udp] = prefixes;
-        Ok(Self {
+        Self {
             role,
             send: cipher(send),
             receive: cipher(receive),
-            lanes: [lane(data), lane(control), lane(udp)],
-            replay: Mutex::new(ReplayCache::default()),
-        })
+            lanes: [seal_state(data), seal_state(control), seal_state(udp)],
+            replay: Arc::default(),
+            psk: None,
+        }
+    }
+
+    /// This room-key set with new lane prefixes, counting from 1 again, over
+    /// the same replay window: what a client seals with at its next join.
+    #[must_use]
+    pub fn renewed(&self) -> Self {
+        let [data, control, udp] = random_prefixes();
+        Self {
+            role: self.role,
+            send: self.send.clone(),
+            receive: self.receive.clone(),
+            lanes: [seal_state(data), seal_state(control), seal_state(udp)],
+            replay: self.replay.clone(),
+            psk: self.psk.clone(),
+        }
+    }
+
+    /// The keys of one session for the same role, from the secret the two
+    /// ends of its handshake agreed on, the room key of this set and the
+    /// digest of the transcript. They have prefixes, counters and replay
+    /// windows of their own. None from a set that is itself a session's.
+    #[must_use]
+    pub fn session(&self, shared: &[u8; 32], salt: &[u8; 32]) -> Option<Self> {
+        self.session_with_prefixes(shared, salt, random_prefixes())
+    }
+
+    /// [`KeySet::session`] with the given prefixes, for the vectors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_with_prefixes(
+        &self,
+        shared: &[u8; 32],
+        salt: &[u8; 32],
+        prefixes: [[u8; NONCE_PREFIX_SIZE]; 3],
+    ) -> Option<Self> {
+        let keys = derive_session_keys(shared, self.psk.as_deref()?, salt);
+        Some(Self::of(&keys, self.role, prefixes))
     }
 
     /// The role this key set seals as.
