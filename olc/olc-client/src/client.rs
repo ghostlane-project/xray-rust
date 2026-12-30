@@ -1379,10 +1379,9 @@ mod tests {
             }
             crate::log::set_sink(None);
             let to = format!("direct to 127.0.0.1:{port} ");
-            let lines = lines.lock().unwrap();
+            let lines = lines.lock().unwrap().clone();
             let named = lines.iter().filter(|l| l.contains(&to)).count();
             assert_eq!(named, 5, "of 12 connections: {lines:?}");
-            drop(lines);
             stop.cancel();
             serving.await.unwrap();
             let _ = run.await;
