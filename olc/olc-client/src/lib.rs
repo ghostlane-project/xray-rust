@@ -47,6 +47,7 @@ pub mod pipe;
 pub mod plane;
 pub mod sizes;
 pub mod socks;
+mod spoken;
 pub mod supervisor;
 pub mod sys;
 #[cfg(test)]
@@ -88,6 +89,10 @@ pub(crate) mod testing {
             Err(_) => panic!("the test did not finish within {limit:?}"),
         }
     }
+
+    /// The log has one sink for the process: a test that takes its lines holds
+    /// this for as long.
+    pub(crate) static LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Ends the process once it has run [`PROCESS_BOUND`].
     pub(crate) fn watchdog() {

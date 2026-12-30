@@ -45,6 +45,7 @@ use crate::lane::{Lane, DATACHANNEL};
 use crate::link::Link;
 use crate::pipe::{LinkEvent, EVENT_QUEUE};
 use crate::plane::{PlaneLane, SessLane};
+use crate::spoken::Spoken;
 use crate::udp::Flows;
 
 /// `reconnectProvider`: the engine rejoined.
@@ -280,6 +281,7 @@ impl Client {
             dns_announced: Mutex::new(String::new()),
             dns_direct_announced: AtomicBool::new(false),
             dns_operators: crate::dns::Operators::default(),
+            spoken: Spoken::default(),
             next_control: AtomicU64::new(0),
             on_session_open,
             rules,
@@ -384,6 +386,7 @@ pub(crate) struct Inner {
     pub(crate) dns_announced: Mutex<String>,
     pub(crate) dns_direct_announced: AtomicBool,
     pub(crate) dns_operators: crate::dns::Operators,
+    pub(crate) spoken: Spoken,
     next_control: AtomicU64,
     on_session_open: Option<SessionListener>,
     pub(crate) rules: Option<Rules>,
@@ -1076,6 +1079,7 @@ impl Inner {
         }
         let sid = opened.welcome.session_id.clone();
         crate::info!("session {sid} reopened (device={})", self.device_id);
+        self.spoken.session_began();
         self.install(session, control, sid.clone(), opened.stream);
         lane.mark();
         self.notify_session_open(&sid);
@@ -1311,6 +1315,78 @@ mod tests {
             stop.cancel();
             serving.await.unwrap();
             let _ = run.await;
+        })
+        .await;
+    }
+
+    /// An app keeps the last few hundred lines: a page that opens a hundred
+    /// connections must not push out how the room was joined.
+    #[tokio::test]
+    async fn the_ordinary_log_names_the_first_connections_only() {
+        use crate::socks::cmd;
+        use crate::tunnel::rep;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let _lines = crate::testing::LOG.lock().await;
+        bounded(async {
+            let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = site.local_addr().unwrap().port();
+            let site = tokio::spawn(async move {
+                let mut open = Vec::new();
+                while let Ok((conn, _)) = site.accept().await {
+                    open.push(conn);
+                }
+            });
+            let (hub, url) = TestHub::start("quiet-log").await;
+            let stop = CancellationToken::new();
+            let mut cfg = testhub::config(&url);
+            cfg.direct = vec!["127.0.0.0/8".into()];
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let run = tokio::spawn(Client::run_inner(
+                cfg,
+                stop.clone(),
+                |_| {},
+                None,
+                move |inner| {
+                    let _ = tx.send(inner.clone());
+                },
+            ));
+            let _m = hub.accept().await;
+            let inner = rx.await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = listener.local_addr().unwrap();
+            let serving = tokio::spawn(inner.clone().accept_loop(listener));
+
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = lines.clone();
+            crate::log::set_sink(Some(Arc::new(move |l: &str| {
+                sink.lock().unwrap().push(l.to_owned());
+            })));
+            let mut open = Vec::new();
+            for _ in 0..12 {
+                let mut conn = TcpStream::connect(front).await.unwrap();
+                conn.write_all(&[5, 1, 0]).await.unwrap();
+                conn.read_exact(&mut [0; 2]).await.unwrap();
+                let [high, low] = port.to_be_bytes();
+                conn.write_all(&[5, cmd::CONNECT, 0, 1, 127, 0, 0, 1, high, low])
+                    .await
+                    .unwrap();
+                let mut response = [0; 10];
+                conn.read_exact(&mut response).await.unwrap();
+                assert_eq!(response[1], rep::SUCCESS);
+                open.push(conn);
+            }
+            crate::log::set_sink(None);
+            let to = format!("direct to 127.0.0.1:{port} ");
+            let lines = lines.lock().unwrap();
+            let named = lines.iter().filter(|l| l.contains(&to)).count();
+            assert_eq!(named, 5, "of 12 connections: {lines:?}");
+            drop(lines);
+            stop.cancel();
+            serving.await.unwrap();
+            let _ = run.await;
+            site.abort();
         })
         .await;
     }

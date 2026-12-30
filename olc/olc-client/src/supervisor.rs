@@ -344,6 +344,7 @@ mod tests {
         );
         let mut cfg = Config::from_json(json.as_bytes()).unwrap();
         cfg.preconnect_base = Some(base);
+        let _lines = crate::testing::LOG.lock().await;
         let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = lines.clone();
         olc_net::log::set_sink(Some(Arc::new(move |l: &str| {

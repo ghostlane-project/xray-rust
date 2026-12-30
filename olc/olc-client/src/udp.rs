@@ -47,6 +47,7 @@ use crate::client::Inner;
 use crate::direct::{Action, Rules};
 use crate::dns::{question_name, DNS_PORT};
 use crate::socks::{atyp, go_ip_string, host_text, Request};
+use crate::spoken::Way;
 use crate::tunnel::{rep, reply};
 
 /// One read of a UDP socket: the tun's MTU (9000 behind hev) and a SOCKS
@@ -793,7 +794,7 @@ impl Inner {
         if conn.write_all(&reply_success_udp(addr)).await.is_err() {
             return;
         }
-        crate::info!("SOCKS5 UDP associate listening on {addr}");
+        crate::debug!("SOCKS5 UDP associate listening on {addr}");
         let owner = self.flows.owner();
         let _flows = OwnedFlows { inner: self, owner };
         let assoc = self.run.child_token();
@@ -1154,7 +1155,8 @@ impl Inner {
         let remote = match dialed.await {
             Ok(s) => Arc::new(s),
             Err(e) => {
-                crate::info!("direct udp to {target} failed: {e}");
+                self.spoken
+                    .failed(format_args!("direct udp to {target} failed: {e}"));
                 return None;
             }
         };
@@ -1180,7 +1182,8 @@ impl Inner {
             },
         );
         drop(t);
-        crate::info!("direct udp to {}:{}", host_text(&dg.host), dg.port);
+        self.spoken
+            .opened(Way::Direct, format_args!("direct udp to {target}"));
         Some(remote)
     }
 

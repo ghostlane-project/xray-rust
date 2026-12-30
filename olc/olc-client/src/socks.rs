@@ -31,6 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::client::{Inner, WaitRefused};
 use crate::copy::{copy_bidirectional, CopyEnd, HALF_OPEN_GRACE};
 use crate::direct::{classify, Route};
+use crate::spoken::Way;
 use crate::tunnel::{is_ipv6_literal, rep, reply, send_connect, ConnectError};
 
 /// Bounds everything before the target is known (`socksNegotiationTimeout`).
@@ -479,7 +480,10 @@ impl Inner {
                 return Err(rep::HOST_UNREACHABLE);
             }
         };
-        crate::info!("sid={} tunnel to {}:{port}", stream.id(), host_text(host));
+        self.spoken.opened(
+            Way::Room,
+            format_args!("sid={} tunnel to {}:{port}", stream.id(), host_text(host)),
+        );
         match send_connect(&mut stream, host, port).await {
             Ok(()) => {
                 if is_ipv6_literal(host) {
@@ -488,7 +492,11 @@ impl Inner {
                 Ok(stream)
             }
             Err(e) => {
-                crate::info!("sid={} connect failed: {e}", stream.id());
+                self.spoken.failed(format_args!(
+                    "sid={} connect failed: {}:{port}: {e}",
+                    stream.id(),
+                    host_text(host)
+                ));
                 if let ConnectError::Refused(r) = &e {
                     if r.code == rep::HOST_UNREACHABLE && is_ipv6_literal(host) {
                         self.note_ipv6_unreachable(&host_text(host));

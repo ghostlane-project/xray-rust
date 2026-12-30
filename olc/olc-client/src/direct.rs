@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use crate::client::Inner;
 use crate::copy::{copy_bidirectional, CopyEnd, HALF_OPEN_GRACE};
 use crate::socks::{host_text, Job};
+use crate::spoken::Way;
 use crate::tunnel::rep;
 
 /// How long a client is given to send something worth reading
@@ -626,7 +627,10 @@ impl Inner {
         fallback: Option<Vec<u8>>,
     ) {
         let name = host_text(&job.host).into_owned();
-        crate::info!("direct to {name}:{} ({reason})", job.port);
+        self.spoken.opened(
+            Way::Direct,
+            format_args!("direct to {name}:{} ({reason})", job.port),
+        );
         let mut remote = crate::net::dial_tcp_host(&join_host_port(&name, job.port)).await;
         if let (Err(e), Some(fb)) = (&remote, &fallback) {
             let fb = host_text(fb);
@@ -636,7 +640,8 @@ impl Inner {
         let mut remote = match remote {
             Ok(r) => r,
             Err(e) => {
-                crate::info!("direct to {name}:{} failed: {e}", job.port);
+                self.spoken
+                    .failed(format_args!("direct to {name}:{} failed: {e}", job.port));
                 job.fail(&mut conn, rep::HOST_UNREACHABLE).await;
                 return;
             }
