@@ -114,4 +114,4 @@ pub enum TransportLayer {
     Xdrive(crate::xdrive::XdriveTransport),
 }
 
-pub use websocket_frame::{encode_client_frames, FrameDecoder, FrameEvent, MAX_FRAME_PAYLOAD};
+pub use websocket_frame::{encode_client_frame, FrameDecoder, FrameEvent};

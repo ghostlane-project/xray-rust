@@ -1,7 +1,5 @@
 mod stream_websocket_tests {
-    use xray_transport::stream::{
-        encode_client_frames, FrameDecoder, FrameEvent, MAX_FRAME_PAYLOAD,
-    };
+    use xray_transport::stream::{encode_client_frame, FrameDecoder, FrameEvent};
 
     fn unmask(payload: &mut [u8], key: [u8; 4]) {
         for (index, byte) in payload.iter_mut().enumerate() {
@@ -29,7 +27,7 @@ mod stream_websocket_tests {
 
     #[test]
     fn a_small_write_is_one_masked_binary_frame() {
-        let frames = encode_client_frames(b"hello");
+        let frames = encode_client_frame(b"hello");
 
         assert_eq!(frames[0], 0x82, "FIN set, opcode 0x2 (binary)");
         assert_eq!(frames[1], 0x80 | 5, "mask bit set, 5-byte payload");
@@ -41,34 +39,20 @@ mod stream_websocket_tests {
     }
 
     #[test]
-    fn an_eight_kib_write_becomes_two_fragments_of_4096() {
-        let payload = vec![0x41u8; 8192];
-        let frames = encode_client_frames(&payload);
+    fn a_write_goes_in_one_frame() {
+        let payload = vec![0x41u8; 128 * 1024];
+        let frame = encode_client_frame(&payload);
 
-        // First fragment: FIN clear, opcode binary, 126 -> 16-bit length.
-        assert_eq!(frames[0], 0x02, "FIN clear on the first fragment");
-        assert_eq!(frames[1], 0x80 | 126);
-        assert_eq!(u16::from_be_bytes([frames[2], frames[3]]), 4096);
-
-        let second = 4 + 4 + 4096;
-        assert_eq!(frames[second], 0x80, "FIN set, opcode 0x0 (continuation)");
-        assert_eq!(frames[second + 1], 0x80 | 126);
-        assert_eq!(
-            u16::from_be_bytes([frames[second + 2], frames[second + 3]]),
-            4096
-        );
-        assert_eq!(frames.len(), second + 4 + 4 + 4096);
-    }
-
-    #[test]
-    fn the_fragment_size_matches_gorillas_write_buffer() {
-        assert_eq!(MAX_FRAME_PAYLOAD, 4096);
+        assert_eq!(frame[0], 0x82, "FIN set, opcode 0x2 (binary)");
+        assert_eq!(frame[1], 0x80 | 127, "64-bit length");
+        assert_eq!(frame[2..10], (128 * 1024u64).to_be_bytes());
+        assert_eq!(frame.len(), 10 + 4 + payload.len());
     }
 
     #[test]
     fn each_frame_gets_a_fresh_mask_key() {
-        let first = encode_client_frames(b"same");
-        let second = encode_client_frames(b"same");
+        let first = encode_client_frame(b"same");
+        let second = encode_client_frame(b"same");
 
         assert_ne!(
             &first[2..6],
@@ -81,7 +65,7 @@ mod stream_websocket_tests {
     fn an_empty_write_still_produces_one_frame() {
         // gorilla's WriteMessage sends an empty binary message rather than
         // nothing at all, and the boundary is observable.
-        let frames = encode_client_frames(b"");
+        let frames = encode_client_frame(b"");
 
         assert_eq!(frames[0], 0x82);
         assert_eq!(frames[1], 0x80, "mask bit set, zero-length payload");

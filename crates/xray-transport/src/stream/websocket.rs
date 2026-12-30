@@ -36,7 +36,7 @@ use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 use super::http_headers::{websocket_request_target, write_upgrade_request};
 use super::websocket_frame::{
-    encode_client_frames, encode_frame, FrameDecoder, FrameEvent, OPCODE_CLOSE, OPCODE_PING,
+    encode_client_frame, encode_frame, FrameDecoder, FrameEvent, OPCODE_CLOSE, OPCODE_PING,
     OPCODE_PONG,
 };
 use super::{apply_masquerade, serialize_request, HeaderMap};
@@ -381,7 +381,7 @@ impl WebSocketStream {
             return;
         };
         while interval.poll_tick(cx).is_ready() {
-            encode_frame(&mut self.out, OPCODE_PING, true, &[]);
+            encode_frame(&mut self.out, OPCODE_PING, &[]);
         }
     }
 }
@@ -419,7 +419,7 @@ impl AsyncRead for WebSocketStream {
                     continue;
                 }
                 Some(FrameEvent::Pong(payload)) => {
-                    encode_frame(&mut this.out, OPCODE_PONG, true, &payload);
+                    encode_frame(&mut this.out, OPCODE_PONG, &payload);
                     if let Poll::Ready(Err(error)) = this.poll_flush_out(cx) {
                         return Poll::Ready(Err(error));
                     }
@@ -474,13 +474,13 @@ impl AsyncWrite for WebSocketStream {
             return Poll::Ready(Ok(0));
         }
 
-        this.out = encode_client_frames(input);
+        this.out = encode_client_frame(input);
         this.out_pos = 0;
         if let Poll::Ready(Err(error)) = this.poll_flush_out(cx) {
             return Poll::Ready(Err(error));
         }
 
-        // The frames are ours now; whatever is left drains on the next poll.
+        // The frame is ours now; whatever is left drains on the next poll.
         Poll::Ready(Ok(input.len()))
     }
 
@@ -497,12 +497,7 @@ impl AsyncWrite for WebSocketStream {
         // Xray writes a close frame before closing the socket, so a peer sees
         // 1000 rather than a bare FIN.
         if !this.close_queued {
-            encode_frame(
-                &mut this.out,
-                OPCODE_CLOSE,
-                true,
-                &CLOSE_NORMAL.to_be_bytes(),
-            );
+            encode_frame(&mut this.out, OPCODE_CLOSE, &CLOSE_NORMAL.to_be_bytes());
             this.close_queued = true;
         }
 

@@ -1,9 +1,10 @@
-//! RFC 6455 client framing, sized to match gorilla/websocket.
+//! RFC 6455 client framing: a write is one message in one frame.
 //!
-//! Xray writes through gorilla with `WriteBufferSize: 4*1024`, so a message
-//! larger than 4096 payload bytes is split into continuation frames at exactly
-//! that boundary. The boundary is observable on the wire, so it is part of the
-//! shape rather than an implementation detail.
+//! A server reads frame by frame, and hands on what it read the same way: with
+//! small frames an upload is made of small writes on the server's side, and
+//! goes at the speed of those. Xray's own client cuts at 4096 bytes, the buffer
+//! it gives gorilla/websocket; that boundary is not kept here. Inside TLS
+//! nobody on the way sees a frame, and browsers put a message into one as well.
 //!
 //! On the read side message boundaries carry no meaning: the layer above is
 //! VLESS, which wants a byte stream, so text, binary and continuation payloads
@@ -13,8 +14,9 @@ use rand::RngCore;
 
 use crate::TransportError;
 
-/// Gorilla's write buffer, and therefore Xray's fragment size.
-pub const MAX_FRAME_PAYLOAD: usize = 4096;
+/// The longest head of a client's frame: the opcode, the length in nine bytes
+/// and the mask's key.
+const MAX_HEAD: usize = 1 + 9 + 4;
 
 pub(crate) const OPCODE_CONTINUATION: u8 = 0x0;
 pub(crate) const OPCODE_TEXT: u8 = 0x1;
@@ -34,35 +36,19 @@ const LENGTH_MASK: u8 = 0x7f;
 const MAX_CONTROL_PAYLOAD: usize = 125;
 const MAX_INBOUND_PAYLOAD: u64 = 64 * 1024 * 1024;
 
-/// Encodes one write as a masked binary message, fragmenting at 4096 bytes.
+/// Encodes one write as a masked binary message in a frame of its own.
 ///
 /// An empty payload still produces one empty frame, matching gorilla's
 /// `WriteMessage`.
-pub fn encode_client_frames(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 16);
-
-    if payload.is_empty() {
-        encode_frame(&mut out, OPCODE_BINARY, true, &[]);
-        return out;
-    }
-
-    let mut chunks = payload.chunks(MAX_FRAME_PAYLOAD).peekable();
-    let mut first = true;
-    while let Some(chunk) = chunks.next() {
-        let opcode = if first {
-            OPCODE_BINARY
-        } else {
-            OPCODE_CONTINUATION
-        };
-        encode_frame(&mut out, opcode, chunks.peek().is_none(), chunk);
-        first = false;
-    }
-
+pub fn encode_client_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAX_HEAD + payload.len());
+    encode_frame(&mut out, OPCODE_BINARY, payload);
     out
 }
 
-pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, fin: bool, payload: &[u8]) {
-    out.push(if fin { FIN | opcode } else { opcode });
+/// Appends a whole message, whatever its length: no write is split.
+pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
+    out.push(FIN | opcode);
 
     let length = payload.len();
     if length < 126 {
@@ -78,7 +64,7 @@ pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, fin: bool, payload: &[
     // A fresh key per frame. Reusing one would be a distinguishing signal.
     // RFC 6455 asks for an unpredictable key from a strong entropy source:
     // the thread-local ChaCha CSPRNG is seeded and reseeded from the OS, and
-    // avoids a getentropy system call for every 4 KiB frame.
+    // avoids a getentropy system call for every frame.
     let mut key = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut key);
     out.extend_from_slice(&key);
@@ -318,10 +304,8 @@ mod tests {
     #[test]
     fn word_masking_matches_the_rfc_bytewise_definition() {
         let mut rng = rand::thread_rng();
-        let source: Vec<u8> = (0..MAX_FRAME_PAYLOAD + 13)
-            .map(|i| (i * 31 % 251) as u8)
-            .collect();
-        for len in (0..=40).chain([255, 4095, MAX_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD + 13]) {
+        let source: Vec<u8> = (0..70_000).map(|i| (i * 31 % 251) as u8).collect();
+        for len in (0..=40).chain([255, 4095, 65_535, 70_000]) {
             let mut key = [0u8; 4];
             rng.fill_bytes(&mut key);
             let mut masked = source[..len].to_vec();
@@ -330,35 +314,32 @@ mod tests {
         }
     }
 
+    /// Every form of the length, and the room taken for the longest.
     #[test]
-    fn every_fragment_unmasks_with_its_own_key() {
-        let payload: Vec<u8> = (0..3 * MAX_FRAME_PAYLOAD + 7).map(|i| i as u8).collect();
-        let frames = encode_client_frames(&payload);
-        let mut offset = 0;
-        let mut recovered = Vec::new();
-        let mut keys = Vec::new();
-        while offset < frames.len() {
-            let length = match frames[offset + 1] & LENGTH_MASK {
-                126 => {
-                    let length = u16::from_be_bytes([frames[offset + 2], frames[offset + 3]]);
-                    offset += 4;
-                    usize::from(length)
-                }
-                length => {
-                    offset += 2;
-                    usize::from(length)
-                }
+    fn a_write_of_any_length_is_one_frame() {
+        for (length, head) in [
+            (0, 6),
+            (125, 6),
+            (126, 8),
+            (65_535, 8),
+            (65_536, 14),
+            (300_001, 14),
+        ] {
+            let payload: Vec<u8> = (0..length).map(|i| (i * 31 % 251) as u8).collect();
+            let frame = encode_client_frame(&payload);
+            assert_eq!(frame.len(), head + length);
+            assert!(head <= MAX_HEAD);
+            assert_eq!(frame[0], FIN | OPCODE_BINARY);
+            assert_eq!(frame[1] & MASKED, MASKED);
+            let said = match (frame[1] & LENGTH_MASK, head) {
+                (127, 14) => u64::from_be_bytes(frame[2..10].try_into().unwrap()),
+                (126, 8) => u64::from(u16::from_be_bytes([frame[2], frame[3]])),
+                (said @ 0..=125, 6) => u64::from(said),
+                other => panic!("{length} bytes: {other:?}"),
             };
-            let key: [u8; 4] = frames[offset..offset + 4].try_into().unwrap();
-            offset += 4;
-            recovered.extend(bytewise_mask(&frames[offset..offset + length], key));
-            keys.push(key);
-            offset += length;
+            assert_eq!(said, length as u64);
+            let key = frame[head - 4..head].try_into().unwrap();
+            assert_eq!(bytewise_mask(&frame[head..], key), payload);
         }
-        assert_eq!(recovered, payload);
-        assert_eq!(keys.len(), 4);
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.len(), 4, "each fragment needs a fresh key");
     }
 }
