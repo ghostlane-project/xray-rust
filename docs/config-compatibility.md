@@ -398,8 +398,10 @@ the separate bootstrap resolver and protected outer socket, and
 addresses it dials ([details](#domain-strategy-socket-option)).
 
 Destination lookups ask for the families the device has a local `address`
-of, and put IPv6 answers first when it has an IPv6 one, as Xray-core's device
-resolver does. `settings.domainStrategy` is not read, of any value, since
+of, as Xray-core's device resolver does, and put IPv4 answers first, where
+that puts IPv6 ones: a server that gives out an IPv6 address and has no IPv6
+internet accepts a connection to one and closes it without a byte.
+`settings.domainStrategy` is not read, of any value, since
 Xray-core v26.10.31 has no such setting; the parser warns at it. `allowedIPs`
 still bounds DNS-server and destination routing. WireGuard profile import
 preserves explicitly supplied DNS addresses in both the profile DNS
@@ -3459,7 +3461,7 @@ or 128 TCP flows at once by runtime profile, a TCP flow past them waiting
 for a place. TCP and UDP flows from SOCKS, HTTP and TUN go to their destination
 through it; a name resolves through the tunnel, with the `remoteDNS`
 servers of the families the tunnel has an address of (all of them when none
-matches), for those families, IPv6 first when there is one. A TCP flow tries
+matches), for those families, IPv4 answers first. A TCP flow tries
 up to eight of its addresses, three seconds each and ten for the last, each
 after it has a place; a UDP flow goes to the first. A flow's open deadline
 is the handshake timeout plus the ten seconds a tunnel dial may take, which

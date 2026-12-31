@@ -1787,6 +1787,11 @@ differences:
   them, fail parsing, as does a `dialerProxy`. Xray-core ignores the
   transport settings and the unused masks, and carries the UDP through the
   `dialerProxy` outbound.
+- WireGuard and MASQUE dial a site's IPv4 addresses before its IPv6 ones,
+  where Xray-core's device puts IPv6 first. The server's own stack accepts a
+  connection to any address before it dials, so one that gives out an IPv6
+  address and has no IPv6 internet would end every connection to a site with
+  both.
 - A WireGuard peer endpoint that is a domain dials the first address its
   `domainStrategy` keeps. Xray-core picks one of them at random.
 - A WireGuard outbound's `reserved` takes the JSON Xray-core's Go `[]byte`

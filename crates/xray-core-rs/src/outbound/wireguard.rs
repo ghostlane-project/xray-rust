@@ -310,11 +310,7 @@ impl WireguardOutbound {
             },
         };
         candidates.retain(|addr| routable(config, addr.ip()));
-        // That lookup also puts IPv6 answers first when there is an IPv6
-        // local address.
-        if has_ipv6 {
-            candidates.sort_by_key(SocketAddr::is_ipv4);
-        }
+        super::ipv4_first(&mut candidates);
         candidates.truncate(8);
         if candidates.is_empty() {
             return Err(Error::NoRoute.into());
