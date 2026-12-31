@@ -27,6 +27,9 @@ pub struct PeerConfig {
     pub endpoint: SocketAddr,
     pub allowed_ips: Vec<AllowedIp>,
     pub keepalive: u16,
+    /// Above `keepalive`, the interval is drawn anew from `keepalive` up to
+    /// this for each one, as AmneziaWG 3 does; 0 keeps it fixed.
+    pub keepalive_max: u16,
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
@@ -56,6 +59,8 @@ impl Config {
                 || !usable_ip(peer.endpoint.ip())
                 || scoped(peer.endpoint)
                 || peer.allowed_ips.is_empty()
+                || (peer.keepalive_max != 0
+                    && (peer.keepalive == 0 || peer.keepalive_max < peer.keepalive))
                 || self.peers[..index]
                     .iter()
                     .any(|p| p.public_key == peer.public_key)

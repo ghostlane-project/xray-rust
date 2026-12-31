@@ -253,6 +253,34 @@ amnezia_interop speed -- --ignored --nocapture`) with padding on all four
 messages, ranges of types, junk and signatures moved 0.97 and 0.89 Gbit/s down
 and 1.07 and 1.06 up; plain WireGuard 0.95 and 0.97 down, 1.07 and 1.11 up.
 
+## AmneziaWG against mihomo, 2026-12-31
+
+The same script, host and peer, with mihomo 1.19.36 as the other client, one
+TCP flow, 5 s a run, load 3 to 8. 2.0 is padding on the first three messages,
+ranges of types and junk (s4 is 0: with 16 mihomo read nothing from this peer).
+3.1 is what AmneziaVPN gives a new server: 72 bytes of padding on every
+message, a header protection key, random trailers, cookies off and ranged
+timers. Gbit/s is the mean of the runs, CPU the mean proxy seconds per
+gigabyte, user plus kernel. Figures of one line are from alternating runs and
+compare the two; the load differed between lines.
+
+| | Runs | This core, Gbit/s | CPU s/GB | mihomo, Gbit/s | CPU s/GB |
+| --- | --- | --- | --- | --- | --- |
+| Plain, download | 2 | 1.04 | 12.6 | 0.81 | 17.4 |
+| Plain, upload | 2 | 1.26 | 11.0 | 1.04 | 16.6 |
+| 2.0, download | 2 | 0.91 | 12.0 | 0.70 | 15.9 |
+| 2.0, upload | 4 | 0.96 | 11.6 | 0.76 | 15.3 |
+| 3.1, download | 2 | 0.95 | 13.5 | 0.71 | 18.2 |
+| 3.1, upload | 6 | 1.04 | 12.4 | 0.92 | 15.6 |
+
+mihomo's 3.1 upload varied most, 0.77 to 1.12 Gbit/s. The limits are those
+above: the peer's own CPU and one system call for each datagram.
+
+The header protection of one transport message, a ChaCha20 cipher keyed and
+16 bytes of it applied, took 203 ns on this host (`cargo test --release -p
+xray-wireguard --lib cost_of -- --ignored --nocapture`), about 0.15 CPU seconds
+for each gigabyte.
+
 ## Android device protocol comparison, 2026-11-01
 
 The [2026-11-01 OnePlus 15 group](benchmarks/results/2026-11-01-android-oneplus15-protocols/README.md)

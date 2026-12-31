@@ -1,0 +1,412 @@
+diff -ruN a/gotatun/src/device/builder.rs b/gotatun/src/device/builder.rs
+--- a/gotatun/src/device/builder.rs
++++ b/gotatun/src/device/builder.rs
+@@ -292,7 +292,6 @@
+                 || self.index_table.is_some()
+                 || cfg!(feature = "daita")
+                 || cfg!(feature = "tun")
+-                || self.peers.iter().any(|p| p.danger_timer_params.is_some())
+             {
+                 return Err(Error::InvalidMemoryLimits);
+             }
+diff -ruN a/gotatun/src/device/configure.rs b/gotatun/src/device/configure.rs
+--- a/gotatun/src/device/configure.rs
++++ b/gotatun/src/device/configure.rs
+@@ -194,6 +194,7 @@
+                     #[cfg(feature = "daita")]
+                     daita_settings: daita,
+                     danger_timer_params: Some(p.tunnel.timer_params().clone()),
++                    transport_shape: p.tunnel.transport_shape(),
+                 },
+                 stats,
+             });
+diff -ruN a/gotatun/src/device/mod.rs b/gotatun/src/device/mod.rs
+--- a/gotatun/src/device/mod.rs
++++ b/gotatun/src/device/mod.rs
+@@ -479,6 +479,10 @@
+             tunn.dangerously_set_timer_params(timer_params);
+         }
+ 
++        if let Some(shape) = peer_builder.transport_shape.clone() {
++            tunn.set_transport_shape(shape);
++        }
++
+         PeerState::new(
+             tunn,
+             peer_builder.endpoint,
+diff -ruN a/gotatun/src/device/peer.rs b/gotatun/src/device/peer.rs
+--- a/gotatun/src/device/peer.rs
++++ b/gotatun/src/device/peer.rs
+@@ -47,6 +47,9 @@
+     ///
+     /// See [TimerParams].
+     pub danger_timer_params: Option<TimerParams>,
++
++    /// Shapes the plaintext of the peer's transport messages.
++    pub transport_shape: Option<std::sync::Arc<dyn crate::noise::TransportShape>>,
+ }
+ 
+ impl Peer {
+@@ -63,6 +66,7 @@
+             #[cfg(feature = "daita")]
+             daita_settings: None,
+             danger_timer_params: None,
++            transport_shape: None,
+         }
+     }
+ 
+diff -ruN a/gotatun/src/device/uapi/mod.rs b/gotatun/src/device/uapi/mod.rs
+--- a/gotatun/src/device/uapi/mod.rs
++++ b/gotatun/src/device/uapi/mod.rs
+@@ -653,6 +653,7 @@
+                     #[cfg(feature = "daita")]
+                     daita_settings: peer.daita_settings().cloned(),
+                     danger_timer_params: Some(peer.tunnel.timer_params().clone()),
++                    transport_shape: peer.tunnel.transport_shape(),
+                 }
+             }
+         };
+diff -ruN a/gotatun/src/noise/mod.rs b/gotatun/src/noise/mod.rs
+--- a/gotatun/src/noise/mod.rs
++++ b/gotatun/src/noise/mod.rs
+@@ -36,6 +36,16 @@
+ use crate::noise::timers::{TimerName, Timers};
+ 
+ pub use crate::noise::timers::TimerParams;
++
++/// What a tunnel appends to the plaintext of its transport messages in place of
++/// WireGuard's padding to 16 bytes, as AmneziaWG 3 does. The bytes are zeros.
++pub trait TransportShape: Send + Sync + std::fmt::Debug {
++    /// Bytes to append to an inner packet of `len` bytes, 0 for a keepalive;
++    /// `None` pads it to 16 bytes as WireGuard does.
++    fn extra(&self, len: usize) -> Option<usize>;
++    /// A transport message with `len` bytes of plaintext was opened.
++    fn opened(&self, len: usize);
++}
+ use crate::packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
+ use crate::tun::MtuWatcher;
+ use crate::x25519;
+@@ -90,6 +100,7 @@
+     rate_limiter: Arc<RateLimiter>,
+     /// RNG used for handshake retry jitter.
+     jitter_rng: R,
++    shape: Option<Arc<dyn TransportShape>>,
+ }
+ 
+ impl Tunn<StdRng> {
+@@ -148,9 +159,20 @@
+ 
+             rate_limiter,
+             jitter_rng,
++            shape: None,
+         }
+     }
+ 
++    /// Shape the plaintext of transport messages; see [`TransportShape`].
++    pub fn set_transport_shape(&mut self, shape: Arc<dyn TransportShape>) {
++        self.shape = Some(shape);
++    }
++
++    /// The shape given to [`Self::set_transport_shape`].
++    pub fn transport_shape(&self) -> Option<Arc<dyn TransportShape>> {
++        self.shape.clone()
++    }
++
+     /// Check if the tunnel handshake has expired.
+     pub fn is_expired(&self) -> bool {
+         self.handshake.is_expired()
+@@ -207,14 +229,10 @@
+     /// clamped to not exceed MTU.
+     pub fn handle_outgoing_packet(
+         &mut self,
+-        mut packet: Packet,
++        packet: Packet,
+         tun_mtu: Option<&mut MtuWatcher>,
+     ) -> Option<WgKind> {
+-        if let Some(tun_mtu) = tun_mtu {
+-            packet = pad_to_x16(packet, tun_mtu);
+-        }
+-
+-        match self.encapsulate_with_session(packet) {
++        match self.encapsulate(packet, tun_mtu) {
+             Ok(encapsulated_packet) => Some(encapsulated_packet.into()),
+             Err(packet) => {
+                 // If there is no session, queue the packet for future retry
+@@ -230,18 +248,34 @@
+     /// Returns `Err(original_packet)` if there is no active session, or if the active session's
+     /// sending counter has reached `REJECT_AFTER_MESSAGES`.
+     pub fn encapsulate_with_session(&mut self, packet: Packet) -> Result<Packet<WgData>, Packet> {
++        self.encapsulate(packet, None)
++    }
++
++    fn encapsulate(
++        &mut self,
++        mut packet: Packet,
++        tun_mtu: Option<&mut MtuWatcher>,
++    ) -> Result<Packet<WgData>, Packet> {
+         let current = self.current;
+         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
+             // Send the packet using an established session
+-            let packet = session.format_packet_data(packet)?;
++            let keepalive = packet.is_empty();
++            let extra = self.shape.as_ref().and_then(|s| s.extra(packet.len()));
++            if extra.is_none()
++                && let Some(tun_mtu) = tun_mtu
++            {
++                packet = pad_to_x16(packet, tun_mtu);
++            }
++            let packet = session.format_packet_data(packet, extra.unwrap_or(0))?;
+             self.timer_tick(TimerName::TimeLastPacketSent);
+             // Exclude Keepalive packets from timer update.
+-            if !packet.is_keepalive() {
++            if !keepalive {
+                 self.timer_tick(TimerName::TimeLastDataPacketSent);
+             }
+             self.tx_bytes += packet.as_bytes().len();
+             Ok(packet)
+         } else {
++            // A queued packet is padded when it is sent.
+             Err(packet)
+         }
+     }
+@@ -298,8 +332,9 @@
+         let mut p = p.into_bytes();
+         p.truncate(0);
+ 
++        let extra = self.shape.as_ref().and_then(|s| s.extra(0));
+         let keepalive_packet = session
+-            .format_packet_data(p)
++            .format_packet_data(p, extra.unwrap_or(0))
+             .expect("a freshly established session's counter cannot be exhausted");
+         // Store new session in next slot
+         let slot = self.next_session_slot();
+@@ -358,7 +393,14 @@
+     /// Decrypt a data packet, and return a [`TunnResult::WriteToTunnel`] (`Ipv4` or `Ipv6`) if
+     /// successful.
+     fn handle_data(&mut self, packet: Packet<WgData>) -> Result<TunnResult, WireGuardError> {
+-        let decapsulated_packet = self.decapsulate_with_session(packet)?;
++        let mut decapsulated_packet = self.decapsulate_with_session(packet)?;
++        if let Some(shape) = &self.shape {
++            shape.opened(decapsulated_packet.len());
++        }
++        // AmneziaWG pads a keepalive too: no IP packet starts with a zero byte.
++        if decapsulated_packet.first() == Some(&0) {
++            decapsulated_packet.truncate(0);
++        }
+ 
+         if !decapsulated_packet.is_empty() {
+             self.timer_tick(TimerName::TimeLastDataPacketReceived);
+@@ -418,6 +460,9 @@
+         }
+ 
+         let starting_new_handshake = !self.handshake.is_in_progress();
++        if starting_new_handshake {
++            self.start_attempts();
++        }
+ 
+         let packet = self.handshake.format_handshake_initiation();
+         tracing::debug!("Sending handshake_initiation");
+diff -ruN a/gotatun/src/noise/session.rs b/gotatun/src/noise/session.rs
+--- a/gotatun/src/noise/session.rs
++++ b/gotatun/src/noise/session.rs
+@@ -228,7 +228,11 @@
+     /// reached `REJECT_AFTER_MESSAGES`: the session must then be replaced by a fresh handshake
+     /// before more transport data can be sent, so the AEAD nonce can never wrap.
+     #[cfg_attr(not(feature = "device"), expect(unused_mut))]
+-    pub(super) fn format_packet_data(&self, mut packet: Packet) -> Result<Packet<WgData>, Packet> {
++    pub(super) fn format_packet_data(
++        &self,
++        mut packet: Packet,
++        extra: usize,
++    ) -> Result<Packet<WgData>, Packet> {
+         // Check before incrementing so an exhausted counter is never advanced (and thus can never
+         // wrap back around to a previously used value).
+         if self.sending_key_counter.load(Ordering::Relaxed) >= REJECT_AFTER_MESSAGES {
+@@ -236,7 +240,7 @@
+         }
+         let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed);
+ 
+-        let len = WgData::OVERHEAD + packet.len();
++        let len = WgData::OVERHEAD + packet.len() + extra;
+ 
+         // Prepare a buffer to hold our the WgData packet and our encapsulated payload.
+         // TODO: we can remove this allocation by pre-allocating some extra
+@@ -252,9 +256,8 @@
+             .with_counter(sending_key_counter);
+ 
+         // Copy inner packet into place.
+-        debug_assert_eq!(packet.len(), data.encrypted_encapsulated_packet_mut().len());
+-        data.encrypted_encapsulated_packet_mut()
+-            .copy_from_slice(&packet);
++        // The extra bytes are the zeros the buffer was made of.
++        data.encrypted_encapsulated_packet_mut()[..packet.len()].copy_from_slice(&packet);
+ 
+         let mut nonce = [0u8; 12];
+         nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
+diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
+--- a/gotatun/src/noise/timers.rs
++++ b/gotatun/src/noise/timers.rs
+@@ -90,6 +90,18 @@
+     ///
+     /// Sampled when a session is established.
+     pub rekey_after_time: RangeInclusive<Duration>,
++    /// Session age after which its keys are no longer used; three times its end without a
++    /// handshake expires the connection.
++    ///
++    /// Also, with the starts of the keepalive and rekey timeouts, when the initiator that
++    /// only receives starts a new handshake.
++    pub reject_after_time: RangeInclusive<Duration>,
++    /// Retransmissions of an initiation before giving up, sampled for each handshake;
++    /// `None` gives up after 90 seconds.
++    pub handshake_attempts: Option<RangeInclusive<u32>>,
++    /// The persistent keepalive interval in seconds, sampled each time one is sent; in
++    /// place of the peer's fixed interval.
++    pub persistent_keepalive: Option<RangeInclusive<u16>>,
+ }
+ 
+ impl Default for TimerParams {
+@@ -100,6 +112,9 @@
+                 ..=(KEEPALIVE_TIMEOUT + REKEY_TIMEOUT + MAX_JITTER),
+             rekey_timeout: REKEY_TIMEOUT..=(REKEY_TIMEOUT + MAX_JITTER),
+             rekey_after_time: REKEY_AFTER_TIME..=REKEY_AFTER_TIME,
++            reject_after_time: REJECT_AFTER_TIME..=REJECT_AFTER_TIME,
++            handshake_attempts: None,
++            persistent_keepalive: None,
+         }
+     }
+ }
+@@ -133,6 +148,11 @@
+     /// Current rekey-after-time deadline.
+     /// Sampled from [`TimerParams::rekey_after_time`] when a session is established.
+     rekey_after_time: Duration,
++    /// Age at which an initiator that only receives starts a new handshake.
++    rekey_on_receive: Duration,
++    /// Retransmissions of the handshake in progress, and how many it may have.
++    attempts: u32,
++    max_attempts: Option<u32>,
+ }
+ 
+ impl Timers {
+@@ -154,6 +174,9 @@
+             new_handshake_timeout: Duration::ZERO,
+             rekey_timeout: Duration::ZERO,
+             rekey_after_time: Duration::ZERO,
++            rekey_on_receive: Duration::ZERO,
++            attempts: 0,
++            max_attempts: None,
+         };
+         timers.dangerously_set_params(TimerParams::default());
+         timers
+@@ -167,6 +190,15 @@
+         self.new_handshake_timeout = *params.new_handshake_timeout.start();
+         self.rekey_timeout = *params.rekey_timeout.start();
+         self.rekey_after_time = *params.rekey_after_time.end();
++        self.rekey_on_receive = params
++            .reject_after_time
++            .start()
++            .saturating_sub(*params.keepalive_timeout.start() + *params.rekey_timeout.start());
++        if let Some(range) = &params.persistent_keepalive {
++            self.persistent_keepalive =
++                (*range.start() > 0).then(|| Duration::from_secs((*range.start()).into()));
++            self.persistent_keepalive_due = self.persistent_keepalive.is_some();
++        }
+         self.params = params;
+     }
+ 
+@@ -274,6 +306,22 @@
+             self.timers[TimeCurrent];
+         self.timers.is_initiator = is_initiator;
+         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
++        let reject = self.sample_timer(|p| &p.reject_after_time);
++        self.timers.rekey_on_receive = reject.saturating_sub(
++            *self.timers.params.keepalive_timeout.start()
++                + *self.timers.params.rekey_timeout.start(),
++        );
++    }
++
++    /// Counts a new handshake's attempts from zero.
++    pub(super) fn start_attempts(&mut self) {
++        self.timers.attempts = 0;
++        self.timers.max_attempts = self
++            .timers
++            .params
++            .handshake_attempts
++            .clone()
++            .map(|range| self.jitter_rng.random_range(range));
+     }
+ 
+     // We don't really clear the timers, but we set them to the current time to
+@@ -291,8 +339,9 @@
+     fn update_session_timers(&mut self, time_now: Duration) {
+         let timers = &mut self.timers;
+ 
++        let reject_after = *timers.params.reject_after_time.end();
+         for (i, t) in timers.session_timers.iter_mut().enumerate() {
+-            if time_now - *t > REJECT_AFTER_TIME {
++            if time_now - *t > reject_after {
+                 // Forget about expired sesssions
+                 if let Some(session) = self.sessions[i].take() {
+                     tracing::trace!(
+@@ -328,6 +377,7 @@
+         let data_packet_received = self.timers[TimeLastDataPacketReceived];
+         let data_packet_sent = self.timers[TimeLastDataPacketSent];
+         let persistent_keepalive = self.timers.persistent_keepalive;
++        let reject_after = *self.timers.params.reject_after_time.end();
+ 
+         {
+             if self.handshake.is_expired() {
+@@ -343,7 +393,7 @@
+ 
+             // All ephemeral private keys and symmetric session keys are zeroed out after
+             // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
+-            if now - session_established >= REJECT_AFTER_TIME * 3 {
++            if now - session_established >= reject_after * 3 {
+                 tracing::trace!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
+                 self.handshake.set_expired();
+                 self.clear_all();
+@@ -352,7 +402,12 @@
+ 
+             if let Some(time_init_sent) = self.handshake.timer() {
+                 // Handshake Initiation Retransmission
+-                if now - handshake_started >= REKEY_ATTEMPT_TIME {
++                let retransmit = time_init_sent.elapsed() >= self.timers.rekey_timeout;
++                let given_up = match self.timers.max_attempts {
++                    Some(most) => retransmit && self.timers.attempts > most,
++                    None => now - handshake_started >= REKEY_ATTEMPT_TIME,
++                };
++                if given_up {
+                     // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
+                     // the retries give up and cease, and clear all existing packets queued
+                     // up to be sent. If a packet is explicitly queued up to be sent, then
+@@ -363,7 +418,8 @@
+                     return Err(WireGuardError::ConnectionExpired);
+                 }
+ 
+-                if time_init_sent.elapsed() >= self.timers.rekey_timeout {
++                if retransmit {
++                    self.timers.attempts = self.timers.attempts.saturating_add(1);
+                     // We avoid using `time` here, because it can be earlier than `time_init_sent`.
+                     // Once `checked_duration_since` is stable we can use that.
+                     // A handshake initiation is retried after the sampled rekey timeout,
+@@ -390,8 +446,7 @@
+                     // - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT ms old, we initiate a new
+                     // handshake.
+                     if session_established < data_packet_received
+-                        && now - session_established
+-                            >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
++                        && now - session_established >= self.timers.rekey_on_receive
+                     {
+                         tracing::trace!(
+                             "HANDSHAKE(REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - \
+@@ -435,6 +490,11 @@
+                         self.timers.persistent_keepalive_due = false;
+                         self.timer_tick(TimePersistentKeepalive);
+                         keepalive_required = true;
++                        if let Some(range) = self.timers.params.persistent_keepalive.clone() {
++                            let seconds = self.jitter_rng.random_range(range);
++                            self.timers.persistent_keepalive =
++                                (seconds > 0).then(|| Duration::from_secs(seconds.into()));
++                        }
+                     }
+                 }
+             }

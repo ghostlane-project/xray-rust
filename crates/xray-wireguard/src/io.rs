@@ -1,4 +1,4 @@
-use crate::amnezia::Wire;
+use crate::amnezia::{Opened, Sealed, Wire};
 use crate::client::{Stop, IP_PACKET_QUEUE};
 use bytes::Buf;
 use ghostlane_atomic64::AtomicU64;
@@ -7,6 +7,7 @@ use gotatun::{
     tun::{IpRecv, IpSend, MtuWatcher},
     udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams},
 };
+use rand::RngCore;
 use std::{
     io::{self, IoSlice},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -36,6 +37,8 @@ pub(crate) struct Outgoing {
     taken: AtomicU64,
     /// Data datagrams that carry a packet, added once per datagram.
     sent: AtomicU64,
+    /// Keepalives AmneziaWG filled, which `sent` counts as carrying one.
+    pub(crate) keepalives: Arc<AtomicU64>,
     /// `taken` is final: the stack's channel is closed and empty.
     drained: AtomicBool,
     /// A stopping client waits on `wake`: only then does a send ring it.
@@ -59,8 +62,7 @@ impl Outgoing {
     /// stack may still hand over more.
     fn in_flight(&self) -> Option<u64> {
         self.drained.load(Ordering::Acquire).then(|| {
-            self.taken
-                .load(Ordering::Acquire)
+            (self.taken.load(Ordering::Acquire) + self.keepalives.load(Ordering::Relaxed))
                 .saturating_sub(self.sent.load(Ordering::Acquire))
         })
     }
@@ -246,8 +248,11 @@ impl UdpSend for Udp {
 }
 impl Udp {
     async fn send_datagram(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
-        let mut padding = 0;
+        let mut sealed = Sealed::default();
         if let Some(wire) = &self.amnezia {
+            if wire.withholds(&packet) {
+                return Ok(());
+            }
             // A handshake initiation: what goes ahead of it goes first. One of
             // those that cannot be sent does not keep the handshake back.
             if packet.len() == 148 && packet.first() == Some(&1) {
@@ -258,9 +263,15 @@ impl Udp {
             // With the messages left as they are, the engine reads its cookie
             // replies itself and its MACs stand.
             if wire.changes_messages() {
-                padding = wire.seal(&mut packet).ok_or_else(|| {
+                sealed = wire.seal(&mut packet).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "not a WireGuard message")
                 })?;
+                if sealed.trailer != 0 {
+                    let length = packet.len();
+                    let buffer = packet.buf_mut();
+                    buffer.resize(length + sealed.trailer, 0);
+                    rand::thread_rng().fill_bytes(&mut buffer[length..]);
+                }
             }
         }
         // Xray-core's `bind.Send` writes `reserved` over bytes 1..3 of every
@@ -271,10 +282,10 @@ impl Udp {
                 bytes.copy_from_slice(&reserved);
             }
         }
-        if padding == 0 {
+        if sealed.padding == 0 {
             self.transmit(&packet, destination).await
         } else {
-            self.transmit_padded(&mut packet, padding, destination)
+            self.transmit_padded(&mut packet, &sealed, destination)
                 .await
         }
     }
@@ -336,7 +347,7 @@ impl Udp {
     async fn transmit_padded(
         &self,
         packet: &mut Packet,
-        padding: usize,
+        &Sealed { padding, nonce, .. }: &Sealed,
         destination: SocketAddr,
     ) -> io::Result<()> {
         let wire = self.amnezia.as_ref().ok_or_else(closed)?;
@@ -349,13 +360,15 @@ impl Udp {
                 let buffer = packet.buf_mut();
                 buffer.resize(length + padding, 0);
                 buffer.copy_within(..length, padding);
-                wire.with_padding(padding, |bytes| buffer[..padding].copy_from_slice(bytes));
+                wire.with_padding(padding, nonce, |bytes| {
+                    buffer[..padding].copy_from_slice(bytes)
+                });
                 return self.transmit(packet, destination).await;
             }
         };
         let address = socket2::SockAddr::from(destination);
         loop {
-            let sent = wire.with_padding(padding, |bytes| {
+            let sent = wire.with_padding(padding, nonce, |bytes| {
                 socket.try_io(Interest::WRITABLE, || {
                     socket2::SockRef::from(&*socket)
                         .send_to_vectored(&[IoSlice::new(bytes), IoSlice::new(packet)], &address)
@@ -416,9 +429,10 @@ impl UdpRecv for Udp {
                 Some(wire) if wire.changes_messages() => {
                     // What is no message of this server's is read over: junk,
                     // signatures, a stranger's datagrams.
-                    let Some(padding) = wire.open(&mut packet) else {
+                    let Some(Opened { padding, length }) = wire.open(&mut packet) else {
                         continue;
                     };
+                    packet.truncate(padding + length);
                     packet.buf_mut().advance(padding);
                 }
                 // Xray-core's bind clears bytes 1..3 of every datagram longer

@@ -228,7 +228,11 @@ impl Session {
     /// reached `REJECT_AFTER_MESSAGES`: the session must then be replaced by a fresh handshake
     /// before more transport data can be sent, so the AEAD nonce can never wrap.
     #[cfg_attr(not(feature = "device"), expect(unused_mut))]
-    pub(super) fn format_packet_data(&self, mut packet: Packet) -> Result<Packet<WgData>, Packet> {
+    pub(super) fn format_packet_data(
+        &self,
+        mut packet: Packet,
+        extra: usize,
+    ) -> Result<Packet<WgData>, Packet> {
         // Check before incrementing so an exhausted counter is never advanced (and thus can never
         // wrap back around to a previously used value).
         if self.sending_key_counter.load(Ordering::Relaxed) >= REJECT_AFTER_MESSAGES {
@@ -236,7 +240,7 @@ impl Session {
         }
         let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed);
 
-        let len = WgData::OVERHEAD + packet.len();
+        let len = WgData::OVERHEAD + packet.len() + extra;
 
         // Prepare a buffer to hold our the WgData packet and our encapsulated payload.
         // TODO: we can remove this allocation by pre-allocating some extra
@@ -252,9 +256,8 @@ impl Session {
             .with_counter(sending_key_counter);
 
         // Copy inner packet into place.
-        debug_assert_eq!(packet.len(), data.encrypted_encapsulated_packet_mut().len());
-        data.encrypted_encapsulated_packet_mut()
-            .copy_from_slice(&packet);
+        // The extra bytes are the zeros the buffer was made of.
+        data.encrypted_encapsulated_packet_mut()[..packet.len()].copy_from_slice(&packet);
 
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());

@@ -496,8 +496,37 @@ fn wireguard_amnezia_refusals_name_the_field_and_say_why() {
         (
             json!({"headerProtectionKey": "x"}),
             ".headerProtectionKey",
-            "unsupported field",
+            "32 bytes in base64",
         ),
+        (
+            json!({"headerProtectionKey": 1}),
+            ".headerProtectionKey",
+            "text",
+        ),
+        (
+            json!({"headerProtectionKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+                   "s1": 12, "s2": 12, "s3": 12, "s4": 11}),
+            ".s4",
+            "12 or more",
+        ),
+        (
+            json!({"randomTrailers": "on"}),
+            ".randomTrailers",
+            "true or false",
+        ),
+        (
+            json!({"disableCookies": 1}),
+            ".disableCookies",
+            "true or false",
+        ),
+        (json!({"rekeyAfterTime": true}), ".rekeyAfterTime", "range"),
+        (json!({"rekeyTimeout": "7-3"}), ".rekeyTimeout", "range"),
+        (
+            json!({"rejectAfterTime": 65536}),
+            ".rejectAfterTime",
+            "from 1 to 65535",
+        ),
+        (json!({"version": 3}), ".version", "unsupported field"),
         (json!({"Jc": 4}), ".Jc", "unsupported field"),
     ] {
         let error = parse_xray_json(&amnezia(value.clone()).to_string()).unwrap_err();
@@ -532,5 +561,49 @@ fn wireguard_amnezia_with_reserved_takes_only_what_goes_ahead_of_a_handshake() {
         config["outbounds"][0]["settings"]["reserved"] = json!([0, 0, 0]);
         assert!(parsed_amnezia(&config).is_some(), "{value}");
         config["outbounds"][0]["settings"]["reserved"] = json!([1, 2, 3]);
+    }
+}
+
+#[test]
+fn wireguard_amnezia_reads_what_amneziawg_3_adds() {
+    let parsed = parsed_amnezia(&amnezia(json!({
+        "s1": 40, "s2": 40, "s3": 40, "s4": 40,
+        "headerProtectionKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+        "contentPaddingAddition": "10-100", "randomTrailers": true, "disableCookies": true,
+        "rekeyAfterTime": "100-120", "rekeyTimeout": "3-7", "rejectAfterTime": 180,
+        "keepaliveTimeout": "5-15", "maxHandshakeAttempts": "15-20"
+    })))
+    .unwrap();
+    assert_eq!(
+        parsed.header_protection_key().unwrap().expose_bytes()[31],
+        32
+    );
+    assert_eq!(parsed.content_padding().unwrap().bounds(), (10, 100));
+    assert!(parsed.random_trailers() && parsed.cookies_disabled() && parsed.changes_messages());
+    let timers = parsed.timers();
+    let bounds = |range: Option<xray_proxy::wireguard::HeaderRange>| range.unwrap().bounds();
+    assert_eq!(bounds(timers.rekey_after), (100, 120));
+    assert_eq!(bounds(timers.rekey_timeout), (3, 7));
+    assert_eq!(bounds(timers.reject_after), (180, 180));
+    assert_eq!(bounds(timers.keepalive_timeout), (5, 15));
+    assert_eq!(bounds(timers.handshake_attempts), (15, 20));
+}
+
+#[test]
+fn wireguard_keepalive_may_be_a_range() {
+    let peer_keepalive = |value: Value| {
+        let mut config = example();
+        config["outbounds"][0]["settings"]["peers"][0]["keepAlive"] = value;
+        parse_xray_json(&config.to_string()).map(|parsed| {
+            let OutboundSettings::Wireguard(settings) = &parsed.config.outbounds[0].settings else {
+                panic!()
+            };
+            (settings.peers[0].keepalive, settings.peers[0].keepalive_max)
+        })
+    };
+    assert_eq!(peer_keepalive(json!(25)).unwrap(), (25, 0));
+    assert_eq!(peer_keepalive(json!("22-30")).unwrap(), (22, 30));
+    for refused in ["25", "0-5", "30-22", "22-", "-30", "1-65536", "a-b"] {
+        assert!(peer_keepalive(json!(refused)).is_err(), "{refused}");
     }
 }

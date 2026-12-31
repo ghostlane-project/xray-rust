@@ -133,7 +133,10 @@ impl Parser<'_> {
                     return None;
                 }
                 let (endpoint, port) = parse_endpoint(peer.get("endpoint")?.as_str()?)?;
-                let keepalive = optional_u16(peer.get("keepAlive"), 0)?;
+                let (keepalive, keepalive_max) = match peer.get("keepAlive") {
+                    Some(Value::String(text)) => keepalive_range(text)?,
+                    value => (optional_u16(value, 0)?, 0),
+                };
                 let allowed_ips = match peer.get("allowedIPs") {
                     None => vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
                     Some(value) => {
@@ -158,6 +161,7 @@ impl Parser<'_> {
                     port,
                     allowed_ips,
                     keepalive,
+                    keepalive_max,
                 });
             }
             let mtu = optional_u16(settings.get("mtu"), 1420)?;
@@ -303,6 +307,66 @@ impl Parser<'_> {
             }
         }
         fields.h = headers.each_ref().map(Option::as_deref);
+        let mut settings = <[Option<String>; 6]>::default();
+        for (key, into) in [
+            "contentPaddingAddition",
+            "rekeyAfterTime",
+            "rekeyTimeout",
+            "rejectAfterTime",
+            "keepaliveTimeout",
+            "maxHandshakeAttempts",
+        ]
+        .into_iter()
+        .zip(&mut settings)
+        {
+            let Some(value) = field(key) else { continue };
+            *into = match value {
+                Value::Number(number) => number.as_u64().map(|number| number.to_string()),
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            };
+            if into.is_none() {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be a number, or a range from-to as a string"),
+                );
+                return None;
+            }
+        }
+        for (key, into) in [
+            ("randomTrailers", &mut fields.random_trailers),
+            ("disableCookies", &mut fields.disable_cookies),
+        ] {
+            let Some(value) = field(key) else { continue };
+            let Some(value) = value.as_bool() else {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be true or false"),
+                );
+                return None;
+            };
+            *into = value;
+        }
+        if let Some(value) = field("headerProtectionKey") {
+            let Some(text) = value.as_str() else {
+                self.error(
+                    format!("{path}.headerProtectionKey"),
+                    "headerProtectionKey must be text",
+                );
+                return None;
+            };
+            fields.header_protection_key = text;
+        }
+        let [content_padding, rekey_after, rekey_timeout, reject_after, keepalive, attempts] =
+            settings
+                .each_ref()
+                .map(|text| text.as_deref().unwrap_or(""));
+        fields.content_padding_addition = content_padding;
+        fields.rekey_after_time = rekey_after;
+        fields.rekey_timeout = rekey_timeout;
+        fields.reject_after_time = reject_after;
+        fields.keepalive_timeout = keepalive;
+        fields.max_handshake_attempts = attempts;
         for (key, into) in ["i1", "i2", "i3", "i4", "i5"]
             .into_iter()
             .zip(&mut fields.i)
@@ -339,6 +403,18 @@ fn tunnel_routes(peers: &[WireguardPeerSettings], addresses: &[IpAddr], ip: IpAd
 }
 fn optional_u16(value: Option<&Value>, fallback: u16) -> Option<u16> {
     value.map_or(Some(fallback), |v| u16::try_from(v.as_u64()?).ok())
+}
+/// `from-to` seconds, neither of them 0.
+fn keepalive_range(text: &str) -> Option<(u16, u16)> {
+    let (from, to) = text.split_once('-')?;
+    let number = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| part.parse::<u16>().ok())
+            .flatten()
+    };
+    let (from, to) = (number(from)?, number(to)?);
+    (from != 0 && from <= to).then_some((from, to))
 }
 fn parse_address(input: &str) -> Option<IpAddr> {
     let (text, prefix) = input

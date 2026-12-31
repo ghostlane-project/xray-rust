@@ -130,3 +130,10 @@ builds and tests upstream's tree, patched, in a temporary directory of its own,
 where no path into this workspace resolves. The workspace's other crates take
 the same types from `crates/ghostlane-atomic64`;
 `scripts/ghostlane/check-atomic64.py` allows only these two aliases.
+
+Apply [gotatun-amneziawg.patch](gotatun-amneziawg.patch) after the router
+atomics patch. It adds `noise::TransportShape` (zeros appended to a transport
+message's plaintext, set per peer), reads a plaintext that starts with a zero
+byte as a keepalive, and gives `TimerParams` a rejection age, a count of
+handshake attempts and a persistent keepalive range. With the defaults and no
+shape, nothing changes on the wire or in the timers.

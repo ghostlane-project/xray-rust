@@ -71,9 +71,12 @@ impl End {
     fn send(&self, message: impl Into<Packet>) -> Vec<u8> {
         let message: Packet = message.into();
         let mut message = message.to_vec();
-        let padding = self.wire.seal(&mut message).expect("sealed");
-        let mut datagram = self.wire.with_padding(padding, <[u8]>::to_vec);
+        let sealed = self.wire.seal(&mut message).expect("sealed");
+        let mut datagram = self
+            .wire
+            .with_padding(sealed.padding, sealed.nonce, <[u8]>::to_vec);
         datagram.extend(message);
+        datagram.extend(vec![0x7e; sealed.trailer]);
         datagram
     }
     /// A new handshake initiation, as it leaves.
@@ -82,9 +85,9 @@ impl End {
         self.send(message)
     }
     fn receive(&mut self, mut datagram: Vec<u8>) -> TunnResult {
-        let padding = self.wire.open(&mut datagram).expect("opened");
+        let Opened { padding, length } = self.wire.open(&mut datagram).expect("opened");
         let source: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let message = Packet::from_bytes(BytesMut::from(&datagram[padding..]));
+        let message = Packet::from_bytes(BytesMut::from(&datagram[padding..padding + length]));
         match self.limiter.verify_packet(source, message) {
             Ok(message) => self.tunnel.handle_incoming_packet(message),
             Err(result) => result,
@@ -195,7 +198,7 @@ fn over_standard_types_a_sealed_handshake_is_the_engines() {
         .unwrap()
         .into();
     let mut sealed = initiation.to_vec();
-    assert_eq!(client.wire.seal(&mut sealed), Some(0));
+    assert_eq!(client.wire.seal(&mut sealed), Some(Sealed::default()));
     assert_eq!(sealed, initiation.to_vec());
 }
 
@@ -225,7 +228,13 @@ fn received_datagrams_are_told_by_size_and_type() {
     };
     // Transport: padding of 12, then at least 32.
     let mut data = datagram(12 + 32, 12, 600_000);
-    assert_eq!(client.open(&mut data), Some(12));
+    assert_eq!(
+        client.open(&mut data),
+        Some(Opened {
+            padding: 12,
+            length: 32
+        })
+    );
     assert_eq!(data[12..16], [4, 0, 0, 0]);
     assert_eq!(client.open(&mut datagram(12 + 31, 12, 600_000)), None);
     assert_eq!(client.open(&mut datagram(12 + 32, 12, 599_999)), None);
@@ -326,4 +335,270 @@ async fn a_cookie_reply_is_read_and_its_cookie_marks_the_next_handshakes() {
     assert_eq!(marked[at + 132..], mac(&cookie, &marked[at..at + 132]));
     tokio::time::advance(COOKIE_LIFETIME).await;
     assert_eq!(client.initiation()[at + 132..], [0; 16]);
+}
+
+const KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+/// AmneziaWG 3.1 as AmneziaVPN sets a server up: padding of one size, header
+/// protection and trailers.
+fn protected() -> Amnezia {
+    parameters(AmneziaFields {
+        s: [Some(64); 4],
+        header_protection_key: KEY,
+        random_trailers: true,
+        ..Default::default()
+    })
+}
+
+/// The header of a datagram as the protection's key reads it.
+fn unprotected(datagram: &[u8], at: usize, length: usize) -> Vec<u8> {
+    let key: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let mut message = datagram[at..at + length].to_vec();
+    cipher(&key, datagram.first_chunk().unwrap()).apply_keystream(&mut message);
+    message
+}
+
+#[test]
+fn a_protected_session_shows_no_type_and_carries_data_both_ways() {
+    let parameters = protected();
+    let mut client = End::new(&parameters, CLIENT, SERVER);
+    let mut server = End::new(&parameters, SERVER, CLIENT);
+
+    let initiation = client.initiation();
+    assert!(
+        (212..500).contains(&initiation.len()),
+        "{}",
+        initiation.len()
+    );
+    assert_ne!(message_type(&initiation, 64), 1);
+    assert_eq!(unprotected(&initiation, 64, 148)[..4], 1u32.to_le_bytes());
+    let response = network(server.receive(initiation));
+    let response = server.send(response);
+    assert_eq!(unprotected(&response, 64, 92)[..4], 2u32.to_le_bytes());
+    let keepalive = network(client.receive(response));
+    let keepalive = client.send(keepalive);
+    assert_eq!(unprotected(&keepalive, 64, 16)[..4], 4u32.to_le_bytes());
+    assert!(tunnel(server.receive(keepalive)).is_empty());
+
+    for payload in [1, 2, 3] {
+        let sent = client
+            .tunnel
+            .handle_outgoing_packet(inner(payload), None)
+            .unwrap();
+        let sent = client.send(sent);
+        // The counter is protected with the type, the payload is not twice.
+        let header = unprotected(&sent, 64, 16);
+        assert_eq!(header[..4], 4u32.to_le_bytes());
+        assert_eq!(header[8..], u64::from(payload).to_le_bytes());
+        assert_eq!(&tunnel(server.receive(sent))[..], &inner(payload)[..]);
+    }
+}
+
+/// Every handshake of a new tunnel has a trailer of its own length, and all
+/// stay under the window.
+#[test]
+fn handshake_trailers_vary_and_stay_under_the_window() {
+    let parameters = protected();
+    let mut client = End::new(&parameters, CLIENT, SERVER);
+    let lengths: std::collections::BTreeSet<usize> =
+        (0..200).map(|_| client.initiation().len()).collect();
+    assert!(lengths.len() > 20, "{lengths:?}");
+    assert!(lengths.iter().all(|length| (212..500).contains(length)));
+}
+
+/// Types wide enough that a transport message's random bytes where an
+/// initiation's type would be fall within them (amneziawg-go issue 183).
+#[test]
+fn a_transport_message_longer_than_a_handshake_is_not_taken_for_one() {
+    let parameters = parameters(AmneziaFields {
+        s: [Some(12), Some(12), Some(12), Some(40)],
+        h: [
+            Some("5-1000000000"),
+            Some("1000000001-2000000000"),
+            Some("2000000001-3000000000"),
+            Some("3000000001-4000000000"),
+        ],
+        random_trailers: true,
+        ..Default::default()
+    });
+    let client = wire(&parameters, CLIENT, SERVER);
+    for fill in [7u32, 1_500_000_000, 2_500_000_000] {
+        // At 12, where the other kinds have their type, a type of theirs.
+        let mut datagram = vec![0; 40 + 200];
+        datagram[12..16].copy_from_slice(&fill.to_le_bytes());
+        datagram[40..44].copy_from_slice(&3_500_000_000u32.to_le_bytes());
+        let before = datagram.clone();
+        assert_eq!(
+            client.open(&mut datagram),
+            Some(Opened {
+                padding: 40,
+                length: 200
+            }),
+            "{fill}"
+        );
+        assert_eq!(datagram[..40], before[..40]);
+        assert_eq!(datagram[44..], before[44..]);
+    }
+}
+
+#[test]
+fn content_padding_and_trailers_stay_under_the_longest_datagram_seen() {
+    let shaped = |fields: AmneziaFields<'_>| {
+        let wire = wire(&parameters(fields), CLIENT, SERVER);
+        let keepalives = Arc::new(AtomicU64::new(0));
+        (wire.shape(0, keepalives.clone()).unwrap(), keepalives)
+    };
+    let (padding, keepalives) = shaped(AmneziaFields {
+        content_padding_addition: "30-40",
+        ..Default::default()
+    });
+    for _ in 0..100 {
+        assert!((30..=40).contains(&padding.extra(100).unwrap()));
+    }
+    // 500 - 32 - 450 leaves 18, then nothing.
+    assert_eq!(padding.extra(450), Some(18));
+    assert_eq!(padding.extra(1000), Some(0));
+    assert!((30..=40).contains(&padding.extra(100).unwrap()));
+    assert_eq!(keepalives.load(Ordering::Relaxed), 0);
+    assert!(padding.extra(0).unwrap() >= 30);
+    assert_eq!(keepalives.load(Ordering::Relaxed), 1);
+
+    let (trailers, _) = shaped(AmneziaFields {
+        s: [None, None, None, Some(8)],
+        random_trailers: true,
+        ..Default::default()
+    });
+    let lengths: std::collections::BTreeSet<usize> =
+        (0..300).map(|_| trailers.extra(400).unwrap()).collect();
+    assert!(lengths.len() > 10 && lengths.iter().all(|extra| *extra < 60));
+    trailers.opened(1400);
+    assert!((0..100).any(|_| trailers.extra(400).unwrap() > 500));
+
+    let plain = wire(&everything(), CLIENT, SERVER);
+    assert!(plain.shape(0, Arc::new(AtomicU64::new(0))).is_none());
+}
+
+#[test]
+fn a_padded_keepalive_is_a_keepalive_and_content_padding_is_dropped() {
+    let parameters = parameters(AmneziaFields {
+        content_padding_addition: "50",
+        ..Default::default()
+    });
+    let mut client = End::new(&parameters, CLIENT, SERVER);
+    let mut server = End::new(&parameters, SERVER, CLIENT);
+    for end in [&mut client, &mut server] {
+        let keepalives = Arc::new(AtomicU64::new(0));
+        end.tunnel
+            .set_transport_shape(end.wire.shape(0, keepalives).unwrap());
+    }
+    let initiation: Packet = client
+        .tunnel
+        .format_handshake_initiation(false)
+        .unwrap()
+        .into();
+    let message = |packet: Packet| Packet::from_bytes(BytesMut::from(&packet[..]));
+    let source: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let initiation = server
+        .limiter
+        .verify_packet(source, message(initiation))
+        .unwrap();
+    let response = network(server.tunnel.handle_incoming_packet(initiation));
+    let response = client
+        .limiter
+        .verify_packet(source, message(response))
+        .unwrap();
+    let keepalive = network(client.tunnel.handle_incoming_packet(response));
+    assert_eq!(keepalive.len(), 32 + 50);
+    let keepalive = server
+        .limiter
+        .verify_packet(source, message(keepalive))
+        .unwrap();
+    assert!(tunnel(server.tunnel.handle_incoming_packet(keepalive)).is_empty());
+    let sent: Packet = client
+        .tunnel
+        .handle_outgoing_packet(inner(9), None)
+        .unwrap()
+        .into();
+    assert_eq!(sent.len(), 32 + 64 + 50);
+    let sent = server.limiter.verify_packet(source, message(sent)).unwrap();
+    let received = tunnel(server.tunnel.handle_incoming_packet(sent));
+    assert_eq!(received.len(), 64 + 50);
+    assert_eq!(
+        &received.try_into_ipvx().unwrap().unwrap_left().into_bytes()[..],
+        &inner(9)[..]
+    );
+}
+
+#[test]
+fn a_server_that_reads_no_cookies_is_sent_none() {
+    let mut reply = vec![0; 64];
+    reply[0] = 3;
+    let mut other = vec![0; 148];
+    other[0] = 1;
+    for disabled in [false, true] {
+        let parameters = parameters(AmneziaFields {
+            jc: Some(1),
+            disable_cookies: disabled,
+            ..Default::default()
+        });
+        let client = wire(&parameters, CLIENT, SERVER);
+        assert_eq!(client.withholds(&reply), disabled);
+        assert!(!client.withholds(&other));
+    }
+}
+
+#[test]
+fn timers_take_their_ranges_and_wireguards_where_unset() {
+    let none = parameters(AmneziaFields {
+        jc: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(timer_params(Some(&none), None), None);
+    assert_eq!(timer_params(None, None), None);
+    let seconds = |from, to| Duration::from_secs(from)..=Duration::from_secs(to);
+    let set = parameters(AmneziaFields {
+        rekey_after_time: "100-120",
+        rekey_timeout: "3-7",
+        reject_after_time: "150-180",
+        keepalive_timeout: "5-15",
+        max_handshake_attempts: "15-20",
+        ..Default::default()
+    });
+    let params = timer_params(Some(&set), Some((22, 30))).unwrap();
+    assert_eq!(params.rekey_after_time, seconds(100, 120));
+    assert_eq!(params.reject_after_time, seconds(150, 180));
+    assert_eq!(params.keepalive_timeout, seconds(5, 15));
+    assert_eq!(
+        params.rekey_timeout,
+        Duration::from_secs(3)..=Duration::from_secs(7) + JITTER
+    );
+    assert_eq!(
+        params.new_handshake_timeout,
+        Duration::from_secs(18)..=Duration::from_secs(22) + JITTER
+    );
+    assert_eq!(params.handshake_attempts, Some(15..=20));
+    assert_eq!(params.persistent_keepalive, Some(22..=30));
+    let only = timer_params(None, Some((22, 30))).unwrap();
+    assert_eq!(only.rekey_after_time, seconds(120, 120));
+    assert_eq!(only.handshake_attempts, None);
+}
+
+/// `cargo test --release -p xray-wireguard --lib cost_of -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn cost_of_header_protection_for_one_datagram() {
+    let key = [7; 32];
+    let mut datagram = [0u8; 1452];
+    let rounds = 4_000_000u32;
+    let start = std::time::Instant::now();
+    for round in 0..rounds {
+        datagram[..4].copy_from_slice(&round.to_le_bytes());
+        let nonce = *datagram.first_chunk().unwrap();
+        cipher(&key, &nonce).apply_keystream(&mut datagram[16..32]);
+        std::hint::black_box(&mut datagram);
+    }
+    println!(
+        "{:.1} ns a datagram",
+        start.elapsed().as_secs_f64() * 1e9 / f64::from(rounds)
+    );
 }

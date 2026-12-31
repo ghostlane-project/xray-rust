@@ -1,4 +1,4 @@
-use crate::amnezia::Wire;
+use crate::amnezia::{timer_params, Wire};
 use crate::{io as transport, stack};
 use crate::{Config, FlowLimits};
 use bytes::Bytes;
@@ -219,6 +219,7 @@ async fn reset_flows<T: gotatun::device::DeviceTransports>(
     mut stack: Runner,
     device: &gotatun::device::Device<T>,
     routes: &PeerRoutes,
+    session_age: Duration,
     outgoing: &transport::Outgoing,
 ) {
     let deadline = tokio::time::Instant::now() + RESET_GRACE;
@@ -232,7 +233,7 @@ async fn reset_flows<T: gotatun::device::DeviceTransports>(
         .filter(|peer| {
             peer.stats
                 .last_handshake
-                .is_some_and(|age| age < RESET_SESSION_AGE)
+                .is_some_and(|age| age < session_age)
         })
         .map(|peer| *peer.peer.public_key.as_bytes())
         .collect();
@@ -314,7 +315,18 @@ impl Client {
         );
         let runner = Runner::new(stack.clone(), from_engine);
         let protection_failed = Arc::new(AtomicBool::new(false));
-        let peers = config.peers.iter().map(|settings| {
+        let amnezia = config.amnezia.clone().map(|parameters| {
+            let secret = x25519_dalek::StaticSecret::from(*config.secret_key.expose_bytes());
+            Arc::new(Wire::new(
+                parameters,
+                x25519_dalek::PublicKey::from(&secret).as_bytes(),
+                config
+                    .peers
+                    .iter()
+                    .map(|peer| *peer.public_key.expose_bytes()),
+            ))
+        });
+        let peers = config.peers.iter().enumerate().map(|(index, settings)| {
             let mut peer = gotatun::device::Peer::new(x25519_dalek::PublicKey::from(
                 *settings.public_key.expose_bytes(),
             ))
@@ -329,18 +341,15 @@ impl Client {
                 .as_ref()
                 .map(|key| gotatun::PresharedKey::new(key.expose_bytes()));
             peer.keepalive = (settings.keepalive != 0).then_some(settings.keepalive);
+            peer.danger_timer_params = timer_params(
+                config.amnezia.as_ref(),
+                (settings.keepalive_max > settings.keepalive)
+                    .then_some((settings.keepalive, settings.keepalive_max)),
+            );
+            peer.transport_shape = amnezia
+                .as_ref()
+                .and_then(|wire| wire.shape(index, outgoing.keepalives.clone()));
             peer
-        });
-        let amnezia = config.amnezia.clone().map(|parameters| {
-            let secret = x25519_dalek::StaticSecret::from(*config.secret_key.expose_bytes());
-            Arc::new(Wire::new(
-                parameters,
-                x25519_dalek::PublicKey::from(&secret).as_bytes(),
-                config
-                    .peers
-                    .iter()
-                    .map(|peer| *peer.public_key.expose_bytes()),
-            ))
         });
         let carrier = transport::Factory {
             ipv4: config.peers.iter().any(|p| p.endpoint.is_ipv4()),
@@ -354,7 +363,7 @@ impl Client {
                 peer: config.peers[0].endpoint,
             }),
             reserved: config.reserved,
-            amnezia,
+            amnezia: amnezia.clone(),
             outgoing: outgoing.clone(),
         };
         let mut device_limits = gotatun::device::DeviceLimits::mobile();
@@ -408,6 +417,15 @@ impl Client {
             .map(|peer| (*peer.public_key.expose_bytes(), peer.allowed_ips.clone()))
             .collect();
         let task_stack = stack.clone();
+        // Resets go only where the server still takes the session.
+        let session_age = config
+            .amnezia
+            .as_ref()
+            .and_then(|parameters| parameters.timers().reject_after)
+            .map_or(RESET_SESSION_AGE, |reject| {
+                let seconds = u64::from(reject.bounds().0).saturating_sub(10);
+                RESET_SESSION_AGE.min(Duration::from_secs(seconds))
+            });
         tokio::spawn(async move {
             let rebind = || async {
                 carrier.rebind().await?;
@@ -417,7 +435,7 @@ impl Client {
             let stopped =
                 run_client(runner, device.wait(), &task_stop, &rebind_request, rebind).await;
             if let Some(stack) = stopped {
-                reset_flows(stack, &device, &peer_routes, &outgoing).await;
+                reset_flows(stack, &device, &peer_routes, session_age, &outgoing).await;
             }
             wire.close();
             device.stop().await;

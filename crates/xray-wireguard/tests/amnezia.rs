@@ -231,6 +231,7 @@ async fn padded_messages_of_their_own_types_cross_a_server_under_load() {
                 Some("700000-800000"),
             ],
             i: ["<b 0xc0ffee>", "<b 0x0102><c>", "", "", ""],
+            ..Default::default()
         });
         let seen = exchange(parameters, None, true).await;
         let ahead = |counter: u8| {
@@ -254,6 +255,24 @@ async fn padded_messages_of_their_own_types_cross_a_server_under_load() {
         assert!(seen[10..]
             .iter()
             .all(|datagram| *datagram == Seen::Transport));
+    })
+    .await
+    .unwrap();
+}
+
+/// Timers of its own are the engine's, which must take them.
+#[tokio::test]
+async fn a_client_with_amneziawg_timers_starts_and_carries_data() {
+    timeout(Duration::from_secs(20), async {
+        let parameters = parameters(AmneziaFields {
+            rekey_after_time: "100-120",
+            rekey_timeout: "3-7",
+            reject_after_time: "150-180",
+            keepalive_timeout: "5-15",
+            max_handshake_attempts: "15-20",
+            ..Default::default()
+        });
+        exchange(parameters, None, false).await;
     })
     .await
     .unwrap();
