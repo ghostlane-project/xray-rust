@@ -851,8 +851,9 @@ and capability bit 33, `TUNNEL`. The config's `tun` inbound then serves the
 system's tunnel behind `fd` with `ghostlane-tunnel`: a program's connection is
 relayed like one that came to a proxy's port, its bytes out of the packets they
 came in, and a download is written out of the buffer it was read into. The
-packet queues, statistics, diagnostic events, admission callback and runtime
-profiles of the other two TUN paths are not part of it.
+packet queues, statistics, diagnostic events and runtime profiles of the other
+two TUN paths are not part of it. The admission callback is: see "Optional TUN
+flow admission".
 
 - Load a config with an inbound `{"tag": "in", "protocol": "tun"}`, call it,
   start the core. A host that gets its tunnel later calls it with an `fd` of -1

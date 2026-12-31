@@ -592,8 +592,10 @@ XrayStatus xray_core_set_tun_fd(
  * of the one before, whose connections end. The core works on a duplicate of
  * fd and closes it when it stops or takes the next tunnel; fd stays the
  * caller's to close, and is made not to block. packet_format is an
- * XrayTunFdPacketFormat, mtu the interface's, 1280 to 65535. Does not go with
- * xray_core_set_tun_fd. A lifecycle call: not to race the handle's others. */
+ * XrayTunFdPacketFormat, mtu the interface's, 1280 to 65535. A callback of
+ * xray_core_set_tun_admission is asked about each connection and each flow of
+ * datagrams. Does not go with xray_core_set_tun_fd. A lifecycle call: not to
+ * race the handle's others. */
 XrayStatus xray_core_serve_tunnel(
     XrayCoreHandle *handle,
     int32_t fd,
