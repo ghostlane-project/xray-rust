@@ -341,7 +341,8 @@ where
     let (mut b_read, mut b_write) = split(b);
     async move {
         let activity = RelayActivity::default();
-        let mut uplink = Delivered::new(&traffic.uplink_bytes, &activity);
+        let (up, down) = (&traffic.uplink_bytes, &traffic.downlink_bytes);
+        let mut uplink = Delivered::new(up, &activity).beside(down);
         let a_to_b = pin!(copy_direction_with_counter(
             &mut a_read,
             &mut b_write,
@@ -349,7 +350,7 @@ where
             a_to_b_size,
             to_the_end,
         ));
-        let mut downlink = Delivered::new(&traffic.downlink_bytes, &activity);
+        let mut downlink = Delivered::new(down, &activity).beside(up);
         let b_to_a = pin!(copy_direction_with_counter(
             &mut b_read,
             &mut a_write,
@@ -615,7 +616,11 @@ where
                 if buffer.is_fast() && !buffer.writer_keeps {
                     buffer.writer_keeps = writer.keep_pieces(true);
                 }
-                match poll_fn(|cx| poll_next(cx, reader, &mut buffer, &mut deadline)).await? {
+                let next = poll_fn(|cx| {
+                    let other = delivered.by_the_other();
+                    poll_next(cx, reader, &mut buffer, &mut deadline, other)
+                });
+                match next.await? {
                     Next::Read(0) => {
                         if buffer.unflushed() > 0 {
                             writer.flush().await?;
@@ -627,7 +632,7 @@ where
                     Next::Read(len) => len,
                     Next::Due => {
                         due = true;
-                        buffer.time_is_up()
+                        buffer.time_is_up(delivered.by_the_other())
                     }
                 }
             };
@@ -676,12 +681,13 @@ where
 }
 
 /// The next read of a direction, or the end of the time that what it read
-/// before may wait.
+/// before may wait. `other` is what the other direction delivered so far.
 fn poll_next<R>(
     cx: &mut Context<'_>,
     reader: &mut R,
     buffer: &mut relay_buffer::RelayBuffer<'_>,
     deadline: &mut Deadline,
+    other: u64,
 ) -> Poll<io::Result<Next>>
 where
     R: AsyncRead + Unpin,
@@ -693,7 +699,7 @@ where
     if deadline.poll_passed(cx).is_ready() && waits {
         return Poll::Ready(Ok(Next::Due));
     }
-    let read = buffer.poll_read(cx, Pin::new(reader));
+    let read = buffer.poll_read(cx, Pin::new(reader), other);
     if read.is_pending() && gathered == 0 && buffer.gathered() > 0 {
         // The read began to gather, and its time runs from here, or from the
         // bytes before it that the writer's system still has.
@@ -1414,6 +1420,46 @@ mod tests {
             feed,
         );
         assert_eq!(copied.unwrap() as usize, 148 * PIECE);
+    }
+
+    /// Questions one after another, each answered in a few pieces: whoever asks
+    /// waits for the last of them, so what is held is held in vain, every time.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_does_not_hold_the_answers_of_a_conversation() {
+        const QUESTIONS: usize = 1000;
+        for (pieces, size) in [(2, 600), (4, 1300), (3, 14_000)] {
+            let (mut client, mut left) = tokio::io::duplex(1024 * 1024);
+            let (mut server, mut right) = tokio::io::duplex(1024 * 1024);
+            let relay = tokio::spawn(async move {
+                let timeouts = RelayTimeouts::uniform(Duration::from_secs(60));
+                copy_bidirectional_with_idle_timeout(&mut left, &mut right, timeouts, 128 * 1024)
+                    .await
+            });
+            let answers = tokio::spawn(async move {
+                let answer = vec![1; size];
+                for _ in 0..QUESTIONS {
+                    server.read_u8().await.unwrap();
+                    // As far away as that.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    for _ in 0..pieces {
+                        server.write_all(&answer).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let began = tokio::time::Instant::now();
+            let mut answer = vec![0; pieces * size];
+            for _ in 0..QUESTIONS {
+                client.write_all(b"?").await.unwrap();
+                client.read_exact(&mut answer).await.unwrap();
+            }
+            let waited = began.elapsed() - Duration::from_millis(QUESTIONS as u64);
+            assert!(waited < Duration::from_millis(50), "{waited:?}, {pieces}");
+            drop(client);
+            answers.await.unwrap();
+            let moved = relay.await.unwrap().unwrap();
+            assert_eq!(moved, (1000, (QUESTIONS * pieces * size) as u64));
+        }
     }
 
     /// A copy is taken over between two reads, and a read that gathers ends

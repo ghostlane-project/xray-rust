@@ -108,6 +108,8 @@ impl AsyncWrite for WriteSide<'_, '_> {
 pub(super) struct Delivered<'c, A = &'c RelayActivity> {
     pub(super) total: u64,
     pub(super) counter: &'c AtomicU64,
+    /// The counter of the other direction.
+    pub(super) other: Option<&'c AtomicU64>,
     pub(super) activity: A,
 }
 
@@ -116,8 +118,23 @@ impl<'c, A: CopyActivity> Delivered<'c, A> {
         Self {
             total: 0,
             counter,
+            other: None,
             activity,
         }
+    }
+
+    /// The same beside a direction the other way, with its counter.
+    pub(super) fn beside(self, other: &'c AtomicU64) -> Self {
+        Self {
+            other: Some(other),
+            ..self
+        }
+    }
+
+    /// What the other direction delivered so far.
+    pub(super) fn by_the_other(&self) -> u64 {
+        self.other
+            .map_or(0, |counter| counter.load(Ordering::Relaxed))
     }
 
     pub(super) fn add(&mut self, bytes: usize) {

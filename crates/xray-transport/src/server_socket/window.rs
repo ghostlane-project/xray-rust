@@ -1,0 +1,188 @@
+//! How much a server nearby may have on its way.
+//!
+//! The kernel's own window for it grows to megabytes, and with it the queue
+//! that the server's system lets a connection fill: a dozen windows and more.
+//! A server that has more to do than its readers writes for one download until
+//! that queue is full, then for the next, and a small page waits for the turn
+//! of every one of them at every step. With a small window the turns are short.
+//!
+//! One download alone waits for nobody, and is up to a fifth faster with a
+//! larger one. So a socket has a small window from its first byte on, and gets
+//! a larger one once it has brought a lot and is one of a few.
+//!
+//! The other way round does not go: what was told once is on its way, and what
+//! a buffer has no room for is lost.
+
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use tokio::net::TcpStream;
+
+use crate::socket_options::sys::{set_int, shortest_round_trip};
+
+/// The round trip from which on a server is not nearby. One in the next room
+/// answers in a third of that; between two buildings it takes longer.
+const NEARBY: Duration = Duration::from_micros(100);
+
+/// The buffer at first. The window is about as large.
+const FIRST: usize = 64 * 1024;
+
+/// The buffer of one of a few, the most that a system gives to who asks as it
+/// comes.
+const LARGE: usize = 208 * 1024;
+
+/// So many downloads at once are more than a few.
+const MANY: usize = 4;
+
+/// What a socket brings before it is looked at how many there are, and before
+/// every other look.
+const LOOK: usize = 16 << 20;
+
+/// How long ago one that counts has brought something, in milliseconds.
+const LATELY: u32 = 250;
+
+/// Whether the server of `socket` is nearby.
+pub(super) fn is_nearby(socket: &TcpStream) -> bool {
+    shortest_round_trip(socket.as_raw_fd()).is_ok_and(|trip| trip < NEARBY)
+}
+
+/// Gives `socket`, which has brought nothing yet, the window of its first
+/// bytes, if its server is nearby.
+pub(super) fn open(socket: &TcpStream) {
+    if is_nearby(socket) {
+        // Refused, the window stays as large as the system makes it.
+        set(socket, FIRST);
+    }
+}
+
+fn set(socket: &TcpStream, buffer: usize) -> bool {
+    set_int(
+        socket.as_raw_fd(),
+        libc::SOL_SOCKET,
+        libc::SO_RCVBUF,
+        buffer as libc::c_int,
+    )
+    .is_ok()
+}
+
+/// When each of the sockets that bring a lot did so last, in milliseconds of
+/// one clock. More than there are places for share one: that they are many is
+/// seen all the same.
+struct Downloads {
+    places: [AtomicU32; 16],
+    next: AtomicUsize,
+}
+
+static DOWNLOADS: Downloads = Downloads::new();
+
+impl Downloads {
+    const fn new() -> Self {
+        Self {
+            places: [const { AtomicU32::new(0) }; 16],
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    fn place(&self) -> usize {
+        self.next.fetch_add(1, Ordering::Relaxed) % self.places.len()
+    }
+
+    /// How many there are at `now`.
+    fn count(&self, now: u32) -> usize {
+        let lately = |place: &&AtomicU32| now.wrapping_sub(place.load(Ordering::Relaxed)) <= LATELY;
+        self.places.iter().filter(lately).count()
+    }
+}
+
+/// The time for [`Downloads`]. It begins when nothing that was never set is
+/// lately any more.
+fn clock() -> u32 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    let passed = BEGAN.get_or_init(Instant::now).elapsed().as_millis();
+    (passed as u32).wrapping_add(LATELY + 1)
+}
+
+/// The window of one socket whose server is nearby and that has brought a lot.
+pub(super) struct Window {
+    place: usize,
+    since_look: usize,
+    large: bool,
+}
+
+impl Window {
+    pub(super) fn new() -> Self {
+        Self::among(&DOWNLOADS)
+    }
+
+    fn among(downloads: &Downloads) -> Self {
+        Self {
+            place: downloads.place(),
+            since_look: 0,
+            large: false,
+        }
+    }
+
+    pub(super) fn is_large(&self) -> bool {
+        self.large
+    }
+
+    /// `socket` has brought `bytes` more.
+    pub(super) fn brought(&mut self, socket: &TcpStream, bytes: usize) {
+        if self.is_due(&DOWNLOADS, clock(), bytes) {
+            self.large = set(socket, LARGE);
+        }
+    }
+
+    /// Whether the window is to be larger from now on.
+    fn is_due(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
+        downloads.places[self.place].store(now, Ordering::Relaxed);
+        self.since_look += bytes;
+        if self.large || self.since_look < LOOK {
+            return false;
+        }
+        self.since_look = 0;
+        downloads.count(now) < MANY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: usize = 1 << 20;
+
+    #[test]
+    fn a_window_becomes_larger_when_there_are_few() {
+        for (others, large) in [(0, true), (2, true), (3, false), (40, false)] {
+            let downloads = Downloads::new();
+            let now = LATELY + 1;
+            let mut others: Vec<_> = (0..others).map(|_| Window::among(&downloads)).collect();
+            let mut window = Window::among(&downloads);
+            for step in 1..=LOOK / STEP {
+                for other in &mut others {
+                    other.is_due(&downloads, now, STEP);
+                }
+                let due = window.is_due(&downloads, now, STEP);
+                assert_eq!(due, large && step == LOOK / STEP, "{} others", others.len());
+            }
+            if large {
+                continue;
+            }
+            // The others come to their end, and it is alone.
+            let now = now + LATELY + 1;
+            for step in 1..=LOOK / STEP {
+                let due = window.is_due(&downloads, now, STEP);
+                assert_eq!(due, step == LOOK / STEP);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_counted_that_never_was() {
+        let downloads = Downloads::new();
+        assert_eq!(downloads.count(LATELY + 1), 0);
+        assert!(clock() > LATELY);
+    }
+}

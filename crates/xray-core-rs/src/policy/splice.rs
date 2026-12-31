@@ -103,17 +103,18 @@ pub(crate) fn copy_bidirectional_with_splice<'a>(
     let outbound = SharedStream::new(outbound);
     async move {
         let activity = RelayActivity::default();
+        let (up, down) = (&traffic.uplink_bytes, &traffic.downlink_bytes);
         let upload = pin!(copy_upload(
             &mut inbound_read,
             &outbound,
             upload_size,
-            Delivered::new(&traffic.uplink_bytes, &activity),
+            Delivered::new(up, &activity).beside(down),
         ));
         let download = pin!(copy_download(
             &outbound,
             &mut inbound_write,
             buffer_size,
-            Delivered::new(&traffic.downlink_bytes, &activity),
+            Delivered::new(down, &activity).beside(up),
         ));
         let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
         relay_until_done_or_idle(upload, download, idle, &activity, timeouts).await
@@ -794,6 +795,7 @@ mod tests {
             let delivered = Delivered {
                 total: 0,
                 counter: &AtomicU64::new(0),
+                other: None,
                 activity: &RelayActivity::default(),
             };
             let outbound = SharedStream::new(&mut outbound);
@@ -839,6 +841,7 @@ mod tests {
             let delivered = Delivered {
                 total: 0,
                 counter: &AtomicU64::new(0),
+                other: None,
                 activity: &RelayActivity::default(),
             };
             let outbound = SharedStream::new(&mut outbound);
@@ -1263,6 +1266,7 @@ mod tests {
         let mut delivered = Delivered {
             total: 0,
             counter: &counter,
+            other: None,
             activity: &activity,
         };
         let mut passage = Passage::new(Way::Down);
@@ -1686,6 +1690,7 @@ mod tests {
             let delivered = Delivered {
                 total: 0,
                 counter: &counter,
+                other: None,
                 activity: &activity,
             };
             tokio::time::timeout(

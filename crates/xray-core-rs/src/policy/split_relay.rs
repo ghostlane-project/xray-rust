@@ -159,7 +159,8 @@ where
         copy_direction_with_counter(
             &mut a_read,
             &mut b_write,
-            &mut Delivered::new(&up_traffic.uplink_bytes, up_reporter),
+            &mut Delivered::new(&up_traffic.uplink_bytes, up_reporter)
+                .beside(&up_traffic.downlink_bytes),
             buffer_size,
             to_the_end,
         )
@@ -169,7 +170,8 @@ where
         copy_direction_with_counter(
             &mut b_read,
             &mut a_write,
-            &mut Delivered::new(&traffic.downlink_bytes, down_reporter),
+            &mut Delivered::new(&traffic.downlink_bytes, down_reporter)
+                .beside(&traffic.uplink_bytes),
             buffer_size,
             to_the_end,
         )
