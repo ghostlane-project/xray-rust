@@ -714,7 +714,7 @@ impl<'p> RelayBuffer<'p> {
     /// download goes on whether the pieces before were held or not. In a
     /// conversation the other side waits for all of an answer, and has its
     /// turn before the next one comes.
-    fn more_came(&mut self, other: u64) {
+    pub(super) fn more_came(&mut self, other: u64) {
         if self.vain & HELD == 0 {
             return;
         }
@@ -756,6 +756,9 @@ impl<'p> RelayBuffer<'p> {
         } else {
             len
         };
+        if came > 0 {
+            self.more_came(other);
+        }
         // One that is not fast yet has had twice the time.
         let many = if self.is_fast() {
             if came > 0 {
@@ -782,14 +785,13 @@ impl<'p> RelayBuffer<'p> {
         &mut self,
         cx: &mut Context<'_>,
         reader: Pin<&mut R>,
-        other: u64,
     ) -> Poll<io::Result<usize>> {
         if self.gathered > 0 {
             let buffer = self.borrowed.take();
             let buffer = buffer.expect("what a read gathered is in its buffer");
             let size = self.limit().min(buffer.len());
             let from = usize::from(std::mem::take(&mut self.gathered));
-            return self.fill(cx, reader, buffer, size, from, other);
+            return self.fill(cx, reader, buffer, size, from);
         }
         self.give_back();
         // The end or the error that followed the last read's bytes: those
@@ -818,7 +820,7 @@ impl<'p> RelayBuffer<'p> {
             }
         };
         let buffer = self.pool.take(class_of(size));
-        self.fill(cx, reader, buffer, size, 0, other)
+        self.fill(cx, reader, buffer, size, 0)
     }
 
     /// Reads into the first `size` bytes of `buffer`, after the `from` bytes
@@ -830,7 +832,6 @@ impl<'p> RelayBuffer<'p> {
         mut buffer: Buffer,
         size: usize,
         from: usize,
-        other: u64,
     ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(&mut buffer[..size]);
         read.set_filled(from);
@@ -844,7 +845,6 @@ impl<'p> RelayBuffer<'p> {
                     break Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(())) => {
-                    self.more_came(other);
                     if fills(read.filled().len(), size) {
                         break Poll::Ready(Ok(()));
                     }
@@ -1196,7 +1196,7 @@ pub(super) mod tests {
     fn poll(buffer: &mut RelayBuffer<'_>, reader: &mut Scripted) -> Poll<io::Result<usize>> {
         reader.served = false;
         let mut cx = Context::from_waker(Waker::noop());
-        buffer.poll_read(&mut cx, Pin::new(reader), 0)
+        buffer.poll_read(&mut cx, Pin::new(reader))
     }
 
     /// A direction whose reads reached the cap.

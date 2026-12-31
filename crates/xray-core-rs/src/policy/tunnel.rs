@@ -89,7 +89,7 @@ fn copy_download<'a, 's>(
                 room
             })
             .await?;
-            let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader), 0)).await?;
+            let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader))).await?;
             if len == 0 {
                 client.finish();
                 return Ok(delivered.total);

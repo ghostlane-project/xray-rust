@@ -318,7 +318,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::super::{window, ServerSocket};
+    use super::super::{window, ServerSocket, BEGINNING};
     use super::*;
     use crate::socket_options::sys::get_int;
     use crate::TransportStream;
@@ -508,12 +508,7 @@ mod tests {
             let fd = client.as_raw_fd();
             let room = || get_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
             let client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));
-            let mut before = room();
-            assert_eq!(
-                before,
-                128 * 1024,
-                "the kernel counts twice what it is told"
-            );
+            let mut before = 0;
             let (mut read, mut write) = if in_halves {
                 client.into_io_halves()
             } else {
@@ -539,9 +534,13 @@ mod tests {
                         tokio::time::timeout(Duration::from_secs(20), read.read(&mut buffer));
                     let read = read.await.expect("the rest arrives").unwrap();
                     assert!(read > 0, "the stream ended at {at}");
-                    // What was told may be on its way.
-                    assert!(room() >= before, "a buffer became smaller at {at}");
-                    before = room();
+                    if at + read >= BEGINNING as usize {
+                        // The kernel counts twice what it is told.
+                        assert!(before > 0 || room() == 128 * 1024, "{}", room());
+                        // What was told may be on its way.
+                        assert!(room() >= before, "a buffer became smaller at {at}");
+                        before = room();
+                    }
                     for (byte, place) in buffer[..read].iter().zip(at..) {
                         assert_eq!(*byte, (place / 4096) as u8, "at {place}");
                     }

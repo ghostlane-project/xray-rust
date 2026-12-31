@@ -616,11 +616,7 @@ where
                 if buffer.is_fast() && !buffer.writer_keeps {
                     buffer.writer_keeps = writer.keep_pieces(true);
                 }
-                let next = poll_fn(|cx| {
-                    let other = delivered.by_the_other();
-                    poll_next(cx, reader, &mut buffer, &mut deadline, other)
-                });
-                match next.await? {
+                match poll_fn(|cx| poll_next(cx, reader, &mut buffer, &mut deadline)).await? {
                     Next::Read(0) => {
                         if buffer.unflushed() > 0 {
                             writer.flush().await?;
@@ -629,7 +625,10 @@ where
                         writer.shutdown().await?;
                         return Ok(delivered.total);
                     }
-                    Next::Read(len) => len,
+                    Next::Read(len) => {
+                        buffer.more_came(delivered.by_the_other());
+                        len
+                    }
                     Next::Due => {
                         due = true;
                         buffer.time_is_up(delivered.by_the_other())
@@ -681,13 +680,12 @@ where
 }
 
 /// The next read of a direction, or the end of the time that what it read
-/// before may wait. `other` is what the other direction delivered so far.
+/// before may wait.
 fn poll_next<R>(
     cx: &mut Context<'_>,
     reader: &mut R,
     buffer: &mut relay_buffer::RelayBuffer<'_>,
     deadline: &mut Deadline,
-    other: u64,
 ) -> Poll<io::Result<Next>>
 where
     R: AsyncRead + Unpin,
@@ -699,7 +697,7 @@ where
     if deadline.poll_passed(cx).is_ready() && waits {
         return Poll::Ready(Ok(Next::Due));
     }
-    let read = buffer.poll_read(cx, Pin::new(reader), other);
+    let read = buffer.poll_read(cx, Pin::new(reader));
     if read.is_pending() && gathered == 0 && buffer.gathered() > 0 {
         // The read began to gather, and its time runs from here, or from the
         // bytes before it that the writer's system still has.
