@@ -11,11 +11,12 @@ use super::frame::{self, CMD_WASTE, HEADER_LEN};
 const DEFAULT: &str = "stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 
 /// Bounds on a server's scheme: the text one frame carries, the packets it may
-/// shape, the pieces of one packet and the bytes those add up to.
+/// shape, the pieces of one packet and the bytes those add up to. A session
+/// holds its first three packets at once until the carrier takes them.
 const MAX_TEXT: usize = u16::MAX as usize;
 const MAX_STOP: u32 = 256;
 const MAX_SEGMENTS: usize = 64;
-const MAX_PACKET: usize = 256 * 1024;
+const MAX_PACKET: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Segment {
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn a_hostile_scheme_is_refused_or_cut() {
         let many = format!("stop=1\n0={}", "1-1,".repeat(65));
-        let large = format!("stop=1\n0={}", "65535-65535,".repeat(5));
+        let large = "stop=1\n0=40000-40000,40000-40000";
         let long = vec![b'a'; MAX_TEXT + 1];
         for text in [
             &b""[..],
