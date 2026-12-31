@@ -16,6 +16,10 @@ olc/olc-myteam adapts the engine's VK Calls provider at the pin olc/interop/lib.
 names: VK Teams calls ride the same okcalls backend, so the carrier is that one
 under the Myteam wire profile and the Myteam guest auth frontend.
 
+olc/olc-telemost ports the engine's Telemost parts at the pin olc/interop/lib.sh
+names: the room's connection data (internal/auth/telemost/) and the guest's half
+of the SFU's signalling (internal/engine/goolom/).
+
 Port and interop tooling:
 
     Copyright 2026 the Ghostlane authors
