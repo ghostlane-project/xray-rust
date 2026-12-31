@@ -966,6 +966,52 @@ Swift adapter and Kotlin adapter expose all three formats. Host applications sti
 profile persistence. Imports preserve credentials in the returned JSON, while
 Debug/error descriptions redact them.
 
+## AnyTLS outbound
+
+Xray-core has no AnyTLS. The outbound follows the protocol document of
+[anytls-go](https://github.com/anytls/anytls-go/blob/main/docs/protocol.md),
+protocol version 2, which falls back to version 1 with a server that names no
+version. It is a client only, checked against sing-box and mihomo as servers.
+
+```json
+{"tag": "out", "protocol": "anytls",
+ "settings": {"address": "server.example", "port": 443, "password": "secret",
+   "idleSessionCheckInterval": 30, "idleSessionTimeout": 30, "minIdleSession": 0},
+ "streamSettings": {"network": "raw", "security": "tls",
+   "tlsSettings": {"serverName": "server.example", "fingerprint": "chrome"}}}
+```
+
+| Field | Default | Accepted |
+| --- | --- | --- |
+| `address`, `port` | required | a domain or an IP address; 1..65535 |
+| `password` | required | 1..4096 UTF-8 bytes |
+| `idleSessionCheckInterval` | 30 | seconds, at most 86400; 0 is 30 |
+| `idleSessionTimeout` | 30 | seconds, at most 86400; 0 is 30 |
+| `minIdleSession` | 0 | at most 32 |
+
+`security` is `tls` or `reality`, with their usual settings, and `network` is
+`raw`, `tcp` or absent. Plaintext, other carriers, a RAW HTTP header and an
+enabled `mux` are refused. There is no `level`: flows take policy level 0.
+
+- A session is one TLS or REALITY connection, and it carries one stream at a
+  time. A new flow takes the idle session opened last, or a new one when none
+  is idle. At most 32 idle sessions are kept. Every
+  `idleSessionCheckInterval` those idle for `idleSessionTimeout` are closed,
+  all but `minIdleSession` of them. A network change closes the idle ones, and
+  the others after their stream.
+- The sizes of a session's first packets follow the padding scheme. A scheme
+  the server sends shapes the outbound's later sessions.
+- A server of protocol version 2 has five seconds to answer a stream on a
+  session used before; then the session is taken for dead and the flow fails.
+- AnyTLS closes a stream both ways at once, so the end of an upload is not told
+  to the server: the download goes on until the destination closes or the flow
+  is dropped.
+- UDP goes by sing-box's [UDP over TCP](https://sing-box.sagernet.org/configuration/shared/udp-over-tcp/)
+  version 2, a stream for a flow, each datagram naming its destination. From
+  the TUN, what one app port sends to every destination shares a stream (full
+  cone). DNS queries the core sends through the outbound go the same way.
+- `proxySettings`, `sockopt` and `finalmask` work as they do for Trojan.
+
 ## Minimal loopback example
 
 This config exposes unauthenticated SOCKS5 only on loopback and routes through
