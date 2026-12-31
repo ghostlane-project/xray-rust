@@ -319,7 +319,7 @@ impl Generation {
         !self.is_done() && *self.pc.borrow() == PcState::Connected
     }
 
-    fn peer(&self) -> Option<Peer> {
+    pub(crate) fn peer(&self) -> Option<Peer> {
         locked(&self.peer).clone()
     }
 
@@ -416,7 +416,8 @@ impl Generation {
             name: "dion",
             crypto: olc_rtc::crypto(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: session.host_ip,
+            host_ip: olc_rtc::ice::host_ipv4(session.host_ip)
+                .map_err(|e| peer_error("new peer connection", &e))?,
             sctp_max_buffered: SCTP_BUFFERED,
             turn: turn_servers(&ice),
             relay_only: false,
@@ -920,8 +921,9 @@ fn take_join(max: u32) -> Result<(), Error> {
 pub struct Settings {
     /// What the provider issued: the guest's token and the call it joins.
     pub credentials: Credentials,
-    /// The address the peer's socket binds and its host candidate names.
-    pub host_ip: IpAddr,
+    /// The address the peer's socket binds and its host candidate names;
+    /// none takes the default route's at each join.
+    pub host_ip: Option<IpAddr>,
     /// What the provider is asked again with before each rejoin; `None`
     /// for a session on direct credentials, which rejoins with the ones it
     /// has (Go: `cfg.Refresh == nil`).
@@ -937,7 +939,7 @@ pub struct Settings {
 /// A DION session: `engine.Session` over one call.
 pub struct Session {
     creds: Mutex<Held>,
-    host_ip: IpAddr,
+    host_ip: Option<IpAddr>,
     waits: Waits,
     refresh: Option<Refresh>,
     max_joins: u32,
@@ -1485,14 +1487,10 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
         Some(refresh) => refresh.issue().await?,
         None => direct(&j),
     };
-    let host_ip = match j.host_ip {
-        Some(ip) => ip,
-        None => olc_rtc::ice::default_ipv4().map_err(|e| peer_error("new peer connection", &e))?,
-    };
     olc_rtc::init();
     let (session, events) = Session::new(Settings {
         credentials,
-        host_ip,
+        host_ip: j.host_ip,
         refresh,
         max_joins: j.max_joins,
         waits: Waits::default(),

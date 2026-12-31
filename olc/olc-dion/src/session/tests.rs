@@ -53,7 +53,7 @@ pub(crate) fn slow_retry(secs: u64) -> Waits {
 pub(crate) fn settings(fake: &FakeDion, waits: Waits) -> Settings {
     Settings {
         credentials: fake.credentials(),
-        host_ip: LOOPBACK,
+        host_ip: Some(LOOPBACK),
         refresh: Some(fake.refresh()),
         max_joins: 0,
         waits,
@@ -793,6 +793,33 @@ fn turn_servers_are_the_calls_own() {
     assert_eq!(got[1].0, "t.example");
     assert_eq!(got[1].3, "u:c");
     assert!(turn_servers(&[]).is_empty());
+}
+
+/// The address of a network that is gone cannot be bound to: a rejoin goes
+/// by the one there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_join_takes_the_address_there_is() {
+    let Ok(now) = olc_rtc::ice::default_ipv4() else {
+        return; // A machine without a network.
+    };
+    for (named, want) in [(None, now), (Some(LOOPBACK), LOOPBACK)] {
+        let fake = FakeDion::start().await;
+        // The join waits for its answer, so its peer connection stays.
+        fake.set(|s| s.answer_delay = Duration::from_secs(60));
+        let mut s = settings(&fake, fast());
+        s.host_ip = named;
+        let (session, _events) = Session::new(s).unwrap();
+        session.add_video_track();
+        let joining = tokio::spawn({
+            let session = session.clone();
+            async move { session.connect().await }
+        });
+        let peer = || session.generation().and_then(|g| g.peer());
+        within("the peer connection", || peer().is_some()).await;
+        assert_eq!(peer().unwrap().local_addr().ip(), want);
+        joining.abort();
+        session.shutdown().await;
+    }
 }
 
 #[tokio::test]

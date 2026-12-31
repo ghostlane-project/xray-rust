@@ -261,7 +261,6 @@ struct Shared {
     cfg: Config,
     /// The url, password and room the next join uses.
     creds: Mutex<Creds>,
-    host_ip: IpAddr,
     crypto: Arc<CryptoProvider>,
     events: mpsc::Sender<LinkEvent>,
     cur: Mutex<Option<Arc<Gen>>>,
@@ -277,6 +276,8 @@ struct Shared {
 }
 
 struct Gen {
+    /// The address both its peer connections are bound to.
+    host_ip: IpAddr,
     /// The plane's own signal: the generation and its data half end as one.
     done: CancellationToken,
     plane: Arc<Plane>,
@@ -297,8 +298,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Gen {
-    fn new(plane: Plane) -> Gen {
+    fn new(plane: Plane, host_ip: IpAddr) -> Gen {
         Gen {
+            host_ip,
             done: plane.done().clone(),
             plane: Arc::new(plane),
             ws: Mutex::new(None),
@@ -344,11 +346,7 @@ fn unix_ms() -> i64 {
 
 impl Shared {
     /// The link's shared state, and its reconnect requests' receiver.
-    fn new(
-        cfg: Config,
-        host_ip: IpAddr,
-        events: mpsc::Sender<LinkEvent>,
-    ) -> (Arc<Shared>, mpsc::Receiver<()>) {
+    fn new(cfg: Config, events: mpsc::Sender<LinkEvent>) -> (Arc<Shared>, mpsc::Receiver<()>) {
         let (req_tx, req_rx) = mpsc::channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let stop = CancellationToken::new();
@@ -364,7 +362,6 @@ impl Shared {
                 room_id: cfg.room_id.clone(),
             }),
             cfg,
-            host_ip,
             crypto: olc_rtc::crypto(),
             events,
             cur: Mutex::new(None),
@@ -398,12 +395,7 @@ impl Link {
             return Err(Error::RoomIdRequired);
         }
         olc_rtc::init();
-        let host_ip = match cfg.host_ip {
-            Some(ip) => ip,
-            None => olc_rtc::ice::default_ipv4()
-                .map_err(|e| Error::Other(format!("salutejazz local address: {e}")))?,
-        };
-        let (sh, req_rx) = Shared::new(cfg, host_ip, events);
+        let (sh, req_rx) = Shared::new(cfg, events);
         if let Err(e) = sh.connect_gen().await {
             sh.terminate();
             return Err(e);
@@ -661,7 +653,9 @@ impl Shared {
 
     /// `Connect` for one generation.
     async fn connect_gen(self: &Arc<Self>) -> Result<(), Error> {
-        let gen = Arc::new(Gen::new(self.lanes.new_plane()));
+        let host_ip = olc_rtc::ice::host_ipv4(self.cfg.host_ip)
+            .map_err(|e| Error::Other(format!("salutejazz local address: {e}")))?;
+        let gen = Arc::new(Gen::new(self.lanes.new_plane(), host_ip));
         {
             if self.terminated.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire) {
                 return Err(Error::SessionClosed);
@@ -749,7 +743,7 @@ impl Shared {
             name,
             crypto: self.crypto.clone(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: self.host_ip,
+            host_ip: gen.host_ip,
             sctp_max_buffered: buffered,
             turn,
             relay_only: self.cfg.relay_only,
@@ -1472,8 +1466,7 @@ mod tests {
                 refresh: Some(refresh),
             };
             let (events, _rx) = mpsc::channel(8);
-            let (sh, requests) =
-                Shared::new(cfg, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), events);
+            let (sh, requests) = Shared::new(cfg, events);
             tokio::spawn(watch(sh.clone(), requests));
             sh.queue_reconnect();
             let (_held, _) = new.accept().await.unwrap();
@@ -1497,6 +1490,39 @@ mod tests {
         .expect("the rejoin never dialed the refreshed connector");
     }
 
+    /// The address of a network that is gone cannot be bound to: a rejoin
+    /// goes by the one there is.
+    #[tokio::test]
+    async fn each_join_takes_the_address_there_is() {
+        let Ok(now) = olc_rtc::ice::default_ipv4() else {
+            return; // A machine without a network.
+        };
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        for (named, want) in [(None, now), (Some(loopback), loopback)] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = Config {
+                url: format!("ws://{}/connector", server.local_addr().unwrap()),
+                room_id: "r1".into(),
+                password: "p1".into(),
+                name: "n".into(),
+                host_ip: named,
+                relay_only: false,
+                max_joins: 0,
+                refresh: None,
+            };
+            let (events, _events_rx) = mpsc::channel(8);
+            let (sh, _requests) = Shared::new(cfg, events);
+            let joining = tokio::spawn({
+                let sh = sh.clone();
+                async move { sh.connect_gen().await }
+            });
+            let (_held, _) = server.accept().await.unwrap();
+            assert_eq!(sh.current().unwrap().host_ip, want);
+            joining.abort();
+            sh.terminate();
+        }
+    }
+
     /// The engine rejoins on pion's `failed`, which str0m never says
     /// (`onPeerConnectionState`): a peer connection whose ICE path stays
     /// disconnected for 25 s asks for a rejoin, once; one whose path comes
@@ -1516,9 +1542,11 @@ mod tests {
             refresh: None,
         };
         let (events, _events_rx) = mpsc::channel(8);
-        let (sh, mut requests) =
-            Shared::new(cfg, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), events);
-        let gen = Arc::new(Gen::new(sh.lanes.new_plane()));
+        let (sh, mut requests) = Shared::new(cfg, events);
+        let gen = Arc::new(Gen::new(
+            sh.lanes.new_plane(),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ));
         *lock(&sh.cur) = Some(gen.clone());
         let (tx, rx) = mpsc::channel(8);
         let peer = tokio::spawn(run_peer(sh.clone(), gen, rx, true, "ufrag".into()));

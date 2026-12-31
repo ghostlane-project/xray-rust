@@ -114,8 +114,9 @@ pub const MAX_RECONNECTS: u32 = 5;
 pub struct SessionConfig {
     /// The room and how it is joined.
     pub join: JoinConfig,
-    /// The address the peer's host candidate names.
-    pub host_ip: IpAddr,
+    /// The address the peer's host candidate names; none takes the default
+    /// route's at each join.
+    pub host_ip: Option<IpAddr>,
     /// Only relayed candidates.
     pub relay_only: bool,
     /// Only frames addressed to this session, from the confirmed peer.
@@ -1118,11 +1119,13 @@ async fn complete_setup(
         lock(&sh.offered).push(servers.iter().flat_map(|s| s.urls.clone()).collect());
         lock(&sh.attempts).push(att.clone());
     }
+    let host_ip =
+        olc_rtc::ice::host_ipv4(sh.cfg.host_ip).map_err(|e| format!("jitsi local address: {e}"))?;
     let pcfg = PeerConfig {
         name: "jitsi",
         crypto: olc_rtc::crypto(),
         dtls_version: DtlsVersion::Dtls12,
-        host_ip: sh.cfg.host_ip,
+        host_ip,
         sctp_max_buffered: SCTP_BUFFERED,
         turn: turn_servers(&servers),
         relay_only,
