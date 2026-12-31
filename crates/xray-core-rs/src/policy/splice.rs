@@ -620,6 +620,66 @@ mod tests {
         (connected.unwrap(), accepted.unwrap().0)
     }
 
+    /// Eight downloads that move fast and then go on in small pieces, as the
+    /// streams of one QUIC connection do when all of them load at once. Their
+    /// programs' sockets make the segments, so a download holds no more than
+    /// the little it gathers for a write, and the relay sees to it that all
+    /// of it leaves.
+    #[tokio::test]
+    async fn fast_downloads_in_small_pieces_hold_little() {
+        const PIECE: usize = 6000;
+        const GATHERS: isize = 32 * 1024;
+        let held = || super::super::relay_buffer::tests::HELD.with(Cell::get);
+        let keeps = |socket: &OwnedFd| socket2::SockRef::from(socket).tcp_cork().unwrap();
+        let mut downloads = Vec::new();
+        for _ in 0..8 {
+            let (program, inbound) = tcp_pair().await;
+            crate::policy::accepted(&inbound);
+            let socket = inbound.as_fd().try_clone_to_owned().unwrap();
+            let (server, outbound) = tokio::io::duplex(1 << 20);
+            let relay = spawn_relay(
+                inbound,
+                Box::new(outbound),
+                timeouts(Duration::from_secs(20)),
+                Arc::default(),
+            );
+            downloads.push((server, program, socket, relay));
+        }
+
+        // It fills every read, from 4 KiB to seven of 128 KiB, so that no
+        // small one at its end has the download pass for a slow one.
+        let bulk = pattern((124 + 7 * 128) * 1024);
+        let mut received = vec![0; bulk.len()];
+        let (mut kept, mut gathered, mut rounds) = (0, 0, 0);
+        // A machine that is busy with something else may let a download pause
+        // and its piece leave before anybody looks.
+        while kept == 0 || gathered == 0 || rounds < 3 {
+            rounds += 1;
+            assert!(rounds < 100, "no socket kept a piece");
+            for (server, program, ..) in &mut downloads {
+                let (sent, got) =
+                    tokio::join!(server.write_all(&bulk), program.read_exact(&mut received));
+                sent.and(got).unwrap();
+                assert!(received == bulk);
+            }
+            for (server, ..) in &mut downloads {
+                server.write_all(&[rounds; PIECE]).await.unwrap();
+            }
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            gathered += held();
+            assert!(held() <= 8 * GATHERS, "{} bytes", held());
+            assert_eq!(held() % GATHERS, 0);
+            for (_, program, socket, _) in &mut downloads {
+                kept += usize::from(keeps(socket));
+                program.read_exact(&mut received[..PIECE]).await.unwrap();
+                assert_eq!(received[..PIECE], [rounds; PIECE]);
+                assert!(!keeps(socket), "the system let it go by itself");
+            }
+        }
+    }
+
     /// Bytes whose value depends on where they sit, so a reordering shows.
     fn pattern(len: usize) -> Vec<u8> {
         (0..len)

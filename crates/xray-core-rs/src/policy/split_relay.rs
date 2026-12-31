@@ -1,4 +1,5 @@
 //! Bounded, demand-driven parallelism for owned VMess codec halves.
+use super::pieces::KeepPieces;
 use super::shared::Delivered;
 use super::{copy_direction_with_counter, to_the_end, CopyActivity, RelayTimeouts};
 use crate::connection::ConnectionTraffic;
@@ -136,7 +137,7 @@ pub(crate) async fn copy_split_with_idle_timeout<R, W>(
 ) -> io::Result<(u64, u64)>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + KeepPieces + Unpin + Send + 'static,
 {
     let (mut a_read, mut a_write) = inbound;
     let (mut b_read, mut b_write) = outbound;

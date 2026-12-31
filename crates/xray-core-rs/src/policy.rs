@@ -10,10 +10,12 @@ use tokio::io::{ReadHalf, WriteHalf};
 use tokio::time::{Instant, Sleep};
 use xray_config::CoreConfig;
 
+use self::pieces::KeepPieces;
 use self::shared::Delivered;
 use crate::connection::ConnectionTraffic;
 use crate::outbound::TcpOutbound;
 
+mod pieces;
 mod relay_buffer;
 mod shared;
 #[cfg(test)]
@@ -514,15 +516,23 @@ fn to_the_end() -> bool {
     false
 }
 
-/// The timer of a direction with bytes that wait: those its writer may still
-/// hold, or those that a read of a fast direction gathers. It is made when the
-/// first of them comes and gone once it has run out, so a direction that waits
-/// for its reader has none: a timer in every direction's future was a quarter
-/// of what a quiet connection's relay took.
+/// The timer of a direction with bytes that wait: those its writer, or the
+/// writer's system, may still hold, or those that a read of a fast direction
+/// gathers. It is made when the first of them comes and gone once it has run
+/// out, so a direction that waits for its reader has none: a timer in every
+/// direction's future was a quarter of what a quiet connection's relay took.
 #[derive(Default)]
 struct Deadline(Option<Pin<Box<Sleep>>>);
 
 impl Deadline {
+    /// Begins to count, unless it counts for bytes that came before.
+    fn start(&mut self, after: Duration) {
+        if self.0.is_none() {
+            self.set(after);
+        }
+    }
+
+    /// Begins to count from now.
     fn set(&mut self, after: Duration) {
         let at = Instant::now() + after;
         match &mut self.0 {
@@ -567,7 +577,7 @@ fn copy_direction_with_counter<'a, 'c, R, W, A, T>(
 ) -> impl Future<Output = io::Result<u64>> + use<'a, 'c, R, W, A, T>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + KeepPieces + Unpin,
     A: CopyActivity,
     T: FnMut() -> bool,
 {
@@ -588,7 +598,7 @@ where
         loop {
             let taken = taken_over();
             // Whether nothing may wait any longer: neither what the reads
-            // gathered nor what the writer may still hold.
+            // gathered nor what the writer or its system may still hold.
             let mut due = taken;
             let len = if taken {
                 0
@@ -599,6 +609,11 @@ where
                 if buffer.must_flush() {
                     writer.flush().await?;
                     buffer.flushed();
+                }
+                // Known before the read, which goes by it: the system that
+                // puts together what it is given is given it sooner.
+                if buffer.is_fast() && !buffer.writer_keeps {
+                    buffer.writer_keeps = writer.keep_pieces(true);
                 }
                 match poll_fn(|cx| poll_next(cx, reader, &mut buffer, &mut deadline)).await? {
                     Next::Read(0) => {
@@ -612,11 +627,7 @@ where
                     Next::Read(len) => len,
                     Next::Due => {
                         due = true;
-                        let len = buffer.take_gathered();
-                        if len == 0 {
-                            buffer.kept_pace(false);
-                        }
-                        len
+                        buffer.time_is_up()
                     }
                 }
             };
@@ -630,13 +641,26 @@ where
                 full = buffer.unflushed() >= COPY_FLUSH_THRESHOLD;
                 if full {
                     buffer.kept_pace(true);
-                } else if was_clean && !due {
-                    deadline.set(COPY_FLUSH_INTERVAL);
+                }
+                if due {
+                    // None of it stays behind.
+                } else if !buffer.writer_keeps {
+                    if was_clean && !full {
+                        deadline.set(COPY_FLUSH_INTERVAL);
+                    }
+                } else if full {
+                    // All has left but the end, which fills no segment.
+                    deadline.set(COPY_GATHER_INTERVAL);
+                } else {
+                    deadline.start(COPY_GATHER_INTERVAL);
                 }
             }
             if (due || full) && buffer.unflushed() > 0 {
                 writer.flush().await?;
                 buffer.flushed();
+            }
+            if due && buffer.writer_keeps {
+                buffer.writer_keeps = writer.keep_pieces(false);
             }
             if taken {
                 return match buffer.take_end() {
@@ -663,7 +687,7 @@ where
     R: AsyncRead + Unpin,
 {
     let gathered = buffer.gathered();
-    let waits = gathered + buffer.unflushed() > 0;
+    let waits = gathered + buffer.unflushed() > 0 || buffer.writer_keeps;
     // Asked first: a reader that always has a few bytes more does not keep
     // the ones before them.
     if deadline.poll_passed(cx).is_ready() && waits {
@@ -671,8 +695,13 @@ where
     }
     let read = buffer.poll_read(cx, Pin::new(reader));
     if read.is_pending() && gathered == 0 && buffer.gathered() > 0 {
-        // The read began to gather, and its time runs from here.
-        deadline.set(COPY_GATHER_INTERVAL);
+        // The read began to gather, and its time runs from here, or from the
+        // bytes before it that the writer's system still has.
+        if buffer.writer_keeps {
+            deadline.start(COPY_GATHER_INTERVAL);
+        } else {
+            deadline.set(COPY_GATHER_INTERVAL);
+        }
         ready!(deadline.poll_passed(cx));
         return Poll::Ready(Ok(Next::Due));
     }
