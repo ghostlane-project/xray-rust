@@ -101,7 +101,8 @@ impl Fine {
         }
         // SAFETY: as above.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok().map(Self)
+        // SAFETY: the clock owns the descriptor, and nobody replaces or closes it.
+        unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }.ok().map(Self)
     }
 
     fn set(&self, wait: Duration) {
