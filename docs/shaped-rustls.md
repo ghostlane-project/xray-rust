@@ -57,6 +57,23 @@ release is acknowledged in that script.
 - The fork needs Rust 1.85, because its `aws_lc_rs` feature depends on the
   `shake` crate. This workspace's toolchain is newer.
 
+## Our copy
+
+The root `Cargo.toml` names a commit of `ghostlane-project/shaped-rustls` in
+`[patch.crates-io]`: the published release with these additions.
+
+- ALPS (`application_settings`) as BoringSSL's client does it.
+- An idle connection gives its receive buffer back.
+- The error for a cipher suite that a shaped hello only advertised names it.
+- A caller lends the buffer that reads go into (`lend_receive_buffer`,
+  `reclaim_receive_buffer`), asks how much to read (`read_len_for`), and
+  takes the plaintext from where it was decrypted
+  (`process_new_packets_into`), a record in parts if it likes. `tls_receive`
+  in `xray-transport` says how the core uses this.
+
+A new release is merged into that copy first, and the commit in `Cargo.toml`
+is the merge.
+
 ## Moving to a newer release
 
 1. Set the new version in the root `Cargo.toml`. The manifests of

@@ -172,6 +172,7 @@ stun-proto = { path = "olc/vendor/stun-proto-2.0.5" }
 turn-client-proto = { path = "olc/vendor/turn-client-proto-0.8.0" }
 # The ClientHello-shaping fork of rustls as our own copy of it: the published
 # 0.23.4600 (474a31b7) with ALPS as BoringSSL's client does it, an idle
-# connection that gives its receive buffer back, and the advertised-only suite
-# a server chose named in the error.
-shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "27bc31283d5d7c5b6602ed6a3806cddda26322b3" }
+# connection that gives its receive buffer back, the advertised-only suite a
+# server chose named in the error, and reads into a buffer the caller lends,
+# from which it takes the plaintext where it was decrypted.
+shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "9246a3ec13ea35c5406819d1cf64477c48154c02" }

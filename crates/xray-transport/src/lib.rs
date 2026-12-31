@@ -66,6 +66,7 @@ mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+mod tls_receive;
 #[cfg(test)]
 mod tls_send;
 mod tls_stream;

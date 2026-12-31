@@ -3140,7 +3140,7 @@ dependencies = [
 [[package]]
 name = "shaped-rustls"
 version = "0.23.4600"
-source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=27bc31283d5d7c5b6602ed6a3806cddda26322b3#27bc31283d5d7c5b6602ed6a3806cddda26322b3"
+source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=9246a3ec13ea35c5406819d1cf64477c48154c02#9246a3ec13ea35c5406819d1cf64477c48154c02"
 dependencies = [
  "aws-lc-rs",
  "brotli",
