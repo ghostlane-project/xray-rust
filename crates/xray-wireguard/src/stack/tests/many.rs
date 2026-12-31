@@ -7,6 +7,7 @@ use std::future::poll_fn;
 use tokio::sync::Semaphore;
 
 const MTU: u16 = 1420;
+const SECOND: Time = 1_000_000;
 const NEAR: &str = "10.44.0.2";
 const FAR: &str = "198.51.100.7";
 /// Sends back what it gets.
@@ -28,6 +29,12 @@ struct World {
 
 impl World {
     fn new(limits: FlowLimits, delay: Duration) -> Self {
+        Self::in_bursts(limits, delay, Duration::from_nanos(1))
+    }
+
+    /// One whose near end is handed what came for it once in every `burst`,
+    /// as a radio does it.
+    fn in_bursts(limits: FlowLimits, delay: Duration, burst: Duration) -> Self {
         let (near, near_runner, from_near, to_near) = stack(NEAR, limits);
         let (far, far_runner, from_far, to_far) = stack(FAR, FlowLimits::DESKTOP);
         let stop = Stop::new();
@@ -38,7 +45,7 @@ impl World {
             far,
             (from_near, to_far),
             (from_far, to_near),
-            delay,
+            (delay, burst),
             Arc::clone(&sent),
         ));
         Self {
@@ -87,15 +94,17 @@ fn stack(address: &str, limits: FlowLimits) -> Bare {
     (stack, runner, packets, to_stack)
 }
 
-/// Carries the packets of two stacks to one another, `delay` later. A first
-/// segment opens the connection at the far end too.
+/// Carries the packets of two stacks to one another, `delay` later, and to
+/// the near one when the next `burst` is due. A first segment opens the
+/// connection at the far end too.
 async fn join(
     far: Arc<Stack>,
     (mut from_near, to_far): (FromStack, ToStack),
     (mut from_far, to_near): (FromStack, ToStack),
-    delay: Duration,
+    (delay, burst): (Duration, Duration),
     sent: Arc<AtomicU64>,
 ) {
+    let began = Instant::now();
     let places = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
     // The first segments that wait for that of the other end.
     let mut greetings = HashMap::new();
@@ -141,7 +150,12 @@ async fn join(
                 later.push_back((at + delay, &to_near, answer(&packet, first).into()));
             }
             (false, true) => later.push_back((at, &to_far, packet)),
-            (false, false) => later.push_back((at, &to_near, packet)),
+            (false, false) => {
+                let burst = burst.as_nanos() as u64;
+                let due = (at - began).as_nanos() as u64;
+                let at = began + Duration::from_nanos(due.next_multiple_of(burst));
+                later.push_back((at, &to_near, packet));
+            }
         }
     }
 }
@@ -304,6 +318,49 @@ async fn an_idle_flow_holds_little_more_than_a_kilobyte() {
     assert!(near.common.memory.spare.is_empty());
     stop.close();
     far.await.unwrap();
+}
+
+/// The first of a burst's packets fill what is read at once. That says
+/// nothing of how fast this end is, and is no reason to hold the window back.
+#[tokio::test(start_paused = true)]
+async fn a_window_grows_when_packets_come_in_bursts() {
+    for limits in [FlowLimits::MOBILE, FlowLimits::DESKTOP] {
+        let (delay, burst) = (Duration::from_millis(50), Duration::from_millis(20));
+        let world = World::in_bursts(limits, delay, burst);
+        let flow = world.connect(SOURCE).await;
+        let (stream, mut place) = (Stream::new(), 0);
+        let began = Instant::now();
+        take(&flow, &stream, &mut place, 16 << 20).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{limits:?}: {took:?}");
+    }
+}
+
+#[test]
+fn a_queue_that_stands_is_none_that_a_burst_made() {
+    const STEP: Time = STANDS / 20;
+    // Reads that are full and one now and then that is not.
+    let mut pace = Pace::default();
+    pace.look(true, SECOND);
+    for look in 1..200 {
+        let said = pace.look(look % 15 == 0, SECOND + look * STEP);
+        assert_ne!(said, Some(true), "{look}");
+    }
+    // Full ones alone, until there is an end of them.
+    let mut now = 2 * SECOND;
+    pace.look(true, now);
+    let mut look = |emptied| {
+        now += STEP;
+        pace.look(emptied, now)
+    };
+    let said: Vec<_> = (0..60).filter_map(|_| look(false)).collect();
+    assert_eq!(said, [true, true, true]);
+    assert_eq!(look(true), None);
+    assert_eq!((0..19).find_map(|_| look(false)), Some(false));
+    // A pause, and then a burst.
+    let mut pace = Pace::default();
+    pace.look(false, SECOND);
+    assert_eq!(pace.look(false, 3 * SECOND), Some(false));
 }
 
 /// How long it takes a flow to take 8 MiB, on the clock on the wall.

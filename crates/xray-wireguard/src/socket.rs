@@ -322,16 +322,18 @@ mod system {
             head.msg_control = controls[index].as_mut_ptr().cast();
             head.msg_controllen = mem::size_of_val(&controls[index]) as _;
         }
+        // By its number: the libc crate has the function for glibc alone.
         // SAFETY: `slots` headers, each of which names a slot, a place for an
         // address and one for a control message of its own; all of them
-        // outlive the call.
+        // outlive the call. The other arguments have the kernel's types.
         let count = unsafe {
-            libc::recvmmsg(
+            libc::syscall(
+                libc::SYS_recvmmsg,
                 socket.as_raw_fd(),
-                heads.as_mut_ptr().cast(),
+                heads.as_mut_ptr(),
                 slots as libc::c_uint,
-                0,
-                std::ptr::null_mut(),
+                0 as libc::c_int,
+                std::ptr::null_mut::<libc::timespec>(),
             )
         };
         let Ok(count) = usize::try_from(count) else {

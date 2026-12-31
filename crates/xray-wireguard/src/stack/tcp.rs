@@ -72,8 +72,8 @@ pub(super) struct Common {
     /// What came and has not been read, and what was written and has not
     /// arrived.
     pub memory: Arc<Memory>,
-    /// Packets come faster than this end takes them: larger windows would
-    /// make them wait longer and arrive no sooner.
+    /// Packets come faster than this end takes them, and have for a while:
+    /// larger windows would make them wait longer and arrive no sooner.
     pub behind: AtomicBool,
 }
 

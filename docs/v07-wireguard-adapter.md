@@ -208,7 +208,9 @@ the tests.
   they are read or acknowledged, and no flow holds more than an equal part of
   what is free.
 - **Receiving.** The window begins at 64 KiB and grows with what the
-  application reads in a round trip. What came is acknowledged every second
+  application reads in a round trip, unless packets have waited for this end
+  for 20 ms without a break: more of them would wait longer and arrive no
+  sooner. What came is acknowledged every second
   segment while a connection is new or was quiet, later once a batch, and
   after 40 ms at the latest. Up to 4,096 separate parts of what came after
   something that was lost are kept, and told in selective acknowledgments

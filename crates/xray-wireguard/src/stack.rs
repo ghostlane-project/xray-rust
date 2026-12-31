@@ -72,14 +72,16 @@ pub(crate) trait Source: Send + 'static {
     /// together.
     fn each(&mut self, take: impl FnMut(&[u8]));
 
-    /// Whether more had come than were read: this end is what is slow.
-    fn is_behind(&self) -> bool;
+    /// Whether as many came as are read at once: there may be more.
+    fn is_full(&self) -> bool;
 }
 
 /// Packets that come through a channel.
 pub(crate) struct Packets {
     incoming: mpsc::Receiver<Bytes>,
     batch: Vec<Bytes>,
+    /// The channel was full.
+    full: bool,
 }
 
 impl Packets {
@@ -87,6 +89,7 @@ impl Packets {
         Self {
             incoming,
             batch: Vec::with_capacity(IP_PACKET_QUEUE),
+            full: false,
         }
     }
 }
@@ -94,7 +97,9 @@ impl Packets {
 impl Source for Packets {
     async fn wait(&mut self) -> bool {
         let count = self.incoming.recv_many(&mut self.batch, IP_PACKET_QUEUE);
-        count.await != 0
+        let count = count.await;
+        self.full = count == IP_PACKET_QUEUE;
+        count != 0
     }
 
     fn each(&mut self, mut take: impl FnMut(&[u8])) {
@@ -103,8 +108,8 @@ impl Source for Packets {
         }
     }
 
-    fn is_behind(&self) -> bool {
-        self.incoming.len() >= IP_PACKET_QUEUE / 2
+    fn is_full(&self) -> bool {
+        self.full
     }
 }
 
@@ -842,6 +847,38 @@ impl Drop for Served {
     }
 }
 
+/// How long a queue has to be there before this end counts as too slow for
+/// it. One that is gone sooner was a burst, as radios and senders make them.
+const STANDS: Time = 20_000;
+
+/// Whether this end keeps up with what comes, looked at for [`STANDS`] at a
+/// time.
+#[derive(Default)]
+struct Pace {
+    since: Time,
+    /// Everything that had come was read, once at least.
+    emptied: bool,
+}
+
+impl Pace {
+    /// Something came; `emptied` if that was all there was. Whether this end
+    /// was behind all the time that is over now, if one is.
+    fn look(&mut self, emptied: bool, now: Time) -> Option<bool> {
+        self.emptied |= emptied;
+        let passed = now - self.since;
+        if passed < STANDS {
+            return None;
+        }
+        // After a pause there is nothing to say of the time before.
+        let behind = !self.emptied && passed < 2 * STANDS;
+        *self = Self {
+            since: now,
+            emptied: false,
+        };
+        Some(behind)
+    }
+}
+
 /// The task of a stack: takes what comes and keeps the time.
 pub(crate) struct Runner<S> {
     stack: Served,
@@ -866,6 +903,7 @@ impl<S: Source> Runner<S> {
     async fn serve(&mut self, stop: &Stop) -> bool {
         let stack = Arc::clone(&self.stack.0);
         let mut touched = Vec::new();
+        let mut pace = Pace::default();
         let sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(sleep);
         let mut wakes_at = NEVER;
@@ -905,7 +943,9 @@ impl<S: Source> Runner<S> {
                     if !more {
                         return false;
                     }
-                    stack.common.behind.store(self.source.is_behind(), Ordering::Relaxed);
+                    if let Some(behind) = pace.look(!self.source.is_full(), stack.now()) {
+                        stack.common.behind.store(behind, Ordering::Relaxed);
+                    }
                     stack.take(&mut self.source, &mut touched);
                     stack.review_later();
                     stack.pump();

@@ -860,7 +860,7 @@ impl Source for In {
         }
     }
 
-    fn is_behind(&self) -> bool {
+    fn is_full(&self) -> bool {
         self.inbox.is_full()
     }
 }
