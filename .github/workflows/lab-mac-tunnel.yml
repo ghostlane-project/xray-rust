@@ -1,0 +1,24 @@
+# A lab branch's own check, never merged: the tunnel of a Mac's own, on whichever Mac comes first.
+name: Mac tunnel (lab)
+on:
+  push:
+    branches: ['lab/mac-tunnel*']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - run: sysctl -n machdep.cpu.brand_string; sw_vers
+      - run: bash scripts/ghostlane/p6-tests.d/system-tunnel.sh host
+      - run: cargo test --locked -p ghostlane-tunnel -p ghostlane-engine
