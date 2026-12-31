@@ -535,9 +535,8 @@ fn wireguard_keeps_one_dialer_with_its_socket_options() {
     ));
 }
 
-/// Destination lookups ask for the families of the local addresses and put
-/// IPv6 answers first when there is an IPv6 one, as Xray-core's tunnel
-/// lookup does.
+/// Destination lookups ask for the families of the local addresses, as
+/// Xray-core's tunnel lookup does, and put IPv4 answers first.
 #[tokio::test]
 async fn wireguard_destinations_follow_the_local_address_families() {
     use xray_transport::DnsQueryStrategy;
@@ -570,15 +569,15 @@ async fn wireguard_destinations_follow_the_local_address_families() {
         443,
         RoutingNetwork::Tcp,
     );
-    let both = ["2001:db8::1", "2001:db8::2", "192.0.2.1", "192.0.2.2"];
+    let both = ["192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"];
     for (addresses, strategy, expected) in [
         (
             &["10.44.0.2", "fd44::2"][..],
             DnsQueryStrategy::UseIp,
             &both[..],
         ),
-        (&["10.44.0.2"], DnsQueryStrategy::UseIpv4, &both[2..]),
-        (&["fd44::2"], DnsQueryStrategy::UseIpv6, &both[..2]),
+        (&["10.44.0.2"], DnsQueryStrategy::UseIpv4, &both[..2]),
+        (&["fd44::2"], DnsQueryStrategy::UseIpv6, &both[2..]),
     ] {
         let mut config = configured();
         let OutboundSettings::Wireguard(settings) = &mut config.settings else {

@@ -70,7 +70,7 @@
             "idleSessionCheckInterval": 30,
             "idleSessionTimeout": 30,
             "minIdleSession": 0,
-            "password": "replace-me",
+            "password": "synthetic-example-password",
             "port": 443
           },
           "streamSettings": {

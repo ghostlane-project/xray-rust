@@ -304,6 +304,11 @@ pub(crate) struct WebSocketStream {
     /// Encoded frames not yet written to the socket.
     out: Vec<u8>,
     out_pos: usize,
+    /// What the last ping carried that came while `out` waited. Its pong goes
+    /// behind that; the pings before it need none (RFC 6455 §5.5.3).
+    pinged: Option<Vec<u8>>,
+    /// The task whose write, flush or shutdown waits for the connection.
+    writer: Option<Waker>,
     heartbeat: Option<Interval>,
     peer_closed: bool,
     close_queued: bool,
@@ -330,6 +335,8 @@ impl WebSocketStream {
             ahead_pos: 0,
             out: Vec::new(),
             out_pos: 0,
+            pinged: None,
+            writer: None,
             heartbeat,
             peer_closed: false,
             close_queued: false,
@@ -395,26 +402,57 @@ impl WebSocketStream {
     }
 
     fn poll_flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.out_pos < self.out.len() {
-            let written = match Pin::new(&mut self.inner).poll_write(cx, &self.out[self.out_pos..])
-            {
-                Poll::Ready(Ok(written)) => written,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            };
-            if written == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        loop {
+            while self.out_pos < self.out.len() {
+                let out = &self.out[self.out_pos..];
+                let written = ready!(Pin::new(&mut self.inner).poll_write(cx, out))?;
+                if written == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.out_pos += written;
             }
-            self.out_pos += written;
-        }
 
-        // Dropped, not cleared: a data write encodes into a buffer of its
-        // own, so kept capacity would only idle with the flow beside the
-        // records a TLS session sealed from it, as large as the last write.
-        // A control frame allocates its few bytes again.
-        self.out = Vec::new();
-        self.out_pos = 0;
-        Poll::Ready(Ok(()))
+            // Dropped, not cleared: a data write encodes into a buffer of its
+            // own, so kept capacity would only idle with the flow beside the
+            // records a TLS session sealed from it, as large as the last write.
+            // A control frame allocates its few bytes again.
+            self.out = Vec::new();
+            self.out_pos = 0;
+            match self.pinged.take() {
+                // Nothing follows our close frame.
+                Some(payload) if !self.close_queued => {
+                    encode_frame(&mut self.out, OPCODE_PONG, &payload);
+                }
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    /// [`poll_flush_out`](Self::poll_flush_out) for the read side. The two
+    /// sides may be two tasks', and the connection wakes the last one that
+    /// wanted to write: while the write side waits, that stays the one, and
+    /// it hears of what this wrote for it.
+    fn poll_flush_out_by_reader(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.out.is_empty() && self.pinged.is_none() {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(writer) = self.writer.take() else {
+            return self.poll_flush_out(cx);
+        };
+        let flushed = self.poll_flush_out(&mut Context::from_waker(&writer));
+        if flushed.is_ready() {
+            writer.wake();
+        } else {
+            self.writer = Some(writer);
+        }
+        flushed
+    }
+
+    /// Notes whether the write side of `cx` waits, from what a poll of it
+    /// returns.
+    fn written<T>(&mut self, cx: &Context<'_>, polled: Poll<T>) -> Poll<T> {
+        self.writer = polled.is_pending().then(|| cx.waker().clone());
+        polled
     }
 
     /// Queues a ping for every period that has elapsed. Empty payload, as
@@ -443,7 +481,7 @@ impl AsyncRead for WebSocketStream {
         // Control frames the read path itself produced -- pongs, and pings the
         // keepalive is due to send -- ride out on whichever poll notices them.
         this.queue_due_pings(cx);
-        if let Poll::Ready(Err(error)) = this.poll_flush_out(cx) {
+        if let Poll::Ready(Err(error)) = this.poll_flush_out_by_reader(cx) {
             return Poll::Ready(Err(error));
         }
 
@@ -467,8 +505,8 @@ impl AsyncRead for WebSocketStream {
                     continue;
                 }
                 Some(FrameEvent::Pong(payload)) => {
-                    encode_frame(&mut this.out, OPCODE_PONG, &payload);
-                    if let Poll::Ready(Err(error)) = this.poll_flush_out(cx) {
+                    this.pinged = Some(payload);
+                    if let Poll::Ready(Err(error)) = this.poll_flush_out_by_reader(cx) {
                         return Poll::Ready(Err(error));
                     }
                     continue;
@@ -502,11 +540,8 @@ impl AsyncWrite for WebSocketStream {
         let this = self.get_mut();
         // Anything already queued goes first, so a frame is never interleaved
         // with a half-written one.
-        match this.poll_flush_out(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
+        let flushed = this.poll_flush_out(cx);
+        ready!(this.written(cx, flushed))?;
 
         if input.is_empty() {
             return Poll::Ready(Ok(0));
@@ -524,10 +559,11 @@ impl AsyncWrite for WebSocketStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        match this.poll_flush_out(cx) {
+        let flushed = match this.poll_flush_out(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
             other => other,
-        }
+        };
+        this.written(cx, flushed)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -539,10 +575,11 @@ impl AsyncWrite for WebSocketStream {
             this.close_queued = true;
         }
 
-        match this.poll_flush_out(cx) {
+        let closed = match this.poll_flush_out(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
             other => other,
-        }
+        };
+        this.written(cx, closed)
     }
 }
 
@@ -957,6 +994,188 @@ mod tests {
             Poll::Ready(result) => Some(result.map(|()| output.filled().len())),
             Poll::Pending => None,
         }
+    }
+
+    /// A connection that takes nothing until it is told to, and wakes the
+    /// last task that wanted to write, as a socket does.
+    #[derive(Default)]
+    struct Gate {
+        open: bool,
+        writer: Option<Waker>,
+    }
+
+    struct Gated {
+        wire: Wire,
+        gate: Arc<Mutex<Gate>>,
+    }
+
+    impl AsyncRead for Gated {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.wire).poll_read(cx, output)
+        }
+    }
+
+    impl AsyncWrite for Gated {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut gate = self.gate.lock().unwrap();
+            if !gate.open {
+                gate.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            drop(gate);
+            Pin::new(&mut self.wire).poll_write(cx, input)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut gate = self.gate.lock().unwrap();
+            if !gate.open {
+                gate.writer = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl TransportStream for Gated {
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_read(cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write(cx, input)
+        }
+    }
+
+    impl Gated {
+        fn stream(wire: &[u8]) -> (WebSocketStream, Arc<Mutex<Seen>>, Arc<Mutex<Gate>>) {
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let gate = Arc::new(Mutex::new(Gate::default()));
+            let gated = Self {
+                wire: Wire {
+                    wire: wire.iter().copied().collect(),
+                    piece: usize::MAX,
+                    ends: false,
+                    seen: seen.clone(),
+                },
+                gate: gate.clone(),
+            };
+            let stream = WebSocketStream::new(Box::new(gated), Vec::new(), 0);
+            (stream, seen, gate)
+        }
+    }
+
+    /// Counts how often a task was woken.
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl Woken {
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// The halves of a stream may be two tasks', and the connection wakes one
+    /// of them for its writes. The one whose write waits is woken, also when
+    /// the other met what is queued in between.
+    #[test]
+    fn a_write_that_waits_is_woken_though_the_reader_came_in_between() {
+        let wire = [server_frame(0x82, b"down"), server_frame(0x89, b"ping")].concat();
+        for reader_goes_on in [false, true] {
+            let (mut stream, _, gate) = Gated::stream(&wire);
+            let (upload, download) = (Arc::new(Woken::default()), Arc::new(Woken::default()));
+            let (up, down) = (Waker::from(upload.clone()), Waker::from(download));
+            let (mut up, mut down) = (Context::from_waker(&up), Context::from_waker(&down));
+            let mut buffer = [0; 64];
+
+            // The first write is taken, and waits in the stream.
+            assert!(Pin::new(&mut stream).poll_write(&mut up, b"one").is_ready());
+            assert!(Pin::new(&mut stream)
+                .poll_write(&mut up, b"two")
+                .is_pending());
+            let mut read = |stream: &mut WebSocketStream| {
+                let mut output = ReadBuf::new(&mut buffer);
+                Pin::new(stream).poll_read(&mut down, &mut output)
+            };
+            assert!(read(&mut stream).is_ready());
+            assert!(read(&mut stream).is_pending());
+
+            let waiting = {
+                let mut gate = gate.lock().unwrap();
+                gate.open = true;
+                gate.writer.take()
+            };
+            if reader_goes_on {
+                // It comes back for something else, and writes what waited.
+                assert!(read(&mut stream).is_pending());
+            } else {
+                waiting.expect("someone waits to write").wake();
+            }
+            assert!(upload.count() > 0, "reader goes on: {reader_goes_on}");
+            assert!(Pin::new(&mut stream).poll_write(&mut up, b"two").is_ready());
+        }
+    }
+
+    /// A read that has nothing to write leaves a flush that waits alone: with
+    /// both in one task, waking it would poll the two in a circle.
+    #[test]
+    fn a_flush_that_waits_is_not_woken_by_reads() {
+        let (mut stream, _, gate) = Gated::stream(&server_frame(0x82, b"down"));
+        let upload = Arc::new(Woken::default());
+        let up = Waker::from(upload.clone());
+        let mut up = Context::from_waker(&up);
+        assert!(Pin::new(&mut stream).poll_flush(&mut up).is_pending());
+        let mut buffer = [0; 64];
+        assert_eq!(read(&mut stream, &mut buffer).unwrap().unwrap(), 4);
+        assert!(read(&mut stream, &mut buffer).is_none());
+        assert_eq!(upload.count(), 0);
+        let waiting = gate.lock().unwrap().writer.take();
+        waiting.expect("the flush waits").wake();
+        assert_eq!(upload.count(), 1);
+    }
+
+    /// A server that sends pings and takes nothing is owed an answer to the
+    /// last of them alone.
+    #[test]
+    fn pings_that_cannot_be_answered_do_not_pile_up() {
+        const PINGS: usize = 10_000;
+        let wire: Vec<u8> = (0..PINGS)
+            .flat_map(|index| server_frame(0x89, &[index as u8; 125]))
+            .collect();
+        let (mut stream, seen, gate) = Gated::stream(&wire);
+        let mut buffer = [0; 64];
+        assert!(read(&mut stream, &mut buffer).is_none());
+        assert!(stream.out.capacity() < 1024, "{}", stream.out.capacity());
+
+        gate.lock().unwrap().open = true;
+        assert!(read(&mut stream, &mut buffer).is_none());
+        let answered = pongs(&seen.lock().unwrap().written);
+        assert_eq!(answered, [vec![0; 125], vec![(PINGS - 1) as u8; 125]]);
     }
 
     fn server_frame(first: u8, payload: &[u8]) -> Vec<u8> {

@@ -2,12 +2,15 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use quinn::{Connection, Endpoint, RecvStream, VarInt, ZeroRttAccepted};
+use quinn::{
+    Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportErrorCode, VarInt,
+    ZeroRttAccepted,
+};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant, MissedTickBehavior};
@@ -35,8 +38,10 @@ const MAX_SERVER_STREAMS: u32 = 1024;
 /// What the server's unfinished streams may hold between them. Reading a
 /// stream gives its flow control back, so the windows do not bound this.
 const UNFINISHED_COMMAND_BYTES: usize = 1024 * 1024;
-/// The most `Dissociate` commands waiting for a stream of their own.
-const MAX_WAITING_DISSOCIATIONS: usize = 256;
+/// The most errands waiting for the server to take them.
+const MAX_WAITING_ERRANDS: usize = 256;
+/// What unfinished packets of senders that gave up may hold between them.
+const ABANDONED_PACKET_BYTES: usize = 256 * 1024;
 /// What early data may hold of packets to send again if the server refuses it.
 const EARLY_PACKET_BYTES: usize = 64 * 1024;
 const AUTHENTICATION_FAILED: u32 = 0x101;
@@ -56,8 +61,12 @@ pub enum TuicUdpRelayMode {
 /// policy; the socket protector is taken from the supplied TLS connector.
 pub struct TuicConfig {
     pub remote_addr: SocketAddr,
-    /// An empty `alpn` offers `h3`.
+    /// An empty `alpn` offers `h3`, and no protocol to a server that turns
+    /// out to name none.
     pub tls: TlsClientConfig,
+    /// Whether that has turned out. The dials of one outbound share it, so
+    /// that only the first of them asks twice.
+    pub unnamed: Arc<AtomicBool>,
     pub uuid: [u8; 16],
     pub password: Zeroizing<String>,
     pub quic: H3QuicConfig,
@@ -89,6 +98,7 @@ impl TuicConfig {
         Self {
             remote_addr,
             tls,
+            unnamed: Arc::default(),
             uuid,
             password: Zeroizing::new(password),
             quic: H3QuicConfig {
@@ -228,6 +238,52 @@ impl EarlyPackets {
     }
 }
 
+pub(super) type Streams = (SendStream, RecvStream);
+/// A stream opened in early data, gone once the server has refused that.
+pub(super) type EarlySlot = Arc<Mutex<Option<Streams>>>;
+
+/// The streams opened in early data. Refused, they all go before any flow
+/// opens its stream again: QUIC gives their ids out anew, and dropping a
+/// quinn stream forgets the wakers under its id, a later stream's too.
+#[derive(Default)]
+pub(super) struct EarlyStreams(Mutex<EarlySlots>);
+
+#[derive(Default)]
+struct EarlySlots {
+    refused: bool,
+    slots: Vec<Weak<Mutex<Option<Streams>>>>,
+}
+
+impl EarlyStreams {
+    fn slots(&self) -> std::sync::MutexGuard<'_, EarlySlots> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn keep(&self, streams: Streams) -> EarlySlot {
+        let mut early = self.slots();
+        if early.refused {
+            return Arc::default();
+        }
+        let slot = Arc::new(Mutex::new(Some(streams)));
+        early.slots.push(Arc::downgrade(&slot));
+        slot
+    }
+
+    fn taken(&self) {
+        self.slots().slots = Vec::new();
+    }
+
+    fn refuse(&self) {
+        let mut early = self.slots();
+        early.refused = true;
+        for slot in std::mem::take(&mut early.slots) {
+            if let Some(slot) = slot.upgrade() {
+                slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+    }
+}
+
 pub(super) struct Shared {
     pub connection: Connection,
     endpoint: Endpoint,
@@ -241,6 +297,7 @@ pub(super) struct Shared {
     closed: AtomicBool,
     pub verdict: watch::Receiver<Verdict>,
     pub early_packets: Arc<EarlyPackets>,
+    pub early_streams: Arc<EarlyStreams>,
     pub limits: HysteriaLimits,
     pub tcp_slots: Arc<Semaphore>,
     pub udp: Arc<Registry>,
@@ -259,6 +316,32 @@ impl Shared {
 
     pub(super) fn is_early(&self) -> bool {
         *self.verdict.borrow() == Verdict::Unknown
+    }
+
+    /// Opens a stream by `open`. quinn wakes nobody who waits for one when
+    /// the end of the handshake brings another limit: who waited asks again.
+    pub(super) async fn open_stream<T, F>(&self, open: impl Fn() -> F) -> Result<T, TuicError>
+    where
+        F: Future<Output = Result<T, ConnectionError>>,
+    {
+        if self.is_early() {
+            tokio::select! {
+                biased;
+                opened = open() => return opened.map_err(|_| TuicError::Closed),
+                () = self.answered() => {}
+            }
+        }
+        open().await.map_err(|_| TuicError::Closed)
+    }
+
+    /// Until the server has said what it made of the early data, or the
+    /// connection is gone.
+    pub(super) async fn answered(&self) {
+        let _ = self
+            .verdict
+            .clone()
+            .wait_for(|verdict| *verdict != Verdict::Unknown)
+            .await;
     }
 
     fn close(&self) {
@@ -310,15 +393,37 @@ struct Dialed {
     wire_peer: SocketAddr,
 }
 
+/// Why a dial brought no connection.
+enum Failed {
+    /// The two sides agree on no application protocol.
+    Protocol,
+    Other(TuicError),
+}
+
+impl From<ConnectionError> for Failed {
+    fn from(error: ConnectionError) -> Self {
+        // TLS's `no_application_protocol`: ours for a server that chose none,
+        // as Go's do that have none configured, or the server's own.
+        let none = TransportErrorCode::crypto(120);
+        match error {
+            ConnectionError::TransportError(error) if error.code == none => Self::Protocol,
+            ConnectionError::ConnectionClosed(close) if close.error_code == none => Self::Protocol,
+            _ => Self::Other(TuicError::Connect),
+        }
+    }
+}
+
 /// Awaits the handshake, or only its first flight when `early` and the
 /// session ticket allow it.
 async fn establish(
     dial: impl Future<Output = Result<QuicDial, H3Error>>,
     early: bool,
-) -> Result<Dialed, TuicError> {
-    let failed = |error| match error {
-        H3Error::Transport(TransportError::SocketProtection(_)) => TuicError::SocketProtection,
-        _ => TuicError::Connect,
+) -> Result<Dialed, Failed> {
+    let failed = |error| {
+        Failed::Other(match error {
+            H3Error::Transport(TransportError::SocketProtection(_)) => TuicError::SocketProtection,
+            _ => TuicError::Connect,
+        })
     };
     let QuicDial {
         endpoint,
@@ -341,7 +446,7 @@ async fn establish(
             Err(full) => connecting = full,
         }
     }
-    let connection = connecting.await.map_err(|_| TuicError::Connect)?;
+    let connection = connecting.await?;
     installed.install();
     Ok(Dialed {
         endpoint,
@@ -373,9 +478,6 @@ impl TuicClient {
     }
 
     async fn connect_inner(config: TuicConfig, tls: &TlsConnector) -> Result<Self, TuicError> {
-        let tls_config = tls
-            .tuic_client_config_for(&config.tls, config.zero_rtt)
-            .map_err(|_| TuicError::TlsConfiguration)?;
         let protector: Option<Arc<dyn SocketProtector>> = tls.socket_protector_arc();
         let relayed = config.carrier.relay.is_some();
         let early = config.zero_rtt && !relayed;
@@ -383,7 +485,12 @@ impl TuicClient {
         // this dials moves the connection too.
         let network = config.network_changes.as_ref().map(NetworkChanges::follow);
         let mut second = false;
+        let mut asked_again = false;
         let (session, dialed) = loop {
+            let unnamed = config.unnamed.load(Ordering::Relaxed);
+            let tls_config = tls
+                .tuic_client_config_for(&config.tls, unnamed, config.zero_rtt)
+                .map_err(|_| TuicError::TlsConfiguration)?;
             let session = CarrierSession::open(
                 &config.carrier,
                 config.remote_addr,
@@ -404,7 +511,7 @@ impl TuicClient {
                     H3ConnectConfig {
                         remote_addr: config.remote_addr,
                         server_name: config.tls.server_name.clone(),
-                        tls_config: Arc::clone(&tls_config),
+                        tls_config,
                         socket_protector: protector.clone(),
                         quic: config.quic.clone(),
                         realm: config.realm.clone(),
@@ -430,7 +537,17 @@ impl TuicClient {
             } else {
                 attempt.await
             };
-            break (session, dialed?);
+            match dialed {
+                Ok(dialed) => break (session, dialed),
+                Err(Failed::Protocol) if config.tls.alpn.is_empty() => {
+                    config.unnamed.store(!unnamed, Ordering::Relaxed);
+                    if std::mem::replace(&mut asked_again, true) {
+                        return Err(TuicError::Connect);
+                    }
+                }
+                Err(Failed::Protocol) => return Err(TuicError::Connect),
+                Err(Failed::Other(error)) => return Err(error),
+            }
         };
         let Dialed {
             endpoint,
@@ -467,9 +584,10 @@ impl TuicClient {
             Verdict::Taken
         });
         let early_packets = Arc::new(EarlyPackets::new(early.is_some()));
+        let early_streams = Arc::new(EarlyStreams::default());
         let tcp_slots = Arc::new(Semaphore::new(config.limits.max_tcp_streams));
-        let (dissociated, dissociations) = mpsc::unbounded_channel();
-        let udp = Arc::new(Registry::new(config.limits, dissociated));
+        let (errands_tx, errands) = mpsc::unbounded_channel();
+        let udp = Arc::new(Registry::new(config.limits, errands_tx));
         let driver = tokio::spawn(
             Driver {
                 connection: connection.clone(),
@@ -479,12 +597,18 @@ impl TuicClient {
                 early,
                 verdict: verdict_tx,
                 early_packets: Arc::clone(&early_packets),
+                early_streams: Arc::clone(&early_streams),
                 udp_relay: config.udp_relay,
                 uuid: config.uuid,
                 password: config.password,
                 heartbeat: config.heartbeat,
-                packet_timeout: config.limits.operation_timeout,
-                dissociations,
+                operation_timeout: config.limits.operation_timeout,
+                idle_close: config
+                    .quic
+                    .keep_alive_interval
+                    .is_none()
+                    .then_some(config.quic.max_idle_timeout),
+                errands,
             }
             .run(),
         );
@@ -500,6 +624,7 @@ impl TuicClient {
                 closed: AtomicBool::new(false),
                 verdict,
                 early_packets,
+                early_streams,
                 limits: config.limits,
                 tcp_slots,
                 udp,
@@ -510,6 +635,12 @@ impl TuicClient {
 
     pub fn is_live(&self) -> bool {
         self.shared.is_live()
+    }
+
+    /// Whether the connection went out in early data the server has said
+    /// nothing to yet: its address may be a dead one.
+    pub fn is_unanswered(&self) -> bool {
+        self.shared.is_early()
     }
 
     /// Called when the OS network changed. A connection that cannot take a
@@ -551,10 +682,82 @@ pub(super) async fn send_command(connection: &Connection, command: Bytes) -> Res
     send.finish().map_err(|_| TuicError::DatagramSend)
 }
 
-/// One stream's part of [`UNFINISHED_COMMAND_BYTES`].
+/// What a flow leaves to the connection's task.
+pub(super) enum Errand {
+    /// An association that is done, for the server to drop.
+    Dissociate(u16),
+    /// The rest of a packet whose sender gave up.
+    Finish(SendStream, Bytes),
+}
+
+/// A packet on its way in a stream of its own. Some servers close the whole
+/// connection over a command that ends or is reset before it is whole, so
+/// what a sender that gives up leaves of one is an errand.
+struct PacketStream<'a> {
+    stream: Option<(SendStream, [Bytes; 1])>,
+    errands: &'a mpsc::UnboundedSender<Errand>,
+}
+
+impl Drop for PacketStream<'_> {
+    fn drop(&mut self) {
+        if let Some((send, [left])) = self.stream.take() {
+            let _ = self.errands.send(Errand::Finish(send, left));
+        }
+    }
+}
+
+/// [`send_command`] for a caller that may be cancelled.
+pub(super) async fn send_packet(
+    shared: &Shared,
+    errands: &mpsc::UnboundedSender<Errand>,
+    command: Bytes,
+) -> Result<(), TuicError> {
+    let send = shared.open_stream(|| shared.connection.open_uni()).await?;
+    let mut packet = PacketStream {
+        stream: Some((send, [command])),
+        errands,
+    };
+    while let Some((send, left)) = &mut packet.stream {
+        if left[0].is_empty() {
+            break;
+        }
+        if send.write_chunks(left).await.is_err() {
+            packet.stream = None;
+        }
+    }
+    let (mut send, _) = packet.stream.take().ok_or(TuicError::DatagramSend)?;
+    send.finish().map_err(|_| TuicError::DatagramSend)
+}
+
+async fn run_errand(connection: &Connection, errand: Errand, _held: Held) {
+    match errand {
+        Errand::Dissociate(association) => {
+            let command = Bytes::copy_from_slice(&dissociate(association));
+            let _ = send_command(connection, command).await;
+        }
+        Errand::Finish(mut send, left) => {
+            if send.write_chunk(left).await.is_ok() {
+                let _ = send.finish();
+            }
+        }
+    }
+}
+
+/// One stream's part of [`UNFINISHED_COMMAND_BYTES`], or one errand's of
+/// [`ABANDONED_PACKET_BYTES`].
 struct Held {
     total: Arc<AtomicUsize>,
     own: usize,
+}
+
+impl Held {
+    fn new(total: &Arc<AtomicUsize>, own: usize) -> Self {
+        total.fetch_add(own, Ordering::Relaxed);
+        Self {
+            total: Arc::clone(total),
+            own,
+        }
+    }
 }
 
 impl Drop for Held {
@@ -608,8 +811,8 @@ async fn send_token(
     send.finish().map_err(|_| TuicError::Stream)
 }
 
-/// The connection's one task: authentication, what the server sends,
-/// dissociations and heartbeats. No flow waits for any of it.
+/// The connection's one task: authentication, what the server sends, the
+/// flows' errands and heartbeats. No flow waits for any of it.
 struct Driver {
     connection: Connection,
     udp: Arc<Registry>,
@@ -618,12 +821,16 @@ struct Driver {
     early: Option<ZeroRttAccepted>,
     verdict: watch::Sender<Verdict>,
     early_packets: Arc<EarlyPackets>,
+    early_streams: Arc<EarlyStreams>,
     udp_relay: TuicUdpRelayMode,
     uuid: [u8; 16],
     password: Zeroizing<String>,
     heartbeat: Duration,
-    packet_timeout: Duration,
-    dissociations: mpsc::UnboundedReceiver<u16>,
+    operation_timeout: Duration,
+    /// How long the connection stays without a flow. QUIC's idle timeout
+    /// does not see to it: a server's heartbeats would hold it off for ever.
+    idle_close: Option<Duration>,
+    errands: mpsc::UnboundedReceiver<Errand>,
 }
 
 impl Driver {
@@ -634,13 +841,27 @@ impl Driver {
         let password = std::mem::take(&mut self.password);
         let verdict = self.verdict;
         let early_packets = self.early_packets;
+        let early_streams = self.early_streams;
         let udp_relay = self.udp_relay;
+        let answer_timeout = self.operation_timeout;
         // Its own future: what the server sends is read while this waits.
         let greet = async {
             let taken = match early {
-                Some(accepted) => accepted.await,
+                // As long as a dial without early data has for its answer.
+                Some(accepted) => match timeout(answer_timeout, accepted).await {
+                    Ok(taken) => taken,
+                    Err(_) => {
+                        connection.close(VarInt::from_u32(CLOSED), b"");
+                        return;
+                    }
+                },
                 None => true,
             };
+            if taken {
+                early_streams.taken();
+            } else {
+                early_streams.refuse();
+            }
             // Taken before the flows hear of it, so that a packet is either
             // in this list or sent after it.
             let packets = early_packets.take();
@@ -671,7 +892,10 @@ impl Driver {
         tokio::pin!(greet);
         let mut greeted = false;
         let mut streams = FuturesUnordered::new();
-        let mut commands = FuturesUnordered::new();
+        let mut running = FuturesUnordered::new();
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let mut sent = 0;
+        let mut quiet_since = None;
         let unfinished = Arc::new(AtomicUsize::new(0));
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + self.heartbeat, self.heartbeat);
@@ -689,7 +913,7 @@ impl Driver {
                     Ok(stream) => streams.push(read_command(
                         stream,
                         Arc::clone(&unfinished),
-                        self.packet_timeout,
+                        self.operation_timeout,
                     )),
                     Err(_) => break,
                 },
@@ -698,20 +922,40 @@ impl Driver {
                         self.udp.deliver(&command).await;
                     }
                 }
-                Some(association) = self.dissociations.recv() => {
-                    // A server that gives no streams is not told.
-                    if commands.len() < MAX_WAITING_DISSOCIATIONS {
-                        let command = Bytes::copy_from_slice(&dissociate(association));
-                        commands.push(send_command(&connection, command));
+                Some(errand) = self.errands.recv() => {
+                    let size = match &errand {
+                        Errand::Dissociate(_) => 0,
+                        Errand::Finish(_, left) => left.len(),
+                    };
+                    // Nothing more is held for a server that takes nothing.
+                    if running.len() < MAX_WAITING_ERRANDS
+                        && abandoned.load(Ordering::Relaxed) + size <= ABANDONED_PACKET_BYTES
+                    {
+                        let held = Held::new(&abandoned, size);
+                        running.push(run_errand(&connection, errand, held));
                     }
                 }
-                Some(_) = commands.next() => {}
+                Some(()) = running.next() => {}
                 _ = heartbeat.tick() => {
                     let flows = self.tcp_slots.available_permits() < self.max_tcp_streams
                         || self.udp.len() > 0;
+                    // A flow that came and went since the last tick counts
+                    // too, and one whose last bytes are still going out.
+                    let frames = connection.stats().frame_tx;
+                    let now_sent = frames.stream + frames.datagram;
+                    let used = std::mem::replace(&mut sent, now_sent) != now_sent;
                     if flows {
                         // Lost or refused, the next one follows.
                         let _ = connection.send_datagram(Bytes::from_static(&HEARTBEAT));
+                    }
+                    if flows || used {
+                        quiet_since = None;
+                    } else {
+                        let since = *quiet_since.get_or_insert_with(Instant::now);
+                        if self.idle_close.is_some_and(|limit| since.elapsed() >= limit) {
+                            connection.close(VarInt::from_u32(CLOSED), b"");
+                            break;
+                        }
                     }
                 }
                 _ = expiry.tick(), if self.udp.has_partial() => self.udp.expire(),

@@ -27,7 +27,13 @@ struct SessionOwner {
     domain_strategy: xray_config::DomainStrategy,
     // Synchronous ownership permits deterministic close even while a dial is pending.
     session: Mutex<Option<CachedSession>>,
-    connecting: AsyncMutex<()>,
+    /// Whether the server has turned out to name no application protocol.
+    unnamed: Arc<AtomicBool>,
+    /// One dial at a time. Holds the server address that answered last, the
+    /// only one early data goes to: a connection in early data is up before
+    /// the server has said anything, so a dead address would take the flows
+    /// and the other addresses would not be tried.
+    connecting: AsyncMutex<Option<SocketAddr>>,
     closed: AtomicBool,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -125,7 +131,8 @@ impl TuicOutbound {
                 address_port: super::carrier::address_port_strategy(&config.stream),
                 domain_strategy: super::carrier::domain_strategy(&config.stream),
                 session: Mutex::new(None),
-                connecting: AsyncMutex::new(()),
+                unnamed: Arc::default(),
+                connecting: AsyncMutex::new(None),
                 closed: AtomicBool::new(false),
                 shutdown: tokio::sync::watch::channel(false).0,
             }),
@@ -201,7 +208,7 @@ impl TuicOutbound {
         dialer: &TransportDialer,
         deadline: tokio::time::Instant,
     ) -> Result<TuicClient, CoreError> {
-        let _admission = self.inner.connecting.lock().await;
+        let mut answered = self.inner.connecting.lock().await;
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(TuicError::Closed.into());
         }
@@ -216,7 +223,12 @@ impl TuicOutbound {
                 }
                 return Ok(session.client.clone());
             }
-            drop(cached.take());
+            if cached
+                .take()
+                .is_some_and(|session| session.client.is_unanswered())
+            {
+                *answered = None;
+            }
         }
         let resolver = super::domain_strategy::DomainStrategyResolver::new(
             resolver,
@@ -246,11 +258,15 @@ impl TuicOutbound {
             let attempt = tokio::time::timeout(
                 attempt_timeout(attempts - index, left.saturating_sub(carrier_budget))
                     + carrier_budget,
-                TuicClient::connect(self.config(candidate, dialer), dialer.tls_connector()),
+                TuicClient::connect(
+                    self.config(candidate, *answered == Some(candidate), dialer),
+                    dialer.tls_connector(),
+                ),
             )
             .await;
             match attempt.unwrap_or(Err(TuicError::Timeout)) {
                 Ok(client) => {
+                    *answered = Some(candidate);
                     let mut cached = self.cached();
                     if self.inner.closed.load(Ordering::Acquire) {
                         client.close();
@@ -273,7 +289,12 @@ impl TuicOutbound {
         Err(last.into())
     }
 
-    fn config(&self, candidate: SocketAddr, dialer: &TransportDialer) -> TuicConfig {
+    fn config(
+        &self,
+        candidate: SocketAddr,
+        answered: bool,
+        dialer: &TransportDialer,
+    ) -> TuicConfig {
         let settings = &self.inner.settings;
         let mut config = TuicConfig::new(
             candidate,
@@ -282,6 +303,7 @@ impl TuicOutbound {
             String::new(),
         );
         config.password = settings.password.clone();
+        config.unnamed = Arc::clone(&self.inner.unnamed);
         config.limits = self.inner.limits;
         config.carrier = self.inner.carrier.clone();
         config.quic = self.inner.quic.clone();
@@ -289,7 +311,7 @@ impl TuicOutbound {
             xray_config::TuicUdpRelayMode::Native => TuicUdpRelayMode::Native,
             xray_config::TuicUdpRelayMode::Quic => TuicUdpRelayMode::Quic,
         };
-        config.zero_rtt = settings.zero_rtt;
+        config.zero_rtt = settings.zero_rtt && answered;
         config.heartbeat = Duration::from_secs(u64::from(settings.heartbeat_secs));
         config.network_changes = Some(dialer.network_changes().clone());
         config.realm = self

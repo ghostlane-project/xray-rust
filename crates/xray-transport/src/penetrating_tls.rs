@@ -299,6 +299,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     use rcgen::{generate_simple_self_signed, CertifiedKey};
@@ -531,6 +532,30 @@ mod tests {
             .expect("read buffered plaintext and raw bytes");
 
         assert_eq!(&direct, b"bufferedraw");
+    }
+
+    /// Nothing reads the session after that, so nothing else would give back
+    /// the buffer it holds the rest of the record in.
+    #[tokio::test]
+    async fn a_direct_read_takes_the_receive_buffer_from_the_session() {
+        let (mut client, mut server) = connect_test_stream().await;
+        let sent: Vec<u8> = (0..8 * 1024).map(|at| (at % 251) as u8).collect();
+        server.write_all(&sent).await.expect("write TLS plaintext");
+        server.flush().await.expect("flush TLS plaintext");
+        let mut prefix = [0; 100];
+        client
+            .read_exact(&mut prefix)
+            .await
+            .expect("read TLS prefix");
+        let holders = || crate::tls_receive::holders().load(Ordering::Relaxed);
+        assert_eq!(holders(), 1);
+
+        let mut rest = vec![0; sent.len() - prefix.len()];
+        read_direct_exact(&mut client, &mut rest)
+            .await
+            .expect("read buffered plaintext");
+        assert!(rest == sent[prefix.len()..]);
+        assert_eq!(holders(), 0);
     }
 
     #[cfg(target_os = "linux")]

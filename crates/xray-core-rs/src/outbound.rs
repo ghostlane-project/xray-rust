@@ -106,6 +106,15 @@ pub(crate) use proxy_protocol::InboundSource;
 #[cfg(test)]
 use xray_config::RoutingBalancer;
 
+/// Puts the IPv4 addresses of a site ahead of its IPv6 ones, unlike
+/// Xray-core's device. The far end of an IP tunnel takes a connection to any
+/// address before it dials: one that gives out an IPv6 address and has no
+/// IPv6 internet, as with the panels' own settings, takes it and closes it
+/// without a byte, and no other address is tried after that.
+fn ipv4_first(candidates: &mut [SocketAddr]) {
+    candidates.sort_by_key(SocketAddr::is_ipv6);
+}
+
 const VISION_FLOW: &str = "xtls-rprx-vision";
 const VISION_UDP443_FLOW: &str = "xtls-rprx-vision-udp443";
 const DNS_OUTBOUND_HARD_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);

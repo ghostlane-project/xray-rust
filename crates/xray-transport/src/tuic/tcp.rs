@@ -1,18 +1,18 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::task::{ready, Context, Poll, Wake, Waker};
 
 use futures_util::task::AtomicWaker;
-use quinn::{RecvStream, SendStream, VarInt};
+use quinn::VarInt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 use tokio::time::timeout;
 use xray_proxy::tuic::put_connect;
 use xray_routing::{Network, Target};
 
-use super::client::{Shared, Verdict};
+use super::client::{EarlySlot, Shared, Streams, Verdict};
 use super::{TuicClient, TuicError};
 use crate::stream::QUIC_SEND_WINDOW_SAMPLE_BYTES;
 use crate::TransportStream;
@@ -21,7 +21,6 @@ use crate::TransportStream;
 /// the server refuses that. A write past it waits for the server's answer.
 const EARLY_STREAM_BYTES: usize = 64 * 1024;
 
-type Streams = (SendStream, RecvStream);
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Wakes the reader and the writer: either may be the one polling what both
@@ -47,13 +46,31 @@ enum Side {
 
 /// A stream opened in early data.
 struct Early {
-    streams: Streams,
+    slot: EarlySlot,
     written: Vec<u8>,
     /// Whether the server took the early data.
     answer: BoxFuture<bool>,
     /// The stream that takes its place if not.
     again: Option<BoxFuture<Result<Streams, TuicError>>>,
     sides: Arc<Sides>,
+}
+
+impl Early {
+    fn streams(&self) -> MutexGuard<'_, Option<Streams>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Resets streams that are dropped before they are a flow's: quinn finishes
+/// them, and a request cut short would be taken for a whole one.
+struct Reopened(Option<Streams>);
+
+impl Drop for Reopened {
+    fn drop(&mut self) {
+        if let Some(streams) = &mut self.0 {
+            abandon(streams, false);
+        }
+    }
 }
 
 enum Link {
@@ -93,17 +110,21 @@ impl TuicClient {
                     TryAcquireError::Closed => TuicError::Closed,
                     TryAcquireError::NoPermits => TuicError::SessionLimit,
                 })?;
-        // Read before the stream opens: one opened as the answer arrives is
-        // then either early and watched, or not early at all.
-        let early = shared.is_early();
-        let streams = timeout(shared.limits.operation_timeout, shared.connection.open_bi())
-            .await
-            .map_err(|_| TuicError::Timeout)?
-            .map_err(|_| TuicError::Closed)?;
-        let link = if early {
+        let streams = timeout(shared.limits.operation_timeout, async {
+            let streams = shared.open_stream(|| shared.connection.open_bi()).await?;
+            if !streams.1.is_0rtt() {
+                // One opened just as a refusal came waits until the early
+                // ones are gone, whose ids it may have.
+                shared.answered().await;
+            }
+            Ok::<_, TuicError>(streams)
+        })
+        .await
+        .map_err(|_| TuicError::Timeout)??;
+        let link = if streams.1.is_0rtt() {
             let mut verdict = shared.verdict.clone();
             Link::Early(Box::new(Early {
-                streams,
+                slot: shared.early_streams.keep(streams),
                 written: Vec::new(),
                 answer: Box::pin(async move {
                     matches!(
@@ -152,10 +173,12 @@ impl TuicTcpStream {
             Some(again) => again,
             None => {
                 if ready!(early.answer.as_mut().poll(cx)) {
-                    let Link::Early(early) = std::mem::replace(&mut self.link, Link::Failed) else {
-                        unreachable!("matched above");
+                    let streams = early.streams().take();
+                    let Some(streams) = streams else {
+                        self.link = Link::Failed;
+                        return Poll::Ready(Err(failed(io::ErrorKind::ConnectionReset)));
                     };
-                    self.link = Link::Open(early.streams);
+                    self.link = Link::Open(streams);
                     return Poll::Ready(Ok(()));
                 }
                 let connection = self.shared.connection.clone();
@@ -163,12 +186,14 @@ impl TuicTcpStream {
                 let limit = self.shared.limits.operation_timeout;
                 early.again.insert(Box::pin(async move {
                     timeout(limit, async {
-                        let (mut send, recv) =
-                            connection.open_bi().await.map_err(|_| TuicError::Closed)?;
-                        send.write_all(&written)
-                            .await
-                            .map_err(|_| TuicError::Stream)?;
-                        Ok((send, recv))
+                        let streams = connection.open_bi().await.map_err(|_| TuicError::Closed)?;
+                        let mut reopened = Reopened(Some(streams));
+                        if let Some((send, _)) = &mut reopened.0 {
+                            send.write_all(&written)
+                                .await
+                                .map_err(|_| TuicError::Stream)?;
+                        }
+                        reopened.0.take().ok_or(TuicError::Stream)
                     })
                     .await
                     .map_err(|_| TuicError::Timeout)?
@@ -187,11 +212,11 @@ impl TuicTcpStream {
         }
     }
 
+    /// The streams of a settled link.
     fn streams(&mut self) -> io::Result<&mut Streams> {
         match &mut self.link {
             Link::Open(streams) => Ok(streams),
-            Link::Early(early) => Ok(&mut early.streams),
-            Link::Failed => Err(failed(io::ErrorKind::ConnectionReset)),
+            Link::Early(_) | Link::Failed => Err(failed(io::ErrorKind::ConnectionReset)),
         }
     }
 
@@ -244,7 +269,11 @@ impl AsyncWrite for TuicTcpStream {
                     return Poll::Pending;
                 }
                 let input = &input[..input.len().min(room)];
-                match AsyncWrite::poll_write(Pin::new(&mut early.streams.0), cx, input) {
+                let written = match &mut *early.streams() {
+                    Some((send, _)) => AsyncWrite::poll_write(Pin::new(send), cx, input),
+                    None => Poll::Pending,
+                };
+                match written {
                     Poll::Ready(Ok(count)) => {
                         early.written.extend_from_slice(&input[..count]);
                         Poll::Ready(Ok(count))
@@ -258,7 +287,10 @@ impl AsyncWrite for TuicTcpStream {
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         // A QUIC stream holds nothing back.
-        Poll::Ready(self.get_mut().streams().map(|_| ()))
+        Poll::Ready(match self.link {
+            Link::Failed => Err(failed(io::ErrorKind::ConnectionReset)),
+            Link::Open(_) | Link::Early(_) => Ok(()),
+        })
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -292,14 +324,23 @@ impl TransportStream for TuicTcpStream {
 
 impl Drop for TuicTcpStream {
     fn drop(&mut self) {
-        let finished = self.send_finished;
-        if let Ok((send, recv)) = self.streams() {
-            if !finished {
-                let _ = send.reset(VarInt::from_u32(0));
+        match &mut self.link {
+            Link::Open(streams) => abandon(streams, self.send_finished),
+            Link::Early(early) => {
+                if let Some(mut streams) = early.streams().take() {
+                    abandon(&mut streams, false);
+                }
             }
-            let _ = recv.stop(VarInt::from_u32(0));
+            Link::Failed => {}
         }
     }
+}
+
+fn abandon((send, recv): &mut Streams, finished: bool) {
+    if !finished {
+        let _ = send.reset(VarInt::from_u32(0));
+    }
+    let _ = recv.stop(VarInt::from_u32(0));
 }
 
 fn failed(kind: io::ErrorKind) -> io::Error {

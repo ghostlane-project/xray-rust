@@ -271,17 +271,6 @@ where
         self.hold.is_some()
     }
 
-    /// Ends what [`borrow_receive_buffer`](Self::borrow_receive_buffer)
-    /// began, before the poll returns.
-    fn give_receive_buffer_back(&mut self) {
-        self.hold = None;
-        if std::mem::take(&mut self.borrowed) {
-            if let Some(buffer) = self.session.reclaim_receive_buffer() {
-                tls_receive::give_back(buffer);
-            }
-        }
-    }
-
     /// Reads carrier bytes into the session once, at most `len`. `Ok(0)` is
     /// the carrier's end of file, or a session that already saw the peer's
     /// `close_notify` and reads nothing more.
@@ -349,6 +338,16 @@ where
 }
 
 impl<IO> ClientTlsStream<IO> {
+    /// Ends what `borrow_receive_buffer` began, before the poll returns.
+    fn give_receive_buffer_back(&mut self) {
+        self.hold = None;
+        if std::mem::take(&mut self.borrowed) {
+            if let Some(buffer) = self.session.reclaim_receive_buffer() {
+                tls_receive::give_back(buffer);
+            }
+        }
+    }
+
     /// The carrier under the session.
     pub(crate) fn carrier_mut(&mut self) -> &mut IO {
         &mut self.io
@@ -376,8 +375,10 @@ impl<IO> ClientTlsStream<IO> {
     }
 
     /// Moves the plaintext the session has decrypted and not yet returned
-    /// into `output`.
+    /// into `output`, and leaves the session no buffer: there may be no other
+    /// read of it to give that back.
     pub(crate) fn take_decrypted(&mut self, output: &mut BytesMut) -> io::Result<()> {
+        self.give_receive_buffer_back();
         loop {
             let chunk = match self.session.reader().into_first_chunk() {
                 Ok(chunk) => chunk,

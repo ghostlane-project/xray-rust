@@ -350,9 +350,10 @@ impl Wire {
     /// message then is. `None` for one the engine is not to see.
     ///
     /// A kind fits by its length and by the type where its padding ends, in
-    /// AmneziaWG's order. With trailers lengths say little and a wide range
-    /// of types fits a message of another kind by chance, so a handshake
-    /// message must also carry our MAC1 and a cookie reply our sender index.
+    /// AmneziaWG's order. With trailers lengths say little, a transport
+    /// message may have any, and a wide range of types fits a message of
+    /// another kind by chance, so a handshake message must also carry our
+    /// MAC1 and a cookie reply our sender index.
     pub(crate) fn open(&self, datagram: &mut [u8]) -> Option<Opened> {
         let key = self.parameters.header_protection_key();
         // The keystream over a header, one for every kind: each starts with
@@ -404,10 +405,7 @@ impl Wire {
                     .iter()
                     .any(|peer| lock(&peer.sent).last.is_some_and(|last| last.0 == index))
             {
-                if trailers {
-                    continue;
-                }
-                return None;
+                continue;
             }
             // A copy, so that a datagram that turns out to be of a later kind
             // stays as it came.

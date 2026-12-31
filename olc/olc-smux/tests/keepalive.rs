@@ -31,14 +31,14 @@ fn pair(client: Config, server: Config) -> (Session, Session, DriverHandle, Driv
 }
 
 fn silent() -> Config {
-    let mut c = Config::client_data(DATACHANNEL_MAX_PAYLOAD, false);
+    let mut c = Config::client_data(HostClass::Constrained, DATACHANNEL_MAX_PAYLOAD, false);
     c.keep_alive = None;
     c
 }
 
 /// The data session on datachannel: 10 s / 30 s (internal/runtime/runtime.go:109-119).
 fn data_cfg() -> Config {
-    Config::client_data(DATACHANNEL_MAX_PAYLOAD, false)
+    Config::client_data(HostClass::Constrained, DATACHANNEL_MAX_PAYLOAD, false)
 }
 
 #[tokio::test(start_paused = true)]
@@ -119,7 +119,7 @@ async fn the_control_session_sends_no_nop() {
 // Against Go, scaled.
 
 fn scaled() -> Config {
-    let mut c = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+    let mut c = Config::client_data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true);
     c.keep_alive = Some(KeepAlive {
         interval: Duration::from_millis(100),
         timeout: Duration::from_millis(300),
@@ -273,7 +273,7 @@ async fn real_idle(client: Config, server: Config, idle: Duration) -> (usize, us
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "45 s real time; run with --ignored"]
 async fn datachannel_session_holds_45s_idle() {
-    let client = Config::client_data(DATACHANNEL_MAX_PAYLOAD, false);
+    let client = Config::client_data(HostClass::Constrained, DATACHANNEL_MAX_PAYLOAD, false);
     let server = Config::data(HostClass::Server, DATACHANNEL_MAX_PAYLOAD, false);
     let (c2s, s2c) = real_idle(client, server, Duration::from_secs(45)).await;
     eprintln!("KEEPALIVE datachannel 45s: nop c2s={c2s} s2c={s2c}");
@@ -284,7 +284,7 @@ async fn datachannel_session_holds_45s_idle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "150 s real time; run with --ignored"]
 async fn vp8channel_session_holds_150s_idle() {
-    let client = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+    let client = Config::client_data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true);
     let server = Config::data(HostClass::Server, VP8CHANNEL_MAX_PAYLOAD, true);
     let (c2s, s2c) = real_idle(client, server, Duration::from_secs(150)).await;
     eprintln!("KEEPALIVE vp8channel 150s: nop c2s={c2s} s2c={s2c}");

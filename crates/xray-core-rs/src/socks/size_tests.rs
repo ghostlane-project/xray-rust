@@ -8,8 +8,11 @@ use crate::size_guard::{never, size_of_returned};
 /// One UDP flow's task future lives for the flow. Formula: the flow holds its
 /// own state (target, `SocksUdpFlowContext` 400 B, the queue receiver, the
 /// shutdown receiver, the open permit) plus one pointer for the boxed arm it
-/// awaits. Base 36,192 B, reached 2,288 B; ceiling 2,560 B (reached + 12 %).
-const UDP_FLOW_FUTURE_MAX: usize = 2_560;
+/// awaits. Base 36,192 B, reached 2,576 B, of which 16 are the pointer to the
+/// tunnel's admission, kept twice as every argument is. Ceiling 2,688 B: with
+/// the task's 128 bytes the block stays in malloc's class of 3,072 on Apple's
+/// systems.
+const UDP_FLOW_FUTURE_MAX: usize = 2_688;
 #[test]
 #[cfg_attr(debug_assertions, ignore = "sizes are release-mode sizes")]
 fn udp_flow_future_stays_under_one_page() {

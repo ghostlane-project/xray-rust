@@ -6,7 +6,7 @@
 //! signalling socket, a subscriber peer connection the SFU offers and a
 //! publisher peer connection this end offers, both made again by a rejoin.
 //!
-//! One join is one [`Generation`]. The hello goes out, the server's hello
+//! One join is one `Generation`. The hello goes out, the server's hello
 //! names the ICE servers, the SFU offers the subscriber; the answer is
 //! followed by the slots asked for and, after a pause, by the publisher's
 //! offer. The join stands once the subscriber's media is up. A lost
@@ -78,7 +78,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The codecs of both peer connections: VP8 with its resend stream, and
 /// opus so that an offered audio line is answered.
+///
+/// Reports go as pion's interceptors send them (`set_pion_rtcp`): a receiver
+/// report of its own for every stream. To a guest whose reports come as
+/// str0m sends them the relay holds back what it forwards by some 340 ms
+/// while the guest uploads, and with it the acknowledgements: 5 MB at 9.5
+/// Mbit/s, not 12.6.
 fn tune(config: RtcConfig) -> RtcConfig {
+    let config = config.set_pion_rtcp(true);
     with_codecs(
         config,
         &[
@@ -108,8 +115,9 @@ pub struct Settings {
     pub credentials: Credentials,
     /// The guest's name.
     pub name: String,
-    /// The address ICE host candidates name.
-    pub host_ip: IpAddr,
+    /// The address ICE host candidates name; none takes the default route's
+    /// at each join, so that a rejoin goes by the network there is.
+    pub host_ip: Option<IpAddr>,
     /// How a rejoin gets new credentials; `None` uses the same again.
     pub refresh: Option<Refresh>,
     /// The waits.
@@ -128,6 +136,8 @@ struct Publisher {
 /// One join.
 struct Generation {
     done: CancellationToken,
+    /// The address its peer connections are bound to.
+    host_ip: IpAddr,
     ws: ws::Writer<BoxStream>,
     ice_servers: Mutex<Vec<IceServer>>,
     sub: Mutex<Option<Peer>>,
@@ -145,6 +155,14 @@ struct Generation {
 impl Generation {
     async fn send(&self, waits: &Waits, message: String) -> Result<(), Error> {
         match tokio::time::timeout(waits.write, self.ws.send_text(&message)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Error::Closed),
+        }
+    }
+
+    /// The WebSocket's own ping.
+    async fn ping(&self, waits: &Waits) -> Result<(), Error> {
+        match tokio::time::timeout(waits.write, self.ws.ping()).await {
             Ok(Ok(())) => Ok(()),
             _ => Err(Error::Closed),
         }
@@ -177,7 +195,7 @@ impl Sender {
 /// The session: the video transport's engine.
 pub struct Session {
     name: String,
-    host_ip: IpAddr,
+    host_ip: Option<IpAddr>,
     waits: Waits,
     max_joins: u32,
     refresh: Option<Refresh>,
@@ -185,7 +203,7 @@ pub struct Session {
     stop: CancellationToken,
     reconnecting: AtomicBool,
     ended: AtomicBool,
-    supervisor: Reconnector,
+    supervisor: Arc<Reconnector>,
     news: mpsc::Sender<EngineEvent>,
     current: Mutex<Option<Arc<Generation>>>,
     on_frame: Arc<Mutex<Option<FrameHandler>>>,
@@ -231,7 +249,7 @@ impl Session {
             stop: CancellationToken::new(),
             reconnecting: AtomicBool::new(false),
             ended: AtomicBool::new(false),
-            supervisor: Reconnector::new(MAX_RECONNECTS, LIMIT_REASON),
+            supervisor: Arc::new(Reconnector::new(MAX_RECONNECTS, LIMIT_REASON)),
             news,
             current: Mutex::new(None),
             on_frame: Arc::default(),
@@ -249,17 +267,13 @@ impl Session {
         (session, events)
     }
 
-    /// Serves the rejoins until the session is closed or they run out.
+    /// Serves the rejoins until the session is closed or dropped, or they run
+    /// out. The task keeps the session only while a rejoin runs.
     pub fn supervise(self: &Arc<Self>) {
-        let session = self.clone();
-        tokio::spawn(async move {
-            let rejoiner = Rejoiner(Arc::downgrade(&session));
-            let stop = session.stop.clone();
-            session
-                .supervisor
-                .watch(&rejoiner, stop.cancelled_owned())
-                .await;
-        });
+        let supervisor = self.supervisor.clone();
+        let rejoiner = Rejoiner(Arc::downgrade(self));
+        let stop = self.stop.clone();
+        tokio::spawn(async move { supervisor.watch(&rejoiner, stop.cancelled_owned()).await });
     }
 
     fn current(&self) -> Option<Arc<Generation>> {
@@ -271,11 +285,32 @@ impl Session {
             && self.current().is_some_and(|c| Arc::ptr_eq(&c, generation))
     }
 
-    fn ask_rejoin(&self) {
-        let _ = self.supervisor.request(
-            self.stop.is_cancelled(),
-            self.reconnecting.load(Ordering::Acquire),
-        );
+    /// The join `generation` is lost: asks for a rejoin, unless it is not the
+    /// session's any more. Asked while a rejoin runs as well: that is about the
+    /// join it is making, and nobody would say it again.
+    fn lost(&self, generation: &Arc<Generation>) {
+        if self.is_current(generation) {
+            let _ = self.supervisor.request(self.stop.is_cancelled(), false);
+        }
+    }
+
+    /// Takes the join from the session: what becomes of it is nobody's loss.
+    fn take_current(&self) -> Option<Arc<Generation>> {
+        let mut current = lock(&self.current);
+        let taken = current.take();
+        if taken.is_some() {
+            lock(&self.sender).down();
+        }
+        taken
+    }
+
+    /// Lets go of `generation` if it is still the session's.
+    fn forget(&self, generation: &Arc<Generation>) {
+        let mut current = lock(&self.current);
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, generation)) {
+            *current = None;
+            lock(&self.sender).down();
+        }
     }
 
     /// The session is over, and why; said once.
@@ -287,7 +322,8 @@ impl Session {
         self.stop.cancel();
     }
 
-    /// `Connect`: one join, up once the subscriber's media is.
+    /// `Connect`: one join, up once the subscriber's media is. A join whose
+    /// future is dropped goes with it.
     ///
     /// # Errors
     /// [`Error`].
@@ -314,12 +350,20 @@ impl Session {
             }));
             (c.url.clone(), hello)
         };
+        let host_ip = match self.host_ip {
+            Some(ip) => ip,
+            None => olc_rtc::ice::default_ipv4().map_err(|e| Error::Peer {
+                step: "new peer connection",
+                cause: e.to_string(),
+            })?,
+        };
         let (reader, writer) = tokio::select! {
             dialed = dial(&url, self.waits.handshake) => dialed?,
             () = self.stop.cancelled() => return Err(Error::Closed),
         };
         let generation = Arc::new(Generation {
             done: self.stop.child_token(),
+            host_ip,
             ws: writer,
             ice_servers: Mutex::default(),
             sub: Mutex::new(None),
@@ -331,6 +375,11 @@ impl Session {
             telemetry: AtomicBool::new(false),
         });
         *lock(&self.current) = Some(generation.clone());
+        let mut joining = Joining {
+            session: self,
+            generation: &generation,
+            armed: true,
+        };
         tokio::spawn(read(self.clone(), generation.clone(), reader));
         tokio::spawn(keep(self.clone(), generation.clone()));
         let mut up = generation.sub_up.subscribe();
@@ -345,19 +394,14 @@ impl Session {
         if joined.is_err() {
             self.teardown(&generation).await;
         }
+        joining.armed = false;
         joined
     }
 
     /// Ends one join: its tasks, its socket and its peer connections.
     async fn teardown(&self, generation: &Arc<Generation>) {
         generation.done.cancel();
-        {
-            let mut current = lock(&self.current);
-            if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, generation)) {
-                *current = None;
-                lock(&self.sender).down();
-            }
-        }
+        self.forget(generation);
         let _ = tokio::time::timeout(Duration::from_secs(1), generation.ws.close()).await;
         let peers = generation.peers();
         for p in peers.iter().flatten() {
@@ -388,7 +432,7 @@ impl Session {
 
     /// `Close`.
     pub async fn shutdown(&self) {
-        let generation = self.current();
+        let generation = self.take_current();
         if let Some(g) = &generation {
             if !self.stop.is_cancelled() {
                 self.leave(g).await;
@@ -403,12 +447,13 @@ impl Session {
     /// One rejoin: leave, teardown, fresh credentials, join.
     async fn rejoin_once(self: &Arc<Self>) -> Result<(), Error> {
         olc_net::info!("telemost: full reconnect");
-        if let Some(g) = self.current() {
+        if let Some(g) = self.take_current() {
             let _ = g
                 .send(&self.waits, wire::leave(&uuid::Uuid::new_v4().to_string()))
                 .await;
-            self.pause(self.waits.after_leave).await?;
+            let paused = self.pause(self.waits.after_leave).await;
             self.teardown(&g).await;
+            paused?;
         }
         self.pause(self.waits.before_rejoin).await?;
         take_join(self.max_joins)?;
@@ -440,7 +485,7 @@ impl Session {
             name,
             crypto: olc_rtc::crypto(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: self.host_ip,
+            host_ip: generation.host_ip,
             sctp_max_buffered: SCTP_BUFFERED,
             turn,
             relay_only: false,
@@ -732,9 +777,7 @@ impl Session {
         if let Some(sdp) = m.answer {
             if let Err(e) = self.take_answer(generation, sdp) {
                 olc_net::info!("telemost: {e}");
-                if self.is_current(generation) {
-                    self.ask_rejoin();
-                }
+                self.lost(generation);
             }
             if !uid.is_empty() {
                 let _ = generation.send(&self.waits, wire::ack(uid)).await;
@@ -770,6 +813,32 @@ impl Session {
             }
             telemetry::send(&to, "leave", &credentials, name).await;
         });
+    }
+}
+
+/// The rejoins end with the session.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Ends a join whose future is dropped before it is over.
+struct Joining<'a> {
+    session: &'a Session,
+    generation: &'a Arc<Generation>,
+    armed: bool,
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.generation.done.cancel();
+            self.session.forget(self.generation);
+            for peer in self.generation.peers().iter().flatten() {
+                peer.close();
+            }
+        }
     }
 }
 
@@ -829,17 +898,13 @@ async fn read(
             () = generation.done.cancelled() => return,
         };
         let message = match next {
-            Ok(Ok(ws::Message::Text(text))) if text.len() <= MAX_SDP * 2 => {
-                serde_json::from_str::<Value>(&text).ok()
-            }
+            Ok(Ok(ws::Message::Text(text))) if text.len() <= MAX_SDP * 2 => wire::parse(&text),
             _ => None,
         };
         // A socket that ended, idled or said what is not JSON.
         let Some(message) = message else {
             olc_net::debug!("telemost: the signalling socket is gone");
-            if session.is_current(&generation) {
-                session.ask_rejoin();
-            }
+            session.lost(&generation);
             generation.done.cancel();
             return;
         };
@@ -864,14 +929,12 @@ async fn keep(session: Arc<Session>, generation: Arc<Generation>) {
     let mut app_ping = every(session.waits.app_ping);
     loop {
         let sent = tokio::select! {
-            _ = ws_ping.tick() => generation.ws.ping().await.map_err(|_| Error::Closed),
+            _ = ws_ping.tick() => generation.ping(&session.waits).await,
             _ = app_ping.tick() => generation.send(&session.waits, wire::ping()).await,
             () = generation.done.cancelled() => return,
         };
         if sent.is_err() {
-            if session.is_current(&generation) {
-                session.ask_rejoin();
-            }
+            session.lost(&generation);
             return;
         }
     }
@@ -922,7 +985,7 @@ async fn watch_peer(
             || (publisher && pc == PcState::Disconnected);
         if lost && session.is_current(&generation) {
             olc_net::info!("telemost: {target} peer connection {pc}");
-            session.ask_rejoin();
+            session.lost(&generation);
         }
         if pc == PcState::Closed {
             return;
@@ -1000,7 +1063,10 @@ impl Stream for Session {
 
     fn reconnect(&self, reason: &str) {
         olc_net::info!("telemost: reconnect requested: {reason}");
-        self.ask_rejoin();
+        let _ = self.supervisor.request(
+            self.stop.is_cancelled(),
+            self.reconnecting.load(Ordering::Acquire),
+        );
     }
 }
 
@@ -1085,29 +1151,21 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
             }
         }
     };
-    let host_ip = match j.host_ip {
-        Some(ip) => ip,
-        None => olc_rtc::ice::default_ipv4().map_err(|e| Error::Peer {
-            step: "new peer connection",
-            cause: e.to_string(),
-        })?,
-    };
     olc_rtc::init();
     let (session, events) = Session::new(Settings {
         credentials,
         name: j.name.to_owned(),
-        host_ip,
+        host_ip: j.host_ip,
         refresh,
         waits: Waits::default(),
         max_joins: j.max_joins,
     });
-    // The supervisor runs from the start: a publisher lost while the join
-    // is still waiting is served after it.
-    session.supervise();
+    // A publisher lost while the join was still waiting is served now.
     if let Err(e) = session.connect().await {
         session.shutdown().await;
         return Err(e);
     }
+    session.supervise();
     Ok(Joined {
         engine: session,
         events,

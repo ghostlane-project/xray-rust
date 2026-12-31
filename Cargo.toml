@@ -177,4 +177,4 @@ turn-client-proto = { path = "olc/vendor/turn-client-proto-0.8.0" }
 # connection that gives its receive buffer back, the advertised-only suite a
 # server chose named in the error, and reads into a buffer the caller lends,
 # from which it takes the plaintext where it was decrypted.
-shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "9246a3ec13ea35c5406819d1cf64477c48154c02" }
+shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "5c5619bdda58e5c69632d8981337e26d28ef5ade" }

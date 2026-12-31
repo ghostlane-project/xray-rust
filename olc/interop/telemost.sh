@@ -9,10 +9,6 @@
 # build box, never on DATA:
 #   go-remote.sh olc-telemost-rust <repo>/olc/interop bash telemost.sh <bin> rust
 #
-# The engine must be one whose Goolom says keyframes sparingly. While OLC_PIN
-# does not name such a commit, OLC_ENGINE_DIR names a directory that holds the
-# engine's tree instead.
-#
 #   --dry the engine plus the overlay, gofmt, go vet with and without
 #         olcrtc_lean over the carrier's packages and the gate, and which of
 #         the sets below the overlay holds; runs no test and needs no client;

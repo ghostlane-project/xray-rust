@@ -4,3 +4,7 @@
   their own, as numbers or ranges (`h1`..`h4`). Without the object, or with an
   empty one, nothing changes on the wire. The message types and paddings
   cannot be used with `reserved`.
+- AmneziaWG 3.1: header protection, zero bytes of a random count inside
+  transport messages, random trailers, no cookie replies, and the timers as
+  ranges (`headerProtectionKey`, `contentPaddingAddition`, `randomTrailers`,
+  `disableCookies`, `rekeyAfterTime` and the others of the reference).

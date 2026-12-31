@@ -398,8 +398,10 @@ the separate bootstrap resolver and protected outer socket, and
 addresses it dials ([details](#domain-strategy-socket-option)).
 
 Destination lookups ask for the families the device has a local `address`
-of, and put IPv6 answers first when it has an IPv6 one, as Xray-core's device
-resolver does. `settings.domainStrategy` is not read, of any value, since
+of, as Xray-core's device resolver does, and put IPv4 answers first, where
+that puts IPv6 ones: a server that gives out an IPv6 address and has no IPv6
+internet accepts a connection to one and closes it without a byte.
+`settings.domainStrategy` is not read, of any value, since
 Xray-core v26.10.31 has no such setting; the parser warns at it. `allowedIPs`
 still bounds DNS-server and destination routing. WireGuard profile import
 preserves explicitly supplied DNS addresses in both the profile DNS
@@ -1049,7 +1051,8 @@ enabled `mux` are refused. There is no `level`: flows take policy level 0.
 - The sizes of a session's first packets follow the padding scheme. A scheme
   the server sends shapes the outbound's later sessions.
 - A server of protocol version 2 has five seconds to answer a stream on a
-  session used before; then the session is taken for dead and the flow fails.
+  session used before, counted anew while data of the stream before still
+  arrives; then the session is taken for dead and the flow fails.
 - AnyTLS closes a stream both ways at once, so the end of an upload is not told
   to the server: the download goes on until the destination closes or the flow
   is dropped.
@@ -3413,7 +3416,7 @@ on the assigned addresses, with its
 [flow limits](#wireguard-flow-limits). TCP and UDP flows from SOCKS, HTTP and
 TUN go to their destination through it; a name resolves through the tunnel, with the `remoteDNS`
 servers of the families the tunnel has an address of (all of them when none
-matches), for those families, IPv6 first when there is one. A TCP flow tries
+matches), for those families, IPv4 answers first. A TCP flow tries
 up to eight of its addresses, three seconds each and ten for the last, each
 after it has a place; a UDP flow goes to the first. A flow's open deadline
 is the handshake timeout plus the ten seconds a tunnel dial may take, which
@@ -3474,8 +3477,9 @@ It never connects to Cloudflare.
 | `zeroRtt` | `false` by default. |
 | `heartbeat` | 3 to 60 seconds, 10 by default, sent while a flow is open. |
 
-`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`),
-`pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
+`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`, and no
+protocol to a server that turns out to name none, as a sing-box one without
+`alpn`), `pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
 `fingerprint` is ignored with a warning, as on Hysteria: TUIC's handshake is
 rustls's. `finalmask` takes the UDP masks and `quicParams` of Hysteria's
 windows, timeouts, `disablePathMtuDiscovery` and `udpHop`; its congestion and
@@ -3486,6 +3490,8 @@ Version 4 (`token`), Mux and chaining are refused.
 One QUIC connection carries every flow of the outbound. The first flow dials
 it, and the next one after a loss dials it again. A network change moves it to
 a new socket; behind `realm` or `relay`, which cannot move, it is closed.
+Without a flow for the idle timeout it closes too, whatever the server goes on
+sending, unless `quicParams.keepAlivePeriod` is set.
 
 - A TCP flow's `Connect` leaves in one write with its first payload. With none
   within 100 ms it leaves alone, which is what a protocol where the server
@@ -3498,6 +3504,8 @@ a new socket; behind `realm` or `relay`, which cannot move, it is closed.
   What a server refuses of the early data is sent again. Up to 64 KiB of each
   stream and 64 KiB of packets are kept for that, and a write past it waits
   for the server's answer. Early data can be replayed by whoever recorded it.
+  It goes only to the server address that answered last, and a connection
+  whose early data has no answer within a dial's 10 seconds closes.
 - UDP is full cone: every packet names its peer. A packet of a session the
   client does not hold is dropped, unfinished fragments age out after five
   seconds, and past the session limit the least recently used one closes.

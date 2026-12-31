@@ -315,11 +315,14 @@ async fn a_cookie_reply_is_read_and_its_cookie_marks_the_next_handshakes() {
     let second = client.initiation();
     assert_eq!(second[at + 132..], [0; 16]);
     // The reply to an older message, and one that was tampered with.
-    let stale = cookie_reply(&parameters, &first, cookie);
+    let mut stale = cookie_reply(&parameters, &first, cookie);
     let mut forged = cookie_reply(&parameters, &second, cookie);
     *forged.last_mut().unwrap() ^= 1;
-    for mut reply in [stale, forged] {
-        assert_eq!(client.wire.open(&mut reply), None);
+    assert_eq!(client.wire.open(&mut forged), None);
+    // The filler of the older one's padding is a transport message's type: at
+    // most the engine is given one, of a session it does not have.
+    if let Some(Opened { padding, .. }) = client.wire.open(&mut stale) {
+        assert_eq!(message_type(&stale, padding), 4);
     }
     let third = client.initiation();
     assert_eq!(third[at + 132..], [0; 16]);
@@ -438,6 +441,61 @@ fn a_transport_message_longer_than_a_handshake_is_not_taken_for_one() {
         assert_eq!(datagram[..40], before[..40]);
         assert_eq!(datagram[44..], before[44..]);
     }
+}
+
+/// Without trailers too: a transport message as long as a padded cookie reply,
+/// whose random bytes where a reply has its type fall within the range.
+#[test]
+fn a_transport_message_as_long_as_a_cookie_reply_is_not_taken_for_one() {
+    let parameters = parameters(AmneziaFields {
+        s: [Some(12), Some(12), Some(28), Some(12)],
+        h: [
+            Some("5-1000000000"),
+            Some("1000000001-2000000000"),
+            Some("2000000001-3000000000"),
+            Some("3000000001-4000000000"),
+        ],
+        ..Default::default()
+    });
+    // The message of an inner packet of 40 bytes, padded to 48.
+    let mut datagram = vec![0; 28 + 64];
+    datagram[12..16].copy_from_slice(&3_500_000_000u32.to_le_bytes());
+    datagram[28..32].copy_from_slice(&2_500_000_000u32.to_le_bytes());
+    assert_eq!(
+        wire(&parameters, CLIENT, SERVER).open(&mut datagram),
+        Some(Opened {
+            padding: 12,
+            length: 80
+        })
+    );
+}
+
+/// The keepalive and retransmission timeouts leave nothing of the age at which
+/// keys are rejected.
+#[test]
+fn a_new_session_is_not_replaced_at_once_whatever_the_timers() {
+    let set = parameters(AmneziaFields {
+        keepalive_timeout: "200",
+        ..Default::default()
+    });
+    let mut client = End::new(&everything(), CLIENT, SERVER);
+    let mut server = End::new(&everything(), SERVER, CLIENT);
+    client
+        .tunnel
+        .dangerously_set_timer_params(timer_params(Some(&set), None).unwrap());
+    let initiation = client.initiation();
+    let response = network(server.receive(initiation));
+    let response = server.send(response);
+    let keepalive = network(client.receive(response));
+    let keepalive = client.send(keepalive);
+    server.receive(keepalive);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(client.tunnel.update_timers().unwrap().is_none());
+    let data = server.tunnel.handle_outgoing_packet(inner(1), None);
+    let data = server.send(data.unwrap());
+    assert!(!tunnel(client.receive(data)).is_empty());
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(client.tunnel.update_timers().unwrap().is_none());
 }
 
 #[test]

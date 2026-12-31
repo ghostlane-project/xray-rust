@@ -42,7 +42,11 @@ pub struct Seen {
     pub early_streams: AtomicUsize,
     pub early_data_bytes: AtomicUsize,
     pub refused_passwords: AtomicUsize,
+    pub tcp_streams: AtomicUsize,
+    pub reset_streams: AtomicUsize,
     pub stream_packets: AtomicUsize,
+    /// Unidirectional streams that ended before their command did.
+    pub cut_commands: AtomicUsize,
     pub datagram_packets: AtomicUsize,
     pub dissociated: Mutex<Vec<u16>>,
     pub live: Mutex<Vec<quinn::Connection>>,
@@ -55,11 +59,21 @@ pub struct Server {
     pub connector: TlsConnector,
     certificate: CertificateDer<'static>,
     key: Vec<u8>,
+    transport: Arc<quinn::TransportConfig>,
     _accept: Task<()>,
 }
 
 impl Server {
     pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// A server whose transport `change` sets up.
+    pub async fn start_with(change: impl FnOnce(&mut quinn::TransportConfig)) -> Self {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_uni_streams(1024u32.into());
+        change(&mut transport);
+        let transport = Arc::new(transport);
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let certificate = cert.cert.der().clone();
         let key = cert.signing_key.serialize_der();
@@ -72,7 +86,7 @@ impl Server {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let endpoint = quinn::Endpoint::server(
-            server_config(&certificate, &key),
+            server_config(&certificate, &key, &transport, &["h3"]),
             (Ipv4Addr::LOCALHOST, 0).into(),
         )
         .unwrap();
@@ -102,6 +116,7 @@ impl Server {
             connector: TlsConnector::with_pinned_client_config(Arc::new(client)),
             certificate,
             key,
+            transport,
             _accept: accept,
         }
     }
@@ -109,8 +124,28 @@ impl Server {
     /// Forgets the session tickets it gave out, so that the early data of a
     /// client that holds one is refused.
     pub fn forget_sessions(&self) {
-        self.endpoint
-            .set_server_config(Some(server_config(&self.certificate, &self.key)));
+        self.forget_sessions_for(Arc::clone(&self.transport));
+    }
+
+    /// [`Self::forget_sessions`], and offers `transport` from then on.
+    pub fn forget_sessions_for(&self, transport: Arc<quinn::TransportConfig>) {
+        self.endpoint.set_server_config(Some(server_config(
+            &self.certificate,
+            &self.key,
+            &transport,
+            &["h3"],
+        )));
+    }
+
+    /// Takes these application protocols from then on, or clients that offer
+    /// none when there are none.
+    pub fn speak(&self, alpn: &[&str]) {
+        self.endpoint.set_server_config(Some(server_config(
+            &self.certificate,
+            &self.key,
+            &self.transport,
+            alpn,
+        )));
     }
 
     /// Closes every connection it has.
@@ -137,7 +172,12 @@ impl Server {
     }
 }
 
-fn server_config(certificate: &CertificateDer<'static>, key: &[u8]) -> quinn::ServerConfig {
+fn server_config(
+    certificate: &CertificateDer<'static>,
+    key: &[u8],
+    transport: &Arc<quinn::TransportConfig>,
+    alpn: &[&str],
+) -> quinn::ServerConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -148,14 +188,12 @@ fn server_config(certificate: &CertificateDer<'static>, key: &[u8]) -> quinn::Se
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
         )
         .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|alpn| alpn.as_bytes().to_vec()).collect();
     tls.max_early_data_size = u32::MAX;
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_uni_streams(1024u32.into());
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
     ));
-    server.transport_config(Arc::new(transport));
+    server.transport_config(Arc::clone(transport));
     server
 }
 
@@ -316,9 +354,14 @@ async fn serve(quic: quinn::Connection, seen: Arc<Seen>) {
                 let authenticated = authenticated_tx.clone();
                 tasks.spawn(async move {
                     let Ok(command) = stream.read_to_end(MAX_COMMAND_LENGTH).await else {
+                        connection.seen.cut_commands.fetch_add(1, Ordering::SeqCst);
                         return;
                     };
-                    match decode_command(&command).expect("a whole command").0 {
+                    let Ok((command_read, _)) = decode_command(&command) else {
+                        connection.seen.cut_commands.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    };
+                    match command_read {
                         Command::Authenticate { uuid, token } => {
                             let mut expected = [0; 32];
                             connection
@@ -395,6 +438,7 @@ async fn tcp(
             _ => return,
         }
     };
+    connection.seen.tcp_streams.fetch_add(1, Ordering::SeqCst);
     if early {
         connection.seen.early_streams.fetch_add(1, Ordering::SeqCst);
         connection
@@ -414,9 +458,19 @@ async fn tcp(
         if target_write.write_all(&received[header..]).await.is_err() {
             return;
         }
-        while let Ok(Some(count)) = recv.read(&mut chunk).await {
-            if target_write.write_all(&chunk[..count]).await.is_err() {
-                return;
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(count)) => {
+                    if target_write.write_all(&chunk[..count]).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(quinn::ReadError::Reset(_)) => {
+                    connection.seen.reset_streams.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                Err(_) => break,
             }
         }
         let _ = target_write.shutdown().await;

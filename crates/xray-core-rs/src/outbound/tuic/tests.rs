@@ -88,7 +88,10 @@ fn settings_reach_the_connection() {
     }))
     .unwrap();
     let dialer = TransportDialer::system().unwrap();
-    let built = outbound.config("198.51.100.7:443".parse().unwrap(), &dialer);
+    let address = "198.51.100.7:443".parse().unwrap();
+    // Early data goes to an address that has answered before.
+    assert!(!outbound.config(address, false, &dialer).zero_rtt);
+    let built = outbound.config(address, true, &dialer);
     assert_eq!(built.udp_relay, TuicUdpRelayMode::Quic);
     assert!(built.zero_rtt);
     assert_eq!(built.heartbeat, Duration::from_secs(7));
