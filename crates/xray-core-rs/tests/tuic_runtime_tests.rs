@@ -3,7 +3,7 @@
 mod server;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use xray_core_rs::Core;
 use xray_proxy::inbound::{encode_socks5_udp_datagram, parse_socks5_udp_datagram};
-use xray_transport::{DnsResolver, TransportDialer, TransportError};
+use xray_transport::{DnsLookup, DnsResolver, TransportDialer, TransportError};
 
 struct NoNames;
 
@@ -40,6 +40,14 @@ fn profile(server: SocketAddr, settings: Value) -> Value {
 }
 
 async fn start(server: &Server, settings: Value) -> (Core, SocketAddr) {
+    start_resolving(server, settings, Arc::new(NoNames)).await
+}
+
+async fn start_resolving(
+    server: &Server,
+    settings: Value,
+    resolver: Arc<dyn DnsResolver>,
+) -> (Core, SocketAddr) {
     let parsed =
         xray_config::parse_xray_json(&profile(server.address, settings).to_string()).unwrap();
     let dialer = Arc::new(TransportDialer::with_tls_connector(
@@ -47,7 +55,7 @@ async fn start(server: &Server, settings: Value) -> (Core, SocketAddr) {
     ));
     let mut core = Core::with_runtime_dependencies_and_tun_options(
         parsed.config,
-        Arc::new(NoNames),
+        resolver,
         dialer,
         Default::default(),
     )
@@ -187,5 +195,55 @@ async fn a_lost_connection_is_dialed_again_by_the_next_flow() {
     let (mut next, _) = socks(proxy, 1, socket_address(&target)).await;
     echo(&mut next, b"after").await;
     assert_eq!(server.seen.connections.load(Ordering::SeqCst), 2);
+    core.stop().await.unwrap();
+}
+
+/// The server's address, behind another one once `dead` is set.
+struct Addresses {
+    server: SocketAddr,
+    silent: SocketAddr,
+    dead: AtomicBool,
+}
+
+#[async_trait]
+impl DnsResolver for Addresses {
+    async fn resolve(&self, _: &str, _: u16) -> Result<SocketAddr, TransportError> {
+        Ok(self.server)
+    }
+
+    async fn resolve_all(&self, _: &str, _: u16) -> Result<DnsLookup, TransportError> {
+        let mut addresses = vec![self.server];
+        if self.dead.load(Ordering::SeqCst) {
+            addresses.insert(0, self.silent);
+        }
+        Ok(DnsLookup::new(addresses, None))
+    }
+}
+
+/// Early data makes no connection of an address that does not answer.
+#[tokio::test]
+async fn early_data_leaves_the_servers_other_addresses_to_be_tried() {
+    let server = Server::start().await;
+    let (target, _echo) = tcp_echo().await;
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addresses = Arc::new(Addresses {
+        server: server.address,
+        silent: silent.local_addr().unwrap(),
+        dead: AtomicBool::new(false),
+    });
+    let settings = json!({"zeroRtt": true, "address": "tuic.example"});
+    let (mut core, proxy) = start_resolving(&server, settings, addresses.clone()).await;
+    let (mut first, _) = socks(proxy, 1, socket_address(&target)).await;
+    echo(&mut first, b"leaves a ticket").await;
+
+    addresses.dead.store(true, Ordering::SeqCst);
+    server.drop_connections();
+    let mut byte = [0; 1];
+    assert!(!matches!(
+        timeout(DEADLINE, first.read(&mut byte)).await.unwrap(),
+        Ok(1..)
+    ));
+    let (mut next, _) = socks(proxy, 1, socket_address(&target)).await;
+    echo(&mut next, b"by the second address").await;
     core.stop().await.unwrap();
 }
