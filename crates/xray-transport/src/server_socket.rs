@@ -736,7 +736,7 @@ impl From<TcpStream> for ServerSocket {
         #[cfg(target_os = "linux")]
         {
             let first = crate::lab_knob!("GL_WINFIRST", 0) * 1024;
-            if first > 0 && BulkReads::default().near(&socket) {
+            if first > 0 && Bulk::new().near(&socket) {
                 let _ = set_int(
                     socket.as_raw_fd(),
                     libc::SOL_SOCKET,
