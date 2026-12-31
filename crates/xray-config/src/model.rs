@@ -1464,6 +1464,7 @@ pub enum OutboundProtocol {
     Socks,
     Http,
     Masque,
+    Tuic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1482,6 +1483,7 @@ pub enum OutboundSettings {
     Socks(SocksOutboundSettings),
     Http(HttpOutboundSettings),
     Masque(MasqueOutboundSettings),
+    Tuic(TuicOutboundSettings),
 }
 
 impl OutboundSettings {
@@ -1501,6 +1503,7 @@ impl OutboundSettings {
             Self::Socks(_) => OutboundProtocol::Socks,
             Self::Http(_) => OutboundProtocol::Http,
             Self::Masque(_) => OutboundProtocol::Masque,
+            Self::Tuic(_) => OutboundProtocol::Tuic,
         }
     }
 }
@@ -1770,6 +1773,55 @@ pub struct WireguardPeerSettings {
     pub port: u16,
     pub allowed_ips: Vec<xray_proxy::wireguard::AllowedIp>,
     pub keepalive: u16,
+}
+
+/// `settings.congestion` of the `tuic` outbound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuicCongestion {
+    #[default]
+    Bbr,
+    Cubic,
+    NewReno,
+}
+
+/// How the `tuic` outbound sends UDP packets to its server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuicUdpRelayMode {
+    /// In QUIC datagrams.
+    #[default]
+    Native,
+    /// A unidirectional stream per packet.
+    Quic,
+}
+
+/// `settings` of the `tuic` outbound, TUIC version 5.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TuicOutboundSettings {
+    pub server: TargetAddr,
+    pub port: u16,
+    pub uuid: Uuid,
+    pub password: zeroize::Zeroizing<String>,
+    pub congestion: TuicCongestion,
+    pub udp_relay_mode: TuicUdpRelayMode,
+    /// Send the first flows in early data when a session ticket allows it.
+    pub zero_rtt: bool,
+    /// Seconds between heartbeats while a flow is open, 3 to 60.
+    pub heartbeat_secs: u8,
+}
+
+impl fmt::Debug for TuicOutboundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TuicOutboundSettings")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("uuid", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("congestion", &self.congestion)
+            .field("udp_relay_mode", &self.udp_relay_mode)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("heartbeat_secs", &self.heartbeat_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2780,6 +2832,8 @@ pub enum StreamTransport {
     /// `tcp` / `raw`: nothing layered on top.
     Raw,
     Hysteria(HysteriaSettings),
+    /// `tuic`, for the `tuic` outbound only; it has no settings of its own.
+    Tuic,
     WebSocket(WebSocketSettings),
     HttpUpgrade(HttpUpgradeSettings),
     Grpc(GrpcSettings),

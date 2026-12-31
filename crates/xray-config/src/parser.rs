@@ -27,6 +27,7 @@ mod stream;
 mod sudoku;
 mod tproxy;
 mod trojan;
+mod tuic;
 mod vless;
 mod vmess;
 mod wireguard;
@@ -120,6 +121,7 @@ enum StreamNetwork {
     Kcp,
     Masque,
     Xdrive,
+    Tuic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1253,6 +1255,7 @@ impl Parser<'_> {
             Some("socks") => OutboundProtocol::Socks,
             Some("http") => OutboundProtocol::Http,
             Some("masque") => OutboundProtocol::Masque,
+            Some("tuic") => OutboundProtocol::Tuic,
             Some(protocol) => {
                 self.error(
                     protocol_path,
@@ -1310,6 +1313,9 @@ impl Parser<'_> {
             OutboundProtocol::Masque => {
                 OutboundSettings::Masque(self.parse_masque_settings(outbound, index)?)
             }
+            OutboundProtocol::Tuic => {
+                OutboundSettings::Tuic(self.parse_tuic_settings(outbound, index)?)
+            }
         };
         let target_strategy = self.domain_strategy_at(
             outbound,
@@ -1359,6 +1365,7 @@ impl Parser<'_> {
                         | OutboundProtocol::Socks
                         | OutboundProtocol::Http
                         | OutboundProtocol::Hysteria
+                        | OutboundProtocol::Tuic
                 )
             {
                 self.error(
@@ -1430,6 +1437,7 @@ impl Parser<'_> {
         }
         self.validate_hysteria_pair(&settings, &stream, proxy_settings.is_some(), index);
         self.validate_masque_pair(&settings, &stream, proxy_settings.is_some(), index);
+        self.validate_tuic_pair(&settings, &stream, proxy_settings.is_some(), index);
         self.validate_trojan_stream(&settings, &stream, index);
         self.validate_anytls_stream(&settings, &stream, index);
         self.check_waived_verification(outbound, index, &settings, &stream);
@@ -1451,6 +1459,7 @@ impl Parser<'_> {
             OutboundSettings::Freedom(_)
             | OutboundSettings::Dns(_)
             | OutboundSettings::Hysteria(_)
+            | OutboundSettings::Tuic(_)
             | OutboundSettings::Trojan(_)
             | OutboundSettings::Anytls(_)
             | OutboundSettings::Vmess(_)

@@ -110,7 +110,11 @@ pub async fn dial_h3(
         protector,
         wire_peer,
         CarrierSocket::Datagrams,
-        config.network_changes.as_ref(),
+        Default::default(),
+        config
+            .network_changes
+            .as_ref()
+            .map(crate::NetworkChanges::follow),
     ));
     let close = |connection: &quinn::Connection| {
         connection.close(quinn::VarInt::from_u32(0x100), b"");

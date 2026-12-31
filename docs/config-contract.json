@@ -286,6 +286,46 @@
         "rules": []
       }
     },
+    "tuic": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 1080,
+          "protocol": "socks",
+          "settings": {
+            "auth": "noauth",
+            "udp": true
+          },
+          "tag": "socks-in"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "tuic",
+          "settings": {
+            "address": "server.example",
+            "congestion": "bbr",
+            "heartbeat": 10,
+            "password": "synthetic-example-password",
+            "port": 443,
+            "udpRelayMode": "native",
+            "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+            "zeroRtt": false
+          },
+          "streamSettings": {
+            "network": "tuic",
+            "security": "tls",
+            "tlsSettings": {
+              "alpn": [
+                "h3"
+              ],
+              "serverName": "server.example"
+            }
+          },
+          "tag": "proxy"
+        }
+      ]
+    },
     "vless-tls": {
       "inbounds": [
         {
@@ -1399,7 +1439,7 @@
         "brutalDisableLossCompensation"
       ],
       "id": "QUIC_PARAMS",
-      "notes": "Hysteria and XHTTP H3. congestion brutal (Hysteria only: Brutal at the lower of brutalUp and the server's announced rate, else BBR), force-brutal, bbr and reno; bbrProfile conservative and aggressive run a port of Xray's BBR sender, standard runs Quinn's BBR. Hysteria announces brutalDown as its receive rate. Hysteria and XHTTP H3 shape the handshake like Xray's ChromeParrot (quic-go's Chrome Initial packets, transport parameters and uTLS's Chrome QUIC ClientHello) unless disableChromeParrot is true; MASQUE never does. disableStatelessReset only affects Xray servers; maxIncomingStreams has no effect on Hysteria. Carrier compilation checks additional bounds."
+      "notes": "Hysteria and XHTTP H3. congestion brutal (Hysteria only: Brutal at the lower of brutalUp and the server's announced rate, else BBR), force-brutal, bbr and reno; bbrProfile conservative and aggressive run a port of Xray's BBR sender, standard runs Quinn's BBR. Hysteria announces brutalDown as its receive rate. Hysteria and XHTTP H3 shape the handshake like Xray's ChromeParrot (quic-go's Chrome Initial packets, transport parameters and uTLS's Chrome QUIC ClientHello) unless disableChromeParrot is true; MASQUE never does. disableStatelessReset only affects Xray servers; maxIncomingStreams has no effect on Hysteria. TUIC reads the windows, the timeouts, disablePathMtuDiscovery and udpHop, and refuses the congestion and bandwidth fields. Carrier compilation checks additional bounds."
     },
     {
       "context": "streamSettings.tcpSettings; streamSettings.rawSettings",
@@ -1545,7 +1585,7 @@
         "tcpNoDelay"
       ],
       "id": "SOCKOPT",
-      "notes": "tcpNoDelay, which Xray-core v26.10.31 does not read, is accepted with a warning: every TCP socket has TCP_NODELAY. Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP and Hysteria resolve a domain server with it through the bootstrap resolver (not beside dialerProxy or proxySettings); other outbounds accept only AsIs."
+      "notes": "tcpNoDelay, which Xray-core v26.10.31 does not read, is accepted with a warning: every TCP socket has TCP_NODELAY. Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, Hysteria and TUIC resolve a domain server with it through the bootstrap resolver (not beside dialerProxy or proxySettings); other outbounds accept only AsIs."
     },
     {
       "context": "streamSettings.sockopt.customSockopt[]",
@@ -1645,7 +1685,7 @@
         "sockopt"
       ],
       "id": "STREAM",
-      "notes": "method takes priority over network. raw/tcp, ws/websocket, httpupgrade, http/h2, grpc, xhttp/splithttp, kcp/mkcp, hysteria, masque, xdrive; security none/tls/reality. address and port are XDRIVE's: where its storage connections go instead of the URL's host, the port only when nonzero; other transports refuse them. Carrier/security combinations and inactive block handling require the validator."
+      "notes": "method takes priority over network. raw/tcp, ws/websocket, httpupgrade, http/h2, grpc, xhttp/splithttp, kcp/mkcp, hysteria, tuic, masque, xdrive; security none/tls/reality. address and port are XDRIVE's: where its storage connections go instead of the URL's host, the port only when nonzero; other transports refuse them. Carrier/security combinations and inactive block handling require the validator."
     },
     {
       "context": "streamSettings.tlsSettings",
@@ -1667,7 +1707,7 @@
         "echConfigList"
       ],
       "id": "TLS",
-      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
+      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, TUIC, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
     },
     {
       "context": "$.outbounds[].settings (wireguard)",
@@ -1729,6 +1769,21 @@
       ],
       "id": "MASQUE_WARP",
       "notes": "Cloudflare WARP, as Xray-core v26.10.31 reads it; no user or pass beside it. privateKey is the device's ECDSA P-256 key, PKCS #8 or SEC 1, in PEM or standard base64; publicKey is the endpoint's SubjectPublicKeyInfo in the same forms, any key Go's x509.ParsePKIXPublicKey takes; address takes prefixes or addresses, at most one per family, read and written as Go's netip does. host defaults to cloudflareaccess.com and path to /."
+    },
+    {
+      "context": "$.outbounds[].settings (tuic)",
+      "fields": [
+        "address",
+        "port",
+        "uuid",
+        "password",
+        "congestion",
+        "udpRelayMode",
+        "zeroRtt",
+        "heartbeat"
+      ],
+      "id": "TUIC",
+      "notes": "TUIC version 5, one server: a nonempty address, a nonzero port, a UUID and a password. congestion is bbr (the default), cubic or newreno; udpRelayMode native (QUIC datagrams, the default) or quic (a stream per packet); zeroRtt false by default; heartbeat 3 to 60 seconds, 10 by default, sent while a flow is open. Requires network tuic and security tls; tlsSettings.alpn absent or empty offers h3. No chaining, Mux or version 4."
     },
     {
       "context": "$.outbounds[].settings (hysteria)",

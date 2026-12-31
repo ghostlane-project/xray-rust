@@ -35,6 +35,21 @@ impl Parser<'_> {
                 tls.fingerprint = None;
             }
         }
+        if stream_network == StreamNetwork::Tuic {
+            if let StreamSecurity::Tls(tls) = &mut security {
+                let explicit = stream
+                    .and_then(|s| s.get("tlsSettings"))
+                    .and_then(|s| s.get("fingerprint"));
+                if explicit.is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
+                    self.warning(
+                        format!("$.outbounds[{index}].streamSettings.tlsSettings.fingerprint"),
+                        "tls `fingerprint` is ignored on TUIC: its QUIC handshake is not shaped",
+                    );
+                }
+                tls.fingerprint = None;
+            }
+            self.validate_tuic_quic_params(stream, index);
+        }
         // Xray refuses this in `StreamConfig.Build`, so a profile pairing them
         // would build cleanly here and then fail against a real server. The
         // check lives here rather than in `validate_stream_settings_compatibility`
@@ -61,8 +76,10 @@ impl Parser<'_> {
         // one protocol its ALPN names.
         let xdrive_h3 = stream_network == StreamNetwork::Xdrive
             && matches!(&security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"]);
-        let is_quic = stream_network == StreamNetwork::Hysteria
-            || masque_h3
+        let is_quic = matches!(
+            stream_network,
+            StreamNetwork::Hysteria | StreamNetwork::Tuic
+        ) || masque_h3
             || xdrive_h3
             || stream_network == StreamNetwork::Xhttp
                 && matches!(&security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"]);
@@ -134,8 +151,10 @@ impl Parser<'_> {
                 .as_deref(),
             Some("freedom" | "direct" | "wireguard")
         );
-        let udp_carrier = matches!(stream_network, StreamNetwork::Hysteria | StreamNetwork::Kcp)
-            || masque_h3
+        let udp_carrier = matches!(
+            stream_network,
+            StreamNetwork::Hysteria | StreamNetwork::Tuic | StreamNetwork::Kcp
+        ) || masque_h3
             || xdrive_h3
             || direct_udp
             || stream_network == StreamNetwork::Xhttp
@@ -303,8 +322,14 @@ impl Parser<'_> {
         }
         if udp_relay.is_some() {
             let path = format!("$.outbounds[{index}].streamSettings.finalmask.udp");
-            if stream_network != StreamNetwork::Hysteria {
-                self.error(&path, "a relay UDP mask is only supported on Hysteria");
+            if !matches!(
+                stream_network,
+                StreamNetwork::Hysteria | StreamNetwork::Tuic
+            ) {
+                self.error(
+                    &path,
+                    "a relay UDP mask is only supported on Hysteria and TUIC",
+                );
             }
             let hopping = quic_params.as_ref().is_some_and(|quic| {
                 quic.udp_hop.local || quic.udp_hop.remote || quic.udp_hop.remote_once
@@ -405,7 +430,10 @@ impl Parser<'_> {
         Some(StreamSettings {
             // Native Hysteria owns a UDP carrier; other transports retain
             // their existing TCP classification (XHTTP selects H3 later).
-            network: if stream_network == StreamNetwork::Hysteria {
+            network: if matches!(
+                stream_network,
+                StreamNetwork::Hysteria | StreamNetwork::Tuic
+            ) {
                 Network::Udp
             } else {
                 Network::Tcp
@@ -442,6 +470,7 @@ impl Parser<'_> {
             StreamNetwork::Hysteria => self
                 .parse_hysteria_transport(stream, index)
                 .map(StreamTransport::Hysteria),
+            StreamNetwork::Tuic => Some(StreamTransport::Tuic),
             StreamNetwork::Raw => Some(StreamTransport::Raw),
             StreamNetwork::WebSocket => self
                 .parse_websocket_settings(stream, index)
@@ -495,6 +524,7 @@ impl Parser<'_> {
         // either spelling. Both are validated for every network already.
         let consumed: &[&str] = match network {
             StreamNetwork::Hysteria => &["hysteriaSettings"],
+            StreamNetwork::Tuic => &[],
             StreamNetwork::Raw => &["tcpSettings", "rawSettings"],
             StreamNetwork::WebSocket => &["wsSettings"],
             StreamNetwork::HttpUpgrade => &["httpupgradeSettings"],
@@ -1687,6 +1717,7 @@ impl Parser<'_> {
 
         match network.as_str() {
             "hysteria" => Some(StreamNetwork::Hysteria),
+            "tuic" => Some(StreamNetwork::Tuic),
             // Xray renamed the `tcp` transport to `raw`; both names stay valid.
             "tcp" | "raw" => Some(StreamNetwork::Raw),
             "ws" | "websocket" => Some(StreamNetwork::WebSocket),
@@ -1886,6 +1917,7 @@ impl Parser<'_> {
             OutboundSettings::Anytls(anytls) => Some((&anytls.server, anytls.port)),
             OutboundSettings::Vmess(vmess) => Some((&vmess.server, vmess.port)),
             OutboundSettings::Hysteria(hysteria) => Some((&hysteria.server, hysteria.port)),
+            OutboundSettings::Tuic(tuic) => Some((&tuic.server, tuic.port)),
             OutboundSettings::Masque(masque) => Some((&masque.server, masque.port)),
             OutboundSettings::Shadowsocks2022(_)
             | OutboundSettings::Socks(_)

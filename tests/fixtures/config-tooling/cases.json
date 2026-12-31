@@ -6647,6 +6647,71 @@
           "rules": []
         }
       }
+    },
+    {
+      "name": "tuic",
+      "accepted": true,
+      "config": {
+        "inbounds": [
+          {
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": "127.0.0.1",
+            "port": 1080,
+            "settings": {
+              "auth": "noauth",
+              "udp": true
+            }
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "tuic",
+            "settings": {
+              "address": "server.example",
+              "port": 443,
+              "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+              "password": "synthetic-example-password",
+              "congestion": "bbr",
+              "udpRelayMode": "native",
+              "zeroRtt": false,
+              "heartbeat": 10
+            },
+            "streamSettings": {
+              "network": "tuic",
+              "security": "tls",
+              "tlsSettings": {
+                "serverName": "server.example",
+                "alpn": [
+                  "h3"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "objects": {
+        "TUIC": "/outbounds/0/settings"
+      }
+    },
+    {
+      "name": "tuic-without-tls",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.security",
+      "base": "tuic",
+      "set": {
+        "/outbounds/0/streamSettings/security": "none"
+      }
+    },
+    {
+      "name": "tuic-over-another-network",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.network",
+      "base": "tuic",
+      "set": {
+        "/outbounds/0/streamSettings/network": "raw"
+      }
     }
   ]
 }

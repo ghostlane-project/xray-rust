@@ -214,7 +214,10 @@ pub(crate) fn tcp_outbound_policy(
     let outbound = outbound.primary();
     let level = match outbound {
         TcpOutbound::Freedom(_) => return (Some(inbound.handshake), inbound),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::Masque(_) => 0,
+        TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
+        | TcpOutbound::Wireguard(_)
+        | TcpOutbound::Masque(_) => 0,
         TcpOutbound::Trojan(outbound) => outbound.level(),
         TcpOutbound::Anytls(outbound) => outbound.level(),
         TcpOutbound::Socks(outbound) => outbound.level(),
@@ -230,7 +233,7 @@ pub(crate) fn tcp_outbound_policy(
         TcpOutbound::Masque(_) => {
             (!handshake.is_zero()).then(|| crate::outbound::masque::open_timeout(handshake))
         }
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
+        TcpOutbound::Hysteria(_) | TcpOutbound::Tuic(_) | TcpOutbound::Wireguard(_) => {
             (!handshake.is_zero()).then_some(handshake)
         }
         _ => Some(handshake),

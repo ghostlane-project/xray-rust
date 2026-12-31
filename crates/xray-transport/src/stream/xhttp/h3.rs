@@ -116,6 +116,8 @@ pub enum H3Congestion {
     /// for it.
     BbrStandard,
     Reno,
+    /// quinn's CUBIC, TUIC's `cubic`.
+    Cubic,
     /// Xray's BBR sender with its conservative profile.
     BbrConservative,
     /// Xray's BBR sender with its aggressive profile.
@@ -149,7 +151,7 @@ impl H3Congestion {
     fn switches(self) -> bool {
         match self {
             Self::BbrStandard => STANDARD_RUNS_XRAY_BBR,
-            Self::Reno => false,
+            Self::Reno | Self::Cubic => false,
             Self::BbrConservative
             | Self::BbrAggressive
             | Self::Brutal { .. }
@@ -173,7 +175,7 @@ impl H3QuicConfig {
             })
         };
         match self.congestion {
-            H3Congestion::Reno => None,
+            H3Congestion::Reno | H3Congestion::Cubic => None,
             H3Congestion::BbrStandard => {
                 STANDARD_RUNS_XRAY_BBR.then(|| bbr_for_profile(BbrProfile::Standard))
             }
@@ -430,6 +432,7 @@ impl H3QuicConfig {
             H3Congestion::BbrConservative => "xray-bbr-conservative",
             H3Congestion::BbrAggressive => "xray-bbr-aggressive",
             H3Congestion::Reno => "new-reno",
+            H3Congestion::Cubic => "cubic",
             H3Congestion::ForceBrutal { bytes_per_second } if bytes_per_second > 0 => "brutal",
             H3Congestion::Brutal { .. } => "brutal-if-negotiated",
             requested => return Err(H3Error::UnsupportedCongestion { requested }),
@@ -1281,7 +1284,8 @@ pub async fn connect_h3(config: H3ConnectConfig) -> Result<H3Client, H3Error> {
         protector,
         wire_peer,
         CarrierSocket::Streams,
-        network_changes.as_ref(),
+        Default::default(),
+        network_changes.as_ref().map(crate::NetworkChanges::follow),
     )
     .map(CarrierFollower);
     // quic-go's http3 client, which Xray's XHTTP H3 dial uses, opens its
@@ -1323,8 +1327,8 @@ pub(crate) enum CarrierSocket {
 }
 
 /// Starts the task that moves one connection's carrier to a fresh socket:
-/// at every `udphop` interval, and whenever `network_changes` report that
-/// the OS network changed. `None` when the connection does neither. The
+/// at every `udphop` interval, and whenever `network_changes`, a
+/// [`crate::NetworkChanges::follow`], reports that the OS network changed. `None` when the connection does neither. The
 /// task holds the connection, so its owner aborts it.
 pub(crate) fn move_udp_carrier(
     endpoint: &Endpoint,
@@ -1333,7 +1337,8 @@ pub(crate) fn move_udp_carrier(
     protector: Option<Arc<dyn SocketProtector>>,
     wire_peer: SocketAddr,
     socket: CarrierSocket,
-    network_changes: Option<&crate::NetworkChanges>,
+    session: crate::hysteria::carrier::CarrierSession,
+    network_changes: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     // A realm socket was introduced to the server and a new one needs a new
     // introduction; xdns and xicmp carry nothing over the UDP socket. The
@@ -1342,9 +1347,7 @@ pub(crate) fn move_udp_carrier(
         || carrier.xdns.is_some()
         || carrier.xicmp.is_some()
         || carrier.relay.is_some();
-    let network = network_changes
-        .filter(|_| !fixed)
-        .map(crate::NetworkChanges::follow);
+    let network = network_changes.filter(|_| !fixed);
     if carrier.next_interval().is_none() && network.is_none() {
         return None;
     }
@@ -1355,6 +1358,7 @@ pub(crate) fn move_udp_carrier(
         protector,
         wire_peer,
         socket,
+        session,
         network,
     )))
 }
@@ -1380,6 +1384,7 @@ async fn follow_udp_carrier(
     protector: Option<Arc<dyn SocketProtector>>,
     mut wire_peer: SocketAddr,
     socket: CarrierSocket,
+    session: crate::hysteria::carrier::CarrierSession,
     mut network: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     let logical_peer = connection.remote_address();
@@ -1407,6 +1412,7 @@ async fn follow_udp_carrier(
             &carrier,
             protector.as_deref(),
             socket,
+            &session,
         )
         .is_ok()
         {
@@ -1437,6 +1443,7 @@ fn rebind_carrier(
     carrier: &crate::hysteria::HysteriaCarrierConfig,
     protector: Option<&dyn SocketProtector>,
     kind: CarrierSocket,
+    session: &crate::hysteria::carrier::CarrierSession,
 ) -> io::Result<()> {
     let socket = StdUdpSocket::bind(unspecified_bind_addr(logical_peer))?;
     if kind == CarrierSocket::Datagrams {
@@ -1445,13 +1452,7 @@ fn rebind_carrier(
     crate::protect_std_udp_socket(&socket, protector).map_err(io::Error::other)?;
     socket.set_nonblocking(true)?;
     let socket = if carrier.enabled() {
-        crate::hysteria::carrier::wrap(
-            socket,
-            logical_peer,
-            wire_peer,
-            carrier,
-            &Default::default(),
-        )?
+        crate::hysteria::carrier::wrap(socket, logical_peer, wire_peer, carrier, session)?
     } else {
         direct_socket(socket, logical_peer)?
     };
@@ -1521,18 +1522,54 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
     session: crate::hysteria::carrier::CarrierSession,
     switch: Option<&Arc<ControllerSwitch>>,
 ) -> Result<(Endpoint, quinn::Connection, H3Diagnostics, SocketAddr), H3Error> {
-    drop(crate::tls::parse_tls_server_name(&config.server_name)?);
-    let mut config = config;
-    if config.quic.chrome_parrot {
-        config.quic = config.quic.populated().into_owned();
-    }
-    let diagnostics = config.quic.diagnostics()?;
     if config.tls_config.alpn_protocols.len() != 1
         || config.tls_config.alpn_protocols[0].as_slice() != expected_alpn
     {
         let expected = std::str::from_utf8(expected_alpn).unwrap_or("<binary>");
         return Err(H3Error::InvalidAlpn { expected });
     }
+    let dial = start_quic_transport(config, datagram_buffers, carrier, session, switch).await?;
+    let connection = dial.connecting.await.map_err(H3Error::Connect)?;
+    dial.installed.install();
+    Ok((dial.endpoint, connection, dial.diagnostics, dial.wire_peer))
+}
+
+/// A connection whose first packets are on their way.
+pub(crate) struct QuicDial {
+    pub endpoint: Endpoint,
+    pub connecting: quinn::Connecting,
+    pub diagnostics: H3Diagnostics,
+    pub wire_peer: SocketAddr,
+    pub installed: OwnController,
+}
+
+/// The controller a connection installs itself once it is up, when its
+/// caller has no switch of its own.
+pub(crate) struct OwnController(Option<(Arc<ControllerSwitch>, Installed)>);
+
+impl OwnController {
+    pub(crate) fn install(self) {
+        if let Some((switch, installed)) = self.0 {
+            switch.install(installed);
+        }
+    }
+}
+
+/// [`connect_quic_transport_with_datagrams`] up to the handshake, which the
+/// caller awaits, with the ALPN list of `config` as it is.
+pub(crate) async fn start_quic_transport(
+    config: H3ConnectConfig,
+    datagram_buffers: Option<(usize, usize, u16)>,
+    carrier: Option<&crate::hysteria::HysteriaCarrierConfig>,
+    session: crate::hysteria::carrier::CarrierSession,
+    switch: Option<&Arc<ControllerSwitch>>,
+) -> Result<QuicDial, H3Error> {
+    drop(crate::tls::parse_tls_server_name(&config.server_name)?);
+    let mut config = config;
+    if config.quic.chrome_parrot {
+        config.quic = config.quic.populated().into_owned();
+    }
+    let diagnostics = config.quic.diagnostics()?;
 
     let own_carrier = config.quic.hop_carrier();
     let carrier = carrier.or_else(|| own_carrier.enabled().then_some(&own_carrier));
@@ -1638,13 +1675,14 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
     let connecting = endpoint
         .connect_with(client_config, remote_addr, &config.server_name)
         .map_err(H3Error::ConnectStart)?;
-    let connection = connecting.await.map_err(H3Error::Connect)?;
-    if let Some(own_switch) = own_switch {
-        if let Some(installed) = config.quic.installed_controller(None) {
-            own_switch.install(installed);
-        }
-    }
-    Ok((endpoint, connection, diagnostics, wire_peer))
+    let installed = OwnController(own_switch.zip(config.quic.installed_controller(None)));
+    Ok(QuicDial {
+        endpoint,
+        connecting,
+        diagnostics,
+        wire_peer,
+        installed,
+    })
 }
 
 /// Connects the first successful protected UDP candidate.
@@ -1851,6 +1889,10 @@ fn build_quinn_config(
         }
         H3Congestion::Reno => {
             transport.congestion_controller_factory(Arc::new(RenoFactory));
+        }
+        H3Congestion::Cubic => {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
         }
         H3Congestion::ForceBrutal {
             bytes_per_second: 0,

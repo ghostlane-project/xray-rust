@@ -10,7 +10,7 @@ use xray_transport::hysteria::{
 /// One dial's whole deadline: admission, the server's lookup and every
 /// connect attempt. It is the default policy `handshake`, which also bounds
 /// each open that waits on a dial.
-const DIAL_DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DIAL_DEADLINE: Duration = Duration::from_secs(10);
 /// A connect attempt's share while other server addresses are still to be
 /// tried, so a dead address leaves time for the next.
 const CANDIDATE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -24,13 +24,52 @@ const LAST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// included, may take when `left` remains of the dial's deadline: three
 /// seconds while others wait, up to eight for the last, and never past the
 /// deadline.
-fn attempt_timeout(remaining: usize, left: Duration) -> Duration {
+pub(super) fn attempt_timeout(remaining: usize, left: Duration) -> Duration {
     let share = if remaining > 1 {
         CANDIDATE_ATTEMPT_TIMEOUT
     } else {
         LAST_ATTEMPT_TIMEOUT
     };
     share.min(left)
+}
+
+/// The dialer a QUIC outbound dials with: the one given with the outbound's
+/// `sockopt`, the same each time the given one is the same, so that a cached
+/// session, matched by the dialer's protector, still matches it.
+#[derive(Debug)]
+pub(super) struct DerivedDialer {
+    options: Option<Arc<xray_transport::SocketOptions>>,
+    cached: Mutex<Option<(TransportDialer, TransportDialer)>>,
+}
+
+impl DerivedDialer {
+    pub(super) fn new(stream: &StreamSettings) -> Self {
+        Self {
+            options: socket_options::compile(stream),
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn of<'a>(
+        &self,
+        dialer: &'a TransportDialer,
+    ) -> std::borrow::Cow<'a, TransportDialer> {
+        let Some(options) = &self.options else {
+            return std::borrow::Cow::Borrowed(dialer);
+        };
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((given, derived)) = cached.as_ref() {
+            if given
+                .tls_connector()
+                .shares_session_context(dialer.tls_connector())
+            {
+                return std::borrow::Cow::Owned(derived.clone());
+            }
+        }
+        let derived = dialer.clone().with_socket_options(Arc::clone(options));
+        *cached = Some((dialer.clone(), derived.clone()));
+        std::borrow::Cow::Owned(derived)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,16 +86,11 @@ struct SessionOwner {
     server: Target,
     tls: TlsClientConfig,
     auth: xray_config::HysteriaSettings,
-    /// `sockopt`, for the QUIC socket.
-    socket_options: Option<Arc<xray_transport::SocketOptions>>,
     /// `sockopt.addressPortStrategy`, for the server's address and port.
     address_port: xray_config::AddressPortStrategy,
     /// `sockopt.domainStrategy`, for the address a domain server resolves to.
     domain_strategy: xray_config::DomainStrategy,
-    /// The dialer given and the one made from it with `socket_options`,
-    /// kept so its protector, which a cached session is matched by, stays
-    /// the same.
-    socket_dialer: Mutex<Option<(TransportDialer, TransportDialer)>>,
+    socket_dialer: DerivedDialer,
     // Synchronous ownership permits deterministic close even while a dial is pending.
     session: Mutex<Option<CachedSession>>,
     connecting: AsyncMutex<()>,
@@ -121,46 +155,10 @@ impl HysteriaOutbound {
                     .ok_or(CoreError::UnsupportedOutboundNetwork)
             })
             .transpose()?;
-        let mut carrier = xray_transport::hysteria::HysteriaCarrierConfig {
+        let carrier = xray_transport::hysteria::HysteriaCarrierConfig {
             salamander_password: auth.salamander_password.clone().map(Arc::new),
             gecko,
-            noise: config
-                .stream
-                .udp_noise
-                .as_ref()
-                .map(super::xhttp::udp_noise_config)
-                .transpose()?,
-            header_custom: config
-                .stream
-                .udp_header_custom
-                .as_ref()
-                .map(super::carrier::quic_header_custom),
-            sudoku: config
-                .stream
-                .udp_sudoku
-                .as_ref()
-                .map(super::carrier::quic_sudoku),
-            xdns: config
-                .stream
-                .udp_xdns
-                .as_ref()
-                .map(super::carrier::xdns_config),
-            realm: config
-                .stream
-                .udp_realm
-                .as_ref()
-                .map(super::carrier::realm_config),
-            xicmp: config
-                .stream
-                .udp_xicmp
-                .as_ref()
-                .map(super::carrier::xicmp_config),
-            relay: config
-                .stream
-                .udp_relay
-                .as_ref()
-                .map(super::carrier::relay_config),
-            ..Default::default()
+            ..super::carrier::quic_udp_masks(&config.stream)?
         };
         // The class of the core's profile: the core builds the outbounds it
         // runs at a flow's first use, after `Core::new` set the class. The
@@ -170,29 +168,6 @@ impl HysteriaOutbound {
         let windows = HysteriaWindows::for_class(xray_transport::memory_class());
         let (quic, receive_bytes_per_second) =
             hysteria_quic_config(config.stream.quic_params.as_ref(), windows)?;
-        if let Some(quic) = &config.stream.quic_params {
-            let hop = &quic.udp_hop;
-            let interval = |value: i32| -> Result<Duration, CoreError> {
-                if value == 0 {
-                    Ok(Duration::from_secs(30))
-                } else if value >= 5 {
-                    Ok(Duration::from_secs(value as u64))
-                } else {
-                    Err(CoreError::UnsupportedOutboundNetwork)
-                }
-            };
-            carrier.udp_hop = super::xhttp::udp_hop_config(
-                hop,
-                interval(hop.interval.from)?,
-                interval(hop.interval.to)?,
-            );
-            if carrier.udp_hop.ports.len() > 65_535
-                || carrier.udp_hop.ports.contains(&0)
-                || carrier.udp_hop.interval_max < carrier.udp_hop.interval_min
-            {
-                return Err(CoreError::UnsupportedOutboundNetwork);
-            }
-        }
         if carrier
             .salamander_password
             .as_ref()
@@ -200,16 +175,7 @@ impl HysteriaOutbound {
         {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }
-        if carrier.relay.is_some()
-            && (carrier.udp_hop.is_active()
-                || carrier.xdns.is_some()
-                || carrier.xicmp.is_some()
-                || carrier.header_custom.is_some()
-                || carrier.sudoku.is_some()
-                || carrier.realm.is_some())
-        {
-            return Err(CoreError::UnsupportedOutboundNetwork);
-        }
+        super::carrier::check_relay_masks(&carrier)?;
         super::carrier::check_xicmp_server(&config.stream, &server.server)?;
         let server_name = tls
             .server_name
@@ -223,10 +189,9 @@ impl HysteriaOutbound {
             .map_err(|_| CoreError::UnsupportedOutboundSecurity)?;
         Ok(Self {
             inner: Arc::new(SessionOwner {
-                socket_options: socket_options::compile(&config.stream),
                 address_port: super::carrier::address_port_strategy(&config.stream),
                 domain_strategy: super::carrier::domain_strategy(&config.stream),
-                socket_dialer: Mutex::new(None),
+                socket_dialer: DerivedDialer::new(&config.stream),
                 limits: xray_transport::hysteria::HysteriaLimits {
                     max_send_window: windows.max_send,
                     ..limits.transport_limits()
@@ -317,31 +282,12 @@ impl HysteriaOutbound {
         }
     }
 
-    /// `dialer` with this outbound's socket options: the same dialer each
-    /// time `dialer` is the same, so a cached session still matches it.
+    /// `dialer` with this outbound's socket options.
     pub(super) fn socket_dialer<'a>(
         &self,
         dialer: &'a TransportDialer,
     ) -> std::borrow::Cow<'a, TransportDialer> {
-        let Some(options) = &self.inner.socket_options else {
-            return std::borrow::Cow::Borrowed(dialer);
-        };
-        let mut cached = self
-            .inner
-            .socket_dialer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((given, derived)) = cached.as_ref() {
-            if given
-                .tls_connector()
-                .shares_session_context(dialer.tls_connector())
-            {
-                return std::borrow::Cow::Owned(derived.clone());
-            }
-        }
-        let derived = dialer.clone().with_socket_options(Arc::clone(options));
-        *cached = Some((dialer.clone(), derived.clone()));
-        std::borrow::Cow::Owned(derived)
+        self.inner.socket_dialer.of(dialer)
     }
 
     async fn client_inner(

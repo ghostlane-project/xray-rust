@@ -2,10 +2,10 @@
 //! The core parser/SDK do not advertise this outbound until runtime integration.
 
 pub(crate) mod carrier;
-mod client;
+pub(crate) mod client;
 mod gecko;
 mod tcp;
-mod udp;
+pub(crate) mod udp;
 
 pub use carrier::{HeaderCustomCarrier, HysteriaCarrierConfig, SalamanderCarrier, SudokuCarrier};
 pub use client::{
@@ -25,21 +25,21 @@ fn address(target: &Target, network: Network) -> Result<String, HysteriaError> {
     let host = match &target.addr {
         TargetAddr::Ip(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
         TargetAddr::Ip(ip) => ip.to_string(),
-        TargetAddr::Domain(domain) => {
-            let ascii = idna::domain_to_ascii_strict(domain).map_err(|_| HysteriaError::Target)?;
-            let normalized = ascii.strip_suffix('.').unwrap_or(&ascii);
-            if normalized.is_empty()
-                || normalized.len() > 253
-                || normalized
-                    .split('.')
-                    .any(|label| label.is_empty() || label.len() > 63)
-            {
-                return Err(HysteriaError::Target);
-            }
-            ascii
-        }
+        TargetAddr::Domain(domain) => ascii_domain(domain).ok_or(HysteriaError::Target)?,
     };
     Ok(format!("{host}:{}", target.port))
+}
+
+/// `domain` as a request names it: ASCII, within DNS's lengths.
+pub(crate) fn ascii_domain(domain: &str) -> Option<String> {
+    let ascii = idna::domain_to_ascii_strict(domain).ok()?;
+    let normalized = ascii.strip_suffix('.').unwrap_or(&ascii);
+    let valid = !normalized.is_empty()
+        && normalized.len() <= 253
+        && normalized
+            .split('.')
+            .all(|label| !label.is_empty() && label.len() <= 63);
+    valid.then_some(ascii)
 }
 
 fn parse_udp_source(input: &str) -> Result<Target, HysteriaError> {
