@@ -41,6 +41,7 @@ async fn a_batch_arrives_as_the_datagrams_it_is_made_of() {
     let receiver = UdpSocket::bind(ANY).await.unwrap();
     let to = receiver.local_addr().unwrap();
     let (socket, _) = socket().await;
+    let cuts = socket.cuts.load(Ordering::Relaxed);
     // More than the kernel cuts at once, by their number and by their bytes.
     for (count, size, last) in [(1, 90, 0), (5, 1452, 77), (100, 96, 96), (60, 1452, 1)] {
         let batch = batch(count, size, last);
@@ -55,6 +56,7 @@ async fn a_batch_arrives_as_the_datagrams_it_is_made_of() {
                 expected.len()
             );
         }
+        assert_eq!(socket.cuts.load(Ordering::Relaxed), cuts, "a refusal");
     }
 }
 

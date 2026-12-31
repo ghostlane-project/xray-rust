@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::{io::Interest, net::UdpSocket};
 
-/// The bytes a batch has at most: the kernel takes it as one datagram, and an
-/// IPv4 packet holds no more.
+/// The bytes that go in one call at most: the kernel takes them as one
+/// datagram, and an IPv4 packet holds no more.
 pub(crate) const BATCH: usize = 65_507;
 /// The datagrams a batch has at most, as many as every kernel cuts.
 pub(crate) const CUTS: usize = 64;
@@ -45,7 +45,7 @@ impl Socket {
         }
         let mut done = 0;
         while done < batch.len() {
-            let cuts = self.cuts.load(Ordering::Relaxed);
+            let cuts = self.cuts.load(Ordering::Relaxed).min((BATCH / size).max(1));
             let rest = &batch[done..];
             let part = &rest[..rest.len().min(cuts * size)];
             let sent = if part.len() > size {
