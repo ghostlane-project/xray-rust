@@ -75,6 +75,9 @@ pub(super) struct Common {
     /// Packets come faster than this end takes them, and have for a while:
     /// larger windows would make them wait longer and arrive no sooner.
     pub behind: AtomicBool,
+    /// Lab: a connection that is young says something, until when, and whether it is so now.
+    pub guest_until: std::sync::atomic::AtomicU64,
+    pub guest: AtomicBool,
 }
 
 /// Where packets go.
@@ -1358,7 +1361,12 @@ impl Connection {
     fn offer(&self, common: &Common) -> u64 {
         let unread = self.unread.len() as u64;
         let free = self.in_holds.room();
-        let mut room = self.window.saturating_sub(unread).min(free as u64);
+        let mut window = self.window;
+        let guest = xray_transport::lab_knob!("GL_WGGUEST", 0) as u64 * 1024;
+        if guest != 0 && !self.is_young() && common.guest.load(Ordering::Relaxed) {
+            window = window.min(guest);
+        }
+        let mut room = window.saturating_sub(unread).min(free as u64);
         if unread == 0 {
             room = room.max(2 * common.mtu as u64);
         }
@@ -1368,6 +1376,11 @@ impl Connection {
         } else {
             edge
         }
+    }
+
+    /// Lab: little has come yet.
+    pub(super) fn is_young(&self) -> bool {
+        self.expected < 256 * 1024 && self.bbr.shortest() < 20_000
     }
 
     /// The application has read something: the window grows with what it
@@ -1384,7 +1397,8 @@ impl Connection {
                 if self.loop_window != 0 {
                     let target = xray_transport::lab_knob!("GL_WGTARGET", 1000) as u64;
                     let fits = (came * target / took).clamp(self.window / 2, self.window * 2);
-                    self.window = fits.clamp(4 * self.largest_in as u64, common.window);
+                    let floor = xray_transport::lab_knob!("GL_WGFLOOR", 5) as u64 * 1024;
+                    self.window = fits.clamp(floor, common.window);
                 }
                 self.loop_edge = self.told;
                 self.loop_window = self.told - self.expected.min(self.told);

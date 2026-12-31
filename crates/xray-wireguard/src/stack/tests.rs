@@ -23,6 +23,8 @@ fn common(limits: FlowLimits, mtu: usize) -> Common {
         window: limits.window() as u64,
         memory: Memory::new(limits.memory()),
         behind: AtomicBool::new(false),
+        guest_until: std::sync::atomic::AtomicU64::new(0),
+        guest: AtomicBool::new(false),
     }
 }
 

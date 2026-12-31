@@ -353,6 +353,8 @@ impl Stack {
                     .min(xray_transport::lab_knob!("GL_WGWIN", 1 << 20) as u64 * 1024),
                 memory: Memory::new(limits.memory()),
                 behind: AtomicBool::new(false),
+                guest_until: std::sync::atomic::AtomicU64::new(0),
+                guest: AtomicBool::new(false),
             },
             reviewed: AtomicBool::new(false),
             sent: AtomicBool::new(false),
@@ -731,6 +733,10 @@ impl Stack {
             Content::Undelivered(what) => state.connection.undelivered(what, now),
             Content::Datagram(_) => {}
         }
+        if state.connection.is_young() {
+            let until = now + xray_transport::lab_knob!("GL_WGGUESTUS", 3000) as Time;
+            self.common.guest_until.store(until, Ordering::Relaxed);
+        }
         if !std::mem::replace(&mut state.touched, true) {
             touched.push(Arc::clone(flow));
         }
@@ -913,6 +919,8 @@ impl<S: Source> Runner<S> {
             // What was set before this is seen here, what is set after it
             // sees when the task wakes.
             stack.sleeps_until.store(0, Ordering::SeqCst);
+            let guest = stack.now() < stack.common.guest_until.load(Ordering::Relaxed);
+            stack.common.guest.store(guest, Ordering::Relaxed);
             if lock(&stack.egress).as_ref().is_none_or(Egress::is_closed) {
                 return false;
             }
