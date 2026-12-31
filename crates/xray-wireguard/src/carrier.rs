@@ -199,6 +199,15 @@ impl Sockets {
     }
 }
 
+impl Drop for Masked {
+    /// The masks may wait for a peer that is not heard from any more.
+    fn drop(&mut self) {
+        if let Some(writer) = lock(&self.writer).take() {
+            writer.abort();
+        }
+    }
+}
+
 impl Masked {
     fn new(socket: MaskedUdpSocket, stop: Stop) -> Self {
         let socket = Arc::new(socket);

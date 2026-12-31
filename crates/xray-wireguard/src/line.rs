@@ -51,8 +51,10 @@ const DATA: u8 = 4;
 /// How often the sessions' timers are looked at.
 const TICK: Duration = Duration::from_millis(250);
 /// Memory for what goes through a tunnel is given back after as many ticks
-/// without anything.
+/// without anything, and the timers, none of which is shorter than seconds,
+/// are looked at less often.
 const QUIET: u32 = 20;
+const QUIET_TICK: Duration = Duration::from_secs(1);
 /// How long the sockets before a change of network are still read: an answer
 /// may be on its way to them.
 const DRAIN: Duration = Duration::from_secs(3);
@@ -114,6 +116,30 @@ struct Peer {
 struct Session {
     tunnel: Tunn,
     endpoint: SocketAddr,
+    /// When a tunnel begins anew that gave up and is to keep the way open.
+    again_at: Option<Instant>,
+}
+
+impl Session {
+    /// What the time asks to be sent.
+    fn tick(&mut self) -> Option<WgKind> {
+        if let Ok(message) = self.tunnel.update_timers() {
+            self.again_at = None;
+            return message;
+        }
+        // It has given up, and begins anew with the next packet. With a
+        // persistent keepalive that is the next packet: the way is to stay
+        // open for what comes, also after a server was away for long.
+        let every = Duration::from_secs(self.tunnel.persistent_keepalive()?.into());
+        let at = *self.again_at.get_or_insert_with(|| Instant::now() + every);
+        if Instant::now() < at {
+            return None;
+        }
+        self.again_at = None;
+        self.tunnel
+            .format_handshake_initiation(false)
+            .map(Into::into)
+    }
 }
 
 impl Line {
@@ -168,6 +194,7 @@ impl Line {
                     session: Mutex::new(Session {
                         tunnel,
                         endpoint: peer.endpoint,
+                        again_at: None,
                     }),
                 }
             })
@@ -337,10 +364,9 @@ impl Line {
     fn tick(&self) {
         for (index, peer) in self.peers.iter().enumerate() {
             let mut session = lock(&peer.session);
-            let message = session.tunnel.update_timers();
+            let message = session.tick();
             let endpoint = session.endpoint;
-            // One that has given up begins anew with the next packet.
-            if let Ok(Some(message)) = message {
+            if let Some(message) = message {
                 self.register(&message, index);
                 drop(session);
                 self.send(message, endpoint);
@@ -778,7 +804,8 @@ impl In {
 
     fn on_tick(&mut self) {
         self.line.tick();
-        self.tick.as_mut().reset(Instant::now() + TICK);
+        let next = if self.quiet < QUIET { TICK } else { QUIET_TICK };
+        self.tick.as_mut().reset(Instant::now() + next);
         if self
             .previous
             .as_ref()

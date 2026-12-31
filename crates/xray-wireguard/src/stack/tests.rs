@@ -10,11 +10,17 @@ mod wire;
 
 use super::memory::Memory;
 use super::packet::{self, Content, Ends, Header, Packet, Written, ACK, SYN, TCP_HEADER};
-use super::tcp::{Common, Outlet};
+use super::tcp::{Common, Nearby, Outlet};
 use crate::FlowLimits;
+use ghostlane_atomic64::AtomicU64;
 use std::sync::atomic::AtomicBool;
 
 const MIB: usize = 1024 * 1024;
+
+const WINDOWS: Nearby = Nearby {
+    least: 32 * 1024,
+    beside_small: 4 * 1024,
+};
 
 /// What the connections of a stack with these limits share.
 fn common(limits: FlowLimits, mtu: usize) -> Common {
@@ -24,6 +30,8 @@ fn common(limits: FlowLimits, mtu: usize) -> Common {
         memory: Memory::new(limits.memory()),
         behind: AtomicBool::new(false),
         nearby: AtomicBool::new(false),
+        windows: WINDOWS,
+        small_until: AtomicU64::new(0),
     }
 }
 

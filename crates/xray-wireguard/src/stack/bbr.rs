@@ -264,7 +264,11 @@ impl Bbr {
         let began = rate.before >= self.round_end;
         if began {
             self.round_end = told.delivered;
-            self.rate.next_round();
+            // Rounds that had little to send say nothing of the line, and take
+            // nothing away from what is known of it.
+            if !rate.limited {
+                self.rate.next_round();
+            }
             self.conserving = false;
         }
         let measured = per_second(rate.bytes, rate.interval);

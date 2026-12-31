@@ -1043,3 +1043,43 @@ fn who_waits_is_woken_by_what_it_waits_for() {
     peer.connection.wait_to_read(Waker::noop());
     assert_eq!(woken(&mut peer), (true, false));
 }
+
+/// 63 of them would say what the opening has said.
+#[test]
+fn an_end_with_nothing_before_it_is_acknowledged_once() {
+    let mut peer = Peer::open(FlowLimits::MOBILE, ALL);
+    peer.now += 5 * SECOND;
+    peer.says(ACK | FIN, 0, 0, &[]);
+    assert_eq!(peer.sent().len(), 1);
+}
+
+/// The application has gone, and what it wrote is taken byte by byte or not at
+/// all. The question for the window is answered every time.
+#[test]
+fn nobody_keeps_a_connection_that_was_let_go_of() {
+    for takes in [0, 1] {
+        let mut peer = Peer::open(FlowLimits::MOBILE, ALL);
+        peer.window = 0;
+        peer.says(ACK, 0, 0, &[]);
+        peer.write(&[8; 100_000]).unwrap();
+        peer.connection.finish();
+        peer.connection.close();
+        peer.sent();
+        let began = peer.now;
+        let mut taken = 0;
+        while !peer.connection.gone() && peer.now - began < 24 * 3600 * SECOND {
+            let until = peer.now.max(peer.connection.due());
+            for _ in peer.waits(until) {
+                taken += takes;
+                peer.window = takes as u16;
+                peer.says(ACK, 0, taken, &[]);
+                peer.sent();
+            }
+        }
+        let passed = (peer.now - began) / SECOND;
+        let held = peer.common.memory.held();
+        assert!(peer.connection.gone(), "{held} bytes after {passed} s");
+        assert!((600..700).contains(&passed), "{passed} s");
+        assert_eq!(held, 0);
+    }
+}
