@@ -75,8 +75,10 @@ pub struct BulkReads {
     taken: u32,
     /// The kernel moves the bytes, and takes as many at a time as there are.
     by_the_kernel: bool,
-    /// Whether the window was made a small one.
-    small: bool,
+    /// The server writes a few kilobytes at a time.
+    small_pieces: bool,
+    /// Whether the window was made one for a server nearby.
+    made: bool,
     /// Made once a socket has brought [`PROOF`]. Most never do.
     bulk: Option<Box<Bulk>>,
 }
@@ -94,7 +96,7 @@ struct Bulk {
     waiting: bool,
     /// Whether the server is nearby. Then there is no mark.
     nearby: bool,
-    /// Where it was made a small one.
+    /// While it is a small one.
     window: Option<Window>,
     /// Of a server nearby, once its reader has asked for it.
     pace: Option<Pace>,
@@ -131,7 +133,7 @@ impl BulkReads {
         if !bulk.nearby {
             return false;
         }
-        let large = bulk.window.as_ref().is_none_or(Window::is_large);
+        let large = bulk.window.is_none();
         bulk.pace.get_or_insert_with(Pace::new).holds(large, cx)
     }
 
@@ -145,7 +147,8 @@ impl BulkReads {
                 pace.took(bytes);
             }
         } else if before < BEGINNING && self.taken >= BEGINNING && !self.by_the_kernel {
-            self.small = window::is_nearby(socket) && window::make_small(socket);
+            let size = window::Size::for_pieces(self.small_pieces);
+            self.made = window::is_nearby(socket) && size.make(socket);
         }
         if (self.taken as usize) < PROOF {
             return;
@@ -155,9 +158,9 @@ impl BulkReads {
             Some(bulk) => bulk.brought(socket, taken),
             // The first of them only starts the clock.
             None => {
-                let nearby = self.small || window::is_nearby(socket);
-                let window = self.small.then(Window::new);
-                self.bulk = Some(Box::new(Bulk::new(nearby, window)));
+                let nearby = self.made || window::is_nearby(socket);
+                let small = self.made && self.small_pieces;
+                self.bulk = Some(Box::new(Bulk::new(nearby, small.then(Window::new))));
             }
         }
     }
@@ -196,7 +199,9 @@ impl Bulk {
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
         if let Some(window) = &mut self.window {
-            window.brought(socket, taken);
+            if window.is_due(taken) && window::Size::Large.make(socket) {
+                self.window = None;
+            }
         }
         if self.nearby {
             return;
@@ -358,6 +363,10 @@ impl AsyncWrite for ServerSocket {
 }
 
 impl TransportStream for ServerSocket {
+    fn expect_small_pieces(&mut self) {
+        self.reads.small_pieces = true;
+    }
+
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {
         let Self { socket, reads } = *self;
         let (half, write) = socket.into_split();
@@ -614,7 +623,6 @@ mod tests {
         let (client, _server) = pair().await;
         let room = || get_int(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
         let bring_much = |mut reads: BulkReads| {
-            reads.took(&client, BEGINNING as usize);
             for _ in 0..40 {
                 reads.took(&client, PROOF);
             }
@@ -623,7 +631,7 @@ mod tests {
         bring_much(BulkReads::by_the_kernel());
         assert_eq!(room(), before);
         bring_much(BulkReads::default());
-        assert!(room() > before, "one of a few gets a larger one");
+        assert_eq!(room(), 2 * 208 * 1024);
     }
 
     /// Without the rest, a server that sends a few megabytes for each question

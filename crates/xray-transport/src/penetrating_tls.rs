@@ -19,6 +19,9 @@ pub(crate) trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {
     /// Whether the carrier's writes are a bare TCP socket's.
     #[cfg(target_os = "linux")]
     fn raw_write(&mut self) -> crate::RawWrite<'_>;
+
+    /// [`TransportStream::expect_small_pieces`] of the carrier.
+    fn expect_small_pieces(&mut self) {}
 }
 
 impl Carrier for TcpStream {
@@ -42,6 +45,10 @@ impl Carrier for crate::BoxedTransportStream {
     #[cfg(target_os = "linux")]
     fn raw_write(&mut self) -> crate::RawWrite<'_> {
         TransportStream::raw_write(&mut **self)
+    }
+
+    fn expect_small_pieces(&mut self) {
+        TransportStream::expect_small_pieces(&mut **self);
     }
 }
 

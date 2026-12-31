@@ -293,6 +293,11 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
         most
     }
 
+    /// Says that the server writes a few kilobytes at a time, as one behind a
+    /// WebSocket does, whatever it has. A stream passes it on to the socket
+    /// that it reads.
+    fn expect_small_pieces(&mut self) {}
+
     /// The application protocol that this stream's own TLS handshake
     /// negotiated (ALPN). Only the raw transport's TLS reports one, the
     /// session Xray-core's HTTP outbound reads it from; any other stream,
