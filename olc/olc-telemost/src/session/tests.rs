@@ -80,6 +80,8 @@ struct Sfu {
     joins: AtomicUsize,
     /// The hello is answered with nothing.
     mute: AtomicBool,
+    /// Nothing is read after the hello.
+    deaf: AtomicBool,
 }
 
 impl Sfu {
@@ -167,6 +169,9 @@ impl Sfu {
             let m: Value = serde_json::from_slice(&payload).unwrap();
             lock(&self.got).push(m.clone());
             self.answer(&m, &mut pending).await;
+            if self.deaf.load(Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
         }
     }
 
@@ -294,7 +299,7 @@ fn session(url: &str) -> (Arc<Session>, mpsc::Receiver<EngineEvent>) {
     Session::new(Settings {
         credentials: credentials(url),
         name: "A Guest".into(),
-        host_ip: LOOPBACK,
+        host_ip: Some(LOOPBACK),
         refresh: None,
         waits: Waits {
             media: Duration::from_secs(10),
@@ -446,6 +451,95 @@ async fn a_lost_socket_is_a_rejoin() {
     assert_eq!(sfu.joins.load(Ordering::SeqCst), 2);
     assert!(s.can_send());
     s.shutdown().await;
+}
+
+/// A rejoin's join can be lost before the rejoin is over: nobody says it
+/// again, so that is served after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_lost_while_a_rejoin_ends_is_a_rejoin() {
+    let (sfu, url) = Sfu::start().await;
+    let (s, mut events) = session(&url);
+    s.connect().await.unwrap();
+    s.supervise();
+    let generation = s.current().unwrap();
+    s.reconnecting.store(true, Ordering::Release);
+    sfu.hang_up().await;
+    until("the loss", || generation.done.is_cancelled()).await;
+    s.reconnecting.store(false, Ordering::Release);
+    let event = timeout(Duration::from_secs(20), events.recv())
+        .await
+        .expect("a rejoin");
+    assert_eq!(event, Some(EngineEvent::Reconnected));
+    // The old join's end was no loss of its own: one rejoin, not two.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sfu.joins.load(Ordering::SeqCst), 2);
+    assert!(s.can_send());
+    s.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_join_leaves_nothing_behind() {
+    let (sfu, url) = Sfu::start().await;
+    sfu.mute.store(true, Ordering::SeqCst);
+    let (s, _events) = session(&url);
+    s.supervise();
+    let left = Arc::downgrade(&s);
+    let joining = tokio::spawn(async move { s.connect().await });
+    until("the hello", || sfu.joins.load(Ordering::SeqCst) == 1).await;
+    joining.abort();
+    until("the session's end", || left.strong_count() == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_read_keeps_no_join() {
+    let (sfu, url) = Sfu::start().await;
+    sfu.mute.store(true, Ordering::SeqCst);
+    sfu.deaf.store(true, Ordering::SeqCst);
+    let (mut s, _events) = session(&url);
+    {
+        let waits = &mut Arc::get_mut(&mut s).unwrap().waits;
+        waits.write = Duration::from_millis(300);
+        waits.leave = Duration::from_millis(10);
+        waits.ws_ping = Duration::from_millis(50);
+    }
+    let joining = tokio::spawn({
+        let s = s.clone();
+        async move { s.connect().await }
+    });
+    until("the hello", || sfu.joins.load(Ordering::SeqCst) == 1).await;
+    let left = {
+        let generation = s.current().unwrap();
+        let much = "x".repeat(1 << 20);
+        while generation.send(&s.waits, much.clone()).await.is_ok() {}
+        Arc::downgrade(&generation)
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.shutdown().await;
+    assert!(joining.await.unwrap().is_err());
+    until("the join's end", || left.strong_count() == 0).await;
+}
+
+/// The address of a network that is gone cannot be bound to: a rejoin goes
+/// by the one there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_join_takes_the_address_there_is() {
+    let Ok(now) = olc_rtc::ice::default_ipv4() else {
+        return; // A machine without a network.
+    };
+    for (named, want) in [(None, now), (Some(LOOPBACK), LOOPBACK)] {
+        let (sfu, url) = Sfu::start().await;
+        sfu.mute.store(true, Ordering::SeqCst);
+        let (mut s, _events) = session(&url);
+        Arc::get_mut(&mut s).unwrap().host_ip = named;
+        let joining = tokio::spawn({
+            let s = s.clone();
+            async move { s.connect().await }
+        });
+        until("the hello", || sfu.joins.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(s.current().unwrap().host_ip, want);
+        s.shutdown().await;
+        assert!(joining.await.unwrap().is_err());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

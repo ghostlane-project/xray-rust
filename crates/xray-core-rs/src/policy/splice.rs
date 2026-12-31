@@ -206,7 +206,7 @@ async fn copy_download(
             RawRead::Socket(source) => {
                 let passed = passage.poll_pass(cx, source, inbound.as_ref(), &mut delivered);
                 if let Poll::Ready(Ok(Passed::Refused)) = passed {
-                    // The copying waits for any byte.
+                    // What is copied from here on is waited for byte by byte.
                     passage.reads.stop(source);
                 }
                 passed
@@ -707,10 +707,11 @@ mod tests {
         download.abort();
     }
 
-    /// The copying that goes on after the kernel would not waits for any byte:
-    /// a mark left on the socket would keep the end of what the server sent.
-    #[tokio::test(start_paused = true)]
-    async fn the_end_of_a_fast_download_arrives_where_the_kernel_stops_moving_it() {
+    /// The kernel refuses in the middle of a fast download, whose socket wakes
+    /// its reader for tens of kilobytes. What is copied from there on arrives
+    /// whole, the little at its end too, while the server stays.
+    #[tokio::test]
+    async fn a_fast_download_the_kernel_refuses_wakes_for_any_byte_again() {
         let (outbound, mut server) = tcp_pair().await;
         let watched = outbound.as_fd().try_clone_to_owned().unwrap();
         let (mut client, mut inbound) = tcp_pair().await;
@@ -727,41 +728,30 @@ mod tests {
 
         let bulk = pattern(32 * 1024 * 1024);
         let mut received = vec![0; bulk.len()];
-        let mut marked = false;
-        let (sent, all) = tokio::join!(server.write_all(&bulk), async {
+        let mut refused = false;
+        let (sent, arrived) = tokio::join!(server.write_all(&bulk), async {
             for piece in received.chunks_mut(64 * 1024) {
                 let read = client.read_exact(piece);
-                if !marked {
-                    read.await.unwrap();
-                    if wakes_for(&watched) > 1 {
-                        marked = true;
-                        allow_splices(Way::Down, Some(0));
-                        // From here on a wait is a real one.
-                        tokio::time::resume();
-                    }
-                } else if tokio::time::timeout(Duration::from_secs(10), read)
-                    .await
-                    .is_err()
-                {
-                    return false;
+                tokio::time::timeout(Duration::from_secs(20), read).await??;
+                if !refused && wakes_for(&watched) >= 16 * 1024 {
+                    allow_splices(Way::Down, Some(0));
+                    refused = true;
                 }
             }
-            true
+            io::Result::Ok(())
         });
+        allow_splices(Way::Down, None);
+        assert!(refused, "the download was never fast");
         sent.unwrap();
-        assert!(marked, "the socket was never told to wait for more");
-        assert!(all, "the end of the bulk stayed in the socket");
+        arrived.expect("all of it arrives");
         assert!(received == bulk, "download differs");
-
+        assert_eq!(wakes_for(&watched), 1);
         server.write_all(b"the end").await.unwrap();
         let mut end = [0; 7];
-        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut end))
-            .await
-            .expect("the end does not stay in the socket")
-            .unwrap();
+        let read = client.read_exact(&mut end);
+        let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+        read.expect("the end arrives").unwrap();
         assert_eq!(&end, b"the end");
-        assert_eq!(wakes_for(&watched), 1);
-        allow_splices(Way::Down, None);
         download.abort();
     }
 

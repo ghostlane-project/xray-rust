@@ -6,7 +6,10 @@
 //! says what they are. What goes out is written as the Go engine writes it;
 //! what comes in is read key by key, every string and list bounded.
 
-use serde_json::{json, Value};
+use std::fmt;
+
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{json, Map, Value};
 
 use crate::{MAX_ICE_SERVERS, MAX_ICE_TEXT, MAX_ICE_URLS, MAX_SDP};
 
@@ -213,6 +216,169 @@ const END_KEYS: &[&str] = &[
     "callEnded",
 ];
 
+/// What is kept of a part of a message.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// That it is there.
+    Mark,
+    /// A string, a number or a word; a list or an object is only marked.
+    Plain,
+    /// The first of a list, or the one thing in its place.
+    List(usize, &'static Keep),
+    /// These parts of an object; anything else is only marked.
+    Parts(&'static [(&'static str, Keep)]),
+    /// A message: its parts, and each key of [`ACKED`] and [`END_KEYS`].
+    Message,
+}
+
+const PLAIN_LIST: Keep = Keep::List(MAX_ICE_URLS, &Keep::Plain);
+const ICE_SERVER: Keep = Keep::Parts(&[
+    ("urls", PLAIN_LIST),
+    ("username", Keep::Plain),
+    ("credential", Keep::Plain),
+]);
+const STATE: Keep = Keep::Parts(&[("state", Keep::Plain)]);
+/// All that [`read`], [`ice_servers`] and the telemetry look at.
+const PARTS: &[(&str, Keep)] = &[
+    ("uid", Keep::Plain),
+    ("ack", Keep::Mark),
+    ("ping", Keep::Mark),
+    (
+        "serverHello",
+        Keep::Parts(&[
+            (
+                "rtcConfiguration",
+                Keep::Parts(&[("iceServers", Keep::List(MAX_ICE_SERVERS, &ICE_SERVER))]),
+            ),
+            (
+                "telemetryConfiguration",
+                Keep::Parts(&[
+                    ("logEndpoint", Keep::Plain),
+                    ("endpoint", Keep::Plain),
+                    ("url", Keep::Plain),
+                    ("sendingInterval", Keep::Plain),
+                ]),
+            ),
+        ]),
+    ),
+    (
+        "subscriberSdpOffer",
+        Keep::Parts(&[("pcSeq", Keep::Plain), ("sdp", Keep::Plain)]),
+    ),
+    ("publisherSdpAnswer", Keep::Parts(&[("sdp", Keep::Plain)])),
+    (
+        "webrtcIceCandidate",
+        Keep::Parts(&[("candidate", Keep::Plain), ("target", Keep::Plain)]),
+    ),
+    ("conference", STATE),
+    ("conferenceState", STATE),
+];
+
+impl Keep {
+    /// What is kept of the part `key`, when it is kept at all.
+    fn part(self, key: &str) -> Option<Keep> {
+        let among = |parts: &[(&str, Keep)]| parts.iter().find(|(k, _)| *k == key).map(|(_, k)| *k);
+        match self {
+            Self::Parts(parts) => among(parts),
+            Self::Message => among(PARTS).or_else(|| {
+                let marked = ACKED.contains(&key) || END_KEYS.contains(&key);
+                marked.then_some(Self::Mark)
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Keep {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        match self {
+            Self::Mark => from
+                .deserialize_ignored_any(IgnoredAny)
+                .map(|_| Value::Null),
+            _ => from.deserialize_any(self),
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for Keep {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a part of a message")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Value, A::Error> {
+        let Self::List(most, each) = self else {
+            while list.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        };
+        let mut kept = Vec::new();
+        while kept.len() < most {
+            match list.next_element_seed(*each)? {
+                Some(one) => kept.push(one),
+                None => return Ok(kept.into()),
+            }
+        }
+        while list.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(kept.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(key) = object.next_key::<String>()? {
+            match self.part(&key) {
+                Some(part) => {
+                    kept.insert(key, object.next_value_seed(part)?);
+                }
+                None => {
+                    object.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(match self {
+            Self::Parts(_) | Self::Message => kept.into(),
+            _ => Value::Null,
+        })
+    }
+}
+
+/// Parses one message and keeps what is read of it. The rest is passed over:
+/// a message of small objects is a hundred times its text once it is held.
+/// `None` when it is not JSON.
+#[must_use]
+pub fn parse(text: &str) -> Option<Value> {
+    let mut from = serde_json::Deserializer::from_str(text);
+    let message = Keep::Message.deserialize(&mut from).ok()?;
+    from.end().ok()?;
+    Some(message)
+}
+
 fn ended(m: &Value) -> bool {
     END_KEYS.iter().any(|k| m.get(k).is_some())
         || ["conference", "conferenceState"].iter().any(|k| {
@@ -332,6 +498,63 @@ mod tests {
         let c = parse(&candidate("candidate:x", PUBLISHER));
         assert_eq!(c["webrtcIceCandidate"]["target"], "PUBLISHER");
         assert_eq!(c["webrtcIceCandidate"]["pcSeq"], 1);
+    }
+
+    #[test]
+    fn what_is_read_of_a_message_is_all_that_is_kept_of_it() {
+        let read_of = json!({
+            "uid": "u", "ack": {"status": {"code": "OK"}}, "ping": {}, "vadActivity": {"a": [1]},
+            "serverHello": {
+                "rtcConfiguration": {"iceServers": [
+                    {"urls": ["turn:192.0.2.1:1", "turn:192.0.2.1:2"], "username": "n", "credential": "c"},
+                    {"urls": "stun:192.0.2.2:3478"},
+                ]},
+                "telemetryConfiguration": {"logEndpoint": "https://example.com/l", "sendingInterval": 2.5},
+            },
+            "subscriberSdpOffer": {"pcSeq": 7, "sdp": "v=0"},
+            "publisherSdpAnswer": {"sdp": "v=0"},
+            "webrtcIceCandidate": {"candidate": "a b c d e f g h", "target": "PUBLISHER"},
+            "conference": {"state": "active"}, "roomClosed": null,
+        });
+        let kept = super::parse(&read_of.to_string()).unwrap();
+        assert_eq!(format!("{:?}", read(&kept)), {
+            // As the whole message reads, but for what was passed over.
+            let mut whole = read_of.clone();
+            for mark in ["ack", "ping", "vadActivity"] {
+                whole[mark] = Value::Null;
+            }
+            assert_eq!(kept, whole);
+            format!("{:?}", read(&whole))
+        });
+        assert_eq!(
+            ice_servers(&kept["serverHello"]).len(),
+            ice_servers(&read_of["serverHello"]).len()
+        );
+
+        // Half a megabyte that would be tens of megabytes.
+        let many = vec![r#"{"":0}"#; 70_000].join(",");
+        for (text, want) in [
+            (
+                format!(r#"{{"uid":"u","x":[{many}]}}"#),
+                json!({"uid": "u"}),
+            ),
+            (format!(r#"{{"uid":[{many}]}}"#), json!({"uid": null})),
+            (
+                format!(r#"{{"serverHello":{{"x":[{many}]}}}}"#),
+                json!({"serverHello": {}}),
+            ),
+            (
+                format!(r#"{{"serverHello":{{"rtcConfiguration":{{"iceServers":[{many}]}}}}}}"#),
+                json!({"serverHello": {"rtcConfiguration": {"iceServers": vec![json!({}); MAX_ICE_SERVERS]}}}),
+            ),
+            (format!(r#"{{"ping":[{many}]}}"#), json!({"ping": null})),
+            (format!("[{many}]"), Value::Null),
+        ] {
+            assert_eq!(super::parse(&text), Some(want));
+        }
+        for bad in ["", "{", r#"{"x":[1,}"#, r#"{"uid":"u"} more"#, "made-up"] {
+            assert_eq!(super::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]
