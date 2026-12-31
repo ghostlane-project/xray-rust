@@ -39,6 +39,7 @@ mod network_change;
 pub mod realm;
 pub mod relay;
 pub mod sudoku;
+pub mod tuic;
 pub mod xdns;
 pub mod xdrive;
 pub mod xicmp;

@@ -312,12 +312,24 @@ mod tests {
     fn fragments_in_any_order_make_the_packet_with_the_first_ones_address() {
         let mut reassembler = Reassembler::new(ReassemblyLimits::default());
         let now = Instant::now();
-        assert_eq!(reassembler.feed(&fragment(1, 5, 2, 3, b"ef"), now), Ok(None));
-        assert_eq!(reassembler.feed(&fragment(1, 5, 0, 3, b"ab"), now), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(1, 5, 2, 3, b"ef"), now),
+            Ok(None)
+        );
+        assert_eq!(
+            reassembler.feed(&fragment(1, 5, 0, 3, b"ab"), now),
+            Ok(None)
+        );
         // A repeat neither counts twice nor spoils it.
-        assert_eq!(reassembler.feed(&fragment(1, 5, 0, 3, b"ab"), now), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(1, 5, 0, 3, b"ab"), now),
+            Ok(None)
+        );
         // Another association's same packet id is another packet.
-        assert_eq!(reassembler.feed(&fragment(2, 5, 0, 2, b"zz"), now), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(2, 5, 0, 2, b"zz"), now),
+            Ok(None)
+        );
         let done = reassembler
             .feed(&fragment(1, 5, 1, 3, b"cd"), now)
             .unwrap()
@@ -340,7 +352,11 @@ mod tests {
         let now = Instant::now();
         assert_eq!(reassembler.feed(&fragment(1, 1, 0, 2, b"a"), now), Ok(None));
         assert_eq!(
-            payload(reassembler.feed(&fragment(1, 2, 0, 1, b"whole"), now).unwrap()),
+            payload(
+                reassembler
+                    .feed(&fragment(1, 2, 0, 1, b"whole"), now)
+                    .unwrap()
+            ),
             b"whole"
         );
         assert_eq!(
@@ -366,7 +382,10 @@ mod tests {
             reassembler.feed(&fragment(1, 1, 0, 2, b"A"), now),
             Err(ReassemblyError::Conflict)
         );
-        assert_eq!((reassembler.buffered_packets(), reassembler.buffered_bytes()), (0, 0));
+        assert_eq!(
+            (reassembler.buffered_packets(), reassembler.buffered_bytes()),
+            (0, 0)
+        );
         // A packet id reused with another fragment count starts over.
         assert_eq!(reassembler.feed(&fragment(1, 1, 0, 3, b"a"), now), Ok(None));
         assert_eq!(reassembler.feed(&fragment(1, 1, 0, 2, b"b"), now), Ok(None));
@@ -380,11 +399,17 @@ mod tests {
     fn unfinished_packets_age_out() {
         let mut reassembler = Reassembler::new(ReassemblyLimits::default());
         let start = Instant::now();
-        assert_eq!(reassembler.feed(&fragment(1, 1, 0, 2, b"a"), start), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(1, 1, 0, 2, b"a"), start),
+            Ok(None)
+        );
         reassembler.expire(start + Duration::from_millis(4999));
         assert_eq!(reassembler.buffered_packets(), 1);
         reassembler.expire(start + Duration::from_secs(5));
-        assert_eq!((reassembler.buffered_packets(), reassembler.buffered_bytes()), (0, 0));
+        assert_eq!(
+            (reassembler.buffered_packets(), reassembler.buffered_bytes()),
+            (0, 0)
+        );
         // Its other half starts a new one, which never completes.
         assert_eq!(
             reassembler.feed(&fragment(1, 1, 1, 2, b"b"), start + Duration::from_secs(6)),
@@ -418,15 +443,33 @@ mod tests {
             "packet 0 was dropped, so this is a new one"
         );
         reassembler.remove_association(1);
-        assert_eq!((reassembler.buffered_packets(), reassembler.buffered_bytes()), (0, 0));
+        assert_eq!(
+            (reassembler.buffered_packets(), reassembler.buffered_bytes()),
+            (0, 0)
+        );
 
         // Bytes of one association: the older packet makes room.
-        assert_eq!(reassembler.feed(&fragment(1, 1, 0, 2, b"123456"), now), Ok(None));
-        assert_eq!(reassembler.feed(&fragment(1, 2, 0, 2, b"123456"), now), Ok(None));
-        assert_eq!((reassembler.buffered_packets(), reassembler.buffered_bytes()), (1, 6));
+        assert_eq!(
+            reassembler.feed(&fragment(1, 1, 0, 2, b"123456"), now),
+            Ok(None)
+        );
+        assert_eq!(
+            reassembler.feed(&fragment(1, 2, 0, 2, b"123456"), now),
+            Ok(None)
+        );
+        assert_eq!(
+            (reassembler.buffered_packets(), reassembler.buffered_bytes()),
+            (1, 6)
+        );
         // Bytes of all: another association's oldest goes.
-        assert_eq!(reassembler.feed(&fragment(2, 1, 0, 2, b"123456"), now), Ok(None));
-        assert_eq!(reassembler.feed(&fragment(3, 1, 0, 2, b"123456"), now), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(2, 1, 0, 2, b"123456"), now),
+            Ok(None)
+        );
+        assert_eq!(
+            reassembler.feed(&fragment(3, 1, 0, 2, b"123456"), now),
+            Ok(None)
+        );
         assert_eq!(reassembler.buffered_bytes(), 12);
         // The table of all holds four.
         for association in 10..20 {
@@ -442,7 +485,10 @@ mod tests {
             reassembler.feed(&fragment(4, 1, 0, 1, b"123456789"), now),
             Err(ReassemblyError::Budget)
         );
-        assert_eq!(reassembler.feed(&fragment(4, 2, 0, 2, b"12345"), now), Ok(None));
+        assert_eq!(
+            reassembler.feed(&fragment(4, 2, 0, 2, b"12345"), now),
+            Ok(None)
+        );
         assert_eq!(
             reassembler.feed(&fragment(4, 2, 1, 2, b"1234"), now),
             Err(ReassemblyError::Budget)

@@ -44,9 +44,9 @@ pub(crate) mod xhttp;
 
 pub(crate) use xhttp::{
     configure_quic_datagram_socket, connect_h2, connect_quic_transport,
-    connect_quic_transport_with_datagrams, move_udp_carrier, CarrierSocket, H3ConnectConfig,
-    H3Error, QuicSendWindow, QUIC_MAX_SEND_WINDOW, QUIC_SEND_WINDOW_FLOOR,
-    QUIC_SEND_WINDOW_SAMPLE_BYTES,
+    connect_quic_transport_with_datagrams, move_udp_carrier, start_quic_transport, CarrierSocket,
+    H3ConnectConfig, H3Error, QuicDial, QuicSendWindow, QUIC_MAX_SEND_WINDOW,
+    QUIC_SEND_WINDOW_FLOOR, QUIC_SEND_WINDOW_SAMPLE_BYTES,
 };
 
 /// Test scaffolding, not API: `tests/stream_grpc_tests.rs` imports from here

@@ -22,6 +22,7 @@ use crate::stream::{
 };
 use crate::{memory_class, MemoryClass, TlsClientConfig, TlsConnector, TransportError};
 
+use super::carrier::CarrierOpenError;
 use super::udp::Registry;
 
 const AUTH_HEADER_LIMIT: u64 = 8192;
@@ -31,7 +32,7 @@ const QUIC_DATAGRAM_BUFFER: usize = 256 * 1024;
 const QUIC_DATAGRAM_FRAME_SIZE: u16 = 1200;
 /// How long the first handshake through a relay may stay unanswered before it
 /// is tried on a new allocation: some relays accept one and carry nothing.
-const RELAY_FIRST_ANSWER: Duration = Duration::from_secs(4);
+pub(crate) const RELAY_FIRST_ANSWER: Duration = Duration::from_secs(4);
 
 /// A constrained host's stream window: half the 2 MiB a stream of sing-box's
 /// quic-go starts with, so it takes three readers that stop to use up the
@@ -146,7 +147,7 @@ impl Default for HysteriaLimits {
 }
 
 impl HysteriaLimits {
-    fn validate(&self) -> Result<(), HysteriaError> {
+    pub(crate) fn validate(&self) -> Result<(), HysteriaError> {
         if !(1..=HYSTERIA_MAX_TCP_STREAMS).contains(&self.max_tcp_streams)
             || !(1..=HYSTERIA_MAX_UDP_SESSIONS).contains(&self.max_udp_sessions)
             || !(1..=16).contains(&self.udp_queue_packets)
@@ -532,29 +533,21 @@ impl HysteriaClient {
             .map_err(|_| HysteriaError::TlsConfiguration)?;
         let mut second = false;
         let (session, switch, (endpoint, connection, _, wire_peer)) = loop {
-            let mut session = super::carrier::CarrierSession::new(&config.carrier)
-                .map_err(|_| HysteriaError::Configuration)?;
-            session
-                .open_xdns(&config.carrier, tls.socket_protector_arc())
-                .await
-                .map_err(|_| HysteriaError::Connect)?;
-            // Opened with the session, so a rebind keeps the id the server
-            // knows.
-            session
-                .open_xicmp(
-                    &config.carrier,
-                    crate::canonicalize_socket_addr(config.remote_addr).ip(),
-                    tls.socket_protector_arc(),
-                )
-                .await
-                .map_err(|_| HysteriaError::Connect)?;
-            session
-                .open_relay(&config.carrier, config.remote_addr, config.relay.as_ref())
-                .await
-                .map_err(|error| match error {
-                    crate::relay::RelayError::Protection => HysteriaError::SocketProtection,
-                    error => HysteriaError::Relay(error),
-                })?;
+            let session = super::carrier::CarrierSession::open(
+                &config.carrier,
+                config.remote_addr,
+                config.relay.as_ref(),
+                tls.socket_protector_arc(),
+            )
+            .await
+            .map_err(|error| match error {
+                CarrierOpenError::Configuration => HysteriaError::Configuration,
+                CarrierOpenError::Connect => HysteriaError::Connect,
+                CarrierOpenError::Relay(crate::relay::RelayError::Protection) => {
+                    HysteriaError::SocketProtection
+                }
+                CarrierOpenError::Relay(error) => HysteriaError::Relay(error),
+            })?;
             // Xray's Hysteria dialer installs its controller after
             // authentication: Brutal or BBR, in its default mode by the
             // server's reply.

@@ -229,6 +229,27 @@ impl TlsConnector {
         Ok(client_config)
     }
 
+    /// A TUIC dial's configuration: the unshaped QUIC one with the whole
+    /// ALPN list of `config`, `h3` without one, and early data when asked.
+    /// Its session tickets are those of the cached configuration it is cut
+    /// from, so they outlive the connection.
+    pub(crate) fn tuic_client_config_for(
+        &self,
+        config: &TlsClientConfig,
+        early_data: bool,
+    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+        let mut tls = (*self.quic_client_config_for(config, b"h3")?).clone();
+        if !config.alpn.is_empty() {
+            tls.alpn_protocols = config
+                .alpn
+                .iter()
+                .map(|alpn| alpn.clone().into_bytes())
+                .collect();
+        }
+        tls.enable_early_data = early_data;
+        Ok(Arc::new(tls))
+    }
+
     /// The QUIC TLS configuration of a Hysteria or HTTP/3 dial: Xray's
     /// ChromeParrot ClientHello when `chrome_parrot` is set, as Xray sends it
     /// unless `quicParams.disableChromeParrot`, else the unshaped one.

@@ -225,7 +225,8 @@ pub fn fragment_packet<'a>(
     } else {
         capacity(packet_header_length(&Address::None)).ok_or(WireError::DatagramLimit)?
     };
-    let total = u8::try_from(1 + rest.len().div_ceil(next)).map_err(|_| WireError::DatagramLimit)?;
+    let total =
+        u8::try_from(1 + rest.len().div_ceil(next)).map_err(|_| WireError::DatagramLimit)?;
     let head = Packet {
         fragment_total: total,
         payload: head,
@@ -396,10 +397,7 @@ mod tests {
             Ok((Command::Dissociate(0x0102), 4))
         );
         assert_eq!(HEARTBEAT.as_slice(), hex("05 04"));
-        assert_eq!(
-            decode_command(&hex("05 04")),
-            Ok((Command::Heartbeat, 2))
-        );
+        assert_eq!(decode_command(&hex("05 04")), Ok((Command::Heartbeat, 2)));
     }
 
     #[test]

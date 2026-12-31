@@ -125,6 +125,13 @@ enum Mask {
     Sudoku,
 }
 
+/// What [`CarrierSession::open`] failed at.
+pub(crate) enum CarrierOpenError {
+    Configuration,
+    Connect,
+    Relay(crate::relay::RelayError),
+}
+
 /// One QUIC connection's mask state, which its rebound sockets keep:
 /// Xray-core's masks sit above the socket that is replaced.
 #[derive(Clone, Default)]
@@ -171,6 +178,35 @@ impl CarrierSession {
             xicmp: None,
             relay: None,
         })
+    }
+
+    /// The state of a new connection to `server`: what the masks of `config`
+    /// open before its socket is made.
+    pub(crate) async fn open(
+        config: &HysteriaCarrierConfig,
+        server: SocketAddr,
+        relay: Option<&crate::relay::RelayEnv>,
+        protector: Option<Arc<dyn crate::SocketProtector>>,
+    ) -> Result<Self, CarrierOpenError> {
+        let mut session = Self::new(config).map_err(|_| CarrierOpenError::Configuration)?;
+        session
+            .open_xdns(config, protector.clone())
+            .await
+            .map_err(|_| CarrierOpenError::Connect)?;
+        // Opened with the session, so a rebind keeps the id the server knows.
+        session
+            .open_xicmp(
+                config,
+                crate::canonicalize_socket_addr(server).ip(),
+                protector,
+            )
+            .await
+            .map_err(|_| CarrierOpenError::Connect)?;
+        session
+            .open_relay(config, server, relay)
+            .await
+            .map_err(CarrierOpenError::Relay)?;
+        Ok(session)
     }
 
     /// Makes the relay allocation `config` asks for, towards `server`.
