@@ -224,9 +224,10 @@ struct State {
     window: u32,
     read: usize,
     rcv_nxt: u32,
-    /// The last acknowledgment sent, and the window that went with it.
+    /// The last acknowledgment sent, and the end of what they were told they
+    /// may send.
     rcv_acked: u32,
-    rcv_window: u32,
+    rcv_edge: u32,
     rcv_fin: bool,
     /// Where what they send ends, when the end came with a segment that waits
     /// in `held`.
@@ -431,7 +432,7 @@ impl State {
             read: 0,
             rcv_nxt: 0,
             rcv_acked: 0,
-            rcv_window: 0,
+            rcv_edge: 0,
             rcv_fin: false,
             rcv_end: None,
             held: Vec::new(),
@@ -476,6 +477,7 @@ impl State {
     fn synchronize(&mut self, syn: &Segment) {
         self.rcv_nxt = syn.seq.wrapping_add(1);
         self.rcv_acked = self.rcv_nxt;
+        self.rcv_edge = self.rcv_nxt;
         self.snd_window = u32::from(syn.window);
         self.sack = syn.options.sack;
         if let Some(mss) = syn.options.mss {
@@ -490,9 +492,8 @@ impl State {
 
     /// How much more they can send by what they were told.
     fn told(&self) -> u32 {
-        let end = self.rcv_acked.wrapping_add(self.rcv_window);
-        if before(self.rcv_nxt, end) {
-            past(self.rcv_nxt, end)
+        if before(self.rcv_nxt, self.rcv_edge) {
+            past(self.rcv_nxt, self.rcv_edge)
         } else {
             0
         }
@@ -1700,7 +1701,8 @@ impl Connection {
         // what is sent is not taken, and who knows sends what is.
         let mut window = self.stack.share(state.window);
         window = window.saturating_sub(state.received.len as u32);
-        if !self.stack.full() {
+        let full = self.stack.full();
+        if !full {
             window = window.max(state.told());
         }
         let ack = if flags & ACK == 0 { 0 } else { state.rcv_nxt };
@@ -1716,7 +1718,12 @@ impl Connection {
         tcp[14..16].copy_from_slice(&told.to_be_bytes());
         tcp[TCP_HEADER..].copy_from_slice(options);
         state.rcv_acked = state.rcv_nxt;
-        state.rcv_window = u32::from(told) << shift;
+        // The scale leaves out the last bytes of a window. They may have sent
+        // those by what they were told before, so they are taken all the same.
+        let edge = state.rcv_nxt.wrapping_add(u32::from(told) << shift);
+        if full || before(state.rcv_edge, edge) {
+            state.rcv_edge = edge;
+        }
         ip + size
     }
 
