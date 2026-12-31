@@ -568,8 +568,12 @@ where
 /// TLS, which Vision does unwrap, is a `PenetratingTlsStream`.
 impl<IO> TransportStream for ClientTlsStream<IO>
 where
-    IO: AsyncRead + AsyncWrite + Send + Unpin,
+    IO: crate::Carrier,
 {
+    fn expect_small_pieces(&mut self) {
+        self.carrier_mut().expect_small_pieces();
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
