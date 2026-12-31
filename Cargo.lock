@@ -1384,6 +1384,7 @@ name = "ghostlane-runtime"
 version = "0.12.0"
 dependencies = [
  "ghostlane-atomic64",
+ "libc",
  "mimalloc",
  "tokio",
 ]

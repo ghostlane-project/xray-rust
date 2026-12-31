@@ -243,7 +243,7 @@ struct Pair {
     tasks: Vec<JoinHandle<io::Result<()>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Kind {
     mtu: usize,
     segments: bool,
@@ -1308,6 +1308,41 @@ async fn who_reads_has_a_turn_before_all_is_taken() {
     let most = reader.await.unwrap();
     assert!(most <= crate::stack::BULK + 65_535, "{most} bytes waited");
     drop(writer.await.unwrap());
+}
+
+/// A window is told in steps of 32 bytes, and what came is seldom a multiple
+/// of that. A side that sends all it was told it may, while the reader is
+/// behind, has none of it to send again.
+#[tokio::test(start_paused = true)]
+async fn all_that_was_asked_for_is_taken() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        pair.slow(Duration::from_micros(50), None);
+        pair.up.lock().unwrap().keeps = true;
+        let (mut client, mut server) = pair.open().await;
+        let data = Dice(6).bytes(6 << 20);
+        let out = data.clone();
+        let writer = tokio::spawn(async move {
+            for piece in out.chunks(70_001) {
+                client.write_all(piece).await.unwrap();
+            }
+            client
+        });
+        let mut came = Vec::with_capacity(data.len());
+        while came.len() < data.len() {
+            tokio::time::sleep(Duration::from_micros(900)).await;
+            let read = server.read_buf(&mut (&mut came).limit(90_001)).await;
+            assert_ne!(read.unwrap(), 0);
+        }
+        assert!(came == data);
+        drop(writer.await.unwrap());
+        let up = pair.up.lock().unwrap();
+        let sent = up.seen.iter().map(|packet| {
+            let segment = &packet[Packet::parse(packet).unwrap().payload()];
+            segment.len() - usize::from(segment[12] >> 4) * 4
+        });
+        assert_eq!(sent.sum::<usize>(), data.len(), "{kind:?}");
+    }
 }
 
 /// The flags of the segments of a connection in one direction.

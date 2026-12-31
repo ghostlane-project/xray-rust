@@ -112,7 +112,7 @@ pub(crate) async fn forward_plain_request(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();
 
     let outcome = match selected.outbound {
@@ -148,7 +148,7 @@ pub(crate) async fn forward_plain_request(
                         None
                     }
                 },
-                () = wait_for_connection_close(&mut connection_close) => None,
+                () = wait_for_connection_close(&connection_close) => None,
             };
             match opened {
                 Some(upstream) => {
@@ -163,7 +163,7 @@ pub(crate) async fn forward_plain_request(
                     connection.mark_active();
                     tokio::select! {
                         result = exchange(inbound, upstream, request, &forwarded, idle, &traffic) => result,
-                        () = wait_for_connection_close(&mut connection_close) => false,
+                        () = wait_for_connection_close(&connection_close) => false,
                     }
                 }
                 None => {
@@ -202,7 +202,7 @@ pub(crate) async fn forward_plain_request(
                     context.policy.conn_idle,
                     &traffic,
                 ) => result,
-                () = wait_for_connection_close(&mut connection_close) => false,
+                () = wait_for_connection_close(&connection_close) => false,
             }
         }
         TcpSessionOutbound::Dns(_) => {

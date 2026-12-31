@@ -160,7 +160,7 @@ async fn serve_tcp(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();
     if logger.is_enabled() {
         let selected_outbound = match &selected.outbound {
@@ -200,7 +200,7 @@ async fn serve_tcp(
                     &dial_target,
                     inbound_policy.conn_idle,
                 ) => result.is_err(),
-                () = wait_for_connection_close(&mut connection_close) => true,
+                () = wait_for_connection_close(&connection_close) => true,
             };
             connection.finish();
             return served;
@@ -211,7 +211,7 @@ async fn serve_tcp(
             }
             tokio::select! {
                 () = blackhole.finish_stream(&mut session) => {}
-                () = wait_for_connection_close(&mut connection_close) => {}
+                () = wait_for_connection_close(&connection_close) => {}
             }
             connection.finish();
             return false;
@@ -228,7 +228,7 @@ async fn serve_tcp(
     // (`TcpOutbound::reverse_refusal`); held as a blocked connection is.
     let refusal = tokio::select! {
         result = outbound.reverse_refusal(context.dns.bootstrap.as_ref(), context.dialer.as_ref()) => Some(result),
-        () = wait_for_connection_close(&mut connection_close) => None,
+        () = wait_for_connection_close(&connection_close) => None,
     };
     let opened = match refusal {
         None => return true,
@@ -248,7 +248,7 @@ async fn serve_tcp(
                     client.as_ref(),
                 ),
             ) => result,
-            () = wait_for_connection_close(&mut connection_close) => return true,
+            () = wait_for_connection_close(&connection_close) => return true,
         },
     };
     let mut outbound_stream = match opened {
@@ -290,11 +290,11 @@ async fn serve_tcp(
         result = copy_bidirectional_with_idle_timeout_and_traffic(
             &mut session,
             &mut outbound_stream,
-            relay_timeouts,
+            &relay_timeouts,
             relay_buffer_size,
             traffic.as_ref(),
         ) => result.is_err(),
-        () = wait_for_connection_close(&mut connection_close) => true,
+        () = wait_for_connection_close(&connection_close) => true,
     };
     connection.finish();
     copied

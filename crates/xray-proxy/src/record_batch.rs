@@ -138,6 +138,8 @@ impl RecordBatch {
                 }
             }
         };
+        // What it held was taken into the reader's room.
+        buffer.rest();
         crate::erase::erase(&mut room[opened.plain..end]);
         out.advance(opened.plain);
         if pending && opened.plain == 0 && result.is_ok() && next != Next::End {

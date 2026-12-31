@@ -104,15 +104,15 @@ impl AsyncWrite for WriteSide<'_, '_> {
 }
 
 /// What a direction delivered so far, told to the connection's counter and
-/// to the idle timer as it lands.
-pub(super) struct Delivered<'c> {
+/// to the relay's idle timer as it lands.
+pub(super) struct Delivered<'c, A = &'c RelayActivity> {
     pub(super) total: u64,
     pub(super) counter: &'c AtomicU64,
-    pub(super) activity: &'c RelayActivity,
+    pub(super) activity: A,
 }
 
-impl<'c> Delivered<'c> {
-    pub(super) fn new(counter: &'c AtomicU64, activity: &'c RelayActivity) -> Self {
+impl<'c, A: CopyActivity> Delivered<'c, A> {
+    pub(super) fn new(counter: &'c AtomicU64, activity: A) -> Self {
         Self {
             total: 0,
             counter,

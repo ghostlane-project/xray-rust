@@ -11,7 +11,7 @@
 //! test are blocking sockets on threads of their own, so what a figure holds
 //! is the runtime's share and nothing of the test's: the connection's task,
 //! which is as large as its relay; the two sockets' registrations with the
-//! I/O driver; the connection's entry in the registry, with the channel that
+//! I/O driver; the connection's entry in the registry, with the signal that
 //! closes it; and the outbound's stream. On macOS the mutexes among these are
 //! boxed and add a few hundred bytes. On Linux a download to a TCP inbound is
 //! spliced, and the relay is another future, a few hundred bytes larger.
@@ -104,11 +104,12 @@ const FLOWS: usize = 64;
 ///
 /// It measured 20.0 KiB on macOS while the task of a connection was as large
 /// as the handshake that made it (9 KiB), each direction of its relay kept a
-/// 4 KiB read buffer, and the relay had a channel of its own (0.8 KiB). It
-/// measures 3.5 KiB there, and 3.2 KiB on Linux, since the task is the relay,
-/// a direction that waits has no buffer and the relay has no channel. One
-/// 4 KiB buffer kept by one direction would be past the bound.
-const IDLE_FLOW_HEAP_LIMIT: isize = 5 * 1024;
+/// 4 KiB read buffer, and the relay had a channel of its own (0.8 KiB). Since
+/// the task is the relay, a direction that waits has no buffer and the relay
+/// has no channel, it measured 3.3 KiB on Linux. It measures 2.0 KiB there
+/// since the relay's futures hold nothing twice and what closes a connection
+/// is a flag and no channel either.
+const IDLE_FLOW_HEAP_LIMIT: isize = 3 * 1024;
 
 /// What the runtime's heap may have gained once every connection is closed:
 /// what stays of 64 connections is the registry's and the I/O driver's own

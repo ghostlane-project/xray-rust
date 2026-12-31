@@ -5889,10 +5889,10 @@ What a SOCKS or HTTP connection keeps while it is open is its relay. The
 task that serves it runs what makes the connection (the client's request,
 then sniffing, routing, the outbound's dial and every handshake on its way)
 as two futures of their own, 3 and 6.5 KiB, and frees them when the relay
-starts; the task itself is 1.8 KiB. With the two sockets' registrations and
+starts; the task itself is 1.1 KiB. With the two sockets' registrations and
 the connection's entry in the registry, a connection to a freedom outbound
-that is open and carries nothing holds 3.7 KiB of heap in 17 allocations
-(`crates/xray-core-rs/tests/idle_flow_memory.rs` holds it to 5 KiB). A
+that is open and carries nothing holds 2 KiB of heap
+(`crates/xray-core-rs/tests/idle_flow_memory.rs` holds it to 3 KiB). A
 connection kept alive for plain HTTP requests holds the first of the two
 futures between requests and the second never. An outbound's stream adds its
 own: over VLESS with TLS a connection holds 29 KiB, 20 KiB of which are the

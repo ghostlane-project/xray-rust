@@ -894,7 +894,7 @@ impl Connection {
             return;
         };
         let trip = trip.max(MILLISECOND);
-        if trip <= self.trip || now - self.trip_at > SECOND {
+        if trip <= self.trip || now - self.trip_at > SECOND * xray_transport::lab_knob!("GL_WGSECS", 1) as u64 {
             self.trip = trip;
             self.trip_at = now;
         }
@@ -1377,7 +1377,9 @@ impl Connection {
                 let read = read.min(common.window);
                 let most = self.read_most.max(FIRST_WINDOW / 4);
                 let mut window = 2 * read + 16 * self.largest_in as u64;
-                window += 2 * window * read.saturating_sub(most) / most;
+                if xray_transport::lab_knob!("GL_WGMORE", 1) != 0 {
+                    window += 2 * window * read.saturating_sub(most) / most;
+                }
                 self.window = self.window.max(window.min(common.window));
                 self.read_most = read;
             }

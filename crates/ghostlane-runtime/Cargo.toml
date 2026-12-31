@@ -16,9 +16,11 @@ tokio.workspace = true
 # The allocator under `CountingAlloc` on the static Linux engine (see
 # `alloc.rs`). Pinned exactly, default features off: no `override`, no `secure`.
 mimalloc = { version = "=0.1.52", default-features = false, optional = true }
+# `madvise`, for large blocks of zeroes.
+libc = { workspace = true, optional = true }
 
 [features]
 # `CountingAlloc` counts over mimalloc instead of the target's own malloc. It
 # takes effect on 64-bit Linux musl targets only; elsewhere the feature is
 # accepted and the system allocator stays.
-mimalloc = ["dep:mimalloc"]
+mimalloc = ["dep:mimalloc", "dep:libc"]
