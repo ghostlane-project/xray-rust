@@ -151,7 +151,7 @@ impl RelayClient {
                         state: Arc::clone(&state),
                         answer,
                         send: Mutex::new(Vec::with_capacity(2048)),
-                        receive: Mutex::new(Receive::new()),
+                        odd: Mutex::default(),
                     }),
                     To::Udp(Arc::clone(socket), *relay),
                 )
@@ -266,66 +266,46 @@ struct UdpRelaySocket {
     state: Arc<State>,
     answer: mpsc::Sender<Vec<u8>>,
     send: Mutex<Vec<u8>>,
-    receive: Mutex<Receive>,
+    /// Payloads that did not go with the others of their read.
+    odd: Mutex<VecDeque<Vec<u8>>>,
 }
 
-struct Receive {
-    scratch: Box<[u8]>,
-    /// Payloads the last read had no buffer for.
-    pending: VecDeque<Vec<u8>>,
-}
-
-impl Receive {
-    fn new() -> Self {
-        Self {
-            scratch: vec![0; 65_536].into_boxed_slice(),
-            pending: VecDeque::new(),
+/// Takes the payloads out of the ChannelData that a read put into `buffer`,
+/// datagrams of `stride` bytes each, and moves them to its front, one after
+/// another. Returns how much they are and the length of each, the last of them
+/// possibly shorter. One of another length among them goes to `odd`, and a
+/// message that is no ChannelData to `answer`.
+fn unwrap(
+    buffer: &mut [u8],
+    stride: usize,
+    answer: &mpsc::Sender<Vec<u8>>,
+    odd: &mut VecDeque<Vec<u8>>,
+) -> (usize, usize) {
+    let (mut filled, mut each) = (0, 0);
+    for at in (0..buffer.len()).step_by(stride.max(1)) {
+        let datagram = &buffer[at..buffer.len().min(at + stride)];
+        if codec::is_stun(datagram) {
+            let _ = answer.try_send(datagram.to_vec());
+            continue;
         }
-    }
-}
-
-/// Quinn's buffers being filled: one holds datagrams of one length, the
-/// last of them possibly shorter.
-struct Filling<'a, 'b> {
-    bufs: &'a mut [IoSliceMut<'b>],
-    meta: &'a mut [udp::RecvMeta],
-    used: usize,
-}
-
-impl Filling<'_, '_> {
-    /// Takes `payload`, unless every buffer is taken.
-    fn push(&mut self, payload: &[u8], from: &udp::RecvMeta) -> bool {
+        let Some(payload) = codec::channel_payload(datagram, CHANNEL) else {
+            continue;
+        };
         if payload.is_empty() {
-            return true;
+            continue;
         }
-        if let Some(last) = self.used.checked_sub(1) {
-            let meta = &mut self.meta[last];
-            if payload.len() <= meta.stride
-                && meta.len.is_multiple_of(meta.stride)
-                && meta.ecn == from.ecn
-                && meta.len + payload.len() <= self.bufs[last].len()
-            {
-                self.bufs[last][meta.len..meta.len + payload.len()].copy_from_slice(payload);
-                meta.len += payload.len();
-                return true;
-            }
+        if filled == 0 {
+            each = payload.len();
+        } else if payload.len() > each || filled % each != 0 {
+            odd.push_back(payload.to_vec());
+            continue;
         }
-        if self.used >= self.bufs.len().min(self.meta.len()) {
-            return false;
-        }
-        // One longer than the buffer is lost, as the socket would lose it.
-        if payload.len() <= self.bufs[self.used].len() {
-            self.bufs[self.used][..payload.len()].copy_from_slice(payload);
-            self.meta[self.used] = udp::RecvMeta {
-                len: payload.len(),
-                stride: payload.len(),
-                dst_ip: None,
-                ..*from
-            };
-            self.used += 1;
-        }
-        true
+        let payload = at + CHANNEL_HEADER..at + CHANNEL_HEADER + payload.len();
+        let len = payload.len();
+        buffer.copy_within(payload, filled);
+        filled += len;
     }
+    (filled, each)
 }
 
 impl fmt::Debug for UdpRelaySocket {
@@ -369,47 +349,42 @@ impl AsyncUdpSocket for UdpRelaySocket {
         meta: &mut [udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         self.state.check(Some(cx))?;
-        let mut receive = self.receive.lock().unwrap_or_else(|e| e.into_inner());
-        let Receive { scratch, pending } = &mut *receive;
-        let mut out = Filling {
-            bufs,
-            meta,
-            used: 0,
-        };
-        let plain = udp::RecvMeta {
-            addr: self.peer,
-            ..Default::default()
-        };
-        while let Some(payload) = pending.front() {
-            if !out.push(payload, &plain) {
-                break;
-            }
-            pending.pop_front();
-        }
-        while out.used == 0 {
-            let mut wire = [IoSliceMut::new(scratch)];
-            let mut read = [udp::RecvMeta::default()];
-            let count = ready!(self.inner.poll_recv(cx, &mut wire, &mut read))?;
-            let read = read[0];
-            if count == 0 || crate::canonicalize_socket_addr(read.addr) != self.relay {
-                continue;
-            }
-            let from = udp::RecvMeta {
+        let mut odd = self.odd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(payload) = odd.pop_front() {
+            let len = payload.len().min(bufs[0].len());
+            bufs[0][..len].copy_from_slice(&payload[..len]);
+            meta[0] = udp::RecvMeta {
                 addr: self.peer,
-                ..read
+                len,
+                stride: len,
+                ..Default::default()
             };
-            for datagram in scratch[..read.len].chunks(read.stride.max(1)) {
-                if codec::is_stun(datagram) {
-                    let _ = self.answer.try_send(datagram.to_vec());
-                } else if let Some(payload) = codec::channel_payload(datagram, CHANNEL) {
-                    // Order is kept: once one waits, the rest wait too.
-                    if !pending.is_empty() || !out.push(payload, &from) {
-                        pending.push_back(payload.to_vec());
-                    }
-                }
+            return Poll::Ready(Ok(1));
+        }
+        loop {
+            // The caller's own buffers take the datagrams as they come, many
+            // to a call, and the payloads stay where they were read.
+            let count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
+            let mut any = false;
+            for (buffer, read) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
+                let (len, stride) = if crate::canonicalize_socket_addr(read.addr) == self.relay {
+                    unwrap(&mut buffer[..read.len], read.stride, &self.answer, &mut odd)
+                } else {
+                    (0, 0)
+                };
+                any |= len > 0;
+                *read = udp::RecvMeta {
+                    addr: self.peer,
+                    len,
+                    stride,
+                    dst_ip: None,
+                    ..*read
+                };
+            }
+            if any {
+                return Poll::Ready(Ok(count));
             }
         }
-        Poll::Ready(Ok(out.used))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -524,5 +499,69 @@ impl AsyncUdpSocket for TcpRelaySocket {
 
     fn max_transmit_segments(&self) -> usize {
         TCP_SEGMENTS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn framed(channel: u16, payload: &[u8]) -> Vec<u8> {
+        let mut datagram = codec::channel_header(channel, payload.len()).to_vec();
+        datagram.extend_from_slice(payload);
+        datagram
+    }
+
+    #[test]
+    fn payloads_move_to_the_front_of_the_buffer_they_were_read_into() {
+        let (answer, mut answers) = mpsc::channel(ANSWERS);
+        let mut odd = VecDeque::new();
+        let mut take = |datagrams: &[Vec<u8>]| {
+            let stride = datagrams[0].len();
+            let mut buffer = datagrams.concat();
+            let (len, each) = unwrap(&mut buffer, stride, &answer, &mut odd);
+            let read: Vec<Vec<u8>> = buffer[..len]
+                .chunks(each.max(1))
+                .map(<[u8]>::to_vec)
+                .collect();
+            (read, std::mem::take(&mut odd))
+        };
+
+        let (a, b, c) = (vec![1; 1200], vec![2; 1200], vec![3; 700]);
+        let sent = [&a, &b, &c].map(|payload| framed(CHANNEL, payload));
+        let (read, others) = take(&sent);
+        assert_eq!(read, [a.clone(), b.clone(), c.clone()]);
+        assert!(others.is_empty());
+
+        // A message of the relay's own between them is an answer, and what is
+        // on another channel, or empty, is nobody's.
+        let mut message = vec![0; 1204];
+        message[4..8].copy_from_slice(&0x2112_a442u32.to_be_bytes());
+        assert!(codec::is_stun(&message));
+        let sent = [
+            framed(CHANNEL, &a),
+            message.clone(),
+            framed(CHANNEL + 1, &b),
+            framed(CHANNEL, &b),
+        ];
+        let (read, others) = take(&sent);
+        assert_eq!(read, [a.clone(), b.clone()]);
+        assert!(others.is_empty());
+        assert_eq!(answers.try_recv().unwrap(), message);
+        assert_eq!(take(&[framed(CHANNEL, &[])]).0, Vec::<Vec<u8>>::new());
+
+        // Datagrams of one length whose payloads are not: none is lost, and
+        // none is taken for a part of another.
+        let mut padded = framed(CHANNEL, &[4; 1197]);
+        padded.resize(1204, 0);
+        let sent = [
+            framed(CHANNEL, &a),
+            padded.clone(),
+            framed(CHANNEL, &b),
+            padded,
+        ];
+        let (read, others) = take(&sent);
+        assert_eq!(read, [a, vec![4; 1197]]);
+        assert_eq!(others, [b, vec![4; 1197]]);
     }
 }

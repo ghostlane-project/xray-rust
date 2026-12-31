@@ -141,6 +141,28 @@ async fn datagrams_cross_the_relay_over_udp_and_tcp() {
     }
 }
 
+/// A fast download through a relay costs a call for many datagrams and not one
+/// for each.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn datagrams_that_wait_are_read_in_one_call() {
+    let (peer, _echo) = echo().await;
+    let server = TurnServer::start(Behaviour::default()).await;
+    let relay = connect(&config(vec![server.udp_url()], PASSWORD), peer, &env())
+        .await
+        .unwrap();
+    let socket = relay.socket();
+    for length in 1..=16 {
+        send(&socket, peer, &vec![length as u8; 100 + length], 1200).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = timeout(Duration::from_secs(5), receive(&socket, 32))
+        .await
+        .expect("relayed datagrams")
+        .unwrap();
+    assert_eq!(read.len(), 16);
+}
+
 #[tokio::test]
 async fn tcp_joins_when_udp_stays_silent() {
     let (peer, _echo) = echo().await;
