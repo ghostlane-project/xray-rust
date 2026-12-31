@@ -5,4 +5,4 @@
   Xray-core copies them. A direction holds its pipe only while bytes are
   under way, so many open connections no longer use up the pipes the kernel
   gives one user, and a fast download lets the other connections run every
-  512 KiB.
+  2 MiB.

@@ -39,7 +39,7 @@ use xray_transport::{BoxedTransportStream, BulkReads, RawRead, RawWrite};
 
 use super::{
     copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
-    RelayTimeouts, MIN_COPY_BUFFER_SIZE, TURN,
+    RelayTimeouts, MIN_COPY_BUFFER_SIZE,
 };
 use crate::connection::ConnectionTraffic;
 
@@ -53,6 +53,10 @@ const PIPE_CAPACITY: usize = 1024 * 1024;
 /// of pipes for one user) a process without `CAP_SYS_RESOURCE` gets pipes of
 /// two pages, which would move a packet or two with each pair of calls.
 const MIN_PIPE_CAPACITY: libc::c_int = 64 * 1024;
+/// What a direction moves before its task lets the others of its thread run.
+/// More than one that copies may (`super::TURN`): the kernel moves it for a
+/// fraction of the cost, and whoever reads it is woken less often.
+const TURN: usize = 2 * 1024 * 1024;
 
 /// Empty pipes a thread keeps for the next bytes that come.
 const KEPT_PIPES: usize = 4;
