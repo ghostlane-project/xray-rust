@@ -540,6 +540,65 @@ message type. Cloudflare WARP's profiles carry the client id there.
 - [Profile import](v07-profile-import.md) reads a `Reserved` line of a
   wg-quick file into this field.
 
+## AmneziaWG
+
+`settings.amnezia` on a `wireguard` outbound makes its peers AmneziaWG
+servers. Xray-core has no such object. It follows the client side of
+[amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) v3.1.20261221,
+and one set of parameters holds for every peer of the outbound.
+
+```json
+"amnezia": {
+  "jc": 4, "jmin": 40, "jmax": 70,
+  "s1": 15, "s2": 20, "s3": 0, "s4": 0,
+  "h1": "100000-200000", "h2": "300000", "h3": "400000", "h4": "500000",
+  "i1": "<b 0xc700000001><r 16>", "i2": "", "i3": "", "i4": "", "i5": ""
+}
+```
+
+Every field may be absent. An object that changes nothing on the wire (empty,
+zeros, `h1`..`h4` of 1, 2, 3 and 4, empty signatures) is plain WireGuard.
+`jc`, `jmin`, `jmax` and `s1`..`s4` are numbers or decimal strings.
+
+| Field | What it does on the wire |
+| --- | --- |
+| `i1`..`i5` | Signature packets, sent in this order before every handshake initiation, retries included. |
+| `jc`, `jmin`, `jmax` | After them, `jc` junk packets of random bytes, each of a length from `jmin` up to and not including `jmax` (`jmin` when they are equal; a length of 0 sends none). |
+| `s1`, `s2`, `s3`, `s4` | Random bytes before an initiation, a response, a cookie reply and a transport message. |
+| `h1`, `h2`, `h3`, `h4` | The message types of those four, in place of 1, 2, 3 and 4: a number or a range `from-to`. A message is sent with a type picked at random within the range and accepted with any type in it. |
+
+- The server must have the same `s1`..`s4` and `h1`..`h4`. `i1`..`i5`, `jc`,
+  `jmin` and `jmax` are the sender's own.
+- Signatures use AmneziaWG's notation: `<b 0xHEX>` bytes, `<t>` the Unix time
+  (4 bytes), `<r N>` random bytes, `<rc N>` random letters, `<rd N>` random
+  digits, `<dz N>` zero bytes, `<d>` and `<ds>` nothing, and `<c>` (8 bytes,
+  the count of packets sent ahead of handshakes so far), which AmneziaWG 1.5
+  had and newer releases no longer read. Text outside tags is not read.
+  AmneziaWG 1.5's `<wt>` is refused.
+- MAC1 and MAC2 of a handshake cover the message with the type it has on the
+  wire, and a cookie reply is read accordingly.
+- A datagram is told by its size and type, in the reference's order:
+  initiation, response and cookie reply by their exact size (the padding plus
+  148, 92 or 64 bytes), then a transport message of at least the padding plus
+  32. Anything else is dropped.
+- Refused: two ranges of `h1`..`h4` that overlap (an absent one is its
+  standard type), `jmin` above `jmax`, `jc` above 128, a padding above 2048,
+  `jmin`, `jmax` or a signature above 65507 bytes. Two kinds of padded
+  messages may have the same length, as the present reference allows: their
+  types tell them apart. AmneziaWG 1.0 refused `s1` + 56 equal to `s2`.
+- With a nonzero `reserved` only `i1`..`i5`, `jc`, `jmin` and `jmax` are
+  allowed: padding and types of their own are written where `reserved` is.
+- `s4` is added to every data datagram. Where the path's MTU leaves no room,
+  lower `mtu` by as much.
+- Signatures and junk go out under [UDP masks](#udp-masks-on-freedom-and-wireguard)
+  like every other datagram.
+- Not supported: the settings of AmneziaWG 3 that the object has no field for
+  (header protection, random trailers, content padding, its own timers and
+  ranged keepalive). A server that requires header protection or random
+  trailers cannot be reached. Such fields are refused as unknown.
+- [Profile import](v07-profile-import.md) does not read the AmneziaWG lines of
+  a wg-quick file and refuses them.
+
 ## v0.8 TLS ClientHello fragmentation
 
 TCP TLS/REALITY carriers accept one `tlshello` FinalMask, after socket
