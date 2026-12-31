@@ -50,8 +50,17 @@ func TestBitrix24LiveIsDatachannelAlone(t *testing.T) {
 	if liveProvider(providerBitrix24, transportVP8) == nil {
 		t.Error("bitrix24 over vp8channel was accepted")
 	}
-	if liveProvider("telemost", transportData) == nil {
+	if liveProvider(providerWBStream, transportVP8) == nil {
 		t.Error("a provider the step does not run was accepted")
+	}
+}
+
+func TestTelemostLiveIsVP8Alone(t *testing.T) {
+	if err := liveProvider(providerTelemost, transportVP8); err != nil {
+		t.Errorf("telemost over vp8channel was refused: %v", err)
+	}
+	if liveProvider(providerTelemost, transportData) == nil {
+		t.Error("telemost over datachannel was accepted")
 	}
 }
 
