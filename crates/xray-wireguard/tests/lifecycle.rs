@@ -24,6 +24,7 @@ fn config(endpoint: SocketAddr) -> Config {
         addresses: vec!["10.44.0.2".parse().unwrap()],
         mtu: 1420,
         reserved: None,
+        amnezia: None,
     }
 }
 fn target() -> SocketAddr {

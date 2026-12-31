@@ -1,4 +1,5 @@
 //! WireGuard client transport and an independently bounded userspace IP interface.
+mod amnezia;
 mod bridge;
 mod client;
 mod config;

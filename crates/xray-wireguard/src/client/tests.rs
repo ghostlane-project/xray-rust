@@ -21,6 +21,7 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
             reserved: None,
+            amnezia: None,
         };
         let wake = Arc::new(Notify::new());
         let (out, mut packets) = mpsc::channel(PACKET_QUEUE);
@@ -163,6 +164,7 @@ async fn idle_carrier_receive_follows_rebind_and_releases_old_sockets() {
                 carrier: watch::channel(None).0,
                 masks: None,
                 reserved: None,
+                amnezia: None,
                 outgoing: Arc::default(),
             };
             let (send, mut receive) = factory

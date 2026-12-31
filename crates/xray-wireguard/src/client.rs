@@ -1,3 +1,4 @@
+use crate::amnezia::Wire;
 use crate::bridge::Bridge;
 use crate::{io as transport, stack};
 use crate::{Config, FlowLimits};
@@ -341,6 +342,17 @@ impl Client {
             peer.keepalive = (settings.keepalive != 0).then_some(settings.keepalive);
             peer
         });
+        let amnezia = config.amnezia.clone().map(|parameters| {
+            let secret = x25519_dalek::StaticSecret::from(*config.secret_key.expose_bytes());
+            Arc::new(Wire::new(
+                parameters,
+                x25519_dalek::PublicKey::from(&secret).as_bytes(),
+                config
+                    .peers
+                    .iter()
+                    .map(|peer| *peer.public_key.expose_bytes()),
+            ))
+        });
         let carrier = transport::Factory {
             ipv4: config.peers.iter().any(|p| p.endpoint.is_ipv4()),
             ipv6: config.peers.iter().any(|p| p.endpoint.is_ipv6()),
@@ -353,6 +365,7 @@ impl Client {
                 peer: config.peers[0].endpoint,
             }),
             reserved: config.reserved,
+            amnezia,
             outgoing: outgoing.clone(),
         };
         let mut device_limits = gotatun::device::DeviceLimits::mobile();

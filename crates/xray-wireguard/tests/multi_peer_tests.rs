@@ -46,6 +46,7 @@ async fn overlapping_peers_route_and_reject_authenticated_source_spoofing_in_bot
                 addresses: vec!["10.44.0.2".parse().unwrap(), "fd44::2".parse().unwrap()],
                 mtu: 1420,
                 reserved: None,
+                amnezia: None,
             },
             Some(protector.clone()),
         )
@@ -153,6 +154,7 @@ async fn unavailable_specific_peer_never_falls_back_to_broader_peer_and_budgets_
                     addresses: vec!["10.44.0.2".parse().unwrap()],
                     mtu: 1420,
                     reserved: None,
+                    amnezia: None,
                 },
                 None,
             )
@@ -400,6 +402,7 @@ async fn tcp_client(peer: &RawPeer) -> Client {
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
             reserved: None,
+            amnezia: None,
         },
         None,
     )
@@ -503,6 +506,7 @@ async fn a_client_without_a_session_stops_without_a_handshake() {
                 addresses: vec!["10.44.0.2".parse().unwrap()],
                 mtu: 1420,
                 reserved: None,
+                amnezia: None,
             },
             None,
         )

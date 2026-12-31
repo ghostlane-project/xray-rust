@@ -1719,10 +1719,34 @@
         "reserved",
         "domainStrategy",
         "noKernelTun",
-        "remoteDNS"
+        "remoteDNS",
+        "amnezia"
       ],
       "id": "WIREGUARD",
-      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. Chaining is unsupported."
+      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. amnezia makes the peers AmneziaWG servers (see its own entry); it is not Xray-core's. Chaining is unsupported."
+    },
+    {
+      "context": "$.outbounds[].settings.amnezia (wireguard)",
+      "fields": [
+        "jc",
+        "jmin",
+        "jmax",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5"
+      ],
+      "id": "WIREGUARD_AMNEZIA",
+      "notes": "AmneziaWG's client side, one set for every peer; not in Xray-core. Every field may be absent or null, and an object that changes nothing on the wire is plain WireGuard. jc, jmin, jmax and s1..s4 are numbers or decimal strings: jc junk packets, at most 128, of random bytes and a length from jmin up to and not including jmax (jmin when they are equal; at most 65507, jmin not above jmax), go ahead of every handshake initiation; s1..s4, at most 2048 each, are random bytes before an initiation, a response, a cookie reply and a transport message. h1..h4 are the message types of those four: a number, a decimal string, or from-to as a string, sent at random within and accepted anywhere in it; absent means 1..4, and no two may overlap. i1..i5 are signature packets sent in order before the junk, in AmneziaWG's notation: <b 0xHEX>, <c> (8-byte count of packets sent ahead), <t> (4-byte Unix time), <r N>, <rc N> (letters), <rd N> (digits), <dz N> (N zero bytes), <d> and <ds> (nothing); text outside tags is not read, and a packet is at most 65507 bytes. With a nonzero reserved only jc, jmin, jmax and i1..i5 are allowed."
     },
     {
       "context": "$.outbounds[].settings.peers[] (wireguard)",

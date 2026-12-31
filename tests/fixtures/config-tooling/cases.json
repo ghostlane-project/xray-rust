@@ -4269,6 +4269,28 @@
       "warningPath": "$.outbounds[0].settings.domainStrategy"
     },
     {
+      "name": "wireguard-amnezia",
+      "base": "wireguard",
+      "set": {
+        "/outbounds/0/settings/amnezia": {
+          "jc": 4,
+          "jmin": 40,
+          "jmax": 70,
+          "s1": 15,
+          "s2": 20,
+          "h1": "100000-200000",
+          "h2": "300000",
+          "h3": "400000",
+          "h4": "500000",
+          "i1": "<b 0xc700000001><r 16>"
+        }
+      },
+      "accepted": true,
+      "objects": {
+        "WIREGUARD_AMNEZIA": "/outbounds/0/settings/amnezia"
+      }
+    },
+    {
       "name": "quic-chrome-parrot-on",
       "base": "udp-hop-mask-261021",
       "set": {

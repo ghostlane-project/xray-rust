@@ -414,3 +414,123 @@ fn wireguard_takes_socket_options_and_udp_masks_from_streams() {
         );
     }
 }
+
+fn amnezia(value: Value) -> Value {
+    let mut config = example();
+    config["outbounds"][0]["settings"]["amnezia"] = value;
+    config
+}
+fn parsed_amnezia(config: &Value) -> Option<xray_proxy::wireguard::Amnezia> {
+    let parsed = parse_xray_json(&config.to_string()).unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let OutboundSettings::Wireguard(settings) = &parsed.config.outbounds[0].settings else {
+        panic!()
+    };
+    settings.amnezia.clone()
+}
+
+#[test]
+fn wireguard_amnezia_reads_numbers_decimal_strings_ranges_and_signatures() {
+    use xray_proxy::wireguard::{HeaderRange, MessageKind};
+    let parsed = parsed_amnezia(&amnezia(json!({
+        "jc": 4, "jmin": "40", "jmax": 70, "s1": 15, "s2": "20", "s3": 0, "s4": null,
+        "h1": "100000-200000", "h2": "300000", "h3": 400000, "h4": "500000",
+        "i1": "<b 0xc700000001><r 16>", "i2": "", "i3": null, "i5": "<t>"
+    })))
+    .unwrap();
+    assert_eq!(parsed.junk_count(), 4);
+    assert_eq!(parsed.padding(MessageKind::Initiation), 15);
+    assert_eq!(parsed.padding(MessageKind::Response), 20);
+    assert_eq!(parsed.padding(MessageKind::Transport), 0);
+    let header = |kind| parsed.header(kind);
+    let range = HeaderRange::parse("100000-200000").unwrap();
+    assert_eq!(header(MessageKind::Initiation), range);
+    assert_eq!(header(MessageKind::Response), HeaderRange::single(300_000));
+    assert_eq!(
+        header(MessageKind::CookieReply),
+        HeaderRange::single(400_000)
+    );
+    assert_eq!(header(MessageKind::Transport), HeaderRange::single(500_000));
+    assert_eq!(parsed.signatures().len(), 2);
+}
+
+#[test]
+fn wireguard_amnezia_that_changes_nothing_is_the_configuration_without_it() {
+    let plain = parse_xray_json(&example().to_string()).unwrap().config;
+    for value in [
+        Value::Null,
+        json!({}),
+        json!({"jc": 0, "jmin": 0, "jmax": 0, "s1": 0, "s2": 0, "s3": 0, "s4": 0,
+               "h1": 1, "h2": "2", "h3": "3-3", "h4": "4",
+               "i1": "", "i2": "", "i3": "", "i4": "", "i5": ""}),
+    ] {
+        let config = amnezia(value.clone());
+        assert_eq!(parsed_amnezia(&config), None, "{value}");
+        let parsed = parse_xray_json(&config.to_string()).unwrap().config;
+        assert_eq!(parsed, plain, "{value}");
+    }
+}
+
+#[test]
+fn wireguard_amnezia_refusals_name_the_field_and_say_why() {
+    for (value, field, words) in [
+        (json!([]), "", "object"),
+        (json!("jc=4"), "", "object"),
+        (json!({"jc": 129}), ".jc", "at most 128"),
+        (json!({"jc": -1}), ".jc", "whole number"),
+        (json!({"jc": 1.5}), ".jc", "whole number"),
+        (json!({"jc": ""}), ".jc", "whole number"),
+        (json!({"jc": "+4"}), ".jc", "whole number"),
+        (json!({"s4": true}), ".s4", "whole number"),
+        (json!({"s1": 2049}), ".s1", "at most 2048"),
+        (json!({"jmax": 65508}), ".jmax", "at most 65507"),
+        (json!({"jmin": 9, "jmax": 8}), ".jmin", "greater than jmax"),
+        (json!({"h1": "9-8"}), ".h1", "range"),
+        (json!({"h1": 4294967296u64}), ".h1", "range"),
+        (json!({"h2": []}), ".h2", "range"),
+        (json!({"h1": "10-20", "h2": "20-30"}), ".h2", "overlaps h1"),
+        (json!({"h1": "4"}), ".h4", "overlaps h1"),
+        (json!({"i1": 7}), ".i1", "text"),
+        (json!({"i2": "<b 0x1>"}), ".i2", "hex"),
+        (json!({"i3": "<wt 5>"}), ".i3", "unknown tag"),
+        (
+            json!({"headerProtectionKey": "x"}),
+            ".headerProtectionKey",
+            "unsupported field",
+        ),
+        (json!({"Jc": 4}), ".Jc", "unsupported field"),
+    ] {
+        let error = parse_xray_json(&amnezia(value.clone()).to_string()).unwrap_err();
+        let path = format!("$.outbounds[0].settings.amnezia{field}");
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|d| { d.path.as_deref() == Some(path.as_str()) && d.message.contains(words) }),
+            "{value}: {error:?}"
+        );
+    }
+}
+
+/// Padding and message types are written where `reserved` is; junk and
+/// signatures are datagrams of their own.
+#[test]
+fn wireguard_amnezia_with_reserved_takes_only_what_goes_ahead_of_a_handshake() {
+    let mut config = amnezia(json!({"jc": 3, "jmin": 10, "jmax": 20, "i1": "<r 8>"}));
+    config["outbounds"][0]["settings"]["reserved"] = json!([1, 2, 3]);
+    assert!(parsed_amnezia(&config).is_some());
+    for value in [json!({"s4": 1}), json!({"s1": 1}), json!({"h3": "77"})] {
+        config["outbounds"][0]["settings"]["amnezia"] = value.clone();
+        let error = parse_xray_json(&config.to_string()).unwrap_err();
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("cannot be used with reserved")),
+            "{value}: {error:?}"
+        );
+        config["outbounds"][0]["settings"]["reserved"] = json!([0, 0, 0]);
+        assert!(parsed_amnezia(&config).is_some(), "{value}");
+        config["outbounds"][0]["settings"]["reserved"] = json!([1, 2, 3]);
+    }
+}

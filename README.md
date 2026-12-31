@@ -32,8 +32,8 @@ core its apps run on: one Rust library, `ghostlane-core`, with two engines
 inside.
 
 - **A proxy core** for the ordinary protocols: VLESS with REALITY, Vision,
-  XHTTP and Mux, VMess AEAD, Trojan, AnyTLS, Shadowsocks, Hysteria 2 and
-  WireGuard.
+  XHTTP and Mux, VMess AEAD, Trojan, AnyTLS, Shadowsocks, Hysteria 2, TUIC,
+  WireGuard, AmneziaWG and MASQUE.
 - **An olcRTC client.** olcRTC is the project's transport, a tunnel inside a
   WebRTC video call. Its engine in Go is
   [ghostlane-project/olcrtc](https://github.com/ghostlane-project/olcrtc).

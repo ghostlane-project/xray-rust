@@ -1763,6 +1763,9 @@ pub struct WireguardOutboundSettings {
     /// sent, for every peer. An absent, empty or all-zero value is `None`;
     /// both send the zeros WireGuard puts there.
     pub reserved: Option<[u8; 3]>,
+    /// The `amnezia` object: AmneziaWG's parameters. An absent object, or one
+    /// that changes nothing on the wire, is `None`.
+    pub amnezia: Option<xray_proxy::wireguard::Amnezia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

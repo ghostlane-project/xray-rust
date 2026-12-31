@@ -1,6 +1,6 @@
 use crate::Error;
 use std::net::{IpAddr, SocketAddr};
-use xray_proxy::wireguard::{AllowedIp, KeyMaterial};
+use xray_proxy::wireguard::{AllowedIp, Amnezia, KeyMaterial};
 
 /// One device with 1..8 peers and at most one local address per IP family.
 /// PSK is optional.
@@ -15,6 +15,10 @@ pub struct Config {
     /// datagram received are cleared whether this is set or not, as Xray-core
     /// clears them. `None` and `Some([0; 3])` send the same bytes.
     pub reserved: Option<[u8; 3]>,
+    /// AmneziaWG's parameters, one set for every peer; `None` is WireGuard.
+    /// Padding and types of their own cannot be used with a nonzero
+    /// `reserved`: both are written where a message has its type.
+    pub amnezia: Option<Amnezia>,
 }
 #[derive(Clone, Debug)]
 pub struct PeerConfig {
@@ -40,6 +44,8 @@ impl Config {
                 .map(|p| p.allowed_ips.len())
                 .sum::<usize>()
                 > 256
+            || (self.reserved.is_some_and(|reserved| reserved != [0; 3])
+                && self.amnezia.as_ref().is_some_and(Amnezia::changes_messages))
         {
             return Err(Error::Configuration);
         }

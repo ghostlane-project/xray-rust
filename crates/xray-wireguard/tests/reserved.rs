@@ -72,6 +72,7 @@ async fn exchange(reserved: Option<[u8; 3]>) -> Vec<Vec<Vec<u8>>> {
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
             reserved,
+            amnezia: None,
         },
         None,
     )

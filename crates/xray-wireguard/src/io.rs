@@ -1,4 +1,6 @@
+use crate::amnezia::Wire;
 use crate::client::{Stop, IP_PACKET_QUEUE};
+use bytes::Buf;
 use ghostlane_atomic64::AtomicU64;
 use gotatun::{
     packet::{Ip, Packet, PacketBufPool},
@@ -6,7 +8,7 @@ use gotatun::{
     udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams},
 };
 use std::{
-    io,
+    io::{self, IoSlice},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,6 +16,7 @@ use std::{
     },
 };
 use tokio::{
+    io::Interest,
     net::UdpSocket,
     sync::{mpsc, watch, Notify},
 };
@@ -90,6 +93,8 @@ pub(crate) struct Factory {
     pub(crate) masks: Option<Masks>,
     /// Xray-core's `reserved`: bytes 1..3 of every datagram sent.
     pub(crate) reserved: Option<[u8; 3]>,
+    /// AmneziaWG over the engine's messages.
+    pub(crate) amnezia: Option<Arc<Wire>>,
     pub(crate) outgoing: Arc<Outgoing>,
 }
 /// A published carrier: a socket per enabled family, or one socket under
@@ -114,6 +119,7 @@ pub(crate) struct Udp {
     previous: Option<(Arc<Sockets>, tokio::time::Instant)>,
     stop: Stop,
     reserved: Option<[u8; 3]>,
+    amnezia: Option<Arc<Wire>>,
     outgoing: Arc<Outgoing>,
 }
 impl Factory {
@@ -213,6 +219,7 @@ impl UdpTransportFactory for Factory {
             previous: None,
             stop: self.stop.clone(),
             reserved: self.reserved,
+            amnezia: self.amnezia.clone(),
             outgoing: self.outgoing.clone(),
         };
         Ok((udp.clone(), udp))
@@ -239,6 +246,23 @@ impl UdpSend for Udp {
 }
 impl Udp {
     async fn send_datagram(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
+        let mut padding = 0;
+        if let Some(wire) = &self.amnezia {
+            // A handshake initiation: what goes ahead of it goes first. One of
+            // those that cannot be sent does not keep the handshake back.
+            if packet.len() == 148 && packet.first() == Some(&1) {
+                for ahead in wire.ahead_of_initiation() {
+                    let _ = self.transmit(&ahead, destination).await;
+                }
+            }
+            // With the messages left as they are, the engine reads its cookie
+            // replies itself and its MACs stand.
+            if wire.changes_messages() {
+                padding = wire.seal(&mut packet).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "not a WireGuard message")
+                })?;
+            }
+        }
         // Xray-core's `bind.Send` writes `reserved` over bytes 1..3 of every
         // datagram longer than three bytes, inside any mask, after the engine
         // computed mac1 over the zeros.
@@ -247,6 +271,16 @@ impl Udp {
                 bytes.copy_from_slice(&reserved);
             }
         }
+        if padding == 0 {
+            self.transmit(&packet, destination).await
+        } else {
+            self.transmit_padded(&mut packet, padding, destination)
+                .await
+        }
+    }
+
+    /// The published socket for `destination`, or the masked one.
+    async fn carrier_for(&self, destination: SocketAddr) -> io::Result<Carrier> {
         // The ready path must retain Tokio's cooperative scheduling budget.
         // Register a cancellation waiter only when sending actually blocks.
         tokio::task::consume_budget().await;
@@ -254,49 +288,104 @@ impl Udp {
             return Err(closed());
         }
         let sockets = self.carrier.borrow().as_ref().ok_or_else(closed)?.clone();
-        let socket = match &*sockets {
+        match &*sockets {
             Sockets::Plain(sockets) => sockets[usize::from(destination.is_ipv6())]
-                .as_ref()
+                .clone()
+                .map(Carrier::Plain)
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
                         "WireGuard endpoint family unavailable",
                     )
-                })?,
+                }),
             // The masks were opened for the one peer's endpoint, which the
             // masked socket reports every reply from.
             Sockets::Masked(socket) if socket.peer() == destination => {
+                Ok(Carrier::Masked(socket.clone()))
+            }
+            Sockets::Masked(_) => Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "WireGuard masks carry one peer",
+            )),
+        }
+    }
+
+    async fn transmit(&self, datagram: &[u8], destination: SocketAddr) -> io::Result<()> {
+        let socket = match self.carrier_for(destination).await? {
+            Carrier::Plain(socket) => socket,
+            Carrier::Masked(socket) => {
                 return tokio::select! { biased;
                     _ = self.stop.cancelled() => Err(closed()),
-                    result = socket.send(&packet) => result,
+                    result = socket.send(datagram) => result,
                 };
             }
-            Sockets::Masked(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "WireGuard masks carry one peer",
-                ))
-            }
         };
-        match socket.try_send_to(&packet, destination) {
-            Ok(n) if n == packet.len() => return Ok(()),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "short WireGuard datagram",
-                ))
-            }
+        match socket.try_send_to(datagram, destination) {
+            Ok(n) => return whole(n, datagram.len()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(closed()),
-            result = socket.send_to(&packet, destination) => {
-                if result? != packet.len() { return Err(io::Error::new(io::ErrorKind::WriteZero, "short WireGuard datagram")); }
-                Ok(())
+            result = socket.send_to(datagram, destination) => whole(result?, datagram.len()),
+        }
+    }
+
+    /// `packet` behind `padding` random bytes: the two are gathered by the
+    /// system, so the message is not moved.
+    async fn transmit_padded(
+        &self,
+        packet: &mut Packet,
+        padding: usize,
+        destination: SocketAddr,
+    ) -> io::Result<()> {
+        let wire = self.amnezia.as_ref().ok_or_else(closed)?;
+        let socket = match self.carrier_for(destination).await? {
+            Carrier::Plain(socket) => socket,
+            // The masks take one slice: the message makes room within its own
+            // buffer.
+            Carrier::Masked(_) => {
+                let length = packet.len();
+                let buffer = packet.buf_mut();
+                buffer.resize(length + padding, 0);
+                buffer.copy_within(..length, padding);
+                wire.with_padding(padding, |bytes| buffer[..padding].copy_from_slice(bytes));
+                return self.transmit(packet, destination).await;
+            }
+        };
+        let address = socket2::SockAddr::from(destination);
+        loop {
+            let sent = wire.with_padding(padding, |bytes| {
+                socket.try_io(Interest::WRITABLE, || {
+                    socket2::SockRef::from(&*socket)
+                        .send_to_vectored(&[IoSlice::new(bytes), IoSlice::new(packet)], &address)
+                })
+            });
+            match sent {
+                Ok(n) => return whole(n, padding + packet.len()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            tokio::select! { biased;
+                _ = self.stop.cancelled() => return Err(closed()),
+                ready = socket.writable() => ready?,
             }
         }
     }
+}
+/// A socket a datagram leaves by.
+enum Carrier {
+    Plain(Arc<UdpSocket>),
+    Masked(Arc<xray_transport::MaskedUdpSocket>),
+}
+fn whole(sent: usize, length: usize) -> io::Result<()> {
+    if sent != length {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short WireGuard datagram",
+        ));
+    }
+    Ok(())
 }
 /// How long a carrier that failed to receive is left alone before it is read
 /// again: as long as wireguard-go waits.
@@ -321,6 +410,38 @@ impl Udp {
 impl UdpRecv for Udp {
     type RecvManyBuf = ();
     async fn recv_from(&mut self, pool: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
+        loop {
+            let (mut packet, source) = self.recv_datagram(pool).await?;
+            match &self.amnezia {
+                Some(wire) if wire.changes_messages() => {
+                    // What is no message of this server's is read over: junk,
+                    // signatures, a stranger's datagrams.
+                    let Some(padding) = wire.open(&mut packet) else {
+                        continue;
+                    };
+                    packet.buf_mut().advance(padding);
+                }
+                // Xray-core's bind clears bytes 1..3 of every datagram longer
+                // than three bytes, `reserved` set or not, before WireGuard
+                // reads it: a peer may echo its client id there, and mac1
+                // covers those bytes.
+                _ => {
+                    if let Some(bytes) = packet.get_mut(1..4) {
+                        bytes.fill(0);
+                    }
+                }
+            }
+            return Ok((packet, source));
+        }
+    }
+}
+
+impl Udp {
+    /// The next datagram of the carrier, as it came.
+    async fn recv_datagram(
+        &mut self,
+        pool: &mut PacketBufPool,
+    ) -> io::Result<(Packet, SocketAddr)> {
         let mut packet = pool.get();
         let (n, source) = loop {
             // Observe each published socket set even if replacement raced with
@@ -389,12 +510,6 @@ impl UdpRecv for Udp {
             }
         };
         packet.truncate(n);
-        // Xray-core's bind clears bytes 1..3 of every datagram longer than
-        // three bytes, `reserved` set or not, before WireGuard reads it: a
-        // peer may echo its client id there, and mac1 covers those bytes.
-        if let Some(bytes) = packet.get_mut(1..4) {
-            bytes.fill(0);
-        }
         Ok((packet, source))
     }
 }
@@ -552,6 +667,7 @@ mod udp_ready_send_tests {
             previous: None,
             stop: Stop::new(),
             reserved: None,
+            amnezia: None,
             outgoing: Arc::default(),
         };
         (carrier, udp, local)
@@ -680,6 +796,7 @@ mod udp_receive_tests {
             carrier: watch::channel(None).0,
             masks: None,
             reserved: None,
+            amnezia: None,
             outgoing: Arc::default(),
         };
         let (_, receive) = factory
@@ -786,5 +903,81 @@ mod udp_receive_tests {
         let ended = receive.read_again(&io::ErrorKind::NetworkDown.into()).await;
         assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         assert!(started.elapsed() < RECEIVE_RETRY);
+    }
+}
+
+#[cfg(test)]
+mod amnezia_carrier_tests {
+    use super::*;
+    use std::time::Duration;
+    use xray_proxy::wireguard::{Amnezia, AmneziaFields};
+
+    /// A transport message of nine bytes' padding and type 700 leaves and
+    /// comes back the same by the system's gathering and through a masked
+    /// socket, which takes one slice; what is no message of the server's is
+    /// read over.
+    #[tokio::test]
+    async fn padded_messages_cross_plain_and_masked_sockets() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let parameters = Amnezia::new(AmneziaFields {
+                s: [None, None, None, Some(9)],
+                h: [None, None, None, Some("700")],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            for masked in [false, true] {
+                let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let peer = server.local_addr().unwrap();
+                let mut factory = Factory {
+                    ipv4: true,
+                    ipv6: false,
+                    protector: None,
+                    protection_failed: Arc::new(AtomicBool::new(false)),
+                    stop: Stop::new(),
+                    carrier: watch::channel(None).0,
+                    masks: masked.then(|| Masks {
+                        config: Arc::default(),
+                        peer,
+                    }),
+                    reserved: None,
+                    amnezia: Some(Arc::new(Wire::new(parameters.clone(), &[1; 32], [[2; 32]]))),
+                    outgoing: Arc::default(),
+                };
+                let (send, mut receive) = factory
+                    .bind(&UdpTransportFactoryParams {
+                        addr: None,
+                        port: 0,
+                        #[cfg(target_os = "linux")]
+                        fwmark: None,
+                    })
+                    .await
+                    .unwrap();
+                let mut message = [0xab; 1452];
+                message[..4].copy_from_slice(&[4, 0, 0, 0]);
+                send.send_to(
+                    Packet::from_bytes(bytes::BytesMut::from(&message[..])),
+                    peer,
+                )
+                .await
+                .unwrap();
+                let mut bytes = [0; 2048];
+                let (n, client) = server.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(n, 9 + message.len(), "masked: {masked}");
+                assert_eq!(bytes[9..13], 700u32.to_le_bytes());
+                assert_eq!(bytes[13..n], message[4..]);
+
+                // Junk of the server's, plain WireGuard, then the message.
+                server.send_to(&[7; 60], client).await.unwrap();
+                server.send_to(&message, client).await.unwrap();
+                server.send_to(&bytes[..n], client).await.unwrap();
+                let mut pool = PacketBufPool::new(1);
+                let (packet, source) = receive.recv_from(&mut pool).await.unwrap();
+                assert_eq!(&packet[..], &message[..]);
+                assert_eq!(source, peer);
+            }
+        })
+        .await
+        .unwrap();
     }
 }
