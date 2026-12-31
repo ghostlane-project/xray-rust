@@ -94,7 +94,7 @@ func TestRustConfigNamesNoCarrierFieldUnasked(t *testing.T) {
 			t.Errorf("an unset %s is written: %v", k, got[k])
 		}
 	}
-	names := []string{targetMTSFake, targetVKFake, targetFakeRoom, targetDionFake}
+	names := []string{targetMTSFake, targetVKFake, targetFakeRoom, targetDionFake, targetTelemostFake}
 	for i, a := range names {
 		for _, b := range names[i+1:] {
 			if a == b {

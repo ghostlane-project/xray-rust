@@ -29,9 +29,29 @@ olc_overlay_files() {
 	(cd "$OLC_OVERLAY" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
 }
 
-# olc_prepare <dir>: <dir> becomes the engine at OLC_PIN, clean, plus the overlay.
+# olc_engine_copy <dir>: <dir> becomes a copy of the engine tree at
+# OLC_ENGINE_DIR, as it stands, committed so that olc_guard holds it unchanged.
+olc_engine_copy() {
+	local dir=$1
+	[ -f "$OLC_ENGINE_DIR/go.mod" ] || olc_die "OLC_ENGINE_DIR holds no engine: $OLC_ENGINE_DIR"
+	rm -rf "$dir"
+	mkdir -p "$dir"
+	tar -C "$OLC_ENGINE_DIR" --exclude=./.git -cf - . | tar -C "$dir" -xf -
+	git -C "$dir" init -q
+	git -C "$dir" add -A
+	git -C "$dir" -c user.name=olc -c user.email=olc@example.com -c commit.gpgsign=false \
+		commit -q -m "the engine at OLC_ENGINE_DIR"
+}
+
+# olc_prepare <dir>: <dir> becomes the engine at OLC_PIN (or the tree at
+# OLC_ENGINE_DIR), clean, plus the overlay.
 olc_prepare() {
 	local dir=$1 f
+	if [ -n "${OLC_ENGINE_DIR:-}" ]; then
+		olc_engine_copy "$dir"
+		olc_overlay "$dir"
+		return
+	fi
 	mkdir -p "$dir"
 	if [ ! -d "$dir/.git" ]; then
 		git -C "$dir" init -q
@@ -44,6 +64,12 @@ olc_prepare() {
 	git -C "$dir" reset -q --hard "$OLC_PIN"
 	git -C "$dir" clean -q -fdx
 	[ "$(git -C "$dir" rev-parse HEAD)" = "$OLC_PIN" ] || olc_die "checkout is not at $OLC_PIN"
+	olc_overlay "$dir"
+}
+
+# olc_overlay <dir>: the overlay copied into the engine checkout at <dir>.
+olc_overlay() {
+	local dir=$1 f
 	grep -qx "module $OLC_MODULE" "$dir/go.mod" || olc_die "go.mod does not name $OLC_MODULE"
 	while read -r f; do
 		[ ! -e "$dir/$f" ] || olc_die "overlay file $f would replace the engine's own"
@@ -186,7 +212,7 @@ def main():
     engine = cfg.get("engine") or ""
     room = {
         "provider": cfg.get("provider") or "none",
-        "transport": cfg.get("transport") or ("vp8channel" if engine in ("vkcalls", "mtslink", "dion") else "datachannel"),
+        "transport": cfg.get("transport") or ("vp8channel" if engine in ("vkcalls", "mtslink", "dion", "telemost") else "datachannel"),
         "rooms": [cfg["url"]] + list(cfg.get("rooms") or []),
         "key": cfg["key"],
     }
