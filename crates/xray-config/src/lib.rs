@@ -23,9 +23,9 @@ pub use model::ProcessImage;
 pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     legacy_mux_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
-    ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption, DnsConfig,
-    DnsFakeIpConfig, DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter,
-    DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings,
+    AnytlsOutboundSettings, ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption,
+    DnsConfig, DnsFakeIpConfig, DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget,
+    DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings,
     DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint, DnsServerTransport,
     DomainHostIndex, DomainMatcher, DomainMatcherSet, DomainNameMode, DomainStrategy,
     FragmentPackets, FragmentRange, FreedomBlockDelay, FreedomFinalReply, FreedomFinalRule,

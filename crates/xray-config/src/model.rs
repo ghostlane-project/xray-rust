@@ -1454,6 +1454,7 @@ pub enum OutboundProtocol {
     Dns,
     Vless,
     Trojan,
+    Anytls,
     Vmess,
     Shadowsocks2022,
     Hysteria,
@@ -1471,6 +1472,7 @@ pub enum OutboundSettings {
     Dns(DnsOutboundSettings),
     Vless(VlessOutboundSettings),
     Trojan(TrojanOutboundSettings),
+    Anytls(AnytlsOutboundSettings),
     Vmess(VmessOutboundSettings),
     Shadowsocks2022(Shadowsocks2022OutboundSettings),
     Hysteria(HysteriaOutboundSettings),
@@ -1490,6 +1492,7 @@ impl OutboundSettings {
             Self::Vless(_) => OutboundProtocol::Vless,
             Self::Vmess(_) => OutboundProtocol::Vmess,
             Self::Trojan(_) => OutboundProtocol::Trojan,
+            Self::Anytls(_) => OutboundProtocol::Anytls,
             Self::Shadowsocks2022(_) => OutboundProtocol::Shadowsocks2022,
             Self::Hysteria(_) => OutboundProtocol::Hysteria,
             Self::Wireguard(_) => OutboundProtocol::Wireguard,
@@ -2044,6 +2047,37 @@ impl fmt::Debug for TrojanOutboundSettings {
             .field("port", &self.port)
             .field("password", &"<redacted>")
             .field("level", &self.level)
+            .finish()
+    }
+}
+
+/// `anytls` outbound settings: one AnyTLS server, reached over TLS or
+/// REALITY.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnytlsOutboundSettings {
+    pub server: TargetAddr,
+    pub port: u16,
+    pub password: zeroize::Zeroizing<String>,
+    /// `idleSessionCheckInterval`, in seconds.
+    pub idle_session_check_interval: u32,
+    /// `idleSessionTimeout`, in seconds.
+    pub idle_session_timeout: u32,
+    /// `minIdleSession`: the newest idle sessions that are never closed.
+    pub min_idle_session: u32,
+}
+
+impl fmt::Debug for AnytlsOutboundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnytlsOutboundSettings")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .field(
+                "idle_session_check_interval",
+                &self.idle_session_check_interval,
+            )
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .field("min_idle_session", &self.min_idle_session)
             .finish()
     }
 }

@@ -16,6 +16,8 @@ pub(crate) use blackhole::{
 mod encryption;
 mod trojan;
 pub use trojan::TrojanOutbound;
+mod anytls;
+pub use anytls::AnytlsOutbound;
 mod socks;
 pub use socks::SocksOutbound;
 mod http;
@@ -461,6 +463,7 @@ pub enum TcpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
     Trojan(TrojanOutbound),
+    Anytls(AnytlsOutbound),
     Socks(SocksOutbound),
     Http(HttpOutbound),
     Vmess(VmessOutbound),
@@ -487,6 +490,7 @@ pub enum UdpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
     Trojan(TrojanOutbound),
+    Anytls(AnytlsOutbound),
     Socks(SocksOutbound),
     Vmess(VmessOutbound),
     Shadowsocks2022(Shadowsocks2022Outbound),
@@ -515,6 +519,7 @@ impl UdpOutbound {
         match self {
             Self::Vless(vless) => Some(vless.carrier()),
             Self::Trojan(trojan) => Some(trojan.carrier()),
+            Self::Anytls(anytls) => Some(anytls.carrier()),
             Self::Vmess(vmess) => Some(vmess.carrier()),
             Self::Shadowsocks2022(shadowsocks) => Some(shadowsocks.carrier()),
             Self::Socks(socks) => Some(socks.carrier()),
@@ -593,7 +598,7 @@ impl UdpOutbound {
             Self::Trojan(trojan) => trojan.udp_full_cone(target),
             Self::Vmess(vmess) => vmess.udp_full_cone(target),
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.udp_full_cone(target),
-            Self::Socks(_) | Self::Hysteria(_) => true,
+            Self::Socks(_) | Self::Hysteria(_) | Self::Anytls(_) => true,
             // A connected socket in the stack, to one peer.
             Self::Wireguard(_) | Self::Masque(_) => false,
             Self::Chained { outbound, .. } => outbound.full_cone(target),
@@ -1534,6 +1539,8 @@ impl TcpOutbound {
     fn pools_tcp_flows(&self) -> bool {
         match self.primary() {
             Self::Vless(vless) => vless.pools_tcp_flows(),
+            // Its sessions serve one flow after another.
+            Self::Anytls(_) => true,
             Self::Trojan(trojan) => trojan.pools_tcp_flows(),
             Self::Vmess(vmess) => vmess.pools_tcp_flows(),
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.pools_tcp_flows(),
@@ -1548,6 +1555,7 @@ impl TcpOutbound {
         match self.primary() {
             Self::Vless(vless) => Some(vless.carrier()),
             Self::Trojan(trojan) => Some(trojan.carrier()),
+            Self::Anytls(anytls) => Some(anytls.carrier()),
             Self::Vmess(vmess) => Some(vmess.carrier()),
             Self::Shadowsocks2022(shadowsocks) => Some(shadowsocks.carrier()),
             Self::Socks(socks) => Some(socks.carrier()),
@@ -1662,6 +1670,7 @@ impl TcpOutbound {
             Self::Vless(_)
             | Self::Vmess(_)
             | Self::Trojan(_)
+            | Self::Anytls(_)
             | Self::Socks(_)
             | Self::Http(_)
             | Self::Shadowsocks2022(_)
@@ -1765,6 +1774,15 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
             TcpOutbound::Hysteria(_) => Err(TransportError::ChainedOutbound(
                 "Hysteria chaining is unsupported".into(),
             )),
+            TcpOutbound::Anytls(outbound) => outbound
+                .open_resolved(
+                    original_target,
+                    &self.server_candidates,
+                    &self.download,
+                    dialer,
+                )
+                .await
+                .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
             TcpOutbound::Trojan(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1859,6 +1877,11 @@ fn prepare_outbound_proxy_dialer<'a>(
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            TcpOutbound::Anytls(outbound) if requires_local_resolution => outbound
+                .carrier()
+                .resolve_server(dns_resolver, &transport_dialer)
+                .await?
+                .into_boxed_slice(),
             TcpOutbound::Socks(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
@@ -1880,6 +1903,7 @@ fn prepare_outbound_proxy_dialer<'a>(
                 .await?
                 .into_boxed_slice(),
             TcpOutbound::Trojan(_) => Box::default(),
+            TcpOutbound::Anytls(_) => Box::default(),
             TcpOutbound::Socks(_) => Box::default(),
             TcpOutbound::Http(_) => Box::default(),
             TcpOutbound::Vmess(_) => Box::default(),
@@ -1935,6 +1959,7 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
     match proxy.primary() {
         TcpOutbound::Vless(_)
         | TcpOutbound::Trojan(_)
+        | TcpOutbound::Anytls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)
@@ -1961,6 +1986,7 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedOutboundError {
     Trojan(xray_proxy::trojan::WireError),
+    Anytls(xray_proxy::anytls::WireError),
     NoSupportedOutbound,
     UnsupportedOutboundNetwork,
     UnsupportedOutboundSecurity,
@@ -1979,6 +2005,7 @@ impl CachedOutboundError {
     fn from_core_error(error: CoreError) -> Self {
         match error {
             CoreError::Trojan(error) => Self::Trojan(error),
+            CoreError::Anytls(error) => Self::Anytls(error),
             CoreError::NoSupportedOutbound => Self::NoSupportedOutbound,
             CoreError::UnsupportedOutboundNetwork => Self::UnsupportedOutboundNetwork,
             CoreError::UnsupportedOutboundSecurity => Self::UnsupportedOutboundSecurity,
@@ -2004,6 +2031,7 @@ impl CachedOutboundError {
     fn into_core_error(self) -> CoreError {
         match self {
             Self::Trojan(error) => CoreError::Trojan(error),
+            Self::Anytls(error) => CoreError::Anytls(error),
             Self::NoSupportedOutbound => CoreError::NoSupportedOutbound,
             Self::UnsupportedOutboundNetwork => CoreError::UnsupportedOutboundNetwork,
             Self::UnsupportedOutboundSecurity => CoreError::UnsupportedOutboundSecurity,
@@ -2033,6 +2061,7 @@ struct CachedOutboundEntry {
     dns: OnceLock<Result<DnsOutbound, CachedOutboundError>>,
     vless: OnceLock<Result<VlessTcpOutbound, CachedOutboundError>>,
     trojan: OnceLock<Result<TrojanOutbound, CachedOutboundError>>,
+    anytls: OnceLock<Result<AnytlsOutbound, CachedOutboundError>>,
     vmess: OnceLock<Result<VmessOutbound, CachedOutboundError>>,
     shadowsocks: OnceLock<Result<Shadowsocks2022Outbound, CachedOutboundError>>,
     hysteria: OnceLock<Result<HysteriaOutbound, CachedOutboundError>>,
@@ -2058,6 +2087,7 @@ pub enum OutboundNodeKind {
     Freedom,
     Vless,
     Trojan,
+    Anytls,
     Vmess,
     Shadowsocks2022,
     Dns,
@@ -2273,6 +2303,7 @@ impl OutboundGraph {
                     OutboundSettings::Freedom(_) => OutboundNodeKind::Freedom,
                     OutboundSettings::Vless(_) => OutboundNodeKind::Vless,
                     OutboundSettings::Trojan(_) => OutboundNodeKind::Trojan,
+                    OutboundSettings::Anytls(_) => OutboundNodeKind::Anytls,
                     OutboundSettings::Vmess(_) => OutboundNodeKind::Vmess,
                     OutboundSettings::Shadowsocks2022(_) => OutboundNodeKind::Shadowsocks2022,
                     OutboundSettings::Hysteria(_) => OutboundNodeKind::Hysteria,
@@ -4776,6 +4807,32 @@ impl OutboundFactory {
         }
         result
     }
+    fn cached_anytls_outbound(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<AnytlsOutbound, CachedOutboundError> {
+        if self.sessions_closed.load(Ordering::Acquire) {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        let configured = self
+            .graph
+            .configured_outbound(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        let result = self
+            .entry(node)?
+            .anytls
+            .get_or_init(|| {
+                AnytlsOutbound::new(configured).map_err(CachedOutboundError::from_core_error)
+            })
+            .clone();
+        if self.sessions_closed.load(Ordering::Acquire) {
+            if let Ok(outbound) = &result {
+                outbound.close();
+            }
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        result
+    }
 
     fn cached_vmess_outbound(
         &self,
@@ -4928,6 +4985,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.trojan.get() {
                 outbound.close();
             }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
+                outbound.close();
+            }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
                 outbound.close();
             }
@@ -4952,6 +5012,9 @@ impl OutboundFactory {
                 outbound.join().await;
             }
             if let Some(Ok(outbound)) = entry.trojan.get() {
+                outbound.join().await;
+            }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
                 outbound.join().await;
             }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
@@ -4990,6 +5053,9 @@ impl OutboundFactory {
                 outbound.network_changed();
             }
             if let Some(Ok(outbound)) = entry.trojan.get() {
+                outbound.network_changed();
+            }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
                 outbound.network_changed();
             }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
@@ -5064,6 +5130,9 @@ impl OutboundFactory {
             }
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(TcpOutbound::Trojan)
+            }
+            OutboundSettings::Anytls(_) => {
+                self.cached_anytls_outbound(node).map(TcpOutbound::Anytls)
             }
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(TcpOutbound::Vmess),
             OutboundSettings::Shadowsocks2022(_) => self
@@ -5169,6 +5238,9 @@ impl OutboundFactory {
             }
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(UdpOutbound::Trojan)
+            }
+            OutboundSettings::Anytls(_) => {
+                self.cached_anytls_outbound(node).map(UdpOutbound::Anytls)
             }
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(UdpOutbound::Vmess),
             OutboundSettings::Shadowsocks2022(_) => self
@@ -5289,6 +5361,7 @@ impl OutboundFactory {
             | OutboundSettings::Vless(_)
             | OutboundSettings::Hysteria(_)
             | OutboundSettings::Trojan(_)
+            | OutboundSettings::Anytls(_)
             | OutboundSettings::Vmess(_)
             | OutboundSettings::Shadowsocks2022(_)
             | OutboundSettings::Wireguard(_)
@@ -5334,6 +5407,7 @@ fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreErro
         }
         OutboundSettings::Masque(_) => MasqueOutbound::new(outbound).map(TcpOutbound::Masque),
         OutboundSettings::Trojan(_) => TrojanOutbound::new(outbound).map(TcpOutbound::Trojan),
+        OutboundSettings::Anytls(_) => AnytlsOutbound::new(outbound).map(TcpOutbound::Anytls),
         OutboundSettings::Vmess(_) => VmessOutbound::new(outbound).map(TcpOutbound::Vmess),
         OutboundSettings::Shadowsocks2022(_) => {
             Shadowsocks2022Outbound::new(outbound).map(TcpOutbound::Shadowsocks2022)
@@ -5366,6 +5440,7 @@ fn build_udp_outbound(outbound: &OutboundConfig) -> Result<UdpOutbound, CoreErro
         }
         OutboundSettings::Masque(_) => MasqueOutbound::new(outbound).map(UdpOutbound::Masque),
         OutboundSettings::Trojan(_) => TrojanOutbound::new(outbound).map(UdpOutbound::Trojan),
+        OutboundSettings::Anytls(_) => AnytlsOutbound::new(outbound).map(UdpOutbound::Anytls),
         OutboundSettings::Vmess(_) => VmessOutbound::new(outbound).map(UdpOutbound::Vmess),
         OutboundSettings::Shadowsocks2022(_) => {
             Shadowsocks2022Outbound::new(outbound).map(UdpOutbound::Shadowsocks2022)
@@ -5823,6 +5898,13 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
         _ => ResolvedDownload::default(),
     };
     match outbound {
+        TcpOutbound::Anytls(outbound) => {
+            if requires_local_resolution {
+                Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
+            } else {
+                Box::pin(outbound.open_resolved(target, &[], &download, transport_dialer)).await
+            }
+        }
         TcpOutbound::Trojan(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await

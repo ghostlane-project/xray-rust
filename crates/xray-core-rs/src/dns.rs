@@ -550,6 +550,7 @@ impl RoutedDnsQueryTransport {
                 .await?
             }
             outbound @ (TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
@@ -578,6 +579,7 @@ impl RoutedDnsQueryTransport {
                     outbound.primary(),
                     TcpOutbound::Vless(_)
                         | TcpOutbound::Trojan(_)
+                        | TcpOutbound::Anytls(_)
                         | TcpOutbound::Socks(_)
                         | TcpOutbound::Http(_)
                         | TcpOutbound::Vmess(_)

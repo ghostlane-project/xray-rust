@@ -1883,6 +1883,7 @@ impl Parser<'_> {
         let server = match settings {
             OutboundSettings::Vless(vless) => Some((&vless.server, vless.port)),
             OutboundSettings::Trojan(trojan) => Some((&trojan.server, trojan.port)),
+            OutboundSettings::Anytls(anytls) => Some((&anytls.server, anytls.port)),
             OutboundSettings::Vmess(vmess) => Some((&vmess.server, vmess.port)),
             OutboundSettings::Hysteria(hysteria) => Some((&hysteria.server, hysteria.port)),
             OutboundSettings::Masque(masque) => Some((&masque.server, masque.port)),
