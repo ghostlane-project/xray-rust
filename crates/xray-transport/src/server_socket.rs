@@ -122,6 +122,7 @@ impl Bulk {
 
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
+        lab_clamp(socket);
         let now = Instant::now();
         let since = std::mem::replace(&mut self.since, now);
         if self.rests_until.is_some_and(|until| now < until) {
@@ -169,6 +170,33 @@ impl Bulk {
         if mark != self.mark && set_int(fd, libc::SOL_SOCKET, libc::SO_RCVLOWAT, least).is_ok() {
             self.mark = mark;
         }
+    }
+}
+
+/// Lab only: GL_CLAMP=<bytes> holds the window of a near server to that.
+fn lab_clamp(socket: &TcpStream) {
+    static CLAMP: OnceLock<i32> = OnceLock::new();
+    static NEAR: OnceLock<u32> = OnceLock::new();
+    let clamp = *CLAMP.get_or_init(|| std::env::var("GL_CLAMP").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let near = *NEAR.get_or_init(|| std::env::var("GL_NEAR").ok().and_then(|v| v.parse().ok()).unwrap_or(500));
+    if clamp == 0 {
+        return;
+    }
+    let fd = socket.as_raw_fd();
+    let mut info = [0u8; 152];
+    let mut length = info.len() as libc::socklen_t;
+    // SAFETY: lab only; a local buffer and its length.
+    let result = unsafe {
+        libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut length)
+    };
+    if result != 0 || length < 152 {
+        return;
+    }
+    let min_rtt = u32::from_ne_bytes([info[148], info[149], info[150], info[151]]);
+    static SAID: OnceLock<()> = OnceLock::new();
+    SAID.get_or_init(|| eprintln!("lab: min rtt {min_rtt} us, clamp {clamp}"));
+    if min_rtt < near {
+        let _ = set_int(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp);
     }
 }
 
