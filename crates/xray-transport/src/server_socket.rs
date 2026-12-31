@@ -89,6 +89,8 @@ struct Bulk {
     /// Lab: the socket is read by the clock, and what it gave since it was last found empty.
     polled: bool,
     since_empty: usize,
+    /// Lab: the most the socket held.
+    most: usize,
 }
 
 /// Lab: a wait of some microseconds.
@@ -243,6 +245,12 @@ impl BulkReads {
         }
     }
 
+    /// Lab: whether what the socket holds is left there for now, so that the window stays closed
+    /// while the server gathers.
+    fn leaves(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
+        self.bulk.as_mut().is_some_and(|bulk| bulk.leaves(socket, cx))
+    }
+
     /// Lab: whether the reader has to wait whatever the socket holds.
     fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
         self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(socket, cx))
@@ -266,6 +274,7 @@ impl Bulk {
             shut: false,
             polled: false,
             since_empty: 0,
+            most: 0,
         }
     }
 
@@ -295,6 +304,41 @@ impl Bulk {
             }
             near
         })
+    }
+
+    /// Lab: see [`BulkReads::leaves`].
+    fn leaves(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
+        if crate::lab_knob!("GL_PAUSE", 0) != 5 || self.near != Some(true) || self.waiting {
+            return false;
+        }
+        let now = Instant::now();
+        if now - self.since > Duration::from_millis(crate::lab_knob!("GL_STALE", 8) as u64) {
+            return false;
+        }
+        let mut holds: libc::c_int = 0;
+        // SAFETY: lab only; a local value.
+        if unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut holds) } != 0 {
+            return false;
+        }
+        let holds = holds as usize;
+        self.most = self.most.max(holds);
+        if holds >= self.most * crate::lab_knob!("GL_PCT", 50) / 100 {
+            self.graced = false;
+            return false;
+        }
+        // The pause is over, and no more has come: all of it is read, and the next wait is a plain one.
+        if self.graced {
+            if holds == 0 {
+                self.graced = false;
+            }
+            return false;
+        }
+        let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
+        let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+        alarm.as_mut().reset(now + rest);
+        self.pausing = alarm.as_mut().poll(cx).is_pending();
+        self.graced = self.pausing;
+        self.pausing
     }
 
     /// Lab: whether a pause is on, which ends with the alarm.
@@ -356,7 +400,7 @@ impl Bulk {
             if !tokio::task::coop::has_budget_remaining() || now - self.since > Duration::from_millis(crate::lab_knob!("GL_STALE", 8) as u64) {
                 return;
             }
-            if crate::lab_knob!("GL_PAUSE", 0) == 3 {
+            if matches!(crate::lab_knob!("GL_PAUSE", 0), 3 | 5) {
                 return;
             }
             if crate::lab_knob!("GL_PAUSE", 0) == 4 {
@@ -513,7 +557,7 @@ impl AsyncRead for ServerSocket {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.reads.pauses(&this.socket, cx) {
+        if this.reads.pauses(&this.socket, cx) || this.reads.leaves(&this.socket, cx) {
             return Poll::Pending;
         }
         let held = output.filled().len();
