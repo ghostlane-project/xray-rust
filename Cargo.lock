@@ -1365,6 +1365,7 @@ name = "ghostlane-engine"
 version = "0.12.0"
 dependencies = [
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "olc-ffi",

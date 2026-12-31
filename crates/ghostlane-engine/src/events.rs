@@ -210,6 +210,16 @@ events! {
         interface: String,
     }
 
+    /// The session's tunnel is taken, or gone. Taken, what the programs of
+    /// the machine send into it is carried; gone, the engine waits for another
+    /// interface of the name. The first is printed after `ready`.
+    Tunnel = "tunnel" {
+        /// The interface's name.
+        interface: String,
+        /// Whether the engine has it.
+        taken: bool,
+    }
+
     /// The session is accepted with a remark: a finding of the config parser
     /// that is not an error.
     Warning = "warning" {
