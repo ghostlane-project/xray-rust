@@ -546,7 +546,11 @@ fn send_buffers_smaller_than_a_frame_are_refused() {
 #[tokio::test(start_paused = true)]
 async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
     watchdog();
-    let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
+    let (s, _d, mut raw) = client(Config::client_data(
+        HostClass::Constrained,
+        VP8CHANNEL_MAX_PAYLOAD,
+        true,
+    ));
     let mut st = s.open_stream().await.unwrap();
     assert_eq!(raw.next().await, Some((Cmd::Syn, 3, vec![])));
     let frame = vec![7u8; 32 << 10];
@@ -577,7 +581,11 @@ async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
 #[tokio::test(start_paused = true)]
 async fn a_stream_dropped_with_its_update_waiting_leaves_its_place_clean() {
     watchdog();
-    let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
+    let (s, _d, mut raw) = client(Config::client_data(
+        HostClass::Constrained,
+        VP8CHANNEL_MAX_PAYLOAD,
+        true,
+    ));
     let mut up = s.open_stream().await.unwrap();
     let mut down = s.open_stream().await.unwrap();
     assert_eq!(raw.next().await, Some((Cmd::Syn, 3, vec![])));
@@ -641,7 +649,11 @@ async fn a_stream_dropped_with_its_update_waiting_leaves_its_place_clean() {
 #[tokio::test(start_paused = true)]
 async fn the_updates_go_on_after_our_fin_and_stop_with_the_peers() {
     watchdog();
-    let (s, _d, mut raw) = client(Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true));
+    let (s, _d, mut raw) = client(Config::client_data(
+        HostClass::Constrained,
+        VP8CHANNEL_MAX_PAYLOAD,
+        true,
+    ));
     let mut st = s.open_stream().await.unwrap();
     st.write_all(b"?").await.unwrap();
     st.shutdown().await.unwrap();
@@ -707,19 +719,19 @@ async fn carry(
     }
 }
 
-/// What one download carries, in Mbit/s, to the shipped client over a path of
-/// 28 Mbit/s down, `up` Mbit/s up and a round trip of `trip`, beside as many
-/// uploads that never pause.
-async fn one_download(trip: Duration, up: f64, uploads: usize) -> f64 {
+/// What one download carries, in Mbit/s, to the shipped client on such a
+/// machine over a path of 28 Mbit/s down, `up` Mbit/s up and a round trip of
+/// `trip`, beside as many uploads that never pause.
+async fn one_download(host: HostClass, trip: Duration, up: f64, uploads: usize) -> f64 {
     const SIZE: usize = 12 << 20;
     let (a, near) = tokio::io::duplex(64 << 10);
     let (b, far) = tokio::io::duplex(64 << 10);
     let ((near_r, near_w), (far_r, far_w)) = (tokio::io::split(near), tokio::io::split(far));
     tokio::spawn(carry(near_r, far_w, up, trip / 2));
     tokio::spawn(carry(far_r, near_w, 28.0, trip / 2));
-    let phone = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+    let near = Config::client_data(host, VP8CHANNEL_MAX_PAYLOAD, true);
     let exit = Config::data(HostClass::Server, VP8CHANNEL_MAX_PAYLOAD, true);
-    let (client, d) = Session::client(a, phone).unwrap();
+    let (client, d) = Session::client(a, near).unwrap();
     tokio::spawn(d);
     let (server, d) = Session::server(b, exit).unwrap();
     tokio::spawn(d);
@@ -775,9 +787,20 @@ async fn one_download(trip: Duration, up: f64, uploads: usize) -> f64 {
 async fn one_download_has_the_whole_of_its_window_under_way() {
     watchdog();
     for (trip, least) in [(130, 25.0), (190, 18.0), (470, 7.5)] {
-        let got = one_download(Duration::from_millis(trip), 28.0, 0).await;
+        let trip_of = Duration::from_millis(trip);
+        let got = one_download(HostClass::Constrained, trip_of, 28.0, 0).await;
         assert!(got > least, "{trip} ms away: {got:.1} Mbit/s");
     }
+}
+
+/// A computer has the room in full at that distance too: with a phone's
+/// window one download had 6 of the 23 Mbit/s of a real room half a second
+/// away.
+#[tokio::test(start_paused = true)]
+async fn one_download_to_a_computer_fills_a_far_room() {
+    watchdog();
+    let got = one_download(HostClass::Server, Duration::from_millis(470), 28.0, 0).await;
+    assert!(got > 26.0, "{got:.1} Mbit/s");
 }
 
 /// Beside uploads on a slow uplink an update waits for the frame on its way
@@ -788,7 +811,8 @@ async fn one_download_has_the_whole_of_its_window_under_way() {
 async fn a_download_does_not_wait_for_the_uploads_beside_it() {
     watchdog();
     for (up, uploads, least) in [(2.0, 1, 7.5), (2.0, 4, 7.5), (28.0, 4, 25.0)] {
-        let got = one_download(Duration::from_millis(100), up, uploads).await;
+        let trip = Duration::from_millis(100);
+        let got = one_download(HostClass::Constrained, trip, up, uploads).await;
         assert!(got > least, "{uploads} uploads at {up}: {got:.1} Mbit/s");
     }
 }

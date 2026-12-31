@@ -19,7 +19,8 @@
 //! 2.4 to 24 KB (`vendor/str0m-0.25.0/XRAY-PATCH.md`, the answer to a NACK),
 //! and stays so while the stream lives.
 
-use ghostlane_runtime::ByteBudgetSettings;
+use ghostlane_runtime::{ByteBudgetSettings, MemoryClass};
+use olc_smux::HostClass;
 
 use crate::copy::{COPY_BUFFER, POOL_KEEP};
 use crate::dns::{MAX_IN_FLIGHT, MAX_MESSAGE};
@@ -46,14 +47,29 @@ pub struct Row {
 /// the 64 of S1 as the peak).
 pub const BURST_CONNECTIONS: usize = 64;
 
-/// The client's rows, on the process's byte budget as it is now.
-pub fn budget() -> Vec<Row> {
-    budget_with(ghostlane_runtime::byte_budget())
+/// Whose windows a room's client takes: a phone's where memory is short, and
+/// a server's on a computer, as the Go client does there. They hold what a
+/// room half a second away has under way at its full rate.
+#[must_use]
+pub fn host_class() -> HostClass {
+    host_class_for(ghostlane_runtime::memory_class())
 }
 
-/// The client's rows on a byte budget of `bytes`.
-pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
-    let smux = olc_smux::Config::client_data(DATACHANNEL.max_payload_size, false);
+const fn host_class_for(class: MemoryClass) -> HostClass {
+    match class {
+        MemoryClass::Constrained => HostClass::Constrained,
+        MemoryClass::Standard => HostClass::Server,
+    }
+}
+
+/// The client's rows, on the process's byte budget as it is now.
+pub fn budget() -> Vec<Row> {
+    budget_with(ghostlane_runtime::byte_budget(), host_class())
+}
+
+/// The client's rows on a byte budget of `bytes` and with `host`'s windows.
+pub fn budget_with(bytes: ByteBudgetSettings, host: HostClass) -> Vec<Row> {
+    let smux = olc_smux::Config::client_data(host, DATACHANNEL.max_payload_size, false);
     let inbound = olc_muxconn::conn::inbound_capacity(DATACHANNEL.max_record_plaintext());
     let copy_floor = bytes.floor.min(COPY_BUFFER);
     let socks = |moving: usize| {
@@ -1135,7 +1151,7 @@ mod tests {
     #[test]
     fn the_jitsi_bosh_row_follows_the_constants() {
         use olc_jitsi::xmpp::bosh::{INBOX_BYTES, REPLY_LIMIT};
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let bosh = rows
             .iter()
             .find(|r| r.layer.starts_with("Jitsi BOSH"))
@@ -1154,7 +1170,7 @@ mod tests {
     #[test]
     fn the_jitsi_occupants_row_follows_the_constants() {
         use olc_jitsi::xmpp::conn::{MAX_IQ_WAITERS, MAX_NICK, MAX_OCCUPANTS};
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let row = rows
             .iter()
             .find(|r| r.layer.starts_with("Jitsi occupants"))
@@ -1164,9 +1180,27 @@ mod tests {
         assert!(row.formula.contains("MAX_NICK (64)"), "{}", row.formula);
     }
 
+    /// A phone's windows are what its budget is counted on; a computer has
+    /// the memory for a server's.
+    #[test]
+    fn a_phone_and_a_computer_take_windows_of_their_own() {
+        assert_eq!(
+            host_class_for(MemoryClass::Constrained),
+            HostClass::Constrained
+        );
+        assert_eq!(host_class_for(MemoryClass::Standard), HostClass::Server);
+        let receive = |host| {
+            let rows = budget_with(phone(), host);
+            let smux = |r: &&Row| r.layer.starts_with("smux session receive");
+            rows.iter().find(smux).unwrap().cap
+        };
+        assert_eq!(receive(HostClass::Constrained), 4 << 20);
+        assert_eq!(receive(HostClass::Server), 32 << 20);
+    }
+
     #[test]
     fn the_burst_fits_the_engine_budget() {
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let sum = |of: &str| -> usize {
             rows.iter()
                 .filter(|r| r.layer.starts_with(of))
@@ -1201,7 +1235,7 @@ mod tests {
         let held = |moving: usize| (moving * 2 + POOL_KEEP) * COPY_BUFFER;
         assert!(held(BURST_CONNECTIONS / 2) <= 3 << 20);
         assert!(held(0) <= 128 << 10, "256 idle connections");
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let fwd = rows
             .iter()
             .find(|r| r.layer.starts_with("FWD_UDP"))
@@ -1218,7 +1252,7 @@ mod tests {
         // phone's (B 3,000,000 bytes, floors of 4 KiB): B + 4 MiB + 128 KiB,
         // and B is the process's, not the front's alone.
         let b = phone();
-        let rows = budget_with(b);
+        let rows = budget_with(b, HostClass::Constrained);
         let row = |name: &str| rows.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert_eq!(
             row("SOCKS front").cap,
@@ -1230,10 +1264,11 @@ mod tests {
             b.capacity + MAX_SOCKS_CONNS * b.floor
         );
         // A budget larger than every read: the reads' own sizes bound them.
-        let roomy = budget_with(ByteBudgetSettings {
+        let roomy = ByteBudgetSettings {
             capacity: usize::MAX,
             floor: b.floor,
-        });
+        };
+        let roomy = budget_with(roomy, HostClass::Constrained);
         let row = |name: &str| roomy.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert_eq!(
             row("SOCKS front").cap,

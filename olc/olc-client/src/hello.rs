@@ -313,7 +313,7 @@ mod race_tests {
         after: After,
         answers: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
     ) {
-        let config = olc_smux::Config::client_data(12_288, false);
+        let config = olc_smux::Config::client_data(crate::sizes::host_class(), 12_288, false);
         let (server, driver) = Session::server(io, config).unwrap();
         tokio::spawn(async move {
             let _ = driver.await;
@@ -362,7 +362,7 @@ mod race_tests {
     ) -> Result<Opened, HelloError> {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         server(theirs, after, answers);
-        let config = olc_smux::Config::client_data(12_288, false);
+        let config = olc_smux::Config::client_data(crate::sizes::host_class(), 12_288, false);
         let (session, driver) = Session::client(ours, config).unwrap();
         tokio::spawn(async move {
             let _ = driver.await;

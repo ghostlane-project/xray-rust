@@ -469,7 +469,7 @@ mod tests {
     /// A client and a server smux session over memory, keepalive off.
     fn smux_pair() -> (olc_smux::Session, olc_smux::Session) {
         let (a, b) = tokio::io::duplex(1 << 16);
-        let mut cfg = olc_smux::Config::client_data(12288, false);
+        let mut cfg = olc_smux::Config::client_data(crate::sizes::host_class(), 12288, false);
         cfg.keep_alive = None;
         let (c, cd) = olc_smux::Session::client(a, cfg.clone()).unwrap();
         let (s, sd) = olc_smux::Session::server(b, cfg).unwrap();

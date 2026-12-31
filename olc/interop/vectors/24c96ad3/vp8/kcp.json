@@ -1,5 +1,5 @@
 {
- "pin": "381cd5163f765c497849d949014ed6a6e469a367",
+ "pin": "24c96ad395770486d6f828d499d281876d7e76ea",
  "generator": "internal/transport/vp8channel/zz_vectors_test.go TestZZVectors",
  "sources": [
   "internal/transport/vp8channel/kcp.go",
