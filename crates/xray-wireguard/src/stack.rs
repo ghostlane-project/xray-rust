@@ -352,6 +352,7 @@ impl Stack {
                 window: limits.window() as u64,
                 memory: Memory::new(limits.memory()),
                 behind: AtomicBool::new(false),
+                nearby: AtomicBool::new(false),
             },
             reviewed: AtomicBool::new(false),
             sent: AtomicBool::new(false),
