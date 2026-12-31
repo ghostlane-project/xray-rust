@@ -219,7 +219,7 @@ async fn read_exact(stream: &mut Stream<End>, length: usize) -> Vec<u8> {
 
 async fn read_error(stream: &mut Stream<End>) -> io::Error {
     let mut byte = [0];
-    timeout(Duration::from_secs(60), stream.read(&mut byte))
+    timeout(Duration::from_secs(10), stream.read(&mut byte))
         .await
         .expect("an end in time")
         .expect_err("a failure")

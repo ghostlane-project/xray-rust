@@ -483,3 +483,48 @@ async fn a_wrong_password_reaches_nothing() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn another_outbound_dials_through_it() {
+    timeout(DEADLINE, async {
+        let mut harness = harness_with(json!({}), |config| {
+            config["outbounds"].as_array_mut().unwrap().insert(
+                0,
+                json!({"tag":"first","protocol":"freedom",
+                    "proxySettings":{"tag":"proxy","transportLayer":true}}),
+            );
+        })
+        .await;
+        let (address, _echo) = tcp_echo().await;
+        for round in [&b"one"[..], b"two"] {
+            let mut stream = harness.connect(address.port()).await;
+            echo(&mut stream, round).await;
+            finish(&harness, stream).await;
+        }
+        assert_eq!(harness.server.counts.read(), (1, 1, 2));
+        harness.core.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn its_sessions_dial_through_another_outbound() {
+    timeout(DEADLINE, async {
+        let mut harness = harness_with(json!({}), |config| {
+            config["outbounds"][0]["proxySettings"] = json!({"tag":"hop","transportLayer":true});
+            config["outbounds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"tag":"hop","protocol":"freedom"}));
+        })
+        .await;
+        let (address, _echo) = tcp_echo().await;
+        let mut stream = harness.connect(address.port()).await;
+        echo(&mut stream, b"through the hop").await;
+        assert_eq!(harness.server.counts.read(), (1, 1, 1));
+        harness.core.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
