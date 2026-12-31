@@ -385,16 +385,20 @@ mod tests {
             let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
             let mut stream = ClientStream::new(tokio::io::sink(), method, &target).unwrap();
             stream.flush().await.unwrap();
-            let most = crate::write_batch::MAX_KEPT - OVERHEAD;
+            let most = crate::write_batch::MAX_SINGLE - OVERHEAD;
             stream.write_all(&vec![7; most]).await.unwrap();
             let pointer = stream.pending.as_ptr();
             let capacity = stream.pending.capacity();
-            assert!(capacity <= crate::write_batch::MAX_KEPT);
+            assert!(capacity <= crate::write_batch::MAX_SINGLE);
             for size in [1, 1200, most, 0, 32, most] {
                 stream.flush().await.unwrap();
+                // It has none while it is quiet, and the same one again.
+                assert_eq!(stream.pending.capacity(), 0);
                 stream.write_all(&vec![8; size]).await.unwrap();
-                assert_eq!(stream.pending.as_ptr(), pointer);
-                assert_eq!(stream.pending.capacity(), capacity);
+                if size != 0 {
+                    assert_eq!(stream.pending.as_ptr(), pointer);
+                    assert_eq!(stream.pending.capacity(), capacity);
+                }
             }
         }
     }
@@ -457,6 +461,59 @@ mod tests {
             wire.extend(body);
         }
         wire
+    }
+    #[tokio::test]
+    async fn ss2022_a_waiting_stream_holds_no_room() {
+        let case = &fixtures()[0];
+        let method = Arc::new(
+            Method::new(
+                case["method"].as_str().unwrap(),
+                case["password"].as_str().unwrap(),
+            )
+            .unwrap(),
+        );
+        let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
+        let salt = vec![0x55; method.cipher.key_len()];
+        let time = now().unwrap();
+        let mut room = vec![0; 64 * 1024];
+        for size in [1, 4096] {
+            let (inner, mut peer) = tokio::io::duplex(1 << 16);
+            let mut stream =
+                ClientStream::with_entropy(inner, method.clone(), &target, &salt, time, 1, &[])
+                    .unwrap();
+            stream.write_all(&vec![7; size]).await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.pending.capacity(), 0);
+
+            // The header, whose length is nobody's payload, and two records.
+            let (mut wire, mut records) = response_header(&method, &salt, 0, time);
+            for _ in 0..2 {
+                let mut length = (size as u16).to_be_bytes().to_vec();
+                records.seal(&mut length).unwrap();
+                let mut body = vec![9; size];
+                records.seal(&mut body).unwrap();
+                wire.extend([length, body].concat());
+            }
+            peer.write_all(&wire).await.unwrap();
+            let mut received = 0;
+            while received < 2 * size {
+                received += stream.read(&mut room).await.unwrap();
+            }
+            assert_eq!(poll_once(&mut stream, &mut room), None);
+            assert_eq!(stream.body.capacity(), 0);
+        }
+    }
+    /// One poll of a read: what it brought, or `None` where it has to wait.
+    fn poll_once<S: AsyncRead + Unpin>(stream: &mut S, room: &mut [u8]) -> Option<usize> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut read = ReadBuf::new(room);
+        match Pin::new(stream).poll_read(&mut cx, &mut read) {
+            Poll::Ready(result) => {
+                result.unwrap();
+                Some(read.filled().len())
+            }
+            Poll::Pending => None,
+        }
     }
     #[tokio::test]
     async fn ss2022_response_progresses_while_outgoing_record_is_blocked() {
@@ -597,7 +654,7 @@ mod tests {
             assert!(stream.pending.capacity() <= crate::write_batch::MAX_BATCH);
             stream.write_all(&input[n..]).await.unwrap();
             stream.flush().await.unwrap();
-            assert!(stream.pending.capacity() <= crate::write_batch::MAX_KEPT);
+            assert!(stream.pending.capacity() <= crate::write_batch::MAX_SINGLE);
             stream.shutdown().await.unwrap();
 
             let mut wire = Vec::new();
