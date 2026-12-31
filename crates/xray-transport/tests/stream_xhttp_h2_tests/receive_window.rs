@@ -118,11 +118,10 @@ async fn response_pair(
     (pending.open().await.unwrap(), send)
 }
 
-/// On a desktop 4 KiB read returns its credit while the window is still open,
-/// as x/net/http2's `inflowMinRefresh` does, not only after a sixteenth of it
-/// has been read.
+/// On a desktop 64 KiB read return their credit while the window is still open,
+/// not only after a sixteenth of it has been read.
 #[tokio::test(start_paused = true)]
-async fn four_kibibytes_read_return_their_credit_while_the_window_is_open() {
+async fn sixty_four_kibibytes_read_return_their_credit_while_the_window_is_open() {
     let (client, mut server) = pair().await;
     let client = client.with_byte_budget(budget_of(MemoryClass::Standard));
     let (mut body, mut send) = response_pair(&client, &mut server).await;
@@ -130,7 +129,7 @@ async fn four_kibibytes_read_return_their_credit_while_the_window_is_open() {
         .await
         .unwrap();
 
-    let mut bytes = vec![0; 4 * 1024];
+    let mut bytes = vec![0; 64 * 1024];
     body.read_exact(&mut bytes).await.unwrap();
 
     timeout(
@@ -138,14 +137,15 @@ async fn four_kibibytes_read_return_their_credit_while_the_window_is_open() {
         send_bytes(&mut send, STREAM_WINDOW * 3 / 4 + bytes.len()),
     )
     .await
-    .expect("reading 4 KiB returns its credit");
+    .expect("reading 64 KiB returns its credit");
     assert_blocked(&mut send).await;
     drop(body);
     server.close().await;
 }
 
 /// A smaller read keeps its credit while the sender has window left, so a
-/// reader of small pieces does not send a WINDOW_UPDATE for each.
+/// reader of small pieces does not send a WINDOW_UPDATE for each: at every 4
+/// KiB they were half of what the engine said to a server nearby.
 #[tokio::test(start_paused = true)]
 async fn a_smaller_read_keeps_its_credit_while_the_window_is_open() {
     let (client, mut server) = pair().await;
@@ -155,7 +155,7 @@ async fn a_smaller_read_keeps_its_credit_while_the_window_is_open() {
         .await
         .unwrap();
 
-    let mut bytes = vec![0; 4 * 1024 - 1];
+    let mut bytes = vec![0; 64 * 1024 - 1];
     body.read_exact(&mut bytes).await.unwrap();
 
     timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW * 3 / 4))
