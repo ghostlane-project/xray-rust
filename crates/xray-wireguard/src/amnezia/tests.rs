@@ -582,3 +582,23 @@ fn timers_take_their_ranges_and_wireguards_where_unset() {
     assert_eq!(only.rekey_after_time, seconds(120, 120));
     assert_eq!(only.handshake_attempts, None);
 }
+
+/// `cargo test --release -p xray-wireguard --lib cost_of -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement"]
+fn cost_of_header_protection_for_one_datagram() {
+    let key = [7; 32];
+    let mut datagram = [0u8; 1452];
+    let rounds = 4_000_000u32;
+    let start = std::time::Instant::now();
+    for round in 0..rounds {
+        datagram[..4].copy_from_slice(&round.to_le_bytes());
+        let nonce = *datagram.first_chunk().unwrap();
+        cipher(&key, &nonce).apply_keystream(&mut datagram[16..32]);
+        std::hint::black_box(&mut datagram);
+    }
+    println!(
+        "{:.1} ns a datagram",
+        start.elapsed().as_secs_f64() * 1e9 / f64::from(rounds)
+    );
+}

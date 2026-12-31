@@ -74,10 +74,11 @@ run() {
 key_base64=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
 key_hex=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
 
-# 2.0 and 3.1: the second is what AmneziaVPN gives a new server.
+# 2.0 and 3.1: the second is what AmneziaVPN gives a new server. The first
+# leaves s4 at 0: mihomo 1.19.36 reads nothing from this peer with 16.
 server_amnezia() {
 	case $version in
-	2.0) printf '%s\n' jc=4 jmin=40 jmax=70 s1=15 s2=20 s3=25 s4=16 \
+	2.0) printf '%s\n' jc=4 jmin=40 jmax=70 s1=15 s2=20 s3=25 s4=0 \
 		h1=100000-200000 h2=300000-400000 h3=500000-600000 h4=700000-800000 ;;
 	3.1) printf '%s\n' jc=5 jmin=10 jmax=50 s1=72 s2=72 s3=72 s4=72 \
 		"header_protection_key=$key_hex" random_trailers=true disable_cookies=true \
@@ -88,14 +89,14 @@ server_amnezia() {
 
 ours_amnezia() {
 	case $version in
-	2.0) echo ',"amnezia":{"jc":4,"jmin":40,"jmax":70,"s1":15,"s2":20,"s3":25,"s4":16,"h1":"100000-200000","h2":"300000-400000","h3":"500000-600000","h4":"700000-800000"}' ;;
+	2.0) echo ',"amnezia":{"jc":4,"jmin":40,"jmax":70,"s1":15,"s2":20,"s3":25,"s4":0,"h1":"100000-200000","h2":"300000-400000","h3":"500000-600000","h4":"700000-800000"}' ;;
 	3.1) echo ",\"amnezia\":{\"jc\":5,\"jmin\":10,\"jmax\":50,\"s1\":72,\"s2\":72,\"s3\":72,\"s4\":72,\"headerProtectionKey\":\"$key_base64\",\"randomTrailers\":true,\"disableCookies\":true,\"rekeyAfterTime\":\"100-120\",\"rekeyTimeout\":\"3-7\",\"rejectAfterTime\":\"150-180\",\"keepaliveTimeout\":\"5-15\",\"maxHandshakeAttempts\":\"15-20\"}" ;;
 	esac
 }
 
 mihomo_amnezia() {
 	case $version in
-	2.0) echo '    amnezia-wg-option: {jc: 4, jmin: 40, jmax: 70, s1: 15, s2: 20, s3: 25, s4: 16, h1: 100000-200000, h2: 300000-400000, h3: 500000-600000, h4: 700000-800000}' ;;
+	2.0) echo '    amnezia-wg-option: {version: 2, jc: 4, jmin: 40, jmax: 70, s1: 15, s2: 20, s3: 25, s4: 0, h1: 100000-200000, h2: 300000-400000, h3: 500000-600000, h4: 700000-800000}' ;;
 	3.1) echo "    amnezia-wg-option: {version: 3, jc: 5, jmin: 10, jmax: 50, s1: 72, s2: 72, s3: 72, s4: 72, header-protection-key: \"$key_base64\", random-trailers: true, disable-cookies: true, rekey-after-time: 100-120, rekey-timeout: 3-7, reject-after-time: 150-180, keepalive-timeout: 5-15, max-handshake-attempts: 15-20}" ;;
 	esac
 }
