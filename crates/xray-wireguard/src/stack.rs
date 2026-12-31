@@ -784,6 +784,7 @@ impl Stack {
     /// The packets take another way from now on.
     pub(crate) fn way_changed(&self) {
         let now = self.now();
+        self.common.nearby.store(false, Ordering::Relaxed);
         let flows: Vec<_> = lock(&self.table).tcp.values().cloned().collect();
         for flow in flows {
             let mut state = flow.lock();

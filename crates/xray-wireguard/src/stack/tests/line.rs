@@ -463,6 +463,23 @@ fn a_window_on_a_short_way_is_what_comes_in_a_millisecond() {
     assert!(told > 4 * MIB as u64, "{told}");
 }
 
+/// What was learnt nearby is worth nothing on another network: 32 KiB carry
+/// 3 MB a second when a round trip takes 10 ms.
+#[test]
+fn a_window_grows_when_the_way_gets_longer() {
+    let mut line = Line::with_smoltcp(FlowLimits::DESKTOP, 50, 64 * 1024, 16 * MIB);
+    line.rate = Some((125_000_000, SECOND));
+    line.download(25_000_000);
+    assert!(line.near.most_told < 3 * 125_000);
+
+    let nearby = &line.near.common.nearby;
+    assert!(nearby.swap(false, std::sync::atomic::Ordering::Relaxed));
+    line.near.connection.way_changed(line.now);
+    line.delay = 5 * MILLISECOND;
+    let took = line.download(125_000_000);
+    assert!(took < 3 * SECOND / 2, "1 s at the line's rate: {took} us");
+}
+
 #[test]
 fn an_upload_fills_a_long_way() {
     // 200 Mbit/s and 100 ms: 2.5 MB are on the way.

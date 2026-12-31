@@ -63,11 +63,11 @@ const CLOCKS: usize = 12;
 const LEAST_AHEAD: u64 = 128 * 1024;
 const MOST_AHEAD: u64 = 1024 * 1024;
 
-/// An opening that took less went to the same machine or the same room.
-const NEARBY: Time = 500;
-/// A connection's way is short when its opening took no longer than this and
-/// the tunnel's other end is nearby. What it took then was time in the queue
-/// of the other connections.
+/// A round trip that took less went to the same machine or the same building.
+const NEARBY: Time = MILLISECOND;
+/// A connection's way is short when a round trip of its own took no longer
+/// than this and the tunnel's other end is nearby. The trip was that long in
+/// the queue of the other connections then.
 const SHORT_WAY: Time = 5 * MILLISECOND;
 /// How long what comes over a short way may wait for what came before it. All
 /// of it waits in one queue, and a small page beside a few downloads waits for
@@ -89,7 +89,8 @@ pub(super) struct Common {
     /// Packets come faster than this end takes them, and have for a while:
     /// larger windows would make them wait longer and arrive no sooner.
     pub behind: AtomicBool,
-    /// The tunnel's other end is nearby: an opening took less than [`NEARBY`].
+    /// The tunnel's other end is nearby: a round trip of some connection took
+    /// less than [`NEARBY`].
     pub nearby: AtomicBool,
 }
 
@@ -191,9 +192,9 @@ pub(super) struct Connection {
     read_before: u64,
     read_most: u64,
     read_since: Time,
-    /// How long the opening took, and since when and where on what was told
+    /// The shortest round trip this way, and since when and where on what was told
     /// then is on its way. For a window on a short way.
-    opening: Time,
+    shortest: Time,
     round_since: Time,
     round_from: u64,
     round_to: u64,
@@ -276,7 +277,7 @@ impl Connection {
             read_before: 0,
             read_most: 0,
             read_since: 0,
-            opening: NEVER,
+            shortest: NEVER,
             round_since: NEVER,
             round_from: 0,
             round_to: 0,
@@ -643,7 +644,6 @@ impl Connection {
         };
         let largest = options.largest.unwrap_or(unnamed).max(SMALLEST_SEGMENT);
         self.segment = self.segment.min(largest) - if self.clocks { CLOCKS as u16 } else { 0 };
-        self.opening = trip.unwrap_or(NEVER);
         self.bbr.open(u64::from(self.segment), trip, now);
         self.silent = 0;
         self.timeout_at = NEVER;
@@ -668,6 +668,7 @@ impl Connection {
 
     /// Takes a round trip into what is known of them (RFC 6298).
     fn took(&mut self, trip: Time) {
+        self.shortest = self.shortest.min(trip);
         if self.smoothed == 0 {
             self.smoothed = trip;
             self.deviation = trip / 2;
@@ -984,6 +985,11 @@ impl Connection {
             return;
         }
         self.silent = 0;
+        self.shortest = NEVER;
+        self.round_since = NEVER;
+        self.read_most = 0;
+        self.read_before = self.unread.start();
+        self.read_since = now;
         self.bbr = Bbr::new(u64::from(self.segment));
         self.bbr.open(u64::from(self.segment), None, now);
         if self.next != self.acknowledged {
@@ -1411,14 +1417,14 @@ impl Connection {
 
     /// How long the way there and back is, if it is a short one.
     fn short_way(&self, common: &Common) -> Option<Time> {
-        if self.shift == 0 || self.opening >= SHORT_WAY {
+        if self.shift == 0 || self.shortest >= SHORT_WAY {
             return None;
         }
         let nearby = common.nearby.load(Ordering::Relaxed);
-        if self.opening < NEARBY && !nearby {
+        if self.shortest < NEARBY && !nearby {
             common.nearby.store(true, Ordering::Relaxed);
         }
-        (nearby || self.opening < NEARBY).then_some(self.opening)
+        (nearby || self.shortest < NEARBY).then_some(self.shortest)
     }
 
     /// On a short way the window holds what comes in `time`. A larger one
