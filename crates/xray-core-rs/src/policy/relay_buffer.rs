@@ -1052,6 +1052,53 @@ mod tests {
     }
 
     #[test]
+    fn a_read_given_away_keeps_its_buffer_until_it_is_dropped() {
+        let (pool, budget) = (pool(), plenty());
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool, budget);
+        let mut reader = Scripted::new((0..8).map(|_| FULL));
+        for _ in 0..5 {
+            read(&mut buffer, &mut reader);
+        }
+        // Two reads of the full size, both with the client at once.
+        let mut given = Vec::new();
+        for _ in 0..2 {
+            let from = reader.next;
+            let len = read_held(&mut buffer, &mut reader).unwrap();
+            assert_eq!(len, LENT_BUFFER_SIZE);
+            given.push((from, buffer.lend(len)));
+        }
+        for (from, bytes) in &given {
+            assert_eq!(bytes.len(), LENT_BUFFER_SIZE);
+            let right = |(at, byte): (usize, &u8)| *byte == from.wrapping_add(at as u8);
+            assert!(bytes.iter().enumerate().all(right));
+        }
+        assert_ne!(given[0].1.as_ptr(), given[1].1.as_ptr());
+        assert!(budget.in_use() >= 2 * (LENT_BUFFER_SIZE - SMALL), "{}", budget.in_use());
+        // The direction ends, what it gave is still there.
+        drop(buffer);
+        drop(given.remove(0));
+        assert!(budget.in_use() < 2 * (LENT_BUFFER_SIZE - SMALL), "{}", budget.in_use());
+        let (_, second) = given.remove(0);
+        let part = second.slice(SMALL..2 * SMALL);
+        drop(second);
+        assert_ne!(budget.in_use(), 0, "a part holds all of it");
+        drop(part);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn a_few_bytes_given_away_do_not_hold_a_buffer() {
+        let budget = plenty();
+        let mut buffer = grown(pool(), budget);
+        let mut reader = Scripted::new([Step::Bytes(100)]);
+        let len = read_held(&mut buffer, &mut reader).unwrap();
+        let bytes = buffer.lend(len);
+        assert_eq!(bytes[..], (0..100).collect::<Vec<u8>>());
+        assert_eq!(budget.in_use(), 0);
+        assert!(buffer.borrowed.is_none());
+    }
+
+    #[test]
     fn a_read_with_less_than_an_eighth_left_is_full() {
         const LEFT: usize = SMALL / 8;
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());

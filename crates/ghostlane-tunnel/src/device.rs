@@ -8,6 +8,8 @@ use bytes::BytesMut;
 
 #[cfg(unix)]
 mod descriptor;
+#[cfg(feature = "memory")]
+pub mod memory;
 #[cfg(unix)]
 pub use descriptor::{Descriptor, Framing};
 

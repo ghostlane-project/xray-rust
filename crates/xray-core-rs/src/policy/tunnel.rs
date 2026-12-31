@@ -198,3 +198,157 @@ mod socket {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ghostlane_tunnel::device::memory;
+    use ghostlane_tunnel::{Options, Tunnel};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinSet;
+
+    use super::*;
+
+    /// A connection of a program, from its end to the one here.
+    async fn connection(segments: bool) -> (Stream, Stream, JoinSet<io::Result<()>>) {
+        let (one, other) = memory::pair(segments);
+        let options = Options::new(1500);
+        let (system, _) = Tunnel::new(Box::new(one), &options);
+        let (ours, mut arrivals) = Tunnel::new(Box::new(other), &options);
+        let mut tunnels = JoinSet::new();
+        for tunnel in [&system, &ours] {
+            let tunnel = tunnel.clone();
+            tunnels.spawn(async move { tunnel.run().await });
+        }
+        let (from, to) = ("10.0.0.2".parse().unwrap(), "10.0.0.1:80".parse().unwrap());
+        let (program, here) = tokio::join!(system.connect(from, to), arrivals.streams.recv());
+        (program.unwrap(), here.unwrap(), tunnels)
+    }
+
+    /// Bytes whose value depends on where they sit, so a reordering shows.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|index| (index.wrapping_mul(31) ^ (index >> 11)) as u8)
+            .collect()
+    }
+
+    /// Reads all that `from` has and then sends all of `answer`.
+    async fn serve(mut from: impl AsyncRead + AsyncWrite + Unpin, answer: Vec<u8>) -> Vec<u8> {
+        let mut came = Vec::new();
+        from.read_to_end(&mut came).await.unwrap();
+        from.write_all(&answer).await.unwrap();
+        from.shutdown().await.unwrap();
+        came
+    }
+
+    /// A program sends `up` and ends, the server has it and sends `down`.
+    async fn exchange(
+        segments: bool,
+        mut outbound: BoxedTransportStream,
+        server: impl AsyncRead + AsyncWrite + Unpin,
+        up: Vec<u8>,
+        down: Vec<u8>,
+    ) {
+        let (mut program, mut here, _tunnels) = connection(segments).await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let counted = Arc::clone(&traffic);
+        let relay = tokio::spawn(async move {
+            let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
+            copy_bidirectional_with_tunnel(&mut here, &mut outbound, timeouts, 128 * 1024, &counted)
+                .await
+        });
+        let talk = async {
+            program.write_all(&up).await.unwrap();
+            program.shutdown().await.unwrap();
+            let mut came = Vec::new();
+            program.read_to_end(&mut came).await.unwrap();
+            came
+        };
+        let (came, went) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(talk, serve(server, down.clone()))
+        })
+        .await
+        .expect("the ends of both directions arrive");
+        assert!(went == up, "the upload differs");
+        assert!(came == down, "the download differs");
+        let both = (up.len() as u64, down.len() as u64);
+        assert_eq!(relay.await.unwrap().unwrap(), both);
+        let counted = [&traffic.uplink_bytes, &traffic.downlink_bytes];
+        let counted = counted.map(|bytes| bytes.load(Ordering::Relaxed));
+        assert_eq!((counted[0], counted[1]), both);
+    }
+
+    async fn over_a_socket(segments: bool, up: usize, down: usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialed = TcpStream::connect(listener.local_addr().unwrap());
+        let (outbound, server) = tokio::join!(dialed, listener.accept());
+        let (outbound, (server, _)) = (outbound.unwrap(), server.unwrap());
+        exchange(segments, Box::new(outbound), server, pattern(up), pattern(down)).await;
+    }
+
+    async fn over_a_codec(segments: bool, up: usize, down: usize) {
+        // It is never a socket, as a stream with records of its own.
+        let (outbound, server) = tokio::io::duplex(64 * 1024);
+        exchange(segments, Box::new(outbound), server, pattern(up), pattern(down)).await;
+    }
+
+    #[tokio::test]
+    async fn both_directions_and_their_ends_get_through() {
+        for segments in [false, true] {
+            for (up, down) in [(0, 0), (7, 9), (5 << 20, 6), (6, 5 << 20), (3_000_001, 4_000_003)] {
+                over_a_socket(segments, up, down).await;
+                over_a_codec(segments, up, down).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_does_not_read_holds_the_server_back() {
+        let (outbound, mut server) = tokio::io::duplex(64 * 1024);
+        let mut outbound: BoxedTransportStream = Box::new(outbound);
+        let (mut program, mut here, _tunnels) = connection(true).await;
+        let relay = tokio::spawn(async move {
+            let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
+            let traffic = ConnectionTraffic::default();
+            copy_bidirectional_with_tunnel(&mut here, &mut outbound, timeouts, 128 * 1024, &traffic)
+                .await
+        });
+        let data = pattern(8 << 20);
+        let mut sent = 0;
+        while let Ok(more) =
+            tokio::time::timeout(Duration::from_millis(200), server.write(&data[sent..])).await
+        {
+            sent += more.unwrap();
+        }
+        // Two windows, what the stream itself holds, and one read.
+        assert!(sent <= 2 * 512 * 1024 + 64 * 1024 + 128 * 1024, "{sent} bytes were taken");
+        let mut came = vec![0; sent];
+        program.read_exact(&mut came).await.unwrap();
+        assert!(came == data[..sent]);
+        drop((program, server));
+        let _ = relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_gone_ends_the_relay() {
+        let (outbound, mut server) = tokio::io::duplex(64 * 1024);
+        let mut outbound: BoxedTransportStream = Box::new(outbound);
+        let (program, mut here, _tunnels) = connection(false).await;
+        let relay = tokio::spawn(async move {
+            let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
+            let traffic = ConnectionTraffic::default();
+            copy_bidirectional_with_tunnel(&mut here, &mut outbound, timeouts, 128 * 1024, &traffic)
+                .await
+        });
+        server.write_all(&[1; 5000]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It has not read what came, so its end is a reset.
+        drop(program);
+        let ended = tokio::time::timeout(Duration::from_secs(5), relay).await;
+        assert!(ended.expect("at once").unwrap().is_err());
+    }
+}
