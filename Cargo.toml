@@ -37,6 +37,7 @@ members = [
     "crates/ghostlane-atomic64",
     "crates/ghostlane-aead",
     "crates/ghostlane-runtime",
+    "crates/ghostlane-tunnel",
     "crates/ghostlane-core",
     "crates/ghostlane-engine",
 ]

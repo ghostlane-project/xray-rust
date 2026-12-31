@@ -1388,6 +1388,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-tunnel"
+version = "0.12.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gimli"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
