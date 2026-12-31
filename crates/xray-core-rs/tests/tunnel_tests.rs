@@ -152,12 +152,21 @@ async fn datagrams_go_through_the_core_and_back() {
     }
 }
 
+/// Both on one port, which another test may hold for one of the two.
+async fn one_port() -> (TcpListener, UdpSocket) {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            return (tcp, udp);
+        }
+    }
+}
+
 /// The host is asked about each flow once, before anything of it leaves.
 #[tokio::test]
 async fn a_flow_that_the_host_refuses_goes_nowhere() {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let port = udp.local_addr().unwrap().port();
-    let tcp = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let (tcp, udp) = one_port().await;
+    let port = tcp.local_addr().unwrap().port();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&asked);
     let policy = TunAdmissionPolicy::new(
