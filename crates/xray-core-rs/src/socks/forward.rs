@@ -164,7 +164,7 @@ async fn serve_tcp(
                 let target = destination(&settings, local, Network::Tcp);
                 let ctx = context.clone();
                 connections.spawn(serve_connection(handle_socks_connect::<false>(
-                    stream,
+                    stream.into(),
                     target,
                     None,
                     ctx.inbound_tag,

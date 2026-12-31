@@ -1388,6 +1388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-tunnel"
+version = "0.12.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "gimli"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4441,6 +4450,7 @@ dependencies = [
 name = "xray-cli"
 version = "0.12.0"
 dependencies = [
+ "ghostlane-tunnel",
  "libc",
  "serde_json",
  "thiserror 2.0.21",
@@ -4482,6 +4492,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghostlane-atomic64",
+ "ghostlane-tunnel",
  "hkdf",
  "http",
  "libc",

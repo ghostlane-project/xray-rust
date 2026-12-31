@@ -29,7 +29,7 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 
-pub use stream::Stream;
+pub use stream::{ReadHalf, Stream, WriteHalf};
 
 /// Datagrams that wait to be taken. One that finds no room is dropped, as on
 /// any link.

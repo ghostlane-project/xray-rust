@@ -19,6 +19,7 @@ blake3.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 ghostlane-atomic64.workspace = true
+ghostlane-tunnel = { path = "../ghostlane-tunnel" }
 hkdf.workspace = true
 libc.workspace = true
 rand.workspace = true

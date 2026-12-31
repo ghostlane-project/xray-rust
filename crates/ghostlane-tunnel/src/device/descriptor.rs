@@ -5,11 +5,10 @@ use std::ops::Range;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::task::{ready, Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use tokio::io::unix::AsyncFd;
 
-use super::{Device, Offload};
-use crate::tcp::PARTS;
+use super::{Device, Offload, PARTS};
 
 /// The largest packet there can be.
 const LARGEST_PACKET: usize = u16::MAX as usize;
@@ -138,17 +137,18 @@ impl Device for Descriptor {
         }
     }
 
-    fn write(&self, headers: &[u8], payload: &[Bytes], offload: Option<Offload>) -> io::Result<()> {
+    fn write(
+        &self,
+        headers: &[u8],
+        payload: &[IoSlice<'_>],
+        offload: Option<Offload>,
+    ) -> io::Result<()> {
         let framing = self.framing(headers, offload);
         let mut parts = [IoSlice::new(&[]); PARTS + 2];
         parts[0] = IoSlice::new(&framing[..self.framing.size()]);
         parts[1] = IoSlice::new(headers);
-        let mut count = 2;
-        for bytes in payload {
-            parts[count] = IoSlice::new(bytes);
-            count += 1;
-        }
-        let parts = &parts[usize::from(self.framing.size() == 0)..count];
+        parts[2..2 + payload.len()].copy_from_slice(payload);
+        let parts = &parts[usize::from(self.framing.size() == 0)..2 + payload.len()];
         loop {
             // SAFETY: an `IoSlice` is laid out as the kernel's `iovec`, and
             // the slices live until the call returns.

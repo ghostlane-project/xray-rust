@@ -6,7 +6,7 @@
 use std::collections::hash_map::{Entry, HashMap, RandomState};
 use std::future::poll_fn;
 use std::hash::BuildHasher;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -400,12 +400,11 @@ impl Stack {
             headers[4..6].copy_from_slice(&(id as u16).to_be_bytes());
             finish(&mut headers[..ip], size - ip);
         }
-        let payload = Bytes::copy_from_slice(payload);
         if size <= self.mtu {
-            return self.device.write(headers, &[payload], None);
+            return self.device.write(headers, &[IoSlice::new(payload)], None);
         }
-        fragments::split(&headers[..ip], &headers[ip..], &payload, id, self.mtu, |head, part| {
-            self.device.write(head, &[part], None)
+        fragments::split(&headers[..ip], &headers[ip..], payload, id, self.mtu, |head, part| {
+            self.device.write(head, &[IoSlice::new(part)], None)
         })
     }
 

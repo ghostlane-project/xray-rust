@@ -1,6 +1,8 @@
+mod client;
 mod datagram;
 pub(crate) mod forward;
 pub(crate) mod tproxy;
+pub(crate) mod tunnel;
 mod udp_scratch;
 
 use std::collections::HashMap;
@@ -51,11 +53,14 @@ use crate::{
     VlessUdpFraming,
 };
 
+use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_stream;
 // On Linux the bytes of a TCP relay stay out of user space where they can.
-#[cfg(not(target_os = "linux"))]
-use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 #[cfg(target_os = "linux")]
 use crate::policy::copy_bidirectional_with_splice as relay_tcp;
+#[cfg(not(target_os = "linux"))]
+use relay_stream as relay_tcp;
+
+use client::Client;
 
 const SOCKS_DNS_UDP_PATH_PAYLOAD_CAP: usize = 65_245;
 const SOCKS_UDP_FLOW_QUEUE: usize = 32;
@@ -83,7 +88,7 @@ type BoxedSocksDnsStreamFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result
 
 fn serve_boxed_socks_dns_stream<'a>(
     runtime: Arc<DnsOutboundRuntime>,
-    inbound: &'a mut TcpStream,
+    inbound: &'a mut Client,
     initial_payload: Bytes,
     outbound: DnsOutbound,
     original_target: Target,
@@ -165,6 +170,11 @@ enum UdpReply {
         frames: mpsc::Sender<Vec<u8>>,
         client_target: Target,
     },
+    /// The system's tunnel, and what the flow's client addressed in it.
+    Tunnel {
+        tunnel: ghostlane_tunnel::Tunnel,
+        destination: SocketAddr,
+    },
 }
 impl SocksUdpFlowContext {
     async fn deliver(&self, source: &Target, payload: &[u8]) -> std::io::Result<()> {
@@ -182,6 +192,22 @@ impl SocksUdpFlowContext {
                 socket.send_to(payload, self.client_addr).await.map(|_| ())
             }
             UdpReply::Reverse { session, .. } => session.send_datagram(source, payload).await,
+            UdpReply::Tunnel {
+                tunnel,
+                destination,
+            } => {
+                let source = match source.addr {
+                    TargetAddr::Ip(ip) if ip.is_ipv4() == destination.is_ipv4() => {
+                        SocketAddr::new(ip, source.port)
+                    }
+                    _ => *destination,
+                };
+                match tunnel.send_datagram(source, self.client_addr, payload) {
+                    // Lost, as on any link that is full.
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+                    sent => sent,
+                }
+            }
             UdpReply::Stream {
                 frames,
                 client_target,
@@ -257,6 +283,7 @@ pub(crate) struct ListenerContext {
 
 #[derive(Clone)]
 struct SocksUdpBudgets {
+    flows_per_association: usize,
     global_flows: Arc<Semaphore>,
     pending_opens: Arc<Semaphore>,
     exhaustion_log: Arc<SocksUdpBudgetExhaustionLog>,
@@ -265,6 +292,7 @@ struct SocksUdpBudgets {
 impl Default for SocksUdpBudgets {
     fn default() -> Self {
         Self {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::clone(
                 SOCKS_UDP_GLOBAL_FLOWS
                     .get_or_init(|| Arc::new(Semaphore::new(SOCKS_UDP_MAX_FLOWS_GLOBAL))),
@@ -555,7 +583,7 @@ async fn handle_socks_connection(
             // is kept alive, and has no room in it for a tunnel it never
             // makes.
             Box::pin(handle_socks_connect::<true>(
-                inbound,
+                inbound.into(),
                 target,
                 user,
                 inbound_tag,
@@ -655,7 +683,7 @@ async fn handle_socks4_connection(
         return None;
     }
     Box::pin(handle_socks_connect::<false>(
-        inbound,
+        inbound.into(),
         target,
         None,
         inbound_tag,
@@ -734,7 +762,7 @@ pub(crate) struct TcpRelay {
     close: watch::Receiver<bool>,
     /// The outbound's stream closes before the client's, as it did.
     outbound: xray_transport::BoxedTransportStream,
-    inbound: TcpStream,
+    inbound: Client,
     timeouts: RelayTimeouts,
     buffer_size: usize,
 }
@@ -744,14 +772,20 @@ impl TcpRelay {
     /// host closes the connection.
     async fn run(&mut self) {
         let traffic = self.connection.traffic();
+        let (outbound, traffic) = (&mut self.outbound, traffic.as_ref());
+        let (timeouts, size) = (self.timeouts, self.buffer_size);
+        let relay = async {
+            match &mut self.inbound {
+                Client::Tcp(inbound) => {
+                    relay_tcp(inbound, outbound, timeouts, size, traffic).await
+                }
+                Client::Tunnel(inbound) => {
+                    relay_stream(inbound, outbound, timeouts, size, traffic).await
+                }
+            }
+        };
         tokio::select! {
-            _ = relay_tcp(
-                &mut self.inbound,
-                &mut self.outbound,
-                self.timeouts,
-                self.buffer_size,
-                traffic.as_ref(),
-            ) => {}
+            _ = relay => {}
             () = wait_for_connection_close(&mut self.close) => {}
         }
     }
@@ -789,7 +823,7 @@ where
     reason = "connection tasks receive shared runtime dependencies explicitly"
 )]
 pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
-    mut inbound: TcpStream,
+    mut inbound: Client,
     target: Target,
     user: Option<InboundUser>,
     inbound_tag: Option<String>,
@@ -1065,19 +1099,27 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         if let Some(halves) = outbound_stream.take_parallel_halves() {
             drop(outbound_stream);
             let budget = outbound_router.factory().parallel_vmess_budget();
-            return Some(Established::Other(Box::pin(async move {
-                let _ = crate::policy::copy_split_with_idle_timeout(
-                    budget,
-                    inbound.into_split(),
-                    halves,
-                    relay_timeouts,
-                    relay_buffer_size,
-                    connection_traffic,
-                    wait_for_connection_close(&mut connection_close),
-                )
-                .await;
-                connection.finish();
-            })));
+            macro_rules! relay_halves {
+                ($inbound:expr) => {
+                    Box::pin(async move {
+                        let _ = crate::policy::copy_split_with_idle_timeout(
+                            budget,
+                            $inbound.into_split(),
+                            halves,
+                            relay_timeouts,
+                            relay_buffer_size,
+                            connection_traffic,
+                            wait_for_connection_close(&mut connection_close),
+                        )
+                        .await;
+                        connection.finish();
+                    })
+                };
+            }
+            return Some(Established::Other(match inbound {
+                Client::Tcp(inbound) => relay_halves!(inbound),
+                Client::Tunnel(inbound) => relay_halves!(inbound),
+            }));
         }
     }
 
@@ -1796,7 +1838,7 @@ fn admit_socks_udp_flow(
         }
     };
 
-    let reclaimed = if flows.len() >= SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION {
+    let reclaimed = if flows.len() >= budgets.flows_per_association {
         evict_oldest_socks_udp_flow(flows)
     } else {
         None

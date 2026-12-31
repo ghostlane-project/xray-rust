@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout, Instant, Sleep};
@@ -152,7 +152,12 @@ impl Device for Link {
         }
     }
 
-    fn write(&self, headers: &[u8], payload: &[Bytes], offload: Option<Offload>) -> io::Result<()> {
+    fn write(
+        &self,
+        headers: &[u8],
+        payload: &[IoSlice<'_>],
+        offload: Option<Offload>,
+    ) -> io::Result<()> {
         let mut packet = headers.to_vec();
         for bytes in payload {
             packet.extend_from_slice(bytes);

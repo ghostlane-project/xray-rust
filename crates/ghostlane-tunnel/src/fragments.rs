@@ -7,7 +7,7 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 
 use crate::packet::{finish, Fragment, Packet, FRAGMENT_HEADER, IPV4_HEADER, IPV6_HEADER};
 
@@ -103,10 +103,10 @@ impl Reassembly {
 pub(crate) fn split(
     ip: &[u8],
     first: &[u8],
-    payload: &Bytes,
+    payload: &[u8],
     id: u32,
     mtu: usize,
-    mut write: impl FnMut(&[u8], Bytes) -> io::Result<()>,
+    mut write: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let v6 = ip.len() == IPV6_HEADER;
     let mut head = [0; IPV6_HEADER + FRAGMENT_HEADER + 8];
@@ -144,7 +144,7 @@ pub(crate) fn split(
         }
         let from = offset.saturating_sub(first.len());
         let to = (offset + part).saturating_sub(first.len());
-        write(&head[..headers], payload.slice(from..to))?;
+        write(&head[..headers], &payload[from..to])?;
         offset += part;
     }
     Ok(())

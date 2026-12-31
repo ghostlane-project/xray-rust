@@ -10,7 +10,7 @@
 //! After `proxy/tun/tcp_lightweight.go` of Xray-core v26.12.22 (MPL-2.0).
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,7 +21,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::ReadBuf;
 use tokio::time::Instant;
 
-use crate::device::Offload;
+use crate::device::{Offload, PARTS};
 use crate::packet::{checksum, sum, u16_at, u32_at, IpHeader, IPV6_HEADER, TCP, TCP_HEADER};
 use crate::stack::Stack;
 
@@ -42,8 +42,6 @@ const SMALLEST_MSS: usize = 48;
 const START: u32 = 10;
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
-/// Of how many parts of what was written a segment is made at most.
-pub(crate) const PARTS: usize = 7;
 /// How large a payload is at least to stay in the buffer it was read into.
 /// A smaller one is copied behind the one before it, so that a connection
 /// nobody reads does not hold a large buffer for a few bytes.
@@ -1487,7 +1485,13 @@ impl Connection {
             v4: self.header.is_v4(),
             segment: (size > mss).then_some(mss as u16),
         });
-        self.stack.device().write(headers, payload, offload)
+        let mut parts = [IoSlice::new(&[]); PARTS];
+        for (part, bytes) in parts.iter_mut().zip(payload) {
+            *part = IoSlice::new(bytes);
+        }
+        self.stack
+            .device()
+            .write(headers, &parts[..payload.len()], offload)
     }
 }
 

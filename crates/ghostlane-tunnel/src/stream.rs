@@ -27,6 +27,56 @@ impl Stream {
     }
 }
 
+/// The half of a [`Stream`] that is read.
+pub struct ReadHalf(Arc<Stream>);
+
+/// The half of a [`Stream`] that is written. Dropping it ends what is sent.
+pub struct WriteHalf(Arc<Stream>);
+
+impl Stream {
+    /// Two halves for two tasks. The connection closes when both are gone.
+    #[must_use]
+    pub fn into_split(self) -> (ReadHalf, WriteHalf) {
+        let both = Arc::new(self);
+        (ReadHalf(Arc::clone(&both)), WriteHalf(both))
+    }
+}
+
+impl AsyncRead for ReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0 .0.poll_read(cx, out)
+    }
+}
+
+impl AsyncWrite for WriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.0 .0.poll_write(cx, input)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0 .0.finish();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for WriteHalf {
+    fn drop(&mut self) {
+        self.0 .0.finish();
+    }
+}
+
 impl std::fmt::Debug for Stream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Stream").finish_non_exhaustive()

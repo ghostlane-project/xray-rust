@@ -1,10 +1,10 @@
 //! What a tunnel's packets are read from and written to.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::task::{Context, Poll};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 
 #[cfg(unix)]
 mod descriptor;
@@ -27,12 +27,21 @@ pub trait Device: Send + Sync + 'static {
     /// answers where in `buffer` it lies.
     fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>>;
 
-    /// Writes the packet that is `headers` and `payload`.
+    /// Writes the packet that is `headers` and `payload`, of at most
+    /// [`PARTS`] slices.
     ///
     /// # Errors
     /// `WouldBlock` when there is no room for it now.
-    fn write(&self, headers: &[u8], payload: &[Bytes], offload: Option<Offload>) -> io::Result<()>;
+    fn write(
+        &self,
+        headers: &[u8],
+        payload: &[IoSlice<'_>],
+        offload: Option<Offload>,
+    ) -> io::Result<()>;
 }
+
+/// Of how many slices the payload of a packet is at most.
+pub const PARTS: usize = 7;
 
 /// What of a segment of TCP is left to a device that takes large ones.
 #[derive(Debug, Clone, Copy)]

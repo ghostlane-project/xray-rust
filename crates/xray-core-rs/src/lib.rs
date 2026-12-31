@@ -590,6 +590,9 @@ pub struct Core {
     connection_registry: Arc<ConnectionRegistry>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<TunAdmissionPolicy>,
+    /// The tunnel whose connections the TUN inbound serves in place of the
+    /// packets of `tun`.
+    tunnel: Option<(ghostlane_tunnel::Tunnel, ghostlane_tunnel::Arrivals)>,
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
     fake_ip_store: FakeIpStore,
@@ -1026,6 +1029,7 @@ impl Core {
             connection_registry: Arc::new(ConnectionRegistry::new()),
             tun_runtime_options,
             tun_admission: None,
+            tunnel: None,
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
             fake_ip_store: FakeIpStore::process(),
@@ -1046,6 +1050,16 @@ impl Core {
     pub fn with_fake_ip_store(mut self, store: FakeIpStore) -> Self {
         self.fake_ip_store = store;
         self
+    }
+
+    /// Has the TUN inbound serve what comes through `tunnel`, from its start
+    /// on, in place of the packets given to [`Core::tun`].
+    pub fn set_tunnel(
+        &mut self,
+        tunnel: ghostlane_tunnel::Tunnel,
+        arrivals: ghostlane_tunnel::Arrivals,
+    ) {
+        self.tunnel = Some((tunnel, arrivals));
     }
 
     /// Configure admission before start; existing flows cannot be reclassified.
@@ -1782,7 +1796,26 @@ impl Core {
                 )));
             }
         }
-        if has_tun_inbound {
+        if let Some((tunnel, arrivals)) = self.tunnel.take().filter(|_| has_tun_inbound) {
+            let (inbound_tag, sniffing, policy) = tun_inbounds.swap_remove(0);
+            let context = socks::ListenerContext {
+                inbound_tag,
+                config: Arc::clone(&config),
+                router: Arc::clone(&outbound_router),
+                dns: runtime_dns_resolvers.clone(),
+                dialer: Arc::clone(&self.transport_dialer),
+                sniffing,
+                policy,
+                logger: self.runtime_logger.clone(),
+                registry: Arc::clone(&self.connection_registry),
+            };
+            tasks.push(tokio::spawn(socks::tunnel::serve(
+                tunnel,
+                arrivals,
+                context,
+                self.shutdown.subscribe(),
+            )));
+        } else if has_tun_inbound {
             let tun_inbound_tag = tun_inbounds.first().and_then(|(tag, _, _)| tag.clone());
             // The timings feed only debug lines, so a log at a higher level
             // does not turn their collection on.
