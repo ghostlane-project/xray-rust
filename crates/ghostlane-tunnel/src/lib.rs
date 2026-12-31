@@ -23,6 +23,20 @@ use ghostlane_atomic64::AtomicU64;
 use tokio::sync::mpsc;
 
 pub mod device;
+/// Lab: a number told by the environment.
+#[macro_export]
+macro_rules! lab_knob {
+    ($name:literal, $default:expr) => {{
+        static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *KNOB.get_or_init(|| {
+            std::env::var($name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or($default)
+        })
+    }};
+}
+
 mod fragments;
 mod packet;
 mod stack;

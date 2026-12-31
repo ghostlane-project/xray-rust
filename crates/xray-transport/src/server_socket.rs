@@ -198,6 +198,17 @@ impl Bulk {
 
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
+        if crate::lab_knob!("GL_SAY", 0) != 0 {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static ALL: AtomicU64 = AtomicU64::new(0);
+            let before = ALL.fetch_add(taken as u64, Relaxed);
+            if before >> 28 != (before + taken as u64) >> 28 {
+                let counts: Vec<u64> = pace::SAYS.iter().map(|n| n.swap(0, Relaxed)).collect();
+                eprintln!("SAY {} MiB nearby {} rtt {:?} window {} speed {:?} MB/s sent {:?} [nothing, much, slow, short, answers, kept, -, rests] {:?}", before >> 20, self.nearby,
+                    crate::socket_options::sys::shortest_round_trip(socket.as_raw_fd()), if self.window.is_some() { "small" } else { "large" }, self.pace.as_ref().map(|p| p.speed() / 1_000_000),
+                    crate::socket_options::sys::data_segments_sent(socket.as_raw_fd()), counts);
+            }
+        }
         if let Some(window) = &mut self.window {
             if window.is_due(taken) && window::Size::Large.make(socket) {
                 self.window = None;

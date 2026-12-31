@@ -199,11 +199,11 @@ impl Inbox {
     ) -> Poll<io::Result<()>> {
         self.came.clear();
         let memory = Self::memory(&mut self.memory, self.slots);
-        for (index, slot) in memory.chunks_exact_mut(system::APART).enumerate() {
-            match read(&mut slot[..system::SLOT]) {
+        for (index, slot) in memory.chunks_exact_mut(system::SLOT).enumerate() {
+            match read(slot) {
                 Poll::Ready(Ok((len, from))) => self.came.push(Came {
                     from,
-                    at: index * system::APART,
+                    at: index * system::SLOT,
                     len,
                     size: len,
                 }),
@@ -225,7 +225,7 @@ impl Inbox {
 
     fn memory(memory: &mut Option<Pages>, slots: usize) -> &mut [u8] {
         memory
-            .get_or_insert_with(|| Pages::new(slots * system::APART))
+            .get_or_insert_with(|| Pages::new(slots * system::SLOT))
             .as_mut_slice()
     }
 }
@@ -244,10 +244,6 @@ mod system {
 
     /// Room for as much as the kernel puts together.
     pub(super) const SLOT: usize = 65_536;
-    /// From one to the next. What begins at the same place in every page has
-    /// the same few places in the processor's first cache, and a look at a
-    /// time would not fit there.
-    pub(super) const APART: usize = SLOT + 2048;
 
     // `linux/udp.h`; the libc crate has not both of them for Android.
     const UDP_SEGMENT: libc::c_int = 103;
@@ -349,8 +345,7 @@ mod system {
         let mut controls = [[0usize; CONTROL.div_ceil(WORD)]; MOST_SLOTS];
         let mut parts = [const { MaybeUninit::<libc::iovec>::uninit() }; MOST_SLOTS];
         let mut heads = [const { MaybeUninit::<libc::mmsghdr>::zeroed() }; MOST_SLOTS];
-        for (index, slot) in memory.chunks_exact_mut(APART).enumerate() {
-            let slot = &mut slot[..SLOT];
+        for (index, slot) in memory.chunks_exact_mut(SLOT).enumerate() {
             let part = parts[index].write(libc::iovec {
                 iov_base: slot.as_mut_ptr().cast(),
                 iov_len: slot.len(),
@@ -401,7 +396,7 @@ mod system {
             let size = put_together(&controls[index]);
             inbox.came.push(Came {
                 from,
-                at: index * APART,
+                at: index * SLOT,
                 len,
                 size: size.unwrap_or(len),
             });
@@ -439,7 +434,6 @@ mod system {
 
     /// Room for one datagram; WireGuard's are smaller.
     pub(super) const SLOT: usize = 4096;
-    pub(super) const APART: usize = SLOT;
 
     pub(super) fn prepare(_: &UdpSocket) -> usize {
         1

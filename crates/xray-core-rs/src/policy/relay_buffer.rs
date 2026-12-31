@@ -722,7 +722,7 @@ impl<'p> RelayBuffer<'p> {
             self.vain = 0;
             return;
         }
-        self.vain = ((self.vain & !HELD) + 1).min(IN_VAIN);
+        self.vain = ((self.vain & !HELD) + 1).min(xray_transport::lab_knob!("GL_VAIN", 6) as u8);
         if self.vain > 1 {
             self.fast = 0;
         }

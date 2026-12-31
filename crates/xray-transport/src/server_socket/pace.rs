@@ -68,6 +68,10 @@ const DOUBLES: Duration = Duration::from_millis(256);
 /// pace doubles eight times as soon.
 const KEEPS: Duration = Duration::from_millis(64);
 
+/// Lab: what came of every empty socket.
+pub(super) static SAYS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+fn say(which: usize) { SAYS[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+
 /// The reads of one socket whose server is nearby.
 pub(super) struct Pace {
     count: Count,
@@ -86,6 +90,7 @@ impl Pace {
         }
     }
 
+    pub(super) fn speed(&self) -> u64 { self.count.speed() }
     /// A read gave `bytes`.
     pub(super) fn took(&mut self, bytes: usize) {
         self.count.took(bytes);
@@ -95,11 +100,14 @@ impl Pace {
     /// `large` one or not. The task of `cx` is woken when it may go on.
     pub(super) fn holds(&mut self, large: bool, cx: &mut Context<'_>) -> bool {
         self.count.little = LITTLE[usize::from(!large)];
+        let told = if large { crate::lab_knob!("GL_BIG", 0) } else { crate::lab_knob!("GL_SMALL", 0) };
+        if told != 0 { self.count.little = told * 1024; }
         if self.resting {
             if self.clock.as_ref().is_some_and(|clock| !clock.has_rung(cx)) {
                 return true;
             }
             self.resting = false;
+            say(7);
             self.count.rested(Instant::now());
         }
         match self.count.next_rest(Instant::now()) {
@@ -130,7 +138,7 @@ impl Pace {
 }
 
 /// How fast the server is, and how much of it may be read now.
-struct Count {
+pub(super) struct Count {
     /// In bytes a second, 0 while no pace is kept.
     speed: u64,
     /// What may be read before the next rest. Less than nothing is what the
@@ -168,6 +176,7 @@ impl Count {
         }
     }
 
+    pub(super) fn speed(&self) -> u64 { self.speed }
     fn took(&mut self, bytes: usize) {
         self.since_empty += bytes;
         self.brought += bytes as u64;
@@ -182,8 +191,8 @@ impl Count {
         }
         let passed = now.saturating_duration_since(self.since).min(LONGEST * 2);
         self.since = now;
-        self.allowed = BURST.min(self.allowed + self.made_in(passed));
-        (self.allowed <= 0).then(|| self.time_for(SHARE - self.allowed))
+        self.allowed = (crate::lab_knob!("GL_BURST", 512) as i64 * 1024).min(self.allowed + self.made_in(passed));
+        (self.allowed <= 0).then(|| self.time_for(crate::lab_knob!("GL_SHARE", 256) as i64 * 1024 - self.allowed))
     }
 
     /// What the server makes in `time`.
@@ -205,10 +214,10 @@ impl Count {
     fn rested(&mut self, now: Instant) {
         let passed = now.saturating_duration_since(self.faster).min(LONGEST * 2);
         self.faster = now;
-        let doubles = if now.saturating_duration_since(self.ran_out) < KEEPS {
-            DOUBLES
+        let doubles = if now.saturating_duration_since(self.ran_out) < Duration::from_millis(crate::lab_knob!("GL_KEEPS", 64) as u64) {
+            Duration::from_millis(crate::lab_knob!("GL_DOUBLES", 256) as u64)
         } else {
-            DOUBLES / 8
+            Duration::from_millis(crate::lab_knob!("GL_DOUBLES", 256) as u64) / crate::lab_knob!("GL_SOONER", 8) as u32
         };
         self.speed += self.made_in(passed) as u64 * 1_000_000_000 / doubles.as_nanos() as u64;
     }
@@ -222,7 +231,7 @@ impl Count {
         }
         let sent = sent();
         let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
-        u64::from(said) * self.little as u64 >= std::mem::take(&mut self.heard)
+        crate::lab_knob!("GL_SAID", 1) != 0 && u64::from(said) * self.little as u64 >= std::mem::take(&mut self.heard)
     }
 
     /// The socket is empty. The rest that is due, if the server has no more
@@ -231,27 +240,32 @@ impl Count {
     fn ran_empty(&mut self, now: Instant, sent: impl FnOnce() -> u32) -> Option<Duration> {
         let gave = std::mem::take(&mut self.since_empty);
         if gave == 0 || gave >= self.little {
+            say(usize::from(gave != 0));
             return None;
         }
         let passed = now.saturating_duration_since(self.ran_out);
         let made = u128::from(self.brought) * 1_000_000_000 / passed.as_nanos().max(1);
         let speed = u64::try_from(made).unwrap_or(u64::MAX);
         if speed < SLOWEST {
+            say(2);
             self.speed = 0;
         } else if self.brought < PROOF && self.speed == 0 {
             // Fast so far, and not long enough to tell.
+            say(3);
             return None;
         } else if self.answers(sent) {
             // The next one begins when the reader has asked for it.
+            say(4);
             self.speed = 0;
         } else if self.brought >= PROOF {
             // One that only hesitated is soon as fast again.
+            say(5);
             self.speed = speed.max(self.speed / 10 * 9);
         }
         self.brought = 0;
         self.ran_out = now;
         self.since = now;
-        self.allowed = -RESERVE;
+        self.allowed = -(crate::lab_knob!("GL_RESERVE", 768) as i64 * 1024);
         self.next_rest(now)
     }
 }

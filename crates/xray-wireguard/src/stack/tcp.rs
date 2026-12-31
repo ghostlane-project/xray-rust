@@ -1398,6 +1398,9 @@ impl Connection {
         self.told = self.told.max(self.expected + (window << self.shift));
         self.owed = false;
         self.answer_at = NEVER;
+        if common.windows.beside_small == 0 && self.leaves(now, common) {
+            self.answer_at = common.small_until.load(Ordering::Relaxed);
+        }
         self.confirmed = self.expected;
         Header {
             sequence: 0,
@@ -1417,10 +1420,10 @@ impl Connection {
         let unread = self.unread.len() as u64;
         let free = self.in_holds.room();
         let mut window = self.window;
-        if now < common.small_until.load(Ordering::Relaxed)
-            && self.expected >= SMALL
-            && self.short_way(common).is_some()
-        {
+        if self.leaves(now, common) {
+            if common.windows.beside_small == 0 {
+                return self.told;
+            }
             window = window.min(common.windows.beside_small);
         }
         let mut room = window.saturating_sub(unread).min(free as u64);
@@ -1435,12 +1438,21 @@ impl Connection {
         }
     }
 
+    fn leaves(&self, now: Time, common: &Common) -> bool {
+        now < common.small_until.load(Ordering::Relaxed)
+            && self.expected >= SMALL
+            && self.short_way(common).is_some()
+    }
+
     /// The application has read something: the window grows with what it
     /// reads in a round trip, so that the other side can go on sending while
     /// the acknowledgments travel, and faster than before.
     fn was_read(&mut self, now: Time, common: &Common) {
         if let Some(way) = self.short_way(common) {
-            self.fit(way + WAITS, now, common);
+            let lately = xray_transport::lab_knob!("GL_WGLATELY", 0) as Time;
+            let small = now < common.small_until.load(Ordering::Relaxed) + 100 * MILLISECOND && now > 200 * MILLISECOND;
+            let waits = if lately != 0 && small { lately } else { xray_transport::lab_knob!("GL_WGWAITS", 1000) as Time };
+            self.fit(way + waits, now, common);
         } else {
             self.grow(now, common);
         }
@@ -1464,7 +1476,7 @@ impl Connection {
     /// Something came: the others leave the way to a small connection.
     pub(super) fn asks_for_the_way(&self, now: Time, common: &Common) {
         if self.expected < SMALL && self.shortest < LONG_WAY {
-            let until = now + SMALL_STAYS;
+            let until = now + xray_transport::lab_knob!("GL_WGSTAYS", 3000) as Time;
             common.small_until.store(until, Ordering::Relaxed);
         }
     }

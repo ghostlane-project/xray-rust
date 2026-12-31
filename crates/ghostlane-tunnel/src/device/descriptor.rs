@@ -125,7 +125,7 @@ impl Device for Descriptor {
         } else {
             self.mtu
         };
-        self.framing.size() + packet
+        self.framing.size() + packet + 4096 + 64
     }
 
     fn poll_read(
@@ -135,6 +135,11 @@ impl Device for Descriptor {
     ) -> Poll<io::Result<Range<usize>>> {
         loop {
             let mut ready = ready!(self.file.poll_read_ready(cx))?;
+            let unit = crate::lab_knob!("GL_ALIGN", 0);
+            if unit > 1 && buffer.is_empty() {
+                let at = buffer.chunk_mut().as_mut_ptr() as usize + self.framing.size() + 40;
+                buffer.put_bytes(0, at.wrapping_neg() % unit);
+            }
             let start = buffer.len();
             match ready.try_io(|_| self.read(buffer)) {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
