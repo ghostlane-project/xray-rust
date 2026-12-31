@@ -577,6 +577,17 @@ const GATHER_AFTER: u8 = 4;
 /// them together, however small they are. Eight streams of a connection that
 /// brings a gigabit a second get a dozen datagrams a millisecond each.
 const MANY_PIECES: u8 = 2;
+/// The most that is counted of how often in a row pieces were held in vain.
+/// From the second time on it takes twice as long each time to be a fast
+/// direction.
+const IN_VAIN: u8 = 6;
+/// The same byte says that pieces were held, and nothing has come since.
+const HELD: u8 = 0x80;
+
+/// A byte that tells one count of bytes from the next.
+fn mark(count: u64) -> u8 {
+    (count.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
+}
 
 /// Every open connection holds two of these, so the counts are as small as
 /// what they count allows: a read is at most [`super::MAX_COPY_BUFFER_SIZE`],
@@ -604,6 +615,11 @@ pub(crate) struct RelayBuffer<'p> {
     /// The pieces that came since the writer was last flushed: reads that
     /// brought something and left the reader with nothing.
     pieces: u8,
+    /// How often in a row pieces were held in vain, with [`HELD`].
+    vain: u8,
+    /// The [`mark`] of what the other direction had delivered when the last
+    /// held pieces were written.
+    other: u8,
     /// Whether the writer's system puts together what it is given now.
     pub(super) writer_keeps: bool,
     /// Whether the stream's end came after bytes and is not yet told: it is
@@ -627,6 +643,8 @@ impl<'p> RelayBuffer<'p> {
             gathered: 0,
             fast: 0,
             pieces: 0,
+            vain: 0,
+            other: 0,
             writer_keeps: false,
             at_end: false,
             failed: None,
@@ -688,7 +706,26 @@ impl<'p> RelayBuffer<'p> {
     /// Whether the direction moves fast enough that its small pieces are
     /// worth putting together.
     pub(super) fn is_fast(&self) -> bool {
-        self.fast >= GATHER_AFTER
+        let doubts = (self.vain & !HELD).saturating_sub(1);
+        self.fast >= GATHER_AFTER << doubts
+    }
+
+    /// More came, and `other` is what the other direction delivered so far. A
+    /// download goes on whether the pieces before were held or not. In a
+    /// conversation the other side waits for all of an answer, and has its
+    /// turn before the next one comes.
+    fn more_came(&mut self, other: u64) {
+        if self.vain & HELD == 0 {
+            return;
+        }
+        if mark(other) == self.other {
+            self.vain = 0;
+            return;
+        }
+        self.vain = ((self.vain & !HELD) + 1).min(IN_VAIN);
+        if self.vain > 1 {
+            self.fast = 0;
+        }
     }
 
     /// What a read goes on to gather before it returns, 0 for a direction
@@ -710,8 +747,9 @@ impl<'p> RelayBuffer<'p> {
     /// The time that bytes may wait is up. Ends the read that is gathering:
     /// its bytes, [`Self::filled`] until [`Self::written`], are to be written
     /// now. 0 when none is under way. The pace goes by what came in that
-    /// time, with what the writer's system was given of it.
-    pub(super) fn time_is_up(&mut self) -> usize {
+    /// time, with what the writer's system was given of it. `other` is what
+    /// the other direction delivered so far.
+    pub(super) fn time_is_up(&mut self, other: u64) -> usize {
         let len = usize::from(std::mem::take(&mut self.gathered));
         let came = if self.writer_keeps {
             len + self.unflushed()
@@ -720,6 +758,10 @@ impl<'p> RelayBuffer<'p> {
         };
         // One that is not fast yet has had twice the time.
         let many = if self.is_fast() {
+            if came > 0 {
+                self.vain |= HELD;
+                self.other = mark(other);
+            }
             MANY_PIECES
         } else {
             2 * MANY_PIECES
@@ -740,13 +782,14 @@ impl<'p> RelayBuffer<'p> {
         &mut self,
         cx: &mut Context<'_>,
         reader: Pin<&mut R>,
+        other: u64,
     ) -> Poll<io::Result<usize>> {
         if self.gathered > 0 {
             let buffer = self.borrowed.take();
             let buffer = buffer.expect("what a read gathered is in its buffer");
             let size = self.limit().min(buffer.len());
             let from = usize::from(std::mem::take(&mut self.gathered));
-            return self.fill(cx, reader, buffer, size, from);
+            return self.fill(cx, reader, buffer, size, from, other);
         }
         self.give_back();
         // The end or the error that followed the last read's bytes: those
@@ -775,7 +818,7 @@ impl<'p> RelayBuffer<'p> {
             }
         };
         let buffer = self.pool.take(class_of(size));
-        self.fill(cx, reader, buffer, size, 0)
+        self.fill(cx, reader, buffer, size, 0, other)
     }
 
     /// Reads into the first `size` bytes of `buffer`, after the `from` bytes
@@ -787,6 +830,7 @@ impl<'p> RelayBuffer<'p> {
         mut buffer: Buffer,
         size: usize,
         from: usize,
+        other: u64,
     ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(&mut buffer[..size]);
         read.set_filled(from);
@@ -800,6 +844,7 @@ impl<'p> RelayBuffer<'p> {
                     break Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(())) => {
+                    self.more_came(other);
                     if fills(read.filled().len(), size) {
                         break Poll::Ready(Ok(()));
                     }
@@ -1151,7 +1196,7 @@ pub(super) mod tests {
     fn poll(buffer: &mut RelayBuffer<'_>, reader: &mut Scripted) -> Poll<io::Result<usize>> {
         reader.served = false;
         let mut cx = Context::from_waker(Waker::noop());
-        buffer.poll_read(&mut cx, Pin::new(reader))
+        buffer.poll_read(&mut cx, Pin::new(reader), 0)
     }
 
     /// A direction whose reads reached the cap.
@@ -1472,15 +1517,15 @@ pub(super) mod tests {
         let mut buffer = fast(pool(), plenty());
         let mut reader = Scripted::new([Step::Bytes(40 * KIB), Step::Bytes(3 * KIB)]);
         assert!(poll(&mut buffer, &mut reader).is_pending());
-        assert_eq!(buffer.time_is_up(), 40 * KIB);
+        assert_eq!(buffer.time_is_up(0), 40 * KIB);
         checked(&buffer, 40 * KIB, 0);
         buffer.written(40 * KIB);
         buffer.flushed();
-        assert_eq!(buffer.time_is_up(), 0);
+        assert_eq!(buffer.time_is_up(0), 0);
 
         // That was enough to stay a fast one, and the next piece waits too.
         assert!(poll(&mut buffer, &mut reader).is_pending());
-        assert_eq!(buffer.time_is_up(), 3 * KIB);
+        assert_eq!(buffer.time_is_up(0), 3 * KIB);
         checked(&buffer, 3 * KIB, (40 * KIB) as u8);
         buffer.written(3 * KIB);
         buffer.flushed();
@@ -1506,7 +1551,7 @@ pub(super) mod tests {
                 buffer.limit = GATHER_KEPT as u32;
                 assert!(poll(&mut buffer, &mut reader).is_pending());
             }
-            assert_eq!(buffer.time_is_up(), gathered * KIB);
+            assert_eq!(buffer.time_is_up(0), gathered * KIB);
             assert_eq!(buffer.is_fast(), still, "{written} and {gathered}");
         }
     }

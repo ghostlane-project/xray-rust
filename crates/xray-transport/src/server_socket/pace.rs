@@ -221,19 +221,19 @@ impl Count {
         let speed = u64::try_from(made).unwrap_or(u64::MAX);
         if speed < SLOWEST {
             self.speed = 0;
-        } else if self.brought >= PROOF {
-            let sent = sent();
-            let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
-            self.speed = if u64::from(said) * self.little as u64 >= self.brought {
-                // Answers: the next begins when the reader has asked for it.
-                0
-            } else {
-                // One that only hesitated is soon as fast again.
-                speed.max(self.speed / 10 * 9)
-            };
-        } else if self.speed == 0 {
+        } else if self.brought < PROOF && self.speed == 0 {
             // Fast so far, and not long enough to tell.
             return None;
+        } else {
+            let sent = sent();
+            let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
+            if u64::from(said) * self.little as u64 >= self.brought {
+                // Answers: the next begins when the reader has asked for it.
+                self.speed = 0;
+            } else if self.brought >= PROOF {
+                // One that only hesitated is soon as fast again.
+                self.speed = speed.max(self.speed / 10 * 9);
+            }
         }
         self.brought = 0;
         self.ran_out = now;

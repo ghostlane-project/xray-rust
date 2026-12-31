@@ -53,17 +53,18 @@ pub(crate) fn copy_bidirectional_with_tunnel<'a>(
     let outbound = SharedStream::new(outbound);
     async move {
         let activity = RelayActivity::default();
+        let (up, down) = (&traffic.uplink_bytes, &traffic.downlink_bytes);
         let upload = pin!(copy_upload(
             client,
             &outbound,
             upload_size,
-            Delivered::new(&traffic.uplink_bytes, &activity),
+            Delivered::new(up, &activity).beside(down),
         ));
         let download = pin!(copy_download(
             &outbound,
             client,
             download_size,
-            Delivered::new(&traffic.downlink_bytes, &activity),
+            Delivered::new(down, &activity).beside(up),
         ));
         let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
         relay_until_done_or_idle(upload, download, idle, &activity, timeouts).await
@@ -88,7 +89,7 @@ fn copy_download<'a, 's>(
                 room
             })
             .await?;
-            let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader))).await?;
+            let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader), 0)).await?;
             if len == 0 {
                 client.finish();
                 return Ok(delivered.total);
