@@ -371,8 +371,10 @@ impl Bulk {
                     }
                 }
                 self.kicked = Some(now + PATIENCE + PATIENCE);
-                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
-                alarm.as_mut().reset(Instant::now() + PATIENCE);
+                // The runtime's clock ticks a millisecond: less than one is the next tick.
+                let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 1000) as u64);
+                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+                alarm.as_mut().reset(Instant::now() + rest);
                 self.pausing = alarm.as_mut().poll(cx).is_pending();
             }
             return;
