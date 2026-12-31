@@ -15,7 +15,7 @@ use xray_routing::{Network, Target};
 use super::client::{EarlySlot, Shared, Streams, Verdict};
 use super::{TuicClient, TuicError};
 use crate::stream::QUIC_SEND_WINDOW_SAMPLE_BYTES;
-use crate::TransportStream;
+use crate::{quic_pieces, TransportStream};
 
 /// The most a stream holds of what it wrote in early data, to write again if
 /// the server refuses that. A write past it waits for the server's answer.
@@ -253,7 +253,7 @@ impl AsyncWrite for TuicTcpStream {
             Poll::Ready(settled) => {
                 settled?;
                 let (send, _) = this.streams()?;
-                let result = redact_io(AsyncWrite::poll_write(Pin::new(send), cx, input));
+                let result = redact_io(quic_pieces::poll_write(send, cx, input));
                 if let Poll::Ready(Ok(count)) = result {
                     this.written(count);
                 }

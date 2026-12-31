@@ -53,6 +53,7 @@ pub mod httpupgrade_key_fallback;
 mod penetrating_tls;
 pub mod process_owner;
 mod quic_congestion;
+mod quic_pieces;
 mod quic_receive_batch;
 pub mod reality;
 pub mod reality_connector;

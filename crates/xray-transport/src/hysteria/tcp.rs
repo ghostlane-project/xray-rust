@@ -18,7 +18,7 @@ use xray_routing::{Network, Target};
 use super::client::{random_padding, Shared};
 use super::{HysteriaClient, HysteriaError};
 use crate::stream::QUIC_SEND_WINDOW_SAMPLE_BYTES;
-use crate::TransportStream;
+use crate::{quic_pieces, TransportStream};
 
 const RESPONSE_HEADER_LIMIT: usize = 1 + 8 + MAX_MESSAGE_LENGTH + 8 + MAX_PADDING_LENGTH;
 
@@ -219,7 +219,7 @@ impl AsyncWrite for HysteriaTcpStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.check_response()?;
-        let result = redact_io(AsyncWrite::poll_write(Pin::new(&mut this.send), cx, input));
+        let result = redact_io(quic_pieces::poll_write(&mut this.send, cx, input));
         if let (Poll::Pending, Response::Pending(pending)) = (&result, &mut this.response) {
             pending.writer = Some(cx.waker().clone());
         }
