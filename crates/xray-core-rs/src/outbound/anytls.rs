@@ -331,10 +331,7 @@ mod tests {
 
     fn pair() -> (UdpSession, tokio::io::DuplexStream) {
         let (client, peer) = tokio::io::duplex(64);
-        (
-            UdpSession::new(Box::new(client), vec![0xee; 3]),
-            peer,
-        )
+        (UdpSession::new(Box::new(client), vec![0xee; 3]), peer)
     }
     fn target() -> Target {
         Target::new(
