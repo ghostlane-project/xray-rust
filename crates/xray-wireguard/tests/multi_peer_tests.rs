@@ -119,7 +119,10 @@ async fn overlapping_peers_route_and_reject_authenticated_source_spoofing_in_bot
             client.available_tcp_slots(),
             xray_wireguard::FlowLimits::default().tcp()
         );
-        assert_eq!(client.available_udp_slots(), 512);
+        assert_eq!(
+            client.available_udp_slots(),
+            xray_wireguard::FlowLimits::default().udp()
+        );
         for peer in &mut peers {
             peer.shutdown().await;
         }
@@ -148,7 +151,7 @@ async fn unavailable_specific_peer_never_falls_back_to_broader_peer_and_budgets_
                     keepalive_max: 0,
                 });
             }
-            let client = Client::start(
+            let client = Client::start_with_limits(
                 Config {
                     secret_key: key(&[0x42; 32]),
                     peers,
@@ -157,6 +160,8 @@ async fn unavailable_specific_peer_never_falls_back_to_broader_peer_and_budgets_
                     reserved: None,
                     amnezia: None,
                 },
+                None,
+                xray_wireguard::FlowLimits::default().with_udp(512).unwrap(),
                 None,
             )
             .await

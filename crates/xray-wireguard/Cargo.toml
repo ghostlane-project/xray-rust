@@ -14,14 +14,9 @@ bytes.workspace = true
 chacha20.workspace = true
 chacha20poly1305.workspace = true
 ghostlane-atomic64.workspace = true
-gotatun = { package = "xray-gotatun", path = "../../vendor/gotatun", version = "=0.9.101", default-features = false, features = ["ring", "device"] }
+gotatun = { package = "xray-gotatun", path = "../../vendor/gotatun", version = "=0.9.102", default-features = false, features = ["ring"] }
 rand.workspace = true
 socket2 = "0.6.5"
-# A tunnel drops packets in bursts, and a TCP socket keeps this many
-# out-of-order ranges of what arrives around the holes (smoltcp's default is
-# 4). Cargo unifies features: every smoltcp socket of a build that holds this
-# crate keeps as many, the TUN sockets of xray-core-rs included.
-smoltcp = { workspace = true, features = ["socket-udp", "socket-tcp-reno", "assembler-max-segment-count-32"] }
 thiserror.workspace = true
 tokio.workspace = true
 x25519-dalek.workspace = true
@@ -33,5 +28,9 @@ libc.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+# Its device is the server in the tests.
+gotatun = { package = "xray-gotatun", path = "../../vendor/gotatun", version = "=0.9.102", default-features = false, features = ["ring", "device"] }
 serde_json.workspace = true
+# The other end of the stack's flows in its tests.
+smoltcp = { workspace = true, features = ["socket-udp", "assembler-max-segment-count-32"] }
 tokio = { workspace = true, features = ["test-util"] }

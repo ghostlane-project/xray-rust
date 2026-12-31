@@ -167,7 +167,10 @@ async fn roundtrip(psk: Option<[u8; 32]>) {
             client.available_tcp_slots(),
             xray_wireguard::FlowLimits::default().tcp()
         );
-        assert_eq!(client.available_udp_slots(), 512);
+        assert_eq!(
+            client.available_udp_slots(),
+            xray_wireguard::FlowLimits::default().udp()
+        );
         echo_tcp.abort();
         echo_udp.abort();
         let _ = tokio::join!(echo_tcp, echo_udp);
@@ -216,7 +219,7 @@ async fn pinned_reference_wrong_keys_or_psk_never_deliver_application_data_and_r
             }
             timeout(Duration::from_secs(2),client.shutdown()).await.unwrap();
             assert_eq!(client.available_tcp_slots(), xray_wireguard::FlowLimits::default().tcp());
-            assert_eq!(client.available_udp_slots(),512);
+            assert_eq!(client.available_udp_slots(),xray_wireguard::FlowLimits::default().udp());
         }
         // A fresh device with the matching key works; failed-device pending
         // packets must not be replayed into the new authenticated session.

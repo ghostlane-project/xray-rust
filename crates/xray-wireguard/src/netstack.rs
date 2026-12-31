@@ -1,8 +1,6 @@
 //! The WireGuard client's userspace TCP/IP interface without WireGuard, for
 //! tunnels that carry IP packets themselves, such as MASQUE's CONNECT-IP.
-use crate::client::{
-    Error, Flows, Routes, Stop, TcpSlot, TcpStream, UdpSession, COMMAND_QUEUE, IP_PACKET_QUEUE,
-};
+use crate::client::{Error, Flows, Routes, Stop, TcpSlot, TcpStream, UdpSession, IP_PACKET_QUEUE};
 use crate::{stack, FlowLimits};
 use bytes::Bytes;
 use std::{
@@ -10,7 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch};
 
 /// The packet side of a [`Netstack`]: what it sends and what it receives.
 #[derive(Debug)]
@@ -33,8 +31,7 @@ impl Drop for Owner {
 }
 
 /// A userspace TCP/IP interface over raw IP packets, with the bounds of the
-/// WireGuard client's: the TCP flows of its [`FlowLimits`], 512 UDP flows,
-/// and the same buffers, held as far as a flow uses them.
+/// WireGuard client's, its [`FlowLimits`].
 #[derive(Clone)]
 pub struct Netstack(Arc<Owner>);
 impl fmt::Debug for Netstack {
@@ -67,37 +64,20 @@ impl Netstack {
             return Err(Error::Configuration);
         }
         let stop = Stop::new();
-        let wake = Arc::new(Notify::new());
         let (outgoing_tx, outgoing) = mpsc::channel(IP_PACKET_QUEUE);
         let (incoming, incoming_rx) = mpsc::channel(IP_PACKET_QUEUE);
-        let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
-        let stack = stack::Stack::<Bytes>::new(
-            &addresses,
-            mtu,
-            limits.tcp_buffer(),
-            outgoing_tx,
-            incoming_rx,
-            requests,
-            wake.clone(),
-        );
+        let stack = stack::Stack::new(&addresses, mtu, limits, stack::Egress::Tunnel(outgoing_tx));
+        let runner = stack::Runner::new(stack.clone(), stack::Packets::new(incoming_rx));
         let (finished, done) = watch::channel(false);
         let task_stop = stop.clone();
         tokio::spawn(async move {
-            stack.run(task_stop.clone()).await;
+            drop(runner.run(task_stop.clone()).await);
             task_stop.close();
             finished.send_replace(true);
         });
         Ok((
             Self(Arc::new(Owner {
-                flows: Flows::new(
-                    addresses,
-                    mtu,
-                    Routes::Everywhere,
-                    commands,
-                    stop,
-                    wake,
-                    limits,
-                ),
+                flows: Flows::new(addresses, mtu, Routes::Everywhere, stack, stop, limits),
                 finished: done,
             })),
             NetstackPackets { outgoing, incoming },
@@ -462,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn tcp_flows_past_the_limit_wait_for_a_place_and_all_complete() {
         tokio::time::timeout(Duration::from_secs(20), async {
-            let limits = FlowLimits::new(4, 32, FlowLimits::MIN_TCP_BUFFER).unwrap();
+            let limits = FlowLimits::MOBILE.with_tcp(4, 32).unwrap();
             let stack = echo_stack(limits, 8);
             let mut held = Vec::new();
             for _ in 0..4 {
@@ -538,8 +518,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn open_and_close_cycles_leave_no_place_behind() {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let limits = FlowLimits::new(4, 64, FlowLimits::MIN_TCP_BUFFER).unwrap();
-            let stack = echo_stack(limits, 8);
+            let limits = FlowLimits::MOBILE.with_tcp(4, 64).unwrap();
+            // An open that was given up holds one of the peer's until the
+            // peer has answered it.
+            let stack = echo_stack(limits, 32);
             let mut workers = tokio::task::JoinSet::new();
             for worker in 0..12u8 {
                 workers.spawn({

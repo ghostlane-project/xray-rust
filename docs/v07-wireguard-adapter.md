@@ -50,7 +50,8 @@ handshake, rate-limiter, rekey, replay and peer-validation paths. Its lower-leve
 `noise::Tunn` API also exists, but wrapping it directly would make our code own
 receiver-index demultiplexing, cookie/rate checks, timers, queued-packet draining,
 endpoint roaming and authenticated source validation. That is a materially larger
-implementation and review surface.
+implementation and review surface. The runtime has such a loop today, for its
+speed: see [from the stack to the socket](#from-the-stack-to-the-socket).
 
 ## Memory and contract work before adoption
 
@@ -73,8 +74,8 @@ Endpoint bootstrap DNS stays outside the tunnel, under the selected core resolve
 and protected-socket policy. Target DNS follows the outbound's tunnel/routing
 contract. Do not import v26.9.8-only `remoteDNS` or `dialerProxy` options. Standard
 WireGuard was the initial protocol. Xray's `reserved` bytes are supported since
-0.12.0: the adapter writes them over bytes 1..3 of each datagram at its own UDP
-boundary (`crates/xray-wireguard/src/io.rs`) and clears those bytes on each
+0.12.0: the adapter writes them over bytes 1..3 of each datagram
+(`crates/xray-wireguard/src/line.rs`) and clears those bytes on each
 datagram received, so the GotaTun engine and fork are unchanged; see
 [reserved bytes](config-compatibility.md#wireguard-reserved-bytes).
 Nonstandard obfuscation beyond the UDP masks stays an explicitly rejected option.
@@ -138,115 +139,105 @@ bash scripts/check-wireguard-adapter-prototype.sh
 `WIREGUARD_PROBE_TARGET_DIR` selects a reusable build cache. Reference binaries
 cannot bypass the script's checkout/version guard.
 
-## Implemented bounded-memory increment
+## From the stack to the socket
 
-The local patch adds opt-in `DeviceBuilder::with_limits(DeviceLimits::mobile())`.
-Its packet allocation and transport changes leave the Noise/WireGuard algorithms,
-crypto dependencies, upstream revision and lockfile unchanged. The patch and tests
-are applied to the vendored production engine as well as the isolated probe; see the
-[patch provenance](../tools/wireguard-adapter-prototype/patches/README.md).
+The runtime drives GotaTun's sessions (`noise::Tunn`) with a loop of its own,
+`crates/xray-wireguard/src/line.rs`, and does not build the engine's `device`
+feature. Handshakes, keys, replay windows and timers are the engine's. The
+order of checks is that of its device: rate limit and cookies, the peer by the
+index or the key a message names, authentication, and the source address last.
 
-| Resource | Production adapter limit |
+- **On the way out** a packet is written where it leaves from: behind those
+  that go with it, with room for WireGuard's header and tag around it. What the
+  flows have to say at one time is sealed there under one hold of the session,
+  and up to 64 messages of one size go to the system in one call
+  (`UDP_SEGMENT`, on Linux and Android since kernel 4.18). A socket that
+  refuses such a call gets one for each message from then on, as on every
+  other system. Nothing waits for a batch to fill.
+- **On the way in** Linux and Android read up to 32 batches of messages in one
+  call, eight with a phone's memory (`recvmmsg`, with `UDP_GRO` for messages
+  the kernel puts together); other systems read one message a call and as many
+  in a row. A message is opened where it was read, and the stack has seen all of
+  them before it answers.
+- **On the wire** nothing differs but how close together messages leave: their
+  order, sizes, keepalives and timers are as before.
+- **Sockets without room** make the flows wait. What is sealed by then stays
+  where it is and goes first, by the new sockets if the network has changed.
+  Masked sockets (`finalmask.udp`) take one datagram after another, from a
+  task of their own.
+
+| Resource | Limit |
 | --- | --- |
-| Each internal I/O queue | 16 packets |
-| Shared packet reservations | 256, including 8 reserved for handshake/cookies (generic preset: 64) |
-| Recycling cache | 32 buffers of 4096 bytes |
-| Pending handshake backlog | 16 packets across all peers |
-| Pending backlog per peer | floor(16 / configured peers) packets and 12 KiB |
-| Inner IP / outer UDP admission | 1420 / 1500 bytes |
+| Memory for what is sent together | 64 KiB, given back when nothing is sent |
+| Memory for what is read together | 32 × 64 KiB, or 8 × 64 KiB with a phone's memory; given back after five seconds without anything |
+| Packets that wait for a session | 16 across all peers, divided among them |
+| Handshake messages that wait for room | 256 |
+| Datagrams that wait for the masks | 32 |
 | Configured peers / total allowed-IP prefixes | 8 / 256 |
-| Handshake source-IP counters | 128 entries |
+| Addresses whose handshakes are counted | 128 |
 
-Each reservation accounts for a normalized allocation of up to 4096 bytes and a
-simultaneously live encryption copy of up to 4096 bytes. Thus the reservation
-budget is **2 MiB**, plus up to **128 KiB** of cached pool storage. These are
-bounds on requested packet-buffer storage, **not process RSS**. Fixed receive and
-handshake working buffers, allocator metadata, queue/table metadata, crypto state,
-tasks, caller adapters, sockets and the userspace TCP/UDP stack require
-separate accounting and measurement. No whole-device memory ceiling is claimed.
-
-The production adapter keeps sixteen packets per engine queue. Both carrier
-families, the two 32-packet inner queues, one bounded 32-packet IP batch,
-in-flight operations and the handshake backlog have headroom inside 248 data
-reservations. The IP reader drains already available packets into a reused vector
-and notifies newly available capacity once per batch; it never waits to fill a
-batch. Each TCP application bridge holds 64 KiB per direction at most, separate
-from the TCP socket buffers below. A decrypted packet no longer holds the peer/device
-locks while waiting for inner delivery. TCP uses Reno with send and receive
-backing buffers per admitted flow. The runtime profile sets how many flows are
-admitted and how large their buffers are
-([flow limits](config-compatibility.md#wireguard-flow-limits)): 32 flows of
-256 KiB each way (16 MiB) on `LowMemory`, 64 of 256 KiB (32 MiB, and 8 MiB of
-bridges) on the phone profiles, 128 of 1 MiB (256 MiB) on the desktop ones.
-Flows past the limit wait up to three seconds for a place in a bounded queue
-instead of being refused at once; the adapter admitted 16 flows of 1 MiB
-through 0.10.0. These are storage capacity bounds, separate from sampled
-process RSS: since 0.12.0 a flow holds its send buffer and its bridge's memory
-only while bytes pass through them, and of its receive buffer the pages data
-has reached. New flows start with a 64 KiB receive advertisement. The
-adapter divides a 1 MiB receive allowance among bulk-active flows and a
-1 MiB transmit allowance among flows with queued data. Idle open
-connections do not divide a transferring flow's allowance. Newly active flows
-receive bounded initial credit; a one-second receive activity grace interval
-avoids reallocating the window between every small read.
-
-Rebalancing never retracts credit already advertised to a peer or discards
-already queued sends. Outstanding allowances can therefore temporarily exceed
-the shared targets; the per-flow physical buffers remain the hard bounds.
-Window scaling cannot round credit beyond available storage. This replaces the
-rejected experiment that advertised large windows to all flows immediately and
-then suffered burst loss and long stalls. The idle-flow control keeps fifteen
-echo-verified connections open while the sixteenth transfers data.
-
-WireGuard opts into a bounded ten-segment initial window and RFC 3465 byte
-counting; post-RTO slow start retains a one-segment growth cap. Writes fill the
-TCP buffer directly; Nagle is disabled. The packet adapter preserves the socket's receive
-window advertisement instead of clamping it to packet-queue depth. smoltcp 0.14
-includes corrections for duplicate-data ACKs, fast retransmit timing and Reno's
-congestion window accounting; wire-level tests cover window advertisement and
-repeated acknowledgement after lost ACKs. Round-robin socket egress prevents
-bounded packet queues from starving later flows. Negotiated TCP timestamps let
-peers measure RTT during retransmission; tests also cover peers without timestamps.
-SACK reports retained ranges and assembler overflow sends duplicate ACK feedback.
-A socket keeps 32 out-of-order ranges, where smoltcp's default is four, and drops
-what a burst loss leaves beyond them. It remembers how far its peer has sent, so a
-segment that refills a gap it had to forget is acknowledged at once, like one that
-fills a gap it holds data behind (RFC 5681, section 4.2); without that each such
-segment waited for the 10 ms delayed ACK, and a peer that resends one segment per
-ACK, as Xray-core's MASQUE server does, refilled the gap at one segment per delay.
-A flight that loses several segments is repaired without the retransmission
-timer: each ACK that stops short of the flight resends the next missing segment
-(NewReno, RFC 6582), and the peer's SACK blocks show a loss that duplicate ACKs
-would not, a lost retransmission included. Where the peer has nothing to say (a
-flight lost whole or at its tail) the timer decides, and WireGuard keeps the
-second of RFC 6298 for it; there is no tail loss probe.
-The MASQUE outbound runs the same stack with the same settings and one more: its
-timer fires 200 ms past the round trip, as Linux's does. WireGuard can take that
-setting once it is measured on a real network; smoltcp does not undo a timeout
-that turns out spurious. The recovery, the timer and the ACK without delay are
-settings of this stack's own sockets. The sockets that terminate the TUN link in
-`xray-core-rs` ask for none of them and treat a loss as before; the 32 ranges are
-a build setting of smoltcp, and they keep as many.
-The handshake backlog is divided among configured peers, so an unreachable peer
+The backlog is divided among the configured peers, so an unreachable peer
 cannot starve a healthy peer's first UDP packet. Tests saturate one, two and seven
-unreachable peers without losing the healthy peer's response.
-The stack consumes a bounded batch of incoming packets before scanning sockets
-for egress. The final full poll still handles timers and reset packets. The UDP
-sender also dequeues up to sixteen already available packets at a time, without
-waiting for a full batch; per-packet destination selection, cancellation and
-carrier replacement remain intact. This amortizes queue and socket-scan work,
-not the kernel's datagram system calls. Queue limits are unchanged.
-The adapter emits at most 32 consecutive TCP packets per socket during an
-egress scan. This gives the receiver an opportunity to acknowledge queued packets
-together. A partial burst yields to the next socket when the bounded device fills;
-even a one-packet device cannot let one sender starve the other. The shared IP
-queue remains 32 packets and TCP congestion/receive windows still cap flight.
-The optional smoltcp burst setting defaults to one packet for other callers.
+unreachable peers without losing the healthy peer's response. When the counter
+table is full, a new source must prove a valid cookie, without adding an entry
+or evicting another source's counter.
 Each enabled carrier family requests 7 MiB kernel UDP receive and send buffers,
 matching the pinned wireguard-go requests. The OS can clamp or reject them;
 kernel storage is excluded from process RSS. During carrier
-replacement, the existing three-second drain can temporarily retain an old
+replacement, the three-second drain can temporarily retain an old
 socket set as well.
+
+### The TCP and UDP of a tunnel
+
+The flows go through a TCP/IP stack of the core's own
+(`crates/xray-wireguard/src/stack/`), which opens connections and accepts none.
+Through 0.12.0 it was smoltcp, whose buffers had a fixed size for each flow and
+which looked at every flow for each packet; smoltcp still is the other end in
+the tests.
+
+- **Many flows.** A packet finds its flow by its addresses in a hash table.
+  Flows that have something to send stand in a queue and take turns of 64
+  packets, and those that wait for a time have one entry in an ordered map, so
+  an open flow with nothing to do costs no work, and little more than a
+  kilobyte. Applications read and write under the flow's own lock and send
+  from their own thread; the stack's task takes what comes, all that one look
+  at the sockets brings, and acknowledges the packets of one flow together.
+- **Memory.** All flows share one budget
+  ([flow limits](config-compatibility.md#wireguard-flow-limits)). Bytes lie in
+  blocks of 512 bytes to 64 KiB, taken when bytes come and given back when
+  they are read or acknowledged, and no flow holds more than an equal part of
+  what is free.
+- **Receiving.** The window begins at 64 KiB and grows with what the
+  application reads in a round trip, unless packets have waited for this end
+  for 20 ms without a break: more of them would wait longer and arrive no
+  sooner. What came is acknowledged every second
+  segment while a connection is new or was quiet, later once a batch, and
+  after 40 ms at the latest. Up to 4,096 separate parts of what came after
+  something that was lost are kept, and told in selective acknowledgments
+  (RFC 2018); what came twice is told too (RFC 2883).
+- **Sending.** The rate comes from what arrives and not from what is lost:
+  BBR (draft-cardwell-iccrg-bbr-congestion-control-00), with the later
+  version's shorter look for the shortest round trip. A tunnel's line often
+  loses packets for reasons other than its rate, and a sender that halves its
+  window for each crawls there. Ten segments go before the first
+  acknowledgment (RFC 6928); pieces are paced a millisecond at a time.
+- **Loss** is told by time (RACK and the tail loss probe, RFC 8985): what was
+  sent a round trip before something that has arrived is lost and sent again,
+  a lost retransmission included, and a lost end is found with one more
+  segment after two round trips. The timeout comes from measured round trips
+  (RFC 6298), 200 ms above them at least and twice as long each time; what was
+  taken for lost and was only late is not sent again (RFC 3522). After fifteen
+  timeouts, a quarter of an hour, the connection is over.
+- **Strangers.** A reset has to name the very next byte, and other segments of
+  that kind are asked about (RFC 5961); segments from before the numbers began
+  anew are told by their clocks (RFC 7323). ICMP messages count when they
+  quote a segment that is on the way: a packet too large makes segments
+  smaller, and an unreachable host ends a connection that is not open yet.
+- **UDP.** A flow keeps up to 256 KiB of datagrams for its application, out of
+  the same budget, and eight that wait for room in the way out; what is more
+  is dropped.
+- **A change of network** sends what was on the way again over the new sockets
+  and has the other side do the same, at once.
 
 The core TUN bridge limits Hysteria2/WireGuard upload queues to eight messages
 of at most 32 KiB, with a 64 KiB write-batch target (a final message can overshoot
@@ -254,6 +245,20 @@ that target). Transport windows remain separately bounded. Releasing upload
 capacity explicitly wakes a backpressured TUN stack without waiting for another
 packet or TCP probe. Other outbounds retain their existing bridge limits.
 
+
+## The device's bounded-memory patch
+
+The [bounded-memory patch](../tools/wireguard-adapter-prototype/patches/README.md)
+adds opt-in `DeviceBuilder::with_limits(DeviceLimits::mobile())` to the engine's
+`device`. The isolated probe uses it, and so do the servers in the tests.
+Its packet allocation and transport changes leave the Noise/WireGuard algorithms,
+crypto dependencies, upstream revision and lockfile unchanged.
+
+Every packet the device holds has a reservation, 64 of them with these limits
+and 8 of those for handshakes and cookies. Each accounts for a normalized
+allocation of up to 4096 bytes and a simultaneously live encryption copy of the
+same size; up to 32 buffers of 4096 bytes are kept for reuse. These are
+bounds on requested packet-buffer storage, **not process RSS**.
 
 Admission copies externally supplied packets into a normalized allocation, so a
 small slice cannot retain a huge backing allocation. Reservations survive IP/WG
@@ -268,15 +273,11 @@ owners remain alive. UDP receive uses one packet per call and send batching is
 clamped. Injected adapters must themselves bound their allocations and input
 batches; our probe returns one IP packet and uses eight-packet external channels.
 
-When the source counter table is full, a new source must prove a valid cookie,
-without adding an entry or evicting another source's counter. Expired receiver-index
-mappings are pruned whenever a new handshake index is registered. Peer/prefix caps
-and immutable configuration prevent dynamic configuration from bypassing limits.
-Bounded mode rejects UAPI, external index tables, custom timer parameters and
-TUN/DAITA feature combinations. Core reconfiguration will rebuild the device.
+Expired receiver-index mappings are pruned whenever a new handshake index is
+registered. Bounded mode rejects UAPI, external index tables and TUN/DAITA
+feature combinations.
 
-Observed locally on macOS arm64, 2026-09-08, with the earlier 64-reservation
-probe configuration (current production bounds are listed above):
+Observed locally on macOS arm64, 2026-09-08:
 
 - All 86 library tests pass, including 12 new memory/pressure tests. They cover
   160,000 contended admissions, all 64 slots including the control reserve,
@@ -312,12 +313,10 @@ isolation. Direct reference coverage and mobile SDK profiles are implemented;
 broader independent protocol cases, application integration and physical-device
 acceptance remain pending.
 
-Already writable UDP sockets use a nonblocking send before registering a
-cancellation waiter. Each call still consumes Tokio's cooperative budget and
-checks stop state. A blocked send keeps the cancelable async path; each packet
-selects the current protected carrier and its own destination. Tests cover ready
-socket cancellation, carrier replacement, separate destinations, and progress
-of another task during continuous sending.
+Sending never waits: a socket that has no room is asked again when it has.
+Tests cover a carrier that is replaced while a batch waits, a batch the system
+does not cut, one that holds the messages of a handshake, and what strangers
+send.
 
 The one-way stop state uses an atomic flag and a notification shared by all
 waiters. Waiters register before rechecking the flag, so closure racing with

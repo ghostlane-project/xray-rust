@@ -18,7 +18,7 @@ a crates.io package itself. All seven are, and the root manifest has no
 | `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23`; 0.11.1901 not yet |
 | `vendor/quinn` | `xray-quinn` | 0.11.1200 | quinn 0.11.12 | 2026-11-23, from `06ad5e23` |
 | `vendor/smoltcp` | `xray-smoltcp` | 0.14.3 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857` |
-| `vendor/gotatun` | `xray-gotatun` | 0.9.101 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857` |
+| `vendor/gotatun` | `xray-gotatun` | 0.9.102 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857`; 0.9.102 not yet |
 
 The last column is the day of the upload and the commit of this repository it
 was made from: `06ad5e23e60da92c7c5e1b12a40baa71de5a05fa` for the first release
@@ -44,8 +44,10 @@ limit, not always into one buffer
 `xray-gotatun` 0.9.101 differs from 0.9.100 in two patches. These are
 upstream's fix for RUSTSEC-2026-0663 (Windows only) and the TAI64N base of
 handshake timestamps, wireguard-go's 2^62 + 10 in place of boringtun's
-2^62 + 37 (`tools/wireguard-adapter-prototype/patches/README.md`). The SHA-256
-of each archive is in `scripts/check-vendored-published.sh`, which holds the
+2^62 + 37 (`tools/wireguard-adapter-prototype/patches/README.md`). 0.9.102
+differs from 0.9.101 in two more: what AmneziaWG 3 asks of transport messages
+and timers, and sealing and opening messages in a buffer of the caller's. The
+SHA-256 of each archive is in `scripts/check-vendored-published.sh`, which holds the
 copy in `vendor/` to it.
 
 Two more forks are not in this table. The rustls fork is not in `vendor/`:

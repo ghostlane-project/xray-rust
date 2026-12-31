@@ -24,7 +24,9 @@ hkdf.workspace = true
 libc.workspace = true
 rand.workspace = true
 sha2.workspace = true
-smoltcp.workspace = true
+# A TUN socket keeps this many out-of-order ranges of what arrives around
+# what was lost (smoltcp's default is 4).
+smoltcp = { workspace = true, features = ["assembler-max-segment-count-32"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror.workspace = true
 tokio.workspace = true
