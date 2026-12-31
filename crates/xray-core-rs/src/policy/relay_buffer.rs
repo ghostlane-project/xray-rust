@@ -704,7 +704,9 @@ impl<'p> RelayBuffer<'p> {
     /// time, with what the writer's system was given of it.
     pub(super) fn time_is_up(&mut self) -> usize {
         let len = usize::from(std::mem::take(&mut self.gathered));
-        let came = if self.writer_keeps {
+        let came = if self.writer_keeps
+            || (xray_transport::lab_knob!("GL_FAST", 0) != 0 && !self.is_fast())
+        {
             len + self.unflushed()
         } else {
             len
