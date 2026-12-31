@@ -78,6 +78,58 @@ struct Bulk {
     near: Option<bool>,
     /// Lab: when the last pause ended.
     kicked: Option<Instant>,
+    /// Lab: a clock finer than the runtime's.
+    fine: Option<Fine>,
+    /// Lab: what a second brings, in bytes.
+    speed: u64,
+    /// Lab: whether the last wait was a plain one.
+    graced: bool,
+    /// Lab: whether the mark is the whole window.
+    shut: bool,
+}
+
+/// Lab: a wait of some microseconds.
+struct Fine(tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>);
+
+impl Fine {
+    fn new() -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: lab only; a new descriptor, owned at once.
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok().map(Self)
+    }
+
+    fn set(&self, wait: Duration) {
+        // SAFETY: lab only; a local value.
+        unsafe {
+            let mut value: libc::itimerspec = std::mem::zeroed();
+            value.it_value.tv_nsec = wait.as_nanos().clamp(1, 999_999_999) as libc::c_long;
+            libc::timerfd_settime(self.0.get_ref().as_raw_fd(), 0, &value, std::ptr::null_mut());
+        }
+    }
+
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            match self.0.poll_read_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Ready(Ok(mut guard)) => {
+                    let mut ticks = [0u8; 8];
+                    // SAFETY: lab only; a local buffer and its length.
+                    let read = unsafe { libc::read(self.0.get_ref().as_raw_fd(), ticks.as_mut_ptr().cast(), 8) };
+                    guard.clear_ready();
+                    if read == 8 {
+                        return Poll::Ready(());
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl BulkReads {
@@ -122,8 +174,8 @@ impl BulkReads {
 
 impl BulkReads {
     /// Lab: whether the reader has to wait whatever the socket holds.
-    fn pauses(&mut self, cx: &mut Context<'_>) -> bool {
-        self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(cx))
+    fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
+        self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(socket, cx))
     }
 }
 
@@ -138,6 +190,10 @@ impl Bulk {
             pausing: false,
             near: None,
             kicked: None,
+            fine: None,
+            speed: 0,
+            graced: false,
+            shut: false,
         }
     }
 
@@ -168,8 +224,13 @@ impl Bulk {
     }
 
     /// Lab: whether a pause is on, which ends with the alarm.
-    fn pauses(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.pausing {
+    fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
+        if self.pausing && self.fine.is_some() {
+            self.pausing = self.fine.as_ref().is_some_and(|fine| fine.poll(cx).is_pending());
+            if !self.pausing && std::mem::take(&mut self.shut) {
+                let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, 1);
+            }
+        } else if self.pausing {
             if let Some(alarm) = &mut self.alarm {
                 self.pausing = alarm.as_mut().poll(cx).is_pending();
             }
@@ -184,6 +245,7 @@ impl Bulk {
         if self.near(socket) {
             // Only what comes at a gigabit and more is worth a pause.
             self.near = Some(true);
+            self.speed = (taken as u128 * 1_000_000 / (now - since).as_micros().max(1)) as u64;
             self.waiting = taken as u128 * 1000 / (now - since).as_micros().max(1) < 125;
             return;
         }
@@ -199,6 +261,10 @@ impl Bulk {
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
         if self.near == Some(true) {
             let now = Instant::now();
+            if crate::lab_knob!("GL_PAUSE", 0) == 2 {
+                self.shuts(socket, cx, now);
+                return;
+            }
             if !self.waiting && self.rests_until.is_none_or(|until| now >= until) {
                 if let Some(last) = self.kicked {
                     if now - last < Duration::from_micros(crate::lab_knob!("GL_WORTH", 0) as u64) {
@@ -227,6 +293,29 @@ impl Bulk {
             self.rests_until = Some(Instant::now() + REST);
             self.stop(socket);
         }
+    }
+
+    /// Lab: the socket is left alone until the server has gathered.
+    fn shuts(&mut self, socket: &TcpStream, cx: &mut Context<'_>, now: Instant) {
+        // A MiB in 8 ms is a gigabit a second.
+        if self.waiting || now - self.since > Duration::from_millis(8) {
+            return;
+        }
+        if crate::lab_knob!("GL_GRACE", 0) == 1 && !std::mem::replace(&mut self.graced, true) {
+            return;
+        }
+        self.graced = false;
+        if self.fine.is_none() {
+            self.fine = Fine::new();
+        }
+        let Some(fine) = &self.fine else { return };
+        let window = (crate::lab_knob!("GL_WIN", 208) * 1024) as u64;
+        let gathers = window * crate::lab_knob!("GL_FILL", 20) as u64 * 100_000 / self.speed.max(1);
+        let wait = gathers.clamp(crate::lab_knob!("GL_LEAST", 100) as u64, crate::lab_knob!("GL_MOST", 1000) as u64);
+        let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+        self.shut = true;
+        fine.set(Duration::from_micros(wait));
+        self.pausing = fine.poll(cx).is_pending();
     }
 
     fn stop(&mut self, socket: &TcpStream) {
@@ -311,7 +400,7 @@ impl AsyncRead for ServerSocket {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.reads.pauses(cx) {
+        if this.reads.pauses(&this.socket, cx) {
             return Poll::Pending;
         }
         let held = output.filled().len();
@@ -417,7 +506,7 @@ impl AsyncRead for ServerReadHalf {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.reads.pauses(cx) {
+        if this.reads.pauses(this.half.as_ref(), cx) {
             return Poll::Pending;
         }
         let held = output.filled().len();
