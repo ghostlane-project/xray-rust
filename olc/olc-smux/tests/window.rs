@@ -214,7 +214,7 @@ async fn the_shipped_client_says_every_64_kib_what_it_has_read() {
     const SIZE: usize = 5 * MIB;
     let server = GoServer::start(&peer, &exit_cfg());
     let tap = Tap::start(server.addr).await;
-    let cfg = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+    let cfg = Config::client_data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true);
     let (sess, d) = connect(tap.addr, cfg).await;
     let peaks = script_window(&sess, 6, SIZE, Duration::from_millis(5))
         .await

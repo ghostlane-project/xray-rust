@@ -45,6 +45,7 @@ use crate::lane::{Lane, DATACHANNEL};
 use crate::link::Link;
 use crate::pipe::{LinkEvent, EVENT_QUEUE};
 use crate::plane::{PlaneLane, SessLane};
+use crate::sizes::host_class;
 use crate::spoken::Spoken;
 use crate::udp::Flows;
 
@@ -599,7 +600,8 @@ impl Inner {
             self.link.set_planes(Some(data), Some(control));
             let max = features.max_payload_size;
             let (session, driver) =
-                Session::client(dio, olc_smux::Config::client_data(max, true)).map_err(smux_err)?;
+                Session::client(dio, olc_smux::Config::client_data(host_class(), max, true))
+                    .map_err(smux_err)?;
             tokio::spawn(async move {
                 let _ = driver.await;
             });
@@ -622,7 +624,7 @@ impl Inner {
             old.close();
         }
         self.link.set_data(Some(lane.clone()));
-        let cfg = olc_smux::Config::client_data(DATACHANNEL.max_payload_size, false);
+        let cfg = olc_smux::Config::client_data(host_class(), DATACHANNEL.max_payload_size, false);
         let (session, driver) = Session::client(io, cfg).map_err(smux_err)?;
         tokio::spawn(async move {
             let _ = driver.await;
