@@ -1027,7 +1027,15 @@ impl State {
         let max_datagrams = self
             .socket
             .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
+            .min({
+                static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *KNOB.get_or_init(|| {
+                    std::env::var("GL_QUICGSO")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(MAX_TRANSMIT_SEGMENTS)
+                })
+            });
 
         loop {
             // Retry the last transmit, or get a new one.

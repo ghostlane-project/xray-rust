@@ -32,7 +32,11 @@ pub fn tunnel_options(mtu: usize) -> Options {
 fn options_of(class: MemoryClass, mtu: usize) -> Options {
     match class {
         MemoryClass::Constrained => Options::phone(mtu),
-        MemoryClass::Standard => Options::new(mtu),
+        MemoryClass::Standard => {
+            let mut options = Options::new(mtu);
+            options.window = xray_transport::lab_knob!("GL_TUNWINDOW", 1024) as u32 * 1024;
+            options
+        }
     }
 }
 
