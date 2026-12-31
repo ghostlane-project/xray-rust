@@ -12,6 +12,8 @@ use crate::amnezia::{timer_params, Opened, Wire};
 use crate::carrier::{Carrier, Sockets};
 use crate::client::Error;
 use crate::pages::Pages;
+#[cfg(target_os = "linux")]
+use crate::socket::Socket;
 use crate::socket::{Inbox, BATCH, CUTS};
 use crate::stack::Source;
 use crate::Config;
@@ -55,6 +57,10 @@ const TICK: Duration = Duration::from_millis(250);
 /// are looked at less often.
 const QUIET: u32 = 20;
 const QUIET_TICK: Duration = Duration::from_secs(1);
+/// So many looks that found as much as is read at once, all of it from one
+/// peer and between two ticks, are worth a socket for that peer.
+#[cfg(target_os = "linux")]
+const MUCH: u32 = 16;
 /// How long the sockets before a change of network are still read: an answer
 /// may be on its way to them.
 const DRAIN: Duration = Duration::from_secs(3);
@@ -677,6 +683,8 @@ pub(crate) struct In {
     previous: Option<(Arc<Sockets>, Instant)>,
     /// The socket that is looked at first.
     first: usize,
+    #[cfg(target_os = "linux")]
+    beside: Beside,
     inbox: Inbox,
     /// Where in it the packets are.
     packets: Vec<Range<usize>>,
@@ -691,6 +699,50 @@ pub(crate) struct In {
     quiet: u32,
 }
 
+/// A socket for the one peer that sends much.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Beside {
+    socket: Option<Socket>,
+    /// The looks since the last tick that found much, and from whom.
+    looks: u32,
+    from: Option<SocketAddr>,
+    /// The system has none for these sockets.
+    refused: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Beside {
+    /// `from` sent as much as is read at once, and nobody else anything. Once
+    /// that was often, what it sends comes to a socket of its own. Those there
+    /// are have the rest, and what it sends from elsewhere.
+    fn much_came(&mut self, line: &Line, sockets: Option<&Arc<Sockets>>, from: SocketAddr) {
+        if self.from != Some(from) {
+            (self.from, self.looks) = (Some(from), 0);
+        }
+        self.looks += 1;
+        let there = self
+            .socket
+            .as_ref()
+            .is_some_and(|one| one.from() == Some(from));
+        if self.looks < MUCH || there || self.refused {
+            return;
+        }
+        let opened = sockets.map(|sockets| line.carrier.beside(sockets, from));
+        self.socket = opened.and_then(Result::ok);
+        self.refused = self.socket.is_none();
+    }
+
+    /// Something came since the last tick or not. If not, the socket is let go
+    /// of: there is nothing left in it, and the others have what comes.
+    fn on_tick(&mut self, came: bool) {
+        self.looks = 0;
+        if !came {
+            self.socket = None;
+        }
+    }
+}
+
 impl In {
     /// One that reads up to `slots` datagrams, or batches of them, at once.
     pub(crate) fn new(line: Arc<Line>, slots: usize) -> Self {
@@ -699,6 +751,8 @@ impl In {
             sockets: None,
             previous: None,
             first: 0,
+            #[cfg(target_os = "linux")]
+            beside: Beside::default(),
             inbox: Inbox::new(slots),
             packets: Vec::new(),
             peer: None,
@@ -722,7 +776,25 @@ impl In {
             let old = std::mem::replace(&mut self.sockets, sockets);
             self.previous = old.map(|old| (old, Instant::now() + DRAIN));
             self.pause = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.beside = Beside::default();
+            }
         }
+    }
+
+    /// Whether what was read came from one peer alone, and is as much as is
+    /// read at once: from where.
+    #[cfg(target_os = "linux")]
+    fn much_from(&mut self) -> Option<SocketAddr> {
+        if !self.inbox.is_full() {
+            return None;
+        }
+        let (came, _) = self.inbox.came();
+        let from = came.first()?.from;
+        let alone = came.iter().all(|came| came.from == from);
+        // Nobody but a peer sends what can be opened.
+        (alone && self.packets.len() >= came.len()).then_some(from)
     }
 
     /// Leaves the sockets alone for a while after `error`, unless that is
@@ -804,6 +876,8 @@ impl In {
 
     fn on_tick(&mut self) {
         self.line.tick();
+        #[cfg(target_os = "linux")]
+        self.beside.on_tick(self.quiet == 0);
         let next = if self.quiet < QUIET { TICK } else { QUIET_TICK };
         self.tick.as_mut().reset(Instant::now() + next);
         if self
@@ -831,6 +905,8 @@ impl Source for In {
             look.as_mut().enable();
             self.follow();
             let full = line.send_waiting();
+            #[cfg(target_os = "linux")]
+            let beside = &self.beside.socket;
             let Self {
                 sockets,
                 previous,
@@ -848,6 +924,11 @@ impl Source for In {
                     if let Poll::Ready(read) = sockets.poll_receive(cx, first, inbox) {
                         return Poll::Ready(read);
                     }
+                }
+                // After those that had its peer's datagrams before it.
+                #[cfg(target_os = "linux")]
+                if let Some(socket) = beside {
+                    return socket.poll_receive(cx, inbox);
                 }
                 Poll::Pending
             });
@@ -870,6 +951,10 @@ impl Source for In {
                 read = read, if pause.is_none() => match read {
                     Ok(()) => {
                         self.open();
+                        #[cfg(target_os = "linux")]
+                        if let Some(from) = self.much_from() {
+                            self.beside.much_came(&self.line, self.sockets.as_ref(), from);
+                        }
                         if !self.packets.is_empty() {
                             return true;
                         }

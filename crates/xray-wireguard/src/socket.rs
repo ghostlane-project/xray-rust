@@ -3,6 +3,12 @@
 //! in one call and the kernel cuts it (`UDP_SEGMENT`), and what came is read
 //! many datagrams at a time (`recvmmsg`), those the kernel put together
 //! (`UDP_GRO`) as they are. Elsewhere each is a call of its own.
+//!
+//! Every datagram for a socket that anybody may write to has its way looked up
+//! by Linux, and its sender checked, and that is a tenth of what a download
+//! costs where the kernel puts nothing together. For a sender who writes much
+//! there is a second socket on the same port ([`Socket::beside`]) that is
+//! connected to it: the kernel knows both from the last datagram.
 
 use crate::pages::Pages;
 use std::{
@@ -23,6 +29,8 @@ const MOST_SLOTS: usize = 32;
 
 pub(crate) struct Socket {
     socket: UdpSocket,
+    /// The one sender whose datagrams come to it, where it is connected.
+    from: Option<SocketAddr>,
     /// How many datagrams go in one call: one after the system refused more.
     cuts: AtomicUsize,
 }
@@ -32,7 +40,32 @@ impl Socket {
         Self {
             cuts: AtomicUsize::new(system::prepare(&socket)),
             socket,
+            from: None,
         }
+    }
+
+    /// One for what `from` sends to the port of this one, which has all the
+    /// rest as before. `open` binds another socket to an address: the system
+    /// shares a port among those of one user that all ask for it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn beside<E: From<io::Error>>(
+        &self,
+        from: SocketAddr,
+        open: impl FnOnce(SocketAddr) -> Result<std::net::UdpSocket, E>,
+    ) -> Result<Self, E> {
+        socket2::SockRef::from(&self.socket).set_reuse_port(true)?;
+        let socket = open(self.socket.local_addr()?)?;
+        socket.connect(from)?;
+        Ok(Self {
+            from: Some(from),
+            ..Self::new(UdpSocket::from_std(socket)?)
+        })
+    }
+
+    /// The one sender whose datagrams come to it, if it has one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from(&self) -> Option<SocketAddr> {
+        self.from
     }
 
     /// Sends the datagrams in `batch`, of `size` bytes each but for the last,
@@ -84,7 +117,7 @@ impl Socket {
         loop {
             ready!(self.socket.poll_recv_ready(cx))?;
             let read = self.socket.try_io(Interest::READABLE, || {
-                inbox.full = system::receive(&self.socket, inbox)?;
+                inbox.full = system::receive(&self.socket, self.from, inbox)?;
                 if inbox.full {
                     Ok(())
                 } else {
@@ -166,11 +199,11 @@ impl Inbox {
     ) -> Poll<io::Result<()>> {
         self.came.clear();
         let memory = Self::memory(&mut self.memory, self.slots);
-        for (index, slot) in memory.chunks_exact_mut(system::SLOT).enumerate() {
-            match read(slot) {
+        for (index, slot) in memory.chunks_exact_mut(system::APART).enumerate() {
+            match read(&mut slot[..system::SLOT]) {
                 Poll::Ready(Ok((len, from))) => self.came.push(Came {
                     from,
-                    at: index * system::SLOT,
+                    at: index * system::APART,
                     len,
                     size: len,
                 }),
@@ -192,7 +225,7 @@ impl Inbox {
 
     fn memory(memory: &mut Option<Pages>, slots: usize) -> &mut [u8] {
         memory
-            .get_or_insert_with(|| Pages::new(slots * system::SLOT))
+            .get_or_insert_with(|| Pages::new(slots * system::APART))
             .as_mut_slice()
     }
 }
@@ -211,6 +244,10 @@ mod system {
 
     /// Room for as much as the kernel puts together.
     pub(super) const SLOT: usize = 65_536;
+    /// From one to the next. What begins at the same place in every page has
+    /// the same few places in the processor's first cache, and a look at a
+    /// time would not fit there.
+    pub(super) const APART: usize = SLOT + 2048;
 
     // `linux/udp.h`; the libc crate has not both of them for Android.
     const UDP_SEGMENT: libc::c_int = 103;
@@ -299,33 +336,40 @@ mod system {
         )
     }
 
-    /// Reads into every slot there is. Whether something came to each, so
-    /// that there may be more.
-    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<bool> {
+    /// Reads into every slot there is, all of it from `from` if there is but
+    /// one sender. Whether something came to each, so that there may be more.
+    pub(super) fn receive(
+        socket: &UdpSocket,
+        from: Option<SocketAddr>,
+        inbox: &mut Inbox,
+    ) -> io::Result<bool> {
         let slots = inbox.slots;
         let memory = Inbox::memory(&mut inbox.memory, slots);
         let mut names = [const { MaybeUninit::<SockAddrStorage>::uninit() }; MOST_SLOTS];
         let mut controls = [[0usize; CONTROL.div_ceil(WORD)]; MOST_SLOTS];
         let mut parts = [const { MaybeUninit::<libc::iovec>::uninit() }; MOST_SLOTS];
         let mut heads = [const { MaybeUninit::<libc::mmsghdr>::zeroed() }; MOST_SLOTS];
-        for (index, slot) in memory.chunks_exact_mut(SLOT).enumerate() {
+        for (index, slot) in memory.chunks_exact_mut(APART).enumerate() {
+            let slot = &mut slot[..SLOT];
             let part = parts[index].write(libc::iovec {
                 iov_base: slot.as_mut_ptr().cast(),
                 iov_len: slot.len(),
             });
             // SAFETY: all zeros is a message without anything.
             let head = unsafe { &mut heads[index].assume_init_mut().msg_hdr };
-            head.msg_name = names[index].as_mut_ptr().cast();
-            head.msg_namelen = mem::size_of::<SockAddrStorage>() as libc::socklen_t;
+            if from.is_none() {
+                head.msg_name = names[index].as_mut_ptr().cast();
+                head.msg_namelen = mem::size_of::<SockAddrStorage>() as libc::socklen_t;
+            }
             head.msg_iov = part;
             head.msg_iovlen = 1;
             head.msg_control = controls[index].as_mut_ptr().cast();
             head.msg_controllen = mem::size_of_val(&controls[index]) as _;
         }
         // By its number: the libc crate has the function for glibc alone.
-        // SAFETY: `slots` headers, each of which names a slot, a place for an
-        // address and one for a control message of its own; all of them
-        // outlive the call. The other arguments have the kernel's types.
+        // SAFETY: `slots` headers, each of which names a slot, a place for a
+        // control message and, if any, one for an address of its own; all of
+        // them outlive the call. The other arguments have the kernel's types.
         let count = unsafe {
             libc::syscall(
                 libc::SYS_recvmmsg,
@@ -342,17 +386,22 @@ mod system {
         for index in 0..count {
             // SAFETY: written above, and by the kernel since.
             let head = unsafe { heads[index].assume_init_ref() };
-            // SAFETY: the kernel has written an address of this length.
-            let name =
-                unsafe { SockAddr::new(names[index].assume_init_read(), head.msg_hdr.msg_namelen) };
-            let Some(from) = name.as_socket() else {
+            let from = from.or_else(|| {
+                // SAFETY: asked for one, the kernel has written an address of
+                // this length.
+                let name = unsafe {
+                    SockAddr::new(names[index].assume_init_read(), head.msg_hdr.msg_namelen)
+                };
+                name.as_socket()
+            });
+            let Some(from) = from else {
                 continue;
             };
             let len = (head.msg_len as usize).min(SLOT);
             let size = put_together(&controls[index]);
             inbox.came.push(Came {
                 from,
-                at: index * SLOT,
+                at: index * APART,
                 len,
                 size: size.unwrap_or(len),
             });
@@ -390,6 +439,7 @@ mod system {
 
     /// Room for one datagram; WireGuard's are smaller.
     pub(super) const SLOT: usize = 4096;
+    pub(super) const APART: usize = SLOT;
 
     pub(super) fn prepare(_: &UdpSocket) -> usize {
         1
@@ -406,7 +456,11 @@ mod system {
 
     /// Reads into every slot there is. Whether something came to each, so
     /// that there may be more.
-    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<bool> {
+    pub(super) fn receive(
+        socket: &UdpSocket,
+        _: Option<SocketAddr>,
+        inbox: &mut Inbox,
+    ) -> io::Result<bool> {
         let slots = inbox.slots;
         let memory = Inbox::memory(&mut inbox.memory, slots);
         for (index, slot) in memory.chunks_exact_mut(SLOT).enumerate() {

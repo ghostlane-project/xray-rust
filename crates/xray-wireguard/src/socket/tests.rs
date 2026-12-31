@@ -1,5 +1,9 @@
 use super::*;
-use std::{future::poll_fn, net::Ipv4Addr, time::Duration};
+use std::{
+    future::poll_fn,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 use tokio::time::timeout;
 
 const ANY: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
@@ -161,5 +165,48 @@ fn kernels_cut_since_4_18() {
         ("a kernel", false),
     ] {
         assert_eq!(system::is_4_18(release), cuts, "{release}");
+    }
+}
+
+/// What one sender writes to a port comes to the socket beside, and all else
+/// to the first one; both know from whom.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_socket_beside_has_what_its_sender_writes() {
+    use socket2::{Domain, Type};
+
+    let v4 = (
+        IpAddr::from(Ipv4Addr::LOCALHOST),
+        Ipv4Addr::UNSPECIFIED.into(),
+    );
+    let v6 = (
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+        Ipv6Addr::UNSPECIFIED.into(),
+    );
+    for (this, any) in [v4, v6] as [(IpAddr, IpAddr); 2] {
+        let Ok(sender) = UdpSocket::bind((this, 0)).await else {
+            continue; // A machine without IPv6.
+        };
+        let other = UdpSocket::bind((this, 0)).await.unwrap();
+        let first = Socket::new(UdpSocket::bind((any, 0)).await.unwrap());
+        let to = (this, first.inner().local_addr().unwrap().port());
+        let from = sender.local_addr().unwrap();
+        let open = |bind: SocketAddr| {
+            let socket = socket2::Socket::new(Domain::for_address(bind), Type::DGRAM, None)?;
+            socket.set_reuse_port(true)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&bind.into())?;
+            Ok::<_, io::Error>(socket.into())
+        };
+        let beside = first.beside(from, open).unwrap();
+        for (sender, reader) in [(&sender, &beside), (&other, &first), (&sender, &beside)] {
+            sender.send_to(b"datagram", to).await.unwrap();
+            let mut inbox = Inbox::new(4);
+            assert_eq!(read(reader, &mut inbox).await, [b"datagram"]);
+            assert_eq!(inbox.came().0[0].from, sender.local_addr().unwrap());
+        }
+        drop(beside);
+        sender.send_to(b"later", to).await.unwrap();
+        assert_eq!(read(&first, &mut Inbox::new(4)).await, [b"later"]);
     }
 }
