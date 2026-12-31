@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use ghostlane_tunnel::device::Device;
-use ghostlane_tunnel::{Arrivals, Options, Tunnel};
+use ghostlane_tunnel::{Arrivals, Tunnel};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::Instant;
 
@@ -134,7 +134,8 @@ impl Served {
     pub(crate) async fn follow(&self) -> Infallible {
         loop {
             let taken = self.take().await;
-            let (tunnel, arrivals) = Tunnel::new(taken.device, &Options::new(taken.mtu));
+            let options = xray_core_rs::tunnel_options(taken.mtu);
+            let (tunnel, arrivals) = Tunnel::new(taken.device, &options);
             // Refused only by a core that has stopped, and this with it.
             let _ = self.tunnels.send((tunnel.clone(), arrivals));
             self.tell(true);

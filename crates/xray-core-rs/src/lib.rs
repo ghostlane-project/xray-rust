@@ -79,6 +79,7 @@ pub use outbound::{
     OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, TcpOutbound,
     UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
 };
+pub use policy::tunnel_options;
 pub use runtime_log::{
     RuntimeLogConfig, RuntimeLogKind, RuntimeLogger, DEFAULT_RUNTIME_LOG_FILE_MAX_BYTES,
 };
