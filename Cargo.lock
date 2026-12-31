@@ -2394,6 +2394,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "olc-telemost"
+version = "0.12.0"
+dependencies = [
+ "base64 0.23.1",
+ "olc-net",
+ "olc-rtc",
+ "olc-vp8channel",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "olc-vkcalls"
 version = "0.12.0"
 dependencies = [
