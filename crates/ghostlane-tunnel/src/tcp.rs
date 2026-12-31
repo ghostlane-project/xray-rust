@@ -1151,7 +1151,7 @@ impl Connection {
         // The reader acknowledges what it takes, with one segment for all
         // that came by then. It is not waited for when it does not read for
         // long.
-        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= state.window / 4 {
+        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= state.window / part() {
             self.send_ack(state);
         } else {
             self.arm(state);
@@ -1771,4 +1771,10 @@ impl Default for Headers {
     fn default() -> Self {
         Self([0; IPV6_HEADER + TCP_HEADER + 40])
     }
+}
+
+/// Lab: the part of a window that is acknowledged before it is read.
+fn part() -> u32 {
+    static PART: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PART.get_or_init(|| crate::lab("GL_TUNACK", 4) as u32)
 }

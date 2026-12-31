@@ -78,7 +78,7 @@ impl Options {
             connections: 16 * 1024,
             // Twice as much is no faster, and slower for a few connections at
             // once: it is more than the processor keeps near.
-            window: 512 * 1024,
+            window: lab("GL_TUNWIN", 512) as u32 * 1024,
             unread: 16 << 20,
             datagrams: 16 << 20,
         }
@@ -228,4 +228,9 @@ impl Tunnel {
     pub async fn connect(&self, from: IpAddr, to: SocketAddr) -> io::Result<Stream> {
         self.0.connect(from, to).await
     }
+}
+
+/// Lab: a number of the environment.
+pub(crate) fn lab(name: &'static str, otherwise: usize) -> usize {
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(otherwise)
 }
