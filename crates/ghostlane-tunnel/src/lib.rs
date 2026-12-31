@@ -37,6 +37,10 @@ pub use stream::{ReadHalf, Stream, WriteHalf};
 /// any link.
 const DATAGRAMS: usize = 512;
 
+/// The smallest MTU an interface can have here: that of a packet of IPv4 that
+/// everyone takes.
+pub const SMALLEST_MTU: usize = 576;
+
 /// What a tunnel is held to.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -48,15 +52,20 @@ pub struct Options {
     /// as much as a large MTU asks for.
     pub packet: usize,
     /// How many connections there can be at once. A new one more ends the one
-    /// that was not heard from for the longest time.
+    /// that was not heard from for the longest time: a program that keeps one
+    /// for later opens it again, and one that is refused shows an error.
     pub connections: usize,
     /// What a connection takes before it is read, once it is read as fast as
     /// it is sent to, and the most it has on its way to the program. Up to
     /// 2 MiB.
     pub window: u32,
     /// About how much all connections together take before it is read: the
-    /// more of it there is, the less each is given.
+    /// more of it there is, the less each is given. When there is twice as
+    /// much, nothing more is taken but a packet of each that waits for none.
     pub unread: usize,
+    /// How much the datagrams take at most that came and are not carried yet.
+    /// What there is no room for is lost, as on any link.
+    pub datagrams: usize,
 }
 
 impl Options {
@@ -71,6 +80,7 @@ impl Options {
             // once: it is more than the processor keeps near.
             window: 512 * 1024,
             unread: 16 << 20,
+            datagrams: 16 << 20,
         }
     }
 
@@ -83,6 +93,7 @@ impl Options {
             connections: 768,
             window: 256 * 1024,
             unread: 4 << 20,
+            datagrams: 4 << 20,
             ..Self::new(mtu)
         }
     }
@@ -140,10 +151,14 @@ impl Tunnel {
     /// Nothing is read before [`Tunnel::run`].
     ///
     /// # Panics
-    /// When the MTU is smaller than IPv4 allows.
+    /// When the MTU is smaller than [`SMALLEST_MTU`].
     #[must_use]
     pub fn new(device: Box<dyn device::Device>, options: &Options) -> (Self, Arrivals) {
-        assert!(options.mtu >= 576, "a tunnel's MTU of {}", options.mtu);
+        assert!(
+            options.mtu >= SMALLEST_MTU,
+            "a tunnel's MTU of {}",
+            options.mtu
+        );
         let (streams, came) = mpsc::unbounded_channel();
         let (datagrams, sent) = mpsc::channel(DATAGRAMS);
         let stack = stack::Stack::new(device, options, streams, datagrams);

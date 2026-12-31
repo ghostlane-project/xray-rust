@@ -1,0 +1,61 @@
+# The core's whole Linux check in parts that run side by side, for a branch that is not a pull request yet.
+# Pushed by /root/olc-bx-tools/labcheck as lab/check-<name>; never merged.
+name: Lab, the whole check in parts
+on:
+  push:
+    branches: ["lab/check-**"]
+permissions:
+  contents: read
+concurrency:
+  group: lab-check-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  part:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            run: |
+              cargo fmt --all -- --check || echo "::error::not formatted"
+              python3 scripts/changelog.py check
+              cargo clippy --workspace --all-targets --all-features --locked --keep-going -- -D warnings -W clippy::perf -W clippy::suspicious
+          - name: the core
+            run: cargo test --locked --no-fail-fast --all-targets -p xray-core-rs
+          - name: the protocols and the library
+            run: cargo test --locked --no-fail-fast --all-targets -p xray-config -p xray-utls -p xray-routing -p xray-tun -p xray-proxy -p xray-vless-encryption -p xray-transport -p xray-wireguard -p xray-runtime -p xray-ffi -p xray-cli -p xray-bench
+          - name: ours
+            run: cargo test --locked --no-fail-fast --all-targets -p ghostlane-atomic64 -p ghostlane-aead -p ghostlane-runtime -p ghostlane-tunnel -p ghostlane-core -p ghostlane-engine
+          - name: the rooms
+            run: cargo test --locked --no-fail-fast --workspace --exclude 'xray-*' --exclude 'ghostlane-*'
+          - name: the other targets, types only
+            run: |
+              sudo apt-get update -q
+              sudo apt-get install -y -q --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
+              rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl armv7-linux-androideabi aarch64-linux-android
+              for target in armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl armv7-linux-androideabi aarch64-linux-android; do
+                cargo check --locked -p ghostlane-tunnel --target $target
+              done
+              export CC_armv7_unknown_linux_musleabihf=arm-linux-gnueabihf-gcc CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
+              for target in armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+                cargo check --locked -p ghostlane-engine --target $target
+              done
+          - name: sizes, documents and fuzz seeds
+            run: |
+              cargo test --locked --release -p xray-core-rs --lib -- ios_relay_future a_connection_task
+              RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+              bash scripts/replay-fuzz-corpus.sh
+              bash scripts/check-vendored-sources.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt && rustup default 1.96.0
+      - run: ${{ matrix.run }}

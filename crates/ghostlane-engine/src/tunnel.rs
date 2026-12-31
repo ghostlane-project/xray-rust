@@ -65,14 +65,24 @@ struct Taken {
 }
 
 fn take(tunnel: &session::Tunnel) -> io::Result<Taken> {
-    match &tunnel.socket {
+    let taken = match &tunnel.socket {
         #[cfg(unix)]
         Some(socket) => handed::take(socket, &tunnel.interface),
         // Refused before it is asked for ([`supported`]).
         #[cfg(not(unix))]
         Some(_) => Err(io::ErrorKind::Unsupported.into()),
         None => take_by_name(&tunnel.interface),
+    }?;
+    served(taken.mtu)?;
+    Ok(taken)
+}
+
+/// Whether an interface of this MTU can be served.
+fn served(mtu: usize) -> io::Result<()> {
+    if mtu < ghostlane_tunnel::SMALLEST_MTU {
+        return Err(io::Error::other(format!("an MTU of {mtu}")));
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -144,6 +154,8 @@ impl Served {
                 () = taken.gone => tunnel.close(),
             }
             self.tell(false);
+            // One that goes as soon as it is taken is not taken without end.
+            tokio::time::sleep(EVERY).await;
         }
     }
 

@@ -43,7 +43,7 @@ const SMALLEST_MSS: usize = 48;
 const START: u32 = 10;
 /// The window a connection has at first. It has twice as much every time a
 /// whole one was read: what nobody reads is not worth the memory.
-const FIRST_WINDOW: u32 = 64 * 1024;
+pub(crate) const FIRST_WINDOW: u32 = 64 * 1024;
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
 /// How large a payload is at least to stay in the buffer it was read into,
@@ -71,7 +71,9 @@ const GIVE_UP: u32 = 4 * MINUTE;
 const SYN_RETRANSMITS: u32 = 5;
 /// Ticks between two questions after a window that stays closed.
 const PROBE: u32 = 10;
-/// Ticks a closed connection waits for the other side to close its own.
+/// Ticks a closed connection waits for the other side to close its own. One
+/// that has something left to send waits as long as [`GIVE_UP`] for a window
+/// that stays closed.
 const LINGER: u32 = 300;
 
 /// What the segments of one connection have in common.
@@ -231,8 +233,11 @@ struct State {
     rcv_end: Option<u32>,
     /// What came after something that did not, in order and without overlaps.
     held: Vec<(u32, Bytes)>,
+    held_bytes: usize,
     /// The start of the one that was put into `held` last.
     held_last: u32,
+    /// How much of what waits here the stack knows of.
+    counted: usize,
 
     /// What was written and is not acknowledged. `snd_base` is where it
     /// starts, `snd_end` where it ends.
@@ -289,6 +294,8 @@ struct State {
 
     reader: Option<Waker>,
     writer: Option<Waker>,
+    /// Who waits for the connection to be gone.
+    watcher: Option<Waker>,
 }
 
 /// What came in order and was not read yet.
@@ -385,6 +392,7 @@ impl Received {
 struct Wakes {
     reader: Option<Waker>,
     writer: Option<Waker>,
+    watcher: Option<Waker>,
     /// The connection is open, whoever takes such has it from now on.
     arrived: bool,
 }
@@ -399,7 +407,10 @@ impl Wakes {
     }
 
     fn wake(self) {
-        for waker in [self.reader, self.writer].into_iter().flatten() {
+        for waker in [self.reader, self.writer, self.watcher]
+            .into_iter()
+            .flatten()
+        {
             waker.wake();
         }
     }
@@ -424,7 +435,9 @@ impl State {
             rcv_fin: false,
             rcv_end: None,
             held: Vec::new(),
+            held_bytes: 0,
             held_last: 0,
+            counted: 0,
             queue: VecDeque::new(),
             snd_base: start.wrapping_add(1),
             snd_end: start.wrapping_add(1),
@@ -455,6 +468,7 @@ impl State {
             lingered: 0,
             reader: None,
             writer: None,
+            watcher: None,
         }
     }
 
@@ -673,7 +687,14 @@ impl State {
             return;
         }
         self.held.insert(at, (seq, Bytes::copy_from_slice(payload)));
+        self.held_bytes += payload.len();
         self.held_last = seq;
+    }
+
+    /// Lets go of what waits for something before it.
+    fn drop_held(&mut self) {
+        self.held = Vec::new();
+        self.held_bytes = 0;
     }
 }
 
@@ -865,6 +886,11 @@ impl Connection {
         if acked != 0 {
             state.snd_una = segment.ack;
             (state.duplicates, state.stalled, state.retransmits) = (0, 0, 0);
+            state.lingered = 0;
+            // The way is there. What is lost from now on is not waited for as
+            // long as while it was away.
+            let often = RETRANSMIT_OPEN.max(state.answer_ticks());
+            state.retransmit = state.retransmit.min(often);
             state.release();
             let una = state.snd_una;
             let gone = state.sacked.partition_point(|&(start, _)| upto(start, una));
@@ -916,6 +942,10 @@ impl Connection {
             && segment.flags & FIN == 0
         {
             state.duplicates += 1;
+        }
+        if acked == 0 && window < mss {
+            // They are there and have no room, for as long as they like.
+            state.lost_ticks = 0;
         }
         if state.sack {
             for &(start, end) in &segment.options.has[..segment.options.parts] {
@@ -1063,8 +1093,15 @@ impl Connection {
         // the same.
         let mut now = !state.held.is_empty();
         let ahead = past(state.rcv_nxt, seq) as usize;
-        let had = state.received.len;
-        let room = (self.window as usize).saturating_sub(had + ahead);
+        // No more than they were told, and when too much waits in all
+        // connections together, no more than a packet for each. What the rest
+        // waits for is taken all the same, or nobody could ever read it.
+        let mut room = (state.told() as usize).saturating_sub(ahead);
+        if self.stack.full() {
+            let behind = if ahead == 0 { 0 } else { state.held_bytes };
+            let waits = state.received.len + behind;
+            room = room.min(self.stack.mtu().saturating_sub(waits));
+        }
         if at.len() > room {
             at.end = at.start + room;
             fin = false;
@@ -1077,6 +1114,7 @@ impl Connection {
             if fin {
                 state.rcv_end = Some(seq.wrapping_add(at.len() as u32));
             }
+            self.count(state);
             self.send_ack(state);
             return;
         }
@@ -1094,18 +1132,21 @@ impl Connection {
                 .is_some_and(|&(start, _)| upto(start, state.rcv_nxt))
         {
             let (start, bytes) = state.held.remove(0);
+            state.held_bytes -= bytes.len();
             let known = past(start, state.rcv_nxt) as usize;
             if known < bytes.len() {
                 state.received.copy(&bytes[known..]);
                 state.rcv_nxt = start.wrapping_add(bytes.len() as u32);
             }
         }
-        self.stack.hold(state.received.len - had);
         fin |= state.rcv_end == Some(state.rcv_nxt);
         if fin {
             state.rcv_fin = true;
             state.rcv_nxt = state.rcv_nxt.wrapping_add(1);
+            // Nothing comes after the end.
+            state.drop_held();
         }
+        self.count(state);
         wakes.reader(state);
         // The reader acknowledges what it takes, with one segment for all
         // that came by then. It is not waited for when it does not read for
@@ -1115,6 +1156,23 @@ impl Connection {
         } else {
             self.arm(state);
         }
+    }
+
+    /// Tells the stack how much waits here now.
+    fn count(&self, state: &mut State) {
+        let waits = state.received.len + state.held_bytes;
+        self.stack.waits(state.counted, waits);
+        state.counted = waits;
+    }
+
+    /// Waits until the connection is no more.
+    pub(crate) fn poll_gone(&self, cx: &Context<'_>) -> Poll<()> {
+        let mut state = self.lock();
+        if state.gone.is_some() {
+            return Poll::Ready(());
+        }
+        keep(&mut state.watcher, cx);
+        Poll::Pending
     }
 
     pub(crate) fn poll_opened(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
@@ -1163,7 +1221,7 @@ impl Connection {
         if had > 0 {
             take(&mut state.received);
             let taken = had - state.received.len;
-            self.stack.let_go(taken);
+            self.count(&mut state);
             state.read += taken;
             if state.read >= state.window as usize {
                 state.window = self.window.min(state.window * 2);
@@ -1362,8 +1420,8 @@ impl Connection {
         if !state.closed {
             state.closed = true;
             let unread = state.received.len > 0;
-            self.stack.let_go(state.received.len);
             state.received.clear();
+            self.count(&mut state);
             if state.gone.is_none() {
                 if state.phase != Phase::Open || unread {
                     // They have to know that something was not read.
@@ -1402,11 +1460,13 @@ impl Connection {
             return;
         }
         state.gone = Some(why);
-        state.held = Vec::new();
+        state.drop_held();
+        self.count(state);
         state.queue = VecDeque::new();
         state.sacked = Vec::new();
         wakes.reader(state);
         wakes.writer(state);
+        wakes.watcher = state.watcher.take();
         self.stack.forget(self, state.phase == Phase::Open);
     }
 
@@ -1455,9 +1515,16 @@ impl Connection {
             self.arm(state);
         }
         if state.closed && state.snd_una == state.snd_nxt {
-            // Only their end is missing, or a window that stays closed.
             state.lingered += 1;
-            if state.lingered > LINGER {
+            if state.snd_fin && state.lingered > LINGER {
+                // Only their end is missing. It is not waited for any longer,
+                // and they are not told: a program may still read what it has,
+                // which some systems take from it with a reset.
+                self.abort(state, io::ErrorKind::BrokenPipe, wakes);
+                return;
+            }
+            if state.lingered > GIVE_UP {
+                // What was written last is not read.
                 self.reset(state, wakes);
                 return;
             }
@@ -1629,11 +1696,13 @@ impl Connection {
         let size = TCP_HEADER + options.len();
         let ip = self.header.write(&mut out.0, size + payload);
         let tcp = &mut out.0[ip..ip + size];
-        // Never less than they were told already.
-        let window = self.stack.share(state.window);
-        let window = window
-            .saturating_sub(state.received.len as u32)
-            .max(state.told());
+        // Never less than they were told already, unless too much waits: then
+        // what is sent is not taken, and who knows sends what is.
+        let mut window = self.stack.share(state.window);
+        window = window.saturating_sub(state.received.len as u32);
+        if !self.stack.full() {
+            window = window.max(state.told());
+        }
         let ack = if flags & ACK == 0 { 0 } else { state.rcv_nxt };
         // The window of a SYN is not scaled.
         let shift = if flags & SYN == 0 { state.our_shift } else { 0 };

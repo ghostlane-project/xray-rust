@@ -138,6 +138,8 @@ impl Device for Descriptor {
             let start = buffer.len();
             match ready.try_io(|_| self.read(buffer)) {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                // The other end of a socket that stands for an interface.
+                Ok(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
                 Ok(read) => {
                     let end = start + read?;
                     return Poll::Ready(Ok((start + self.framing.size()).min(end)..end));
