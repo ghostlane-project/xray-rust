@@ -1531,7 +1531,7 @@ The TLS slice deliberately does not implement the `fromMitm` sentinel, ECH (a
 nonempty `echConfigList`), custom certificate stores, or removed chain/SPKI pin
 fields. They are rejected with a path-aware error instead of being ignored. `allowInsecure: true`, which
 Xray-core v26.7.28 refuses, is kept as an explicit opt-in: on a VLESS, Trojan,
-VMess, Hysteria, MASQUE or DNS outbound it waives the certificate check (chain,
+VMess, Hysteria, TUIC, MASQUE or DNS outbound it waives the certificate check (chain,
 name and dates; the handshake signature is still checked), and the parse warns
 at its path, naming the outbound and its server. It has no effect beside
 `pinnedPeerCertSha256` or `verifyPeerCertByName`, which check the certificate
@@ -3359,6 +3359,61 @@ frames with Xray-core's own code, rechecks the configuration verdicts with
 `xray run -test` and runs the client against Xray-core's server over HTTP/3
 and HTTP/2, and against a WARP stand-in built from Xray-core's warp tests.
 It never connects to Cloudflare.
+
+### TUIC
+
+`protocol: "tuic"` with `network: "tuic"` is a client of TUIC version 5:
+
+```json
+{"tag": "proxy", "protocol": "tuic",
+ "settings": {"address": "server.example", "port": 443,
+   "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f", "password": "secret",
+   "congestion": "bbr", "udpRelayMode": "native", "zeroRtt": false,
+   "heartbeat": 10},
+ "streamSettings": {"network": "tuic", "security": "tls",
+   "tlsSettings": {"serverName": "server.example", "alpn": ["h3"]}}}
+```
+
+| Setting | Values |
+| --- | --- |
+| `address`, `port` | One server; a domain is resolved through the bootstrap resolver. |
+| `uuid`, `password` | The account. The password is 1 to 4096 bytes. |
+| `congestion` | `bbr` (default), `cubic`, `newreno`: the client's sending side. |
+| `udpRelayMode` | `native` (default): packets in QUIC datagrams, fragmented when large, lost ones staying lost. `quic`: a unidirectional stream per packet. |
+| `zeroRtt` | `false` by default. |
+| `heartbeat` | 3 to 60 seconds, 10 by default, sent while a flow is open. |
+
+`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`),
+`pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
+`fingerprint` is ignored with a warning, as on Hysteria: TUIC's handshake is
+rustls's. `finalmask` takes the UDP masks and `quicParams` of Hysteria's
+windows, timeouts, `disablePathMtuDiscovery` and `udpHop`; its congestion and
+bandwidth fields are refused. `sockopt` applies to the UDP socket. An unset
+`maxIdleTimeout` is 30 seconds, or three heartbeats if that is longer.
+Version 4 (`token`), Mux and chaining are refused.
+
+One QUIC connection carries every flow of the outbound. The first flow dials
+it, and the next one after a loss dials it again. A network change moves it to
+a new socket; behind `realm` or `relay`, which cannot move, it is closed.
+
+- A TCP flow's `Connect` leaves in one write with its first payload. With none
+  within 100 ms it leaves alone, which is what a protocol where the server
+  speaks first waits.
+- Authentication goes on its own stream beside the flows: nothing waits for
+  it. A refused password is seen only as the server closing the connection.
+- With `zeroRtt` and a session ticket, the first flows leave in early data.
+  The authentication cannot: its token is exported from the finished
+  handshake, so a server that reads no flow before it saves no round trip.
+  What a server refuses of the early data is sent again. Up to 64 KiB of each
+  stream and 64 KiB of packets are kept for that, and a write past it waits
+  for the server's answer. Early data can be replayed by whoever recorded it.
+- UDP is full cone: every packet names its peer. A packet of a session the
+  client does not hold is dropped, unfinished fragments age out after five
+  seconds, and past the session limit the least recently used one closes.
+
+The receive windows and the send ceiling follow the host's memory class as
+[Hysteria's do](#hysteria-windows-on-a-constrained-host), and the host's
+Hysteria stream limits apply to TUIC connections too.
 
 ### XDRIVE
 
