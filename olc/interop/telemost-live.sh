@@ -9,8 +9,6 @@
 # (olc_engine_client), S0-S3 with no Go client in the room. Run it on the
 # build box, never on DATA:
 #   go-remote.sh olc-telemost-live <repo>/olc/interop bash telemost-live.sh <bin> <rooms-file>
-# While OLC_PIN lacks the Go side's keyframe changes, OLC_ENGINE_DIR names a
-# directory with the engine's tree (lib.sh).
 #
 # One run is the server's join and the client's, plus a rejoin for any
 # reconnect a cell reports: read the count in the log before running it
