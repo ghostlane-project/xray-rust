@@ -178,6 +178,12 @@ impl InboundUser {
         )
     }
 
+    /// The user of a flow that came with no login.
+    #[must_use]
+    pub fn nobody() -> Self {
+        Self::new(&[])
+    }
+
     /// This user as a login that named where its program stands.
     #[must_use]
     pub const fn with_program_side(mut self, side: ProgramSide) -> Self {

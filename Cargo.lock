@@ -4493,6 +4493,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghostlane-atomic64",
+ "ghostlane-tunnel",
  "hkdf",
  "http",
  "libc",

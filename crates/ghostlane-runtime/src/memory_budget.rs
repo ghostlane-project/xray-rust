@@ -680,6 +680,18 @@ impl<'b> BudgetPermits<'b> {
         self.held
     }
 
+    /// Hands `bytes` of what is held to a holder of their own.
+    #[must_use]
+    pub fn split(&mut self, bytes: usize) -> Self {
+        let held = bytes.min(self.held);
+        self.held -= held;
+        Self {
+            budget: self.budget,
+            held,
+            waiter: None,
+        }
+    }
+
     /// Has the task of `cx` woken once the budget can give this holder
     /// `bytes` in all, counting what it holds: the holders that wait are
     /// handed the bytes given back in the order they began to wait, and
@@ -1006,6 +1018,26 @@ mod tests {
             budget.settings(),
             ByteBudgetSettings::for_class(memory_class())
         );
+    }
+
+    #[test]
+    fn what_a_holder_hands_on_comes_back_from_who_has_it() {
+        let budget = budget(100 * KIB, 4 * KIB);
+        let mut first = BudgetPermits::new(&budget);
+        assert_eq!(first.try_hold(60 * KIB), 60 * KIB);
+        let part = first.split(20 * KIB);
+        let rest = first.split(90 * KIB);
+        assert_eq!(
+            (first.held(), part.held(), rest.held()),
+            (0, 20 * KIB, 40 * KIB)
+        );
+        assert_eq!(budget.in_use(), 60 * KIB);
+        drop(first);
+        assert_eq!(budget.in_use(), 60 * KIB, "it held nothing any longer");
+        drop(part);
+        assert_eq!(budget.in_use(), 40 * KIB);
+        drop(rest);
+        assert_eq!(budget.in_use(), 0);
     }
 
     #[test]
