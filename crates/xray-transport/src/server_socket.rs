@@ -222,7 +222,13 @@ impl BulkReads {
                 let wait = if gave >= crate::lab_knob!("GL_BIG", 96) * 1024 {
                     crate::lab_knob!("GL_SHORT", 40)
                 } else {
-                    crate::lab_knob!("GL_P", 400)
+                    match crate::lab_knob!("GL_G", 0) * 1024 {
+                        0 => crate::lab_knob!("GL_P", 400),
+                        gathers => (gathers as u64 * 1_000_000 / bulk.speed.max(1)).clamp(
+                            crate::lab_knob!("GL_LEAST", 100) as u64,
+                            crate::lab_knob!("GL_MOST", 3000) as u64,
+                        ) as usize,
+                    }
                 };
                 let fine = bulk.fine.as_ref()?;
                 fine.set(Duration::from_micros(wait as u64));
@@ -311,7 +317,7 @@ impl Bulk {
             // Only what comes at a gigabit and more is worth a pause.
             self.near = Some(true);
             self.speed = (taken as u128 * 1_000_000 / (now - since).as_micros().max(1)) as u64;
-            if crate::lab_knob!("GL_PAUSE", 0) == 3 && !self.polled && self.speed >= 125_000_000 {
+            if crate::lab_knob!("GL_PAUSE", 0) == 3 && !self.polled && self.speed >= crate::lab_knob!("GL_FAST", 1000) as u64 * 125_000 {
                 if self.fine.is_none() {
                     self.fine = Fine::new();
                 }
