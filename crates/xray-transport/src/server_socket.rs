@@ -99,6 +99,8 @@ struct Bulk {
     /// Lab: what came since the server had nothing ready.
     since_short: u64,
     short_since: Instant,
+    /// Lab: when the pace grew last.
+    grown: Instant,
 }
 
 /// Lab: a wait of some microseconds.
@@ -321,6 +323,7 @@ impl Bulk {
             refill: false,
             since_short: 0,
             short_since: Instant::now(),
+            grown: Instant::now(),
         }
     }
 
@@ -389,7 +392,21 @@ impl Bulk {
             return false;
         }
         let now = Instant::now();
-        if self.refill {
+        let burst = crate::lab_knob!("GL_BURST", 0) as i64 * 1024;
+        if burst > 0 {
+            // What the server makes counts all the time, and no more than a burst of it is kept.
+            let passed = (now - self.ticked).as_nanos().min(20_000_000) as u64;
+            self.ticked = now;
+            let made = (self.pace as u128 * passed as u128 / 1_000_000) as i64;
+            self.quota = (self.quota + made).min(burst);
+            if self.refill {
+                self.refill = false;
+                let passed = (now - self.grown).as_micros().min(2_000) as u64;
+                self.grown = now;
+                self.pace +=
+                    self.pace * passed / (crate::lab_knob!("GL_FASTER", 64) as u64 * 1000);
+            }
+        } else if self.refill {
             // The pause is over: what may be read until the next one.
             self.refill = false;
             let passed = (now - self.ticked).as_micros().min(20_000) as i64;
@@ -429,7 +446,8 @@ impl Bulk {
                     );
                 }
             }
-            self.pace = speed * crate::lab_knob!("GL_CUT", 100) as u64 / 100;
+            let least = self.pace * crate::lab_knob!("GL_DROP", 0) as u64 / 100;
+            self.pace = (speed * crate::lab_knob!("GL_CUT", 100) as u64 / 100).max(least);
         } else if self.pace == 0 {
             return;
         }
