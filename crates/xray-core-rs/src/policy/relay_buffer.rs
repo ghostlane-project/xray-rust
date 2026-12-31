@@ -569,9 +569,14 @@ const GATHER: usize = 64 * 1024;
 /// is given: enough that a write is worth its call.
 const GATHER_KEPT: usize = 32 * 1024;
 /// How many times in a row a direction has to move
-/// [`super::COPY_FLUSH_THRESHOLD`] within [`super::COPY_FLUSH_INTERVAL`] to be
-/// a fast one. Less is a page or a picture, whose last piece should not wait.
+/// [`super::COPY_FLUSH_THRESHOLD`] within [`super::COPY_FLUSH_INTERVAL`], or to
+/// get [`MANY_PIECES`] in that time, to be a fast one. Less is a page or a
+/// picture, whose last piece should not wait.
 const GATHER_AFTER: u8 = 4;
+/// So many pieces a millisecond cost more by themselves than it does to put
+/// them together, however small they are. Eight streams of a connection that
+/// brings a gigabit a second get a dozen datagrams a millisecond each.
+const MANY_PIECES: u8 = 2;
 
 /// Every open connection holds two of these, so the counts are as small as
 /// what they count allows: a read is at most [`super::MAX_COPY_BUFFER_SIZE`],
@@ -596,6 +601,9 @@ pub(crate) struct RelayBuffer<'p> {
     gathered: u16,
     /// How many times in a row the direction moved enough to be a fast one.
     fast: u8,
+    /// The pieces that came since the writer was last flushed: reads that
+    /// brought something and left the reader with nothing.
+    pieces: u8,
     /// Whether the writer's system puts together what it is given now.
     pub(super) writer_keeps: bool,
     /// Whether the stream's end came after bytes and is not yet told: it is
@@ -618,6 +626,7 @@ impl<'p> RelayBuffer<'p> {
             moved: 0,
             gathered: 0,
             fast: 0,
+            pieces: 0,
             writer_keeps: false,
             at_end: false,
             failed: None,
@@ -670,8 +679,8 @@ impl<'p> RelayBuffer<'p> {
         self.limit as usize
     }
 
-    /// Whether the direction moved [`super::COPY_FLUSH_THRESHOLD`] bytes, or
-    /// half of what it gathers, in the time it has for them.
+    /// Whether the direction moved [`super::COPY_FLUSH_THRESHOLD`] bytes, half
+    /// of what it gathers, or many pieces in the time it has for them.
     pub(super) fn kept_pace(&mut self, kept: bool) {
         self.fast = if kept { self.fast.saturating_add(1) } else { 0 };
     }
@@ -709,8 +718,18 @@ impl<'p> RelayBuffer<'p> {
         } else {
             len
         };
+        // One that is not fast yet has had twice the time.
+        let many = if self.is_fast() {
+            MANY_PIECES
+        } else {
+            2 * MANY_PIECES
+        };
         if len + self.unflushed() > 0 {
-            self.kept_pace(came >= GATHER.min(self.cap as usize) / 2);
+            self.kept_pace(came >= GATHER.min(self.cap as usize) / 2 || self.pieces >= many);
+        }
+        // What was too little for its buffer is so for the next one too.
+        if len > 0 && len <= self.limit() / 2 {
+            self.adapt(self.limit(), len);
         }
         len
     }
@@ -798,6 +817,9 @@ impl<'p> RelayBuffer<'p> {
                     if before == 0 {
                         break Poll::Pending;
                     }
+                    if before > from {
+                        self.pieces = self.pieces.saturating_add(1);
+                    }
                     if before < self.gathers() {
                         self.gather(buffer, before);
                         return Poll::Pending;
@@ -810,10 +832,12 @@ impl<'p> RelayBuffer<'p> {
             Poll::Ready(Ok(())) => {
                 let len = read.filled().len();
                 self.borrowed = Some(buffer);
-                // The size of a read that waited for its pieces is the one it
-                // gathers, and filling it says nothing of the next.
+                // The size of a read that waited for its pieces grows to what
+                // the direction gathers, and no further.
                 if from == 0 {
                     self.adapt(size, len);
+                } else if fills(len, size) && size < self.gathers() {
+                    self.limit = (2 * size).min(self.gathers()).min(self.cap as usize) as u32;
                 }
                 Poll::Ready(Ok(len))
             }
@@ -911,6 +935,7 @@ impl<'p> RelayBuffer<'p> {
     /// The writer was flushed: it holds nothing the direction wrote.
     pub(crate) fn flushed(&mut self) {
         self.unflushed = 0;
+        self.pieces = 0;
         self.hold_for_unflushed();
     }
 

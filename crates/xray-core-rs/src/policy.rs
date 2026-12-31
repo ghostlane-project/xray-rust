@@ -1367,6 +1367,55 @@ mod tests {
         assert_eq!(state.lock().unwrap().shutdowns, 1);
     }
 
+    /// One of the streams that a QUIC connection brings at once: far from
+    /// [`super::COPY_FLUSH_THRESHOLD`], and three pieces every millisecond.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_gathers_the_many_pieces_of_a_slower_download() {
+        const PIECE: usize = 1300;
+        let (mut sender, source) = tokio::io::duplex(1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let writes = || state.lock().unwrap().write_lengths.clone();
+        let feed = async {
+            for _ in 0..40 {
+                for _ in 0..3 {
+                    sender.write_all(&[1; PIECE]).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let lengths = writes();
+            assert_eq!(lengths.iter().sum::<usize>(), 120 * PIECE);
+            // Each by itself in the first ten milliseconds, and three to a
+            // write from there on.
+            assert!(lengths.len() <= 30 + 30 + 2, "{lengths:?}");
+
+            // One a millisecond is not many: none of them waits.
+            for _ in 0..8 {
+                sender.write_all(&[2; PIECE]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            let before = writes().len();
+            for piece in 1..=20 {
+                sender.write_all(&[3; PIECE]).await.unwrap();
+                tokio::task::yield_now().await;
+                assert_eq!(writes().len(), before + piece);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(sender);
+        };
+        let (copied, ()) = tokio::join!(
+            copy_direction(&mut reader, &mut writer, &activity, 128 * 1024),
+            feed,
+        );
+        assert_eq!(copied.unwrap() as usize, 148 * PIECE);
+    }
+
     /// A copy is taken over between two reads, and a read that gathers ends
     /// with a write.
     #[tokio::test(start_paused = true)]
