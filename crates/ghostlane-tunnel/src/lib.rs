@@ -76,9 +76,9 @@ impl Options {
             mtu,
             packet: mtu,
             connections: 16 * 1024,
-            // Twice as much is no faster, and slower for a few connections at
-            // once: it is more than the processor keeps near.
-            window: 512 * 1024,
+            // One upload is a twentieth slower with half as much, and eight
+            // at once are no faster with less.
+            window: 1024 * 1024,
             unread: 16 << 20,
             datagrams: 16 << 20,
         }

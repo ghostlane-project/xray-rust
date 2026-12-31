@@ -1151,8 +1151,8 @@ impl Connection {
         wakes.reader(state);
         // The reader acknowledges what it takes, with one segment for all
         // that came by then. It is not waited for when it does not read for
-        // long.
-        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= state.window / 4 {
+        // long: they have the other half of the window meanwhile.
+        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= state.window / 2 {
             self.send_ack(state);
         } else {
             self.arm(state);
