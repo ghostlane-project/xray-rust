@@ -15,8 +15,9 @@
 //! The reader rests until a [`RESERVE`] has gathered and goes on at that pace,
 //! and a little faster all the time, until the queue runs out again.
 //!
-//! A server that is faster than its reader never comes to that, nor is one held
-//! up that answers questions: a pace is kept from [`SLOWEST`] on.
+//! A server that is faster than its reader never comes to that. Nor is one held
+//! up that answers questions: a pace is kept from [`SLOWEST`] on, and only
+//! where much comes for each thing that was said.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -28,20 +29,12 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::socket_options::sys::{set_int, shortest_round_trip};
-
-/// The round trip from which on a server is not nearby. One in the next room
-/// answers in a third of that; between two buildings it takes longer.
-const NEARBY: Duration = Duration::from_micros(100);
-
-/// The buffer a paced socket gets, the most that a system gives to who asks as
-/// it comes. The window is about as large. It closes in a rest, and only
-/// behind a closed window does a server's queue gather.
-const BUFFER: usize = 208 * 1024;
+use crate::socket_options::sys::data_segments_sent;
 
 /// A server that had more ready would have sent more than this since the
-/// socket was last empty: a segment from a full queue is up to 64 KiB.
-const LITTLE: usize = 48 * 1024;
+/// socket was last empty, with a large window and with a small one: a segment
+/// from a full queue is up to 64 KiB, and no more than the window.
+const LITTLE: [usize; 2] = [48 * 1024, 16 * 1024];
 
 /// What a pace is taken from, at least.
 const PROOF: u64 = 1 << 20;
@@ -49,8 +42,8 @@ const PROOF: u64 = 1 << 20;
 /// The slowest pace that is kept, in bytes a second.
 const SLOWEST: u64 = 125_000_000;
 
-/// What the server makes before it is read again after its queue ran out. Half
-/// of it fills the window.
+/// What the server makes before it is read again after its queue ran out. Some
+/// of it fills the window, and only behind a closed one does the queue gather.
 const RESERVE: i64 = 384 * 1024;
 
 /// What the server makes in one rest. Its queue has room for that: it does not
@@ -75,11 +68,6 @@ const DOUBLES: Duration = Duration::from_millis(256);
 /// pace doubles eight times as soon.
 const KEEPS: Duration = Duration::from_millis(64);
 
-/// Whether the server of `socket` is nearby.
-pub(super) fn is_nearby(socket: &TcpStream) -> bool {
-    shortest_round_trip(socket.as_raw_fd()).is_ok_and(|trip| trip < NEARBY)
-}
-
 /// The reads of one socket whose server is nearby.
 pub(super) struct Pace {
     count: Count,
@@ -103,9 +91,10 @@ impl Pace {
         self.count.took(bytes);
     }
 
-    /// Whether the reader leaves the socket alone for now. The task of `cx` is
-    /// woken when it may go on.
-    pub(super) fn holds(&mut self, cx: &mut Context<'_>) -> bool {
+    /// Whether the reader leaves the socket alone for now, whose window is a
+    /// `large` one or not. The task of `cx` is woken when it may go on.
+    pub(super) fn holds(&mut self, large: bool, cx: &mut Context<'_>) -> bool {
+        self.count.little = LITTLE[usize::from(!large)];
         if self.resting {
             if self.clock.as_ref().is_some_and(|clock| !clock.has_rung(cx)) {
                 return true;
@@ -125,20 +114,10 @@ impl Pace {
         if !tokio::task::coop::has_budget_remaining() || self.clock.is_none() {
             return;
         }
-        let paced = self.count.speed > 0;
-        let Some(rest) = self.count.ran_empty(Instant::now()) else {
-            return;
-        };
-        if !paced {
-            // Refused, the window stays as large as the system makes it.
-            let _ = set_int(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                BUFFER as libc::c_int,
-            );
+        let sent = || data_segments_sent(socket.as_raw_fd()).unwrap_or(0);
+        if let Some(rest) = self.count.ran_empty(Instant::now(), sent) {
+            self.rest(rest, cx);
         }
-        self.rest(rest, cx);
     }
 
     fn rest(&mut self, rest: Duration, cx: &mut Context<'_>) -> bool {
@@ -163,8 +142,11 @@ struct Count {
     /// What the reads gave since the server's queue ran out, and when it did.
     brought: u64,
     ran_out: Instant,
-    /// What they gave since the socket was last empty.
+    /// What they gave since the socket was last empty, and what is little.
     since_empty: usize,
+    little: usize,
+    /// The segments that were sent to the server, when that was last asked.
+    said: u32,
 }
 
 impl Count {
@@ -177,6 +159,8 @@ impl Count {
             brought: 0,
             ran_out: now,
             since_empty: 0,
+            little: LITTLE[1],
+            said: 0,
         }
     }
 
@@ -225,10 +209,11 @@ impl Count {
     }
 
     /// The socket is empty. The rest that is due, if the server has no more
-    /// ready and is fast enough for a pace.
-    fn ran_empty(&mut self, now: Instant) -> Option<Duration> {
+    /// ready and is fast enough for a pace. `sent` tells how many segments went
+    /// to it so far.
+    fn ran_empty(&mut self, now: Instant, sent: impl FnOnce() -> u32) -> Option<Duration> {
         let gave = std::mem::take(&mut self.since_empty);
-        if gave == 0 || gave >= LITTLE {
+        if gave == 0 || gave >= self.little {
             return None;
         }
         let passed = now.saturating_duration_since(self.ran_out);
@@ -237,8 +222,15 @@ impl Count {
         if speed < SLOWEST {
             self.speed = 0;
         } else if self.brought >= PROOF {
-            // One that only hesitated is soon as fast again.
-            self.speed = speed.max(self.speed / 10 * 9);
+            let sent = sent();
+            let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
+            self.speed = if u64::from(said) * self.little as u64 >= self.brought {
+                // Answers: the next begins when the reader has asked for it.
+                0
+            } else {
+                // One that only hesitated is soon as fast again.
+                speed.max(self.speed / 10 * 9)
+            };
         } else if self.speed == 0 {
             // Fast so far, and not long enough to tell.
             return None;
@@ -276,17 +268,11 @@ impl Clock {
 
     /// Rings once, `after` from now.
     fn set(&self, after: Duration) -> io::Result<()> {
-        let once = libc::itimerspec {
-            it_interval: libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-            it_value: libc::timespec {
-                tv_sec: 0,
-                // Zero would stop it.
-                tv_nsec: after.subsec_nanos().max(1) as libc::c_long,
-            },
-        };
+        // Not written out: on 32-bit musl the struct has a field of its own.
+        // SAFETY: a plain struct of numbers, for which zero is a value.
+        let mut once: libc::itimerspec = unsafe { std::mem::zeroed() };
+        // Zero would stop it.
+        once.it_value.tv_nsec = after.subsec_nanos().max(1) as libc::c_long;
         // SAFETY: the descriptor is an open clock, `once` is a whole value,
         // and the null pointer says that the old one is not asked for.
         let set = unsafe {
@@ -332,8 +318,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::super::ServerSocket;
+    use super::super::{window, ServerSocket};
     use super::*;
+    use crate::socket_options::sys::get_int;
     use crate::TransportStream;
 
     /// A server that makes so many bytes a second in records of 4 KiB, with a
@@ -355,9 +342,15 @@ mod tests {
         const READ: f64 = 64.0 * 1024.0;
 
         fn new(makes: f64) -> Self {
+            Self::with_window(makes, true)
+        }
+
+        fn with_window(makes: f64, large: bool) -> Self {
             let now = Instant::now();
+            let mut count = Count::new(now);
+            count.little = LITTLE[usize::from(!large)];
             Self {
-                count: Count::new(now),
+                count,
                 now,
                 makes,
                 queue: 0.0,
@@ -390,7 +383,7 @@ mod tests {
                 let read = read.min(Self::READ);
                 if read == 0.0 {
                     self.ran_empty += 1;
-                    match self.count.ran_empty(self.now) {
+                    match self.count.ran_empty(self.now, || 1) {
                         Some(rest) => self.rest(rest),
                         // Woken by the next record.
                         None => self.pass(Duration::from_secs_f64(Self::RECORD / self.makes)),
@@ -407,8 +400,8 @@ mod tests {
 
     #[test]
     fn a_server_nearby_is_read_as_fast_as_it_writes_and_its_queue_seldom_runs_out() {
-        for makes in [0.4e9, 1.0e9, 2.5e9] {
-            let mut play = Play::new(makes);
+        for (makes, large) in [(0.4e9, true), (1.0e9, false), (1.0e9, true), (2.5e9, true)] {
+            let mut play = Play::with_window(makes, large);
             play.run(Duration::from_millis(20));
             (play.read, play.ran_empty, play.rested) = (0.0, 0, Duration::ZERO);
             let time = Duration::from_millis(500);
@@ -456,26 +449,32 @@ mod tests {
         // An answer of 2 MiB at once, every ten milliseconds.
         let mut count = Count::new(play.now);
         let mut now = play.now;
-        for _ in 0..10 {
+        for asked in 1..=10 {
             for _ in 0..32 {
                 count.took(64 * 1024);
             }
             now += Duration::from_millis(1);
-            assert_eq!(count.ran_empty(now), None, "it brought a lot");
+            assert_eq!(count.ran_empty(now, || asked), None, "it brought a lot");
             // The next begins with a little.
             now += Duration::from_millis(9);
             count.took(1000);
-            let rest = count.ran_empty(now).unwrap_or_default();
+            let rest = count.ran_empty(now, || asked).unwrap_or_default();
             assert!(rest <= LONGEST);
             count.rested(now);
         }
-        // Nor does a question and its answer, over and over, wait for a rest.
-        for _ in 0..1000 {
-            now += Duration::from_micros(30);
-            count.took(1000);
-            count.ran_empty(now);
+        // Nor does a question and its answer, over and over, wait for a rest,
+        // however fast the answers come.
+        for large in [true, false] {
+            for (answer, micros) in [(1000, 30), (8 * 1024, 30), (32 * 1024, 90), (44 * 1024, 90)] {
+                count.little = LITTLE[usize::from(!large)];
+                for asked in 100..5100 {
+                    now += Duration::from_micros(micros);
+                    count.took(answer);
+                    assert_eq!(count.ran_empty(now, || asked), None, "{answer}, {large}");
+                }
+                assert_eq!((count.speed, count.next_rest(now)), (0, None));
+            }
         }
-        assert_eq!((count.speed, count.next_rest(now)), (0, None));
     }
 
     #[test]
@@ -505,8 +504,16 @@ mod tests {
                 .await
                 .unwrap();
             let mut server = listener.accept().await.unwrap().0;
-            assert!(is_nearby(&client));
+            assert!(window::is_nearby(&client));
+            let fd = client.as_raw_fd();
+            let room = || get_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
             let client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));
+            let mut before = room();
+            assert_eq!(
+                before,
+                128 * 1024,
+                "the kernel counts twice what it is told"
+            );
             let (mut read, mut write) = if in_halves {
                 client.into_io_halves()
             } else {
@@ -532,6 +539,9 @@ mod tests {
                         tokio::time::timeout(Duration::from_secs(20), read.read(&mut buffer));
                     let read = read.await.expect("the rest arrives").unwrap();
                     assert!(read > 0, "the stream ended at {at}");
+                    // What was told may be on its way.
+                    assert!(room() >= before, "a buffer became smaller at {at}");
+                    before = room();
                     for (byte, place) in buffer[..read].iter().zip(at..) {
                         assert_eq!(*byte, (place / 4096) as u8, "at {place}");
                     }
