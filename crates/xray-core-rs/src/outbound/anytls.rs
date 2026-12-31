@@ -351,16 +351,19 @@ mod tests {
         let (session, mut peer) = pair();
         let (first, second) = (datagram(b"one"), datagram(b"two"));
         let expected = [&[0xee; 3][..], &first, &second].concat();
-        let (sent, got) = tokio::join!(
-            async {
-                session.send(&target(), b"one").await?;
-                session.send(&target(), b"two").await
-            },
-            async {
-                let mut got = vec![0; expected.len()];
-                peer.read_exact(&mut got).await.map(|_| got)
-            }
-        );
+        let sending = async {
+            session.send(&target(), b"one").await?;
+            session.send(&target(), b"two").await
+        };
+        let receiving = async {
+            let mut got = vec![0; expected.len()];
+            peer.read_exact(&mut got).await.map(|_| got)
+        };
+        let (sent, got) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sending, receiving)
+        })
+        .await
+        .expect("all of it in time");
         sent.unwrap();
         assert_eq!(got.unwrap(), expected);
     }
