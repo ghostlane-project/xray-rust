@@ -63,6 +63,20 @@ const CLOCKS: usize = 12;
 const LEAST_AHEAD: u64 = 128 * 1024;
 const MOST_AHEAD: u64 = 1024 * 1024;
 
+/// An opening that took less went to the same machine or the same room.
+const NEARBY: Time = 500;
+/// A connection's way is short when its opening took no longer than this and
+/// the tunnel's other end is nearby. What it took then was time in the queue
+/// of the other connections.
+const SHORT_WAY: Time = 5 * MILLISECOND;
+/// How long what comes over a short way may wait for what came before it. All
+/// of it waits in one queue, and a small page beside a few downloads waits for
+/// all of theirs at every step.
+const WAITS: Time = MILLISECOND;
+/// The smallest window on a short way: with less there are more acknowledgments
+/// and smaller bursts than the time is worth.
+const LEAST_WINDOW: u64 = 32 * 1024;
+
 /// What all connections of a stack share.
 #[derive(Debug)]
 pub(super) struct Common {
@@ -75,6 +89,8 @@ pub(super) struct Common {
     /// Packets come faster than this end takes them, and have for a while:
     /// larger windows would make them wait longer and arrive no sooner.
     pub behind: AtomicBool,
+    /// The tunnel's other end is nearby: an opening took less than [`NEARBY`].
+    pub nearby: AtomicBool,
 }
 
 /// Where packets go.
@@ -175,6 +191,12 @@ pub(super) struct Connection {
     read_before: u64,
     read_most: u64,
     read_since: Time,
+    /// How long the opening took, and since when and where on what was told
+    /// then is on its way. For a window on a short way.
+    opening: Time,
+    round_since: Time,
+    round_from: u64,
+    round_to: u64,
     /// A round trip as the reader sees it.
     trip: Time,
     trip_at: Time,
@@ -254,6 +276,10 @@ impl Connection {
             read_before: 0,
             read_most: 0,
             read_since: 0,
+            opening: NEVER,
+            round_since: NEVER,
+            round_from: 0,
+            round_to: 0,
             trip: NEVER,
             trip_at: 0,
             largest_in: 0,
@@ -617,6 +643,7 @@ impl Connection {
         };
         let largest = options.largest.unwrap_or(unnamed).max(SMALLEST_SEGMENT);
         self.segment = self.segment.min(largest) - if self.clocks { CLOCKS as u16 } else { 0 };
+        self.opening = trip.unwrap_or(NEVER);
         self.bbr.open(u64::from(self.segment), trip, now);
         self.silent = 0;
         self.timeout_at = NEVER;
@@ -1365,6 +1392,55 @@ impl Connection {
     /// reads in a round trip, so that the other side can go on sending while
     /// the acknowledgments travel, and faster than before.
     fn was_read(&mut self, now: Time, common: &Common) {
+        if let Some(way) = self.short_way(common) {
+            self.fit(way + WAITS, now, common);
+        } else {
+            self.grow(now, common);
+        }
+        // They are told at once when they may send twice what they knew of.
+        let known = self.told.saturating_sub(self.expected);
+        let offered = self.offer(common).saturating_sub(self.expected);
+        if self.stage == Stage::Open
+            && self.their_end.is_none()
+            && offered >= 2 * known
+            && offered - known >= 2 * self.largest_in as u64
+        {
+            self.owed = true;
+        }
+    }
+
+    /// How long the way there and back is, if it is a short one.
+    fn short_way(&self, common: &Common) -> Option<Time> {
+        if self.shift == 0 || self.opening >= SHORT_WAY {
+            return None;
+        }
+        let nearby = common.nearby.load(Ordering::Relaxed);
+        if self.opening < NEARBY && !nearby {
+            common.nearby.store(true, Ordering::Relaxed);
+        }
+        (nearby || self.opening < NEARBY).then_some(self.opening)
+    }
+
+    /// On a short way the window holds what comes in `time`. A larger one
+    /// brings nothing sooner: the bytes wait in a queue, and with them what
+    /// other connections are sent.
+    fn fit(&mut self, time: Time, now: Time, common: &Common) {
+        if self.expected < self.round_to {
+            return;
+        }
+        if self.round_since != NEVER {
+            let took = (now - self.round_since).max(1);
+            let came = self.expected - self.round_from;
+            let fits = (came * time / took).clamp(self.window / 2, self.window * 2);
+            self.window = fits.clamp(LEAST_WINDOW, common.window);
+        }
+        self.round_since = now;
+        self.round_from = self.expected;
+        self.round_to = self.told;
+    }
+
+    /// On a longer way the window grows with what is read in a round trip.
+    fn grow(&mut self, now: Time, common: &Common) {
         let trip = if self.trip == NEVER {
             self.smoothed.max(MILLISECOND)
         } else {
@@ -1383,16 +1459,6 @@ impl Connection {
             }
             self.read_before = self.unread.start();
             self.read_since = now;
-        }
-        // They are told at once when they may send twice what they knew of.
-        let known = self.told.saturating_sub(self.expected);
-        let offered = self.offer(common).saturating_sub(self.expected);
-        if self.stage == Stage::Open
-            && self.their_end.is_none()
-            && offered >= 2 * known
-            && offered - known >= 2 * self.largest_in as u64
-        {
-            self.owed = true;
         }
     }
 }

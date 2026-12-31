@@ -23,6 +23,7 @@ fn common(limits: FlowLimits, mtu: usize) -> Common {
         window: limits.window() as u64,
         memory: Memory::new(limits.memory()),
         behind: AtomicBool::new(false),
+        nearby: AtomicBool::new(false),
     }
 }
 

@@ -433,6 +433,36 @@ fn a_window_grows_on_a_long_way_as_far_as_the_device_has_room() {
     }
 }
 
+/// A gigabit a second from the same room. The far end sends all it is told of
+/// at once, and what the line has not carried yet waits.
+#[test]
+fn a_window_on_a_short_way_is_what_comes_in_a_millisecond() {
+    const A_SECOND: u64 = 125_000_000;
+    let download = |delay: Time, nearby: bool| {
+        let mut line = Line::with_smoltcp(FlowLimits::DESKTOP, delay, 64 * 1024, 16 * MIB);
+        line.rate = Some((A_SECOND, SECOND));
+        line.near
+            .common
+            .nearby
+            .store(nearby, std::sync::atomic::Ordering::Relaxed);
+        let took = line.download(25_000_000);
+        assert!(took < SECOND / 4, "0.2 s at the line's rate: {took} us");
+        assert_eq!(line.near.common.memory.held(), 0, "all of it was read");
+        line.near.most_told
+    };
+    // 125 KB come in a millisecond; the window is found by halves and doubles.
+    let told = download(50, false);
+    assert!((125_000..=3 * 125_000).contains(&told), "{told}");
+
+    // Three milliseconds there and back: a site behind the other end, or the
+    // queue of the downloads that were there first.
+    let told = download(1500, true);
+    assert!((3 * 125_000..=3 * 4 * 125_000).contains(&told), "{told}");
+    // As far without anything nearby the window grows as it does everywhere.
+    let told = download(1500, false);
+    assert!(told > 4 * MIB as u64, "{told}");
+}
+
 #[test]
 fn an_upload_fills_a_long_way() {
     // 200 Mbit/s and 100 ms: 2.5 MB are on the way.
