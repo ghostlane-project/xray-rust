@@ -27,9 +27,9 @@ pub const CARRIED_TRANSPORTS: &[&str] = &[TRANSPORT_DATACHANNEL, TRANSPORT_VP8];
 /// `providerNone`: the room is an engine's URL, dialed directly.
 pub const PROVIDER_NONE: &str = "none";
 /// The providers this build carries: the client's (SaluteJazz, MTS Link,
-/// VK Calls, VK Teams, DION, Jitsi, Kontur Talk, Bitrix24) and `none`;
+/// VK Calls, VK Teams, DION, Telemost, Jitsi, Kontur Talk, Bitrix24) and `none`;
 /// `set_provider` refuses any other, as Go refuses one it was built without
-/// (telemost, wbstream, max are not ported). VK Teams
+/// (wbstream, max are not ported). VK Teams
 /// answers to both of its names, `myteam` and `vkteams`, as the client does: a
 /// line names the carrier `vkteams`, and the app hands that name on as it is.
 pub const PROVIDERS: &[&str] = &[
@@ -40,6 +40,7 @@ pub const PROVIDERS: &[&str] = &[
     olc_client::config::PROVIDER_MYTEAM,
     olc_client::config::PROVIDER_VKTEAMS,
     olc_client::config::PROVIDER_DION,
+    olc_client::config::PROVIDER_TELEMOST,
     olc_client::config::PROVIDER_JITSI,
     olc_client::config::PROVIDER_KTALK,
     olc_client::config::PROVIDER_BITRIX24,
@@ -348,6 +349,7 @@ fn direct_engine(name: &str) -> bool {
             | olc_client::config::ENGINE_VKCALLS
             | olc_client::config::ENGINE_MYTEAM
             | olc_client::config::ENGINE_DION
+            | olc_client::config::ENGINE_TELEMOST
             | olc_client::config::ENGINE_JITSI
     )
 }
@@ -672,6 +674,7 @@ mod tests {
                 "myteam",
                 "vkteams",
                 "dion",
+                "telemost",
                 "jitsi",
                 "ktalk",
                 "bitrix24",
@@ -695,6 +698,25 @@ mod tests {
         assert_eq!(
             c.validate().unwrap_err().to_string(),
             "invalid mobile runtime configuration: transport \"vp8channel\" for engine \"bitrix24\""
+        );
+    }
+
+    /// Telemost is a provider the runtime takes, on vp8channel alone, and a
+    /// direct engine.
+    #[test]
+    fn set_provider_takes_telemost() {
+        assert!(PROVIDERS.contains(&"telemost"));
+        assert!(direct_engine("telemost"));
+        let mut c = RuntimeConfig::default();
+        c.key_hex = "00".repeat(32);
+        c.provider = "telemost".into();
+        c.transport = "vp8channel".into();
+        c.room = "https://telemost.yandex.ru/j/12345678901234".into();
+        assert_eq!(c.validate(), Ok(()));
+        c.transport = "datachannel".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "invalid mobile runtime configuration: transport \"datachannel\" for engine \"telemost\""
         );
     }
 

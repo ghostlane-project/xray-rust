@@ -17,7 +17,9 @@ use std::pin::Pin;
 
 use olc_vp8channel::engine::Joined;
 
-use crate::config::{Config, ConfigError, DEFAULT_ICE, ENGINE_DION, ENGINE_MTSLINK, PROVIDER_NONE};
+use crate::config::{
+    Config, ConfigError, DEFAULT_ICE, ENGINE_DION, ENGINE_MTSLINK, ENGINE_TELEMOST, PROVIDER_NONE,
+};
 
 /// Why a carrier's engine did not come up: the carrier crate's own error.
 pub type CarrierError = Box<dyn std::error::Error + Send + Sync>;
@@ -138,7 +140,8 @@ pub trait VideoCarriers: Send + Sync {
     fn join(&self, join: CarrierJoin) -> JoinFuture<'_>;
 }
 
-/// The carriers this build has: MTS Link, VK Calls, VK Teams and DION.
+/// The carriers this build has: MTS Link, VK Calls, VK Teams, DION and
+/// Telemost.
 ///
 /// MTS Link's session is [`olc_mtslink::session`] (M6.4), VK Calls' is
 /// [`olc_vkcalls::engine`] (M7.8). A carrier adds its crate to this one's
@@ -167,6 +170,7 @@ impl VideoCarriers for BuiltIn {
                 crate::config::ENGINE_VKCALLS => vkcalls(&join).await,
                 crate::config::ENGINE_MYTEAM => myteam(&join).await,
                 ENGINE_DION => dion(&join).await,
+                ENGINE_TELEMOST => telemost(&join).await,
                 _ => Err(JoinError::NotBuilt(join.engine.clone())),
             }
         })
@@ -180,6 +184,26 @@ impl VideoCarriers for BuiltIn {
 /// its own servers.
 async fn dion(join: &CarrierJoin) -> Result<Joined, JoinError> {
     olc_dion::session::join(olc_dion::session::Join {
+        via_provider: join.via_provider,
+        room: &join.room,
+        token: &join.token,
+        extra: &join.extra,
+        provider_base: join.provider_base.as_deref(),
+        name: &join.name,
+        host_ip: join.host_ip,
+        max_joins: join.max_joins,
+    })
+    .await
+    .map_err(|e| JoinError::Carrier(Box::new(e)))
+}
+
+/// Telemost: the room's connection data when the room goes through the
+/// provider (and again for every rejoin), else the credentials as given
+/// (`token` for the peer id, `extra` for the room id, the words and the
+/// room's link); then the session. The ICE mode and the relay-only switch
+/// are not Telemost's: its SFU hands out its own servers.
+async fn telemost(join: &CarrierJoin) -> Result<Joined, JoinError> {
+    olc_telemost::session::join(olc_telemost::session::Join {
         via_provider: join.via_provider,
         room: &join.room,
         token: &join.token,
@@ -382,6 +406,26 @@ mod tests {
         for secret in ["abc-def-ghi", "tok-1", "ev-0001"] {
             assert!(!shown.contains(secret), "{shown}");
         }
+    }
+
+    /// A Telemost join reaches `olc-telemost`: an engine joined without its
+    /// provider and without its peer id is refused before any dial, naming
+    /// nothing of the room.
+    #[tokio::test]
+    async fn a_telemost_join_reaches_its_crate() {
+        crate::testing::bounded_for(Duration::from_secs(5), async {
+            let j = join(
+                r#"{"url":"ws://127.0.0.1:1/made-up-secret","key":"k","transport":"vp8channel","engine":"telemost","ice_local_ip":"127.0.0.1","engine_extra":{"roomID":"made-up-secret"}}"#,
+            );
+            assert_eq!(j.engine, ENGINE_TELEMOST);
+            match BuiltIn.join(j).await {
+                Err(JoinError::Carrier(e)) => {
+                    assert_eq!(e.to_string(), "goolom peer ID required");
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+        .await;
     }
 
     /// A DION join reaches `olc-dion`: a link that is no call's is refused by

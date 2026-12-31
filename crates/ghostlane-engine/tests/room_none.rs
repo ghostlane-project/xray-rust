@@ -729,7 +729,7 @@ mod room {
             ),
             (
                 "provider",
-                json!({"provider": "telemost", "rooms": ["https://example.com/j/1"], "key": KEY}),
+                json!({"provider": "wbstream", "rooms": ["https://example.com/j/1"], "key": KEY}),
                 "$.provider",
             ),
             (

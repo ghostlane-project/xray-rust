@@ -23,8 +23,8 @@ use crate::carrier::{BuiltIn, CarrierError, CarrierJoin, JoinError, VideoCarrier
 use crate::config::{
     is_loopback_http_base, Config, ConfigError, ENGINE_BITRIX24, ENGINE_DION, ENGINE_INTEROP_P2P,
     ENGINE_INTEROP_PIPE, ENGINE_JITSI, ENGINE_MTSLINK, ENGINE_MYTEAM, ENGINE_SALUTEJAZZ,
-    ENGINE_VKCALLS, PROVIDER_BITRIX24, PROVIDER_JITSI, PROVIDER_KTALK, PROVIDER_SALUTEJAZZ,
-    TRANSPORT_VP8CHANNEL,
+    ENGINE_TELEMOST, ENGINE_VKCALLS, PROVIDER_BITRIX24, PROVIDER_JITSI, PROVIDER_KTALK,
+    PROVIDER_SALUTEJAZZ, TRANSPORT_VP8CHANNEL,
 };
 use crate::lane::Lane;
 use crate::pipe::PipeLink;
@@ -270,7 +270,7 @@ impl Link {
                 let joined = crate::p2p_engine::connect(&cfg.url, host).await?;
                 Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
             }
-            ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION => {
+            ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION | ENGINE_TELEMOST => {
                 let join = CarrierJoin::from_config(cfg, engine)?;
                 let joined = carriers.join(join).await.map_err(|e| match e {
                     JoinError::NotBuilt(engine) => LinkError::NotBuilt(engine),
@@ -594,6 +594,8 @@ mod tests {
                 r#"{"url":"https://calls.myteam.mail.ru/join/x","key":"k","transport":"datachannel","engine":"myteam"}"#,
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","provider":"dion"}"#,
                 r#"{"url":"https://dion.vc/event/abc-def-ghi","key":"k","transport":"datachannel","engine":"dion"}"#,
+                r#"{"url":"https://telemost.yandex.ru/j/1234","key":"k","provider":"telemost"}"#,
+                r#"{"url":"1234","key":"k","transport":"datachannel","engine":"telemost"}"#,
                 r#"{"url":"https://meet.example/room","key":"k","transport":"vp8channel","provider":"jitsi"}"#,
                 r#"{"url":"acme.bitrix24.ru/abcd1234","key":"k","transport":"vp8channel","provider":"bitrix24"}"#,
                 // No direct credentials: a media room is gone within seconds,

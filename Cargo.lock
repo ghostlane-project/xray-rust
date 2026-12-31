@@ -2134,6 +2134,7 @@ dependencies = [
  "olc-rtc",
  "olc-salutejazz",
  "olc-smux",
+ "olc-telemost",
  "olc-vkcalls",
  "olc-vp8channel",
  "olc-wire",
