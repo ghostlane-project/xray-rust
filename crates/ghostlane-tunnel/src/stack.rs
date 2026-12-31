@@ -246,7 +246,7 @@ impl Stack {
         loop {
             for _ in 0..TURN {
                 if left == 0 {
-                    left = BULK;
+                    left = crate::lab_knob!("GL_BULK", 256) * 1024;
                     give_way().await;
                 }
                 let at = poll_fn(|cx| self.device.poll_read(cx, &mut buffer)).await?;

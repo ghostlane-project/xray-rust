@@ -732,7 +732,7 @@ impl<'p> RelayBuffer<'p> {
             self.vain = burst;
             return;
         }
-        self.vain = (self.in_vain() + 1).min(IN_VAIN) | burst;
+        self.vain = (self.in_vain() + 1).min(xray_transport::lab_knob!("GL_VAIN", 6) as u8) | burst;
         if self.in_vain() > 1 {
             self.fast = 0;
         }
@@ -781,7 +781,7 @@ impl<'p> RelayBuffer<'p> {
         };
         // What is left when a burst ends is little, and says nothing of the
         // next one.
-        let burst = self.vain & BURST != 0;
+        let burst = xray_transport::lab_knob!("GL_BURSTS", 1) != 0 && self.vain & BURST != 0;
         self.vain &= !BURST;
         if came >= GATHER.min(self.cap as usize) / 2 || self.pieces >= many {
             self.fast = self.fast.saturating_add(1);
@@ -944,7 +944,7 @@ impl<'p> RelayBuffer<'p> {
             // next one would begin with four that grow.
             let cap = self.cap as usize;
             let floor = cap.min(super::INITIAL_COPY_BUFFER_SIZE);
-            let enough = class_len(class_of(len)).max(size / 2);
+            let enough = class_len(class_of(len)).max(if xray_transport::lab_knob!("GL_HALVES", 1) != 0 { size / 2 } else { 0 });
             self.limit = enough.clamp(floor, cap) as u32;
         }
     }

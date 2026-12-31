@@ -87,7 +87,7 @@ impl H2ReceiveWindow {
     pub fn fixed(window: u32, class: MemoryClass) -> Self {
         let update = match class {
             MemoryClass::Constrained => sixteenth_of(window),
-            MemoryClass::Standard => MIN_STREAM_WINDOW_UPDATE,
+            MemoryClass::Standard => crate::lab_knob!("GL_H2UPDATE", 256) as u32 * 1024,
         };
         Self::Fixed { window, update }
     }

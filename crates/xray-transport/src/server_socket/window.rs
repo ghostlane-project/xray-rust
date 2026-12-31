@@ -67,8 +67,8 @@ impl Size {
     pub(super) fn make(&self, socket: &TcpStream) -> bool {
         let fd = socket.as_raw_fd();
         let buffer: libc::c_int = match self {
-            Self::Small => 64 * 1024,
-            Self::Large => 208 * 1024,
+            Self::Small => crate::lab_knob!("GL_FIRST", 64) as libc::c_int * 1024,
+            Self::Large => crate::lab_knob!("GL_LARGE", 208) as libc::c_int * 1024,
         };
         if set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, buffer).is_err() {
             return false;
@@ -144,11 +144,11 @@ impl Window {
     fn is_due_among(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
         downloads.places[self.place].store(now, Ordering::Relaxed);
         self.since_look += bytes;
-        if self.since_look < LOOK {
+        if self.since_look < crate::lab_knob!("GL_LOOK", 16) << 20 {
             return false;
         }
         self.since_look = 0;
-        downloads.count(now) < MANY
+        downloads.count(now) < crate::lab_knob!("GL_MANY", 4)
     }
 }
 

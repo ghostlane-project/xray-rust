@@ -725,7 +725,7 @@ impl Beside {
             .socket
             .as_ref()
             .is_some_and(|one| one.from() == Some(from));
-        if self.looks < MUCH || there || self.refused {
+        if xray_transport::lab_knob!("GL_BESIDE", 1) == 0 || self.looks < MUCH || there || self.refused {
             return;
         }
         let opened = sockets.map(|sockets| line.carrier.beside(sockets, from));
