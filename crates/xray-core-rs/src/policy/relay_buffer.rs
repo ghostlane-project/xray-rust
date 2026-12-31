@@ -9,22 +9,27 @@
 //! A read takes what the stream has ready: after the first read brings bytes
 //! and leaves room in the buffer, it reads again into the rest of the same
 //! buffer, until the stream has nothing more right now, the buffer is full,
-//! or the stream ends or fails. A TLS session hands over one record's
+//! or the stream ends or fails. A TLS session may hand over one record's
 //! plaintext per socket read however large the buffer is, so without this a
 //! busy download left in pieces of one record each, and the size below never
-//! grew. A read never waits for more: what is ready is returned at once. An
-//! end or an error that follows bytes is kept and returned by the next read,
-//! after those bytes have been written, so no byte is lost and no error is
-//! dropped. Once a reader has given its end or an error, the buffer never
-//! polls it again: that holds for the end it keeps after bytes, and a caller
-//! that wants the end together with the bytes takes it with
+//! grew. A buffer with less than an eighth of it left is full: what comes
+//! next in bulk is a record or a chunk of 16 KiB, and a piece of one to fill
+//! the last bytes would have its reader keep the rest of it.
+//!
+//! A read never waits for more: what is ready is returned at once. An end or
+//! an error that follows bytes is kept and returned by the next read, after
+//! those bytes have been written, so no byte is lost and no error is dropped.
+//! Once a reader has given its end or an error, the buffer never polls it
+//! again: that holds for the end it keeps after bytes, and a caller that
+//! wants the end together with the bytes takes it with
 //! [`RelayBuffer::take_end`]. The buffer and its budget are those the first
 //! read planned; filling more of it takes nothing more.
 //!
 //! The size of a read starts small and doubles each time a read fills it,
 //! up to the cap, as a direction that grew its own buffer did; a read that
 //! brings no more than half of what it could take, counting everything it
-//! gathered, sets the next size from what it brought, so a burst's size does not outlive the burst.
+//! gathered, sets the next size from what it brought, so a burst's size does
+//! not outlive the burst.
 //!
 //! Bytes beyond the flow's floor come out of the process's byte budget
 //! ([`xray_transport::memory_budget`]): a read takes them for its buffer
@@ -91,6 +96,11 @@ fn kept_bytes(class: MemoryClass) -> usize {
 
 fn process_keeps() -> usize {
     kept_bytes(xray_transport::memory_class())
+}
+
+/// Whether `len` bytes fill a read of `size`: less than an eighth is left.
+fn fills(len: usize, size: usize) -> bool {
+    size - len < size / 8
 }
 
 /// The class of the buffer a read of `len` bytes takes.
@@ -663,7 +673,7 @@ impl<'p> RelayBuffer<'p> {
                     break Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(())) => {
-                    if read.remaining() == 0 {
+                    if fills(read.filled().len(), size) {
                         break Poll::Ready(Ok(()));
                     }
                 }
@@ -706,7 +716,7 @@ impl<'p> RelayBuffer<'p> {
 
     /// The next read's size after a read of `size` brought `len` bytes.
     fn adapt(&mut self, size: usize, len: usize) {
-        if len == size && size == self.limit {
+        if fills(len, size) && size == self.limit {
             self.limit = (self.limit * 2).min(self.cap);
         } else if len > 0 && len <= size / 2 {
             let floor = self.cap.min(super::INITIAL_COPY_BUFFER_SIZE);
@@ -989,6 +999,33 @@ mod tests {
     }
 
     #[test]
+    fn a_read_with_less_than_an_eighth_left_is_full() {
+        const LEFT: usize = SMALL / 8;
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let mut reader = Scripted::ready([
+            Step::Bytes(SMALL - LEFT + 1),
+            Step::Bytes(2 * SMALL - 2 * LEFT),
+            Step::Bytes(1),
+            Step::Bytes(5),
+        ]);
+        // Full with the first piece, so the next read takes twice as much.
+        assert_eq!(
+            read(&mut buffer, &mut reader),
+            Some(SMALL - LEFT + 1),
+            "without a piece of the next"
+        );
+        assert_eq!(reader.polls, 1);
+        assert_eq!(buffer.limit, 2 * SMALL);
+        // An eighth is left, so it goes on, for one byte.
+        assert_eq!(
+            read(&mut buffer, &mut reader),
+            Some(2 * SMALL - 2 * LEFT + 1)
+        );
+        assert_eq!(reader.polls, 3);
+        assert_eq!(buffer.limit, 4 * SMALL);
+    }
+
+    #[test]
     fn pending_after_bytes_returns_them_and_the_next_read_goes_on() {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready([
@@ -1092,11 +1129,10 @@ mod tests {
             reads += 1;
             assert!(reads <= 6, "the size doubles at each read");
         }
-        assert_eq!(
-            read(&mut buffer, &mut reader),
-            Some(LENT_BUFFER_SIZE),
-            "and the next read fills it"
-        );
+        // The reader's pieces are 4 KiB off the buffer's by now, and it goes
+        // without the last quarter of one.
+        assert_eq!(read(&mut buffer, &mut reader), Some(116 * KIB));
+        assert_eq!(read(&mut buffer, &mut reader), Some(LENT_BUFFER_SIZE));
 
         // One piece of 1 KiB at each wake: the size stays at the floor.
         let mut quiet = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
