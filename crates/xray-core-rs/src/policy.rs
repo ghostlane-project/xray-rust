@@ -55,6 +55,8 @@ const MIN_COPY_BUFFER_SIZE: usize = 1024;
 const MAX_COPY_BUFFER_SIZE: usize = 1024 * 1024;
 const COPY_FLUSH_THRESHOLD: usize = 64 * 1024;
 const COPY_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
+/// How long a direction that moves fast gathers small pieces for one write.
+const COPY_GATHER_INTERVAL: Duration = Duration::from_millis(1);
 /// Takes a program's connection as it was accepted. What is written to it
 /// leaves at once: Nagle's algorithm would hold a small piece back until the
 /// program's system acknowledges the one before, and that waits 40 ms on Linux
@@ -500,60 +502,89 @@ where
     tokio::pin!(flush_deadline);
 
     loop {
-        if taken_over() {
-            if let Some(Err(error)) = buffer.take_end() {
-                return Err(error);
-            }
-            if buffer.unflushed() > 0 {
-                writer.flush().await?;
-            }
-            return Ok(total);
-        }
-        // What the writer may still hold leaves no room within the budget
-        // for even the smallest read: it gives those bytes up first.
-        if buffer.must_flush() {
-            writer.flush().await?;
-            buffer.flushed();
-        }
-        tokio::select! {
-            read = std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader))) => {
-                let len = read?;
-                if len == 0 {
-                    if buffer.unflushed() > 0 {
-                        writer.flush().await?;
-                        buffer.flushed();
-                    }
-                    writer.shutdown().await?;
-                    return Ok(total);
-                }
-
-                writer.write_all(buffer.filled(len)).await?;
-                total = total.saturating_add(len as u64);
-                if let Some(counter) = counter {
-                    counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                let was_clean = buffer.unflushed() == 0;
-                buffer.written(len);
-                activity.record(len);
-
-                if buffer.unflushed() >= COPY_FLUSH_THRESHOLD {
-                    writer.flush().await?;
-                    buffer.flushed();
-                } else if was_clean {
-                    flush_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
-                }
-                // Told from the total: a count of its own would be held by
-                // every connection for as long as it is open.
-                if total % (TURN as u64) < len as u64 {
-                    tokio::task::yield_now().await;
-                }
-            }
-            () = &mut flush_deadline, if buffer.unflushed() > 0 => {
+        let taken = taken_over();
+        // The writer gets what it may still hold out of the way, after this
+        // write or without one.
+        let mut flush = taken;
+        let len = if taken {
+            buffer.take_gathered()
+        } else {
+            // What the writer may still hold leaves no room within the budget
+            // for even the smallest read: it gives those bytes up first.
+            if buffer.must_flush() {
                 writer.flush().await?;
                 buffer.flushed();
             }
+            let began = buffer.gathered() == 0;
+            tokio::select! {
+                read = std::future::poll_fn(|cx| {
+                    match buffer.poll_read(cx, std::pin::Pin::new(&mut *reader)) {
+                        // The read began to gather: its time has to be set.
+                        std::task::Poll::Pending if began && buffer.gathered() > 0 => {
+                            std::task::Poll::Ready(Ok(None))
+                        }
+                        read => read.map_ok(Some),
+                    }
+                }) => match read? {
+                    Some(0) => {
+                        if buffer.unflushed() > 0 {
+                            writer.flush().await?;
+                            buffer.flushed();
+                        }
+                        writer.shutdown().await?;
+                        return Ok(total);
+                    }
+                    Some(len) => len,
+                    None => {
+                        flush_deadline
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + COPY_GATHER_INTERVAL);
+                        continue;
+                    }
+                },
+                () = &mut flush_deadline, if buffer.gathered() + buffer.unflushed() > 0 => {
+                    flush = true;
+                    let len = buffer.take_gathered();
+                    if len == 0 {
+                        buffer.kept_pace(false);
+                    }
+                    len
+                }
+            }
+        };
+
+        if len > 0 {
+            writer.write_all(buffer.filled(len)).await?;
+            total = total.saturating_add(len as u64);
+            if let Some(counter) = counter {
+                counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let was_clean = buffer.unflushed() == 0;
+            buffer.written(len);
+            activity.record(len);
+            if buffer.unflushed() >= COPY_FLUSH_THRESHOLD {
+                buffer.kept_pace(true);
+                flush = true;
+            } else if was_clean && !flush {
+                flush_deadline
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
+            }
+        }
+        if flush && buffer.unflushed() > 0 {
+            writer.flush().await?;
+            buffer.flushed();
+        }
+        if taken {
+            return match buffer.take_end() {
+                Some(Err(error)) => Err(error),
+                _ => Ok(total),
+            };
+        }
+        // Told from the total: a count of its own would be held by every
+        // connection for as long as it is open.
+        if total % (TURN as u64) < len as u64 {
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -1152,6 +1183,124 @@ mod tests {
         assert_eq!(state.lock().unwrap().flushes, 2);
         assert!(activity.take());
         assert!(!activity.take(), "asking clears the mark");
+    }
+
+    /// What fills every read of a direction with the cap of 128 KiB: 4, 8,
+    /// 16, 32 and 64 KiB, and then the cap seven times.
+    const WHOLE_READS: usize = (124 + 7 * 128) * 1024;
+
+    /// A download that has moved a megabyte at once goes on in pieces of
+    /// 8 KiB, one at each step of its sender.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_gathers_the_small_pieces_of_a_fast_download() {
+        const PIECE: usize = 8 * 1024;
+        let (mut sender, source) = tokio::io::duplex(4 * 1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let written = || state.lock().unwrap().bytes_written;
+        let feed = async {
+            sender.write_all(&[1; WHOLE_READS]).await.unwrap();
+            while written() < WHOLE_READS {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let writes = state.lock().unwrap().write_lengths.len();
+            for _ in 0..37 {
+                sender.write_all(&[2; PIECE]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            // A write for each 64 KiB, or for a piece more.
+            let together = state.lock().unwrap().write_lengths[writes..].to_vec();
+            assert_eq!(together.len(), 4, "{together:?}");
+            assert!(together.iter().all(|len| (8..=9).contains(&(len / PIECE))));
+
+            // What is left is less, and does not wait for the rest.
+            assert!(written() < WHOLE_READS + 37 * PIECE);
+            let waited = tokio::time::Instant::now();
+            while written() < WHOLE_READS + 37 * PIECE {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(waited.elapsed() <= Duration::from_millis(3));
+
+            // Nor does a piece that comes alone, and soon none waits at all.
+            for piece in 38..44 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let sent = tokio::time::Instant::now();
+                sender.write_all(&[3; PIECE]).await.unwrap();
+                while written() < WHOLE_READS + piece * PIECE {
+                    if piece == 38 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                let most = if piece == 38 { 3 } else { 0 };
+                assert!(sent.elapsed() <= Duration::from_millis(most), "{piece}");
+            }
+            drop(sender);
+        };
+        let (copied, ()) = tokio::join!(
+            copy_direction(&mut reader, &mut writer, &activity, 128 * 1024),
+            feed,
+        );
+        assert_eq!(copied.unwrap() as usize, WHOLE_READS + 43 * PIECE);
+        assert_eq!(state.lock().unwrap().shutdowns, 1);
+    }
+
+    /// A copy that is taken over hands on what it had gathered.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_loses_nothing_gathered_when_it_is_taken_over() {
+        let (mut sender, source) = tokio::io::duplex(4 * 1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        sender.write_all(&[1; WHOLE_READS]).await.unwrap();
+        // It is asked once more after the read that gathers has begun.
+        let mut asked_of_the_last = 0;
+        let copied = super::copy_direction_with_counter(
+            &mut reader,
+            &mut writer,
+            &activity,
+            128 * 1024,
+            None,
+            || {
+                if state.lock().unwrap().bytes_written == WHOLE_READS {
+                    asked_of_the_last += 1;
+                    if asked_of_the_last == 1 {
+                        let sent = sender.try_write_now(&[2; 5000]);
+                        assert_eq!(sent, 5000);
+                    }
+                }
+                asked_of_the_last == 2
+            },
+        )
+        .await;
+        assert_eq!(copied.unwrap() as usize, WHOLE_READS + 5000);
+        let state = state.lock().unwrap();
+        assert_eq!(state.bytes_written, WHOLE_READS + 5000);
+        assert!(state.flushes > 0);
+        assert_eq!(state.shutdowns, 0, "the writer goes on");
+    }
+
+    /// Writes to a pipe that has room, from where nothing can wait.
+    trait TryWriteNow {
+        fn try_write_now(&mut self, bytes: &[u8]) -> usize;
+    }
+
+    impl TryWriteNow for tokio::io::DuplexStream {
+        fn try_write_now(&mut self, bytes: &[u8]) -> usize {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match Pin::new(self).poll_write(&mut cx, bytes) {
+                Poll::Ready(sent) => sent.unwrap(),
+                Poll::Pending => 0,
+            }
+        }
     }
 
     /// Neither side of this copy ever waits, so nothing but the turn's end
