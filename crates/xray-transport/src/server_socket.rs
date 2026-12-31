@@ -147,6 +147,7 @@ impl BulkReads {
             if bulk.near != Some(true) {
                 bulk.waiting = false;
             }
+            bulk.since_empty += bytes;
         }
         if self.taken < PROOF {
             return;
@@ -356,6 +357,19 @@ impl Bulk {
                 return;
             }
             if crate::lab_knob!("GL_PAUSE", 0) == 3 {
+                return;
+            }
+            if crate::lab_knob!("GL_PAUSE", 0) == 4 {
+                // What came since the socket was last found empty: a lot, and the server has more; little, and
+                // it sends each record by itself, so it is left to gather some.
+                let gave = std::mem::take(&mut self.since_empty);
+                if self.waiting || gave == 0 || gave >= crate::lab_knob!("GL_BIG", 64) * 1024 {
+                    return;
+                }
+                let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
+                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+                alarm.as_mut().reset(now + rest);
+                self.pausing = alarm.as_mut().poll(cx).is_pending();
                 return;
             }
             if crate::lab_knob!("GL_PAUSE", 0) == 2 {
