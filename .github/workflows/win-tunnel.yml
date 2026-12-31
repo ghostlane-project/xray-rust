@@ -1,0 +1,31 @@
+# A lab branch's own check, never merged: the tunnel of Windows alone, without the hour of checks before it.
+name: Windows tunnel (lab)
+on:
+  push:
+    branches: ['lab/win-tunnel*']
+permissions:
+  contents: read
+concurrency:
+  group: win-tunnel-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: win-tunnel-${{ github.sha }}
+          restore-keys: win-tunnel-
+      - shell: bash
+        run: bash scripts/ghostlane/p6-tests.d/windows-tunnel.sh windows-report
