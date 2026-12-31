@@ -77,6 +77,9 @@ struct Bulk {
 impl BulkReads {
     /// A read of `socket` gave `bytes`.
     pub fn took(&mut self, socket: &TcpStream, bytes: usize) {
+        if crate::lab_knob!("GL_MARKS", 1) == 0 {
+            return;
+        }
         self.taken += bytes;
         if let Some(bulk) = &mut self.bulk {
             bulk.waiting = false;

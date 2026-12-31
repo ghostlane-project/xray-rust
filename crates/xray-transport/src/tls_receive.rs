@@ -88,7 +88,7 @@ thread_local! {
 
 fn buffer_len(class: MemoryClass) -> usize {
     let records = match class {
-        MemoryClass::Standard => 4,
+        MemoryClass::Standard => crate::lab_knob!("GL_TLSREAD", 4),
         MemoryClass::Constrained => 2,
     };
     records * (RECORD_PLAINTEXT + RECORD_OVERHEAD)

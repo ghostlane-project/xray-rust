@@ -107,6 +107,9 @@ fn process_keeps() -> usize {
 
 /// Whether `len` bytes fill a read of `size`: less than an eighth is left.
 fn fills(len: usize, size: usize) -> bool {
+    if xray_transport::lab_knob!("GL_EIGHTH", 1) == 0 {
+        return size == len;
+    }
     size - len < size / 8
 }
 
@@ -766,7 +769,7 @@ impl<'p> RelayBuffer<'p> {
                     if before == 0 {
                         break Poll::Pending;
                     }
-                    if self.fast >= GATHER_AFTER && before < GATHER {
+                    if self.fast >= GATHER_AFTER && before < GATHER && xray_transport::lab_knob!("GL_GATHER", 1) != 0 {
                         self.gathered = before as u16;
                         self.borrowed = Some(buffer);
                         return Poll::Pending;

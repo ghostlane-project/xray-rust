@@ -67,7 +67,7 @@ const COPY_GATHER_INTERVAL: Duration = Duration::from_millis(1);
 /// and up to 200 ms elsewhere for something to send along.
 pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
     // Refused when the program has gone already, which the first read says.
-    let _ = stream.set_nodelay(true);
+    let _ = stream.set_nodelay(xray_transport::lab_knob!("GL_NODELAY", 1) != 0);
 }
 
 /// What a direction moves before its task lets the others of its thread run.
@@ -619,7 +619,7 @@ where
         }
         // Told from the total: a count of its own would be held by every
         // connection for as long as it is open.
-        if total % (TURN as u64) < len as u64 {
+        if total % (xray_transport::lab_knob!("GL_TURN", TURN / 1024) as u64 * 1024) < len as u64 {
             tokio::task::yield_now().await;
         }
     }

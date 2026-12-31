@@ -16,6 +16,14 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsRawSocket;
 
 mod chrome_parrot;
+/// Lab only: a number the environment gives, read once a name.
+#[macro_export]
+macro_rules! lab_knob {
+    ($name:literal, $default:expr) => {{
+        static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *KNOB.get_or_init(|| std::env::var($name).ok().and_then(|v| v.parse().ok()).unwrap_or($default))
+    }};
+}
 #[cfg(target_os = "macos")]
 mod connected_quic;
 

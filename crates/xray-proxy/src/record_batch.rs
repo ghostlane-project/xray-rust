@@ -74,7 +74,7 @@ impl RecordBatch {
         if self.record < MIN_RECORD {
             return None;
         }
-        let most = room.min(MAX_READ);
+        let most = room.min(xray_transport::lab_knob!("GL_BATCH", MAX_READ / 1024) * 1024);
         let whole = most - most % self.record;
         (whole > unread).then_some(whole)
     }
