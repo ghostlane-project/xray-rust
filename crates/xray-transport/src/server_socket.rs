@@ -363,6 +363,10 @@ impl AsyncWrite for ServerSocket {
 }
 
 impl TransportStream for ServerSocket {
+    fn whole_write(&self, most: usize) -> usize {
+        crate::socket_options::whole_segments(&self.socket, most)
+    }
+
     fn expect_small_pieces(&mut self) {
         self.reads.small_pieces = true;
     }
@@ -407,6 +411,10 @@ impl TransportStream for ServerSocket {
 }
 
 impl Carrier for ServerSocket {
+    fn whole_write(&self, most: usize) -> usize {
+        crate::socket_options::whole_segments(&self.socket, most)
+    }
+
     fn raw_read(&mut self) -> RawRead<'_> {
         RawRead::Socket(self.bare())
     }

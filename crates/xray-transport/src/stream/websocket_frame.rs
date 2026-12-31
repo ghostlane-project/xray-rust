@@ -36,17 +36,19 @@ const LENGTH_MASK: u8 = 0x7f;
 /// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
-/// The longest payload of at most `most` bytes whose frame, with its head,
-/// fills whole TLS records, or `most` where not even one is filled.
-pub(crate) fn whole_records(most: usize) -> usize {
+/// The payload whose frame, with its head, is a write of `whole` bytes, which
+/// is what the carrier sends in whole records. `whole` itself where it is less
+/// than one of those.
+pub(crate) fn payload_of(whole: usize) -> usize {
     const RECORD: usize = 16 * 1024;
 
-    let frame = most / RECORD * RECORD;
-    match frame.checked_sub(MAX_HEAD) {
-        None => most,
+    if whole < RECORD {
+        return whole;
+    }
+    match whole - MAX_HEAD {
         // The head is six bytes shorter with a length of two bytes.
-        Some(payload) if payload + 6 <= usize::from(u16::MAX) => payload + 6,
-        Some(payload) => payload,
+        payload if payload + 6 <= usize::from(u16::MAX) => payload + 6,
+        payload => payload,
     }
 }
 
@@ -326,6 +328,22 @@ mod tests {
             .enumerate()
             .map(|(index, byte)| byte ^ key[index % 4])
             .collect()
+    }
+
+    /// The frame of what a relay is told to write is as long as the write the
+    /// carrier asks for, whether that fills records or segments.
+    #[test]
+    fn a_whole_write_is_one_frame_of_its_length() {
+        for whole in [16_384, 65_536, 65_540, 130_144, 131_072, 1 << 20] {
+            let payload = payload_of(whole);
+            assert_eq!(encode_client_frame(&vec![0; payload]).len(), whole);
+        }
+        // Six bytes less where the longer head has room for no more.
+        assert_eq!(
+            encode_client_frame(&vec![0; payload_of(65_545)]).len(),
+            65_539
+        );
+        assert_eq!(payload_of(8 * 1024), 8 * 1024, "less than a record");
     }
 
     #[test]
