@@ -174,6 +174,10 @@ impl Count {
     fn has_window(&mut self, large: bool) {
         let which = usize::from(!large);
         (self.little, self.reserve) = (LITTLE[which], RESERVE[which]);
+        let told = if large { crate::lab_knob!("GL_BIG", 0) } else { crate::lab_knob!("GL_SMALL", 0) };
+        if told != 0 { self.little = told * 1024; }
+        let told = if large { crate::lab_knob!("GL_RESERVE", 0) } else { crate::lab_knob!("GL_RESERVESMALL", 0) };
+        if told != 0 { self.reserve = told as i64 * 1024; }
     }
 
     fn took(&mut self, bytes: usize) {
@@ -190,8 +194,8 @@ impl Count {
         }
         let passed = now.saturating_duration_since(self.since).min(LONGEST * 2);
         self.since = now;
-        self.allowed = BURST.min(self.allowed + self.made_in(passed));
-        (self.allowed <= 0).then(|| self.time_for(SHARE - self.allowed))
+        self.allowed = (crate::lab_knob!("GL_BURST", 512) as i64 * 1024).min(self.allowed + self.made_in(passed));
+        (self.allowed <= 0).then(|| self.time_for(crate::lab_knob!("GL_SHARE", 256) as i64 * 1024 - self.allowed))
     }
 
     /// What the server makes in `time`.
@@ -213,10 +217,10 @@ impl Count {
     fn rested(&mut self, now: Instant) {
         let passed = now.saturating_duration_since(self.faster).min(LONGEST * 2);
         self.faster = now;
-        let doubles = if now.saturating_duration_since(self.ran_out) < KEEPS {
-            DOUBLES
+        let doubles = if now.saturating_duration_since(self.ran_out) < Duration::from_millis(crate::lab_knob!("GL_KEEPS", 64) as u64) {
+            Duration::from_millis(crate::lab_knob!("GL_DOUBLES", 256) as u64)
         } else {
-            DOUBLES / 8
+            Duration::from_millis(crate::lab_knob!("GL_DOUBLES", 256) as u64) / crate::lab_knob!("GL_SOONER", 8) as u32
         };
         self.speed += self.made_in(passed) as u64 * 1_000_000_000 / doubles.as_nanos() as u64;
     }
@@ -230,7 +234,7 @@ impl Count {
         }
         let sent = sent();
         let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
-        u64::from(said) * self.little as u64 >= std::mem::take(&mut self.heard)
+        crate::lab_knob!("GL_SAID", 1) != 0 && u64::from(said) * self.little as u64 >= std::mem::take(&mut self.heard)
     }
 
     /// The socket is empty. The rest that is due, if the server has no more

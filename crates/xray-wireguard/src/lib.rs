@@ -1,4 +1,5 @@
 //! WireGuard client transport and an independently bounded userspace IP interface.
+#![allow(dead_code)]
 mod amnezia;
 mod carrier;
 mod client;

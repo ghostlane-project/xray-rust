@@ -52,6 +52,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Any address of one family and any port.
+fn unspecified(ipv6: bool) -> SocketAddr {
+    if ipv6 {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    }
+}
+
 impl Carrier {
     /// The sockets there are now.
     pub(crate) fn sockets(&self) -> Option<Arc<Sockets>> {
@@ -65,7 +74,7 @@ impl Carrier {
             // Xray-core opens its masked socket anew, the masks' state with
             // it, whenever WireGuard binds again.
             Some(masks) => {
-                let socket = self.socket(masks.peer.is_ipv6())?;
+                let socket = self.socket(unspecified(masks.peer.is_ipv6()))?;
                 let masked = tokio::select! { biased;
                     () = self.stop.cancelled() => return Err(Error::Closed),
                     result = MaskedUdpSocket::connect(
@@ -81,7 +90,7 @@ impl Carrier {
                 let mut sockets = [None, None];
                 for (index, enabled) in [self.ipv4, self.ipv6].into_iter().enumerate() {
                     if enabled {
-                        let socket = UdpSocket::from_std(self.socket(index == 1)?)?;
+                        let socket = UdpSocket::from_std(self.socket(unspecified(index == 1))?)?;
                         sockets[index] = Some(Socket::new(socket));
                     }
                 }
@@ -100,13 +109,23 @@ impl Carrier {
         *lock(&self.current) = None;
     }
 
-    /// A protected, nonblocking socket of one family.
-    fn socket(&self, ipv6: bool) -> Result<std::net::UdpSocket, Error> {
-        let bind = if ipv6 {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-        } else {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-        };
+    /// A socket beside the one in `sockets` that `from` writes to, which
+    /// takes what comes from there ([`Socket::beside`]).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn beside(&self, sockets: &Sockets, from: SocketAddr) -> Result<Socket, Error> {
+        match sockets {
+            Sockets::Plain(sockets) => match &sockets[usize::from(from.is_ipv6())] {
+                Some(socket) => socket.beside(from, |bind| self.socket(bind)),
+                None => Err(Error::Closed),
+            },
+            Sockets::Masked(_) => Err(Error::Closed),
+        }
+    }
+
+    /// A protected, nonblocking socket bound to `bind`: to a port of its own,
+    /// or to one that is shared.
+    fn socket(&self, bind: SocketAddr) -> Result<std::net::UdpSocket, Error> {
+        let ipv6 = bind.is_ipv6();
         let socket = socket2::Socket::new(
             socket2::Domain::for_address(bind),
             socket2::Type::DGRAM,
@@ -121,6 +140,10 @@ impl Carrier {
         // the process's, and the system may give less.
         let _ = socket.set_recv_buffer_size(7 * 1024 * 1024);
         let _ = socket.set_send_buffer_size(7 * 1024 * 1024);
+        #[cfg(target_os = "linux")]
+        if bind.port() != 0 {
+            socket.set_reuse_port(true)?;
+        }
         socket.bind(&bind.into())?;
         let socket: std::net::UdpSocket = socket.into();
         xray_transport::protect_std_udp_socket(&socket, self.protector.as_deref())

@@ -438,6 +438,68 @@ async fn the_sockets_before_are_read_for_three_seconds() {
     assert!(changed.elapsed() >= DRAIN);
 }
 
+/// The peer that sends much gets a socket of its own. Nothing is lost by it or
+/// comes in another order, and the first socket has what the peer sends from
+/// elsewhere, and all of it once the other is let go of.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_peer_that_sends_much_has_a_socket_of_its_own() {
+    /// Whether something is there to be read.
+    fn has_some(socket: &Socket) -> bool {
+        let socket = socket2::SockRef::from(socket.inner());
+        socket
+            .peek(&mut [std::mem::MaybeUninit::uninit(); 1])
+            .is_ok()
+    }
+    async fn cross(client: &mut Client, server: &mut Server, marks: Range<u8>) {
+        for mark in marks.clone() {
+            server.send(&packet(false, 1420, mark)).await;
+        }
+        let mut next = marks.start;
+        while next < marks.end {
+            for came in client.next().await {
+                assert!(came == packet(false, 1420, next), "{next}");
+                next += 1;
+            }
+        }
+    }
+
+    let (mut client, mut server) = plain().await;
+    let port = server.client.unwrap().port();
+    let began = Instant::now();
+    cross(&mut client, &mut server, 0..31).await;
+    assert!(client.comes.beside.socket.is_none(), "that was little");
+    while client.comes.beside.socket.is_none() {
+        assert!(began.elapsed() < WAIT, "it never got one");
+        cross(&mut client, &mut server, 0..64).await;
+    }
+
+    let Some(Sockets::Plain([Some(first), None])) = client.comes.sockets.as_deref() else {
+        panic!("other sockets");
+    };
+    let beside = client.comes.beside.socket.as_ref().unwrap();
+    assert_eq!(beside.from(), Some(server.address()));
+    assert_eq!(beside.inner().local_addr().unwrap().port(), port);
+    server.send(&packet(false, 90, 1)).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(has_some(beside) && !has_some(first));
+    assert!(client.next().await == [packet(false, 90, 1)]);
+    cross(&mut client, &mut server, 0..200).await;
+
+    // The peer moves, and is answered where it is.
+    server.socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    cross(&mut client, &mut server, 0..10).await;
+    client.send(&packet(true, 90, 2)).await;
+    client.flush().await;
+    assert!(server.packet().await[..90] == packet(true, 90, 2));
+    assert_eq!(server.client.unwrap().port(), port);
+
+    // It is silent for a while, and goes on.
+    client.nothing_comes_for(3 * TICK).await;
+    assert!(client.comes.beside.socket.is_none());
+    cross(&mut client, &mut server, 0..10).await;
+}
+
 /// Xray-core's `bind`: `reserved` over bytes 1..3 of each datagram sent, and
 /// those bytes cleared on each one received, `reserved` set or not.
 #[tokio::test]
