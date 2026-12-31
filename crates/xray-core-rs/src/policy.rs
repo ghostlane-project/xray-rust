@@ -644,7 +644,7 @@ where
                 delivered.add(len);
                 full = buffer.unflushed() >= COPY_FLUSH_THRESHOLD;
                 if full {
-                    buffer.kept_pace(true);
+                    buffer.moved_much();
                 }
                 if due {
                     // None of it stays behind.
