@@ -1170,7 +1170,7 @@ mod tests {
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
             H2ReceiveWindow::Fixed {
                 window: 4 << 20,
-                update: 4 << 10
+                update: 64 << 10
             }
         );
     }
@@ -1199,7 +1199,7 @@ mod tests {
     #[test]
     fn a_configured_window_stays_fixed_on_every_host() {
         for (class, update) in [
-            (MemoryClass::Standard, 4 << 10),
+            (MemoryClass::Standard, 64 << 10),
             (MemoryClass::Constrained, 512 << 10),
         ] {
             assert_eq!(
@@ -1210,6 +1210,15 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A desktop's step is no larger a part of a small window than a phone's.
+    #[test]
+    fn a_small_window_returns_its_credit_in_sixteenths() {
+        let window = H2ReceiveWindow::fixed(65_535, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 4 << 10);
+        let window = H2ReceiveWindow::fixed(512 << 10, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 32 << 10);
     }
 
     /// The upload loop against a real HTTP/2 peer whose windows run out: the
