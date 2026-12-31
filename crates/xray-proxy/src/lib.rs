@@ -6,6 +6,8 @@ mod write_batch;
 
 pub mod go_url;
 
+pub mod anytls;
+
 pub mod hysteria;
 pub mod inbound;
 pub mod mux;
