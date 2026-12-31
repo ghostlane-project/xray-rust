@@ -316,7 +316,15 @@ impl Bulk {
                     self.fine = Fine::new();
                 }
                 let window = crate::lab_knob!("GL_WIN", 208) * 1024;
-                let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+                // The buffer is set and stays as it is: room for the small pieces' own weight. The
+                // window is a part of it.
+                let clamp = crate::lab_knob!("GL_CLAMP", 0) * 1024;
+                if clamp > 0 {
+                    let _ = set_int(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as libc::c_int);
+                }
+                if crate::lab_knob!("GL_MARK", 1) == 1 {
+                    let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+                }
                 self.polled = self.fine.is_some();
                 self.since_empty = 1;
             }
