@@ -3532,6 +3532,8 @@ Version 4 (`token`), Mux and chaining are refused.
 One QUIC connection carries every flow of the outbound. The first flow dials
 it, and the next one after a loss dials it again. A network change moves it to
 a new socket; behind `realm` or `relay`, which cannot move, it is closed.
+Without a flow for the idle timeout it closes too, whatever the server goes on
+sending, unless `quicParams.keepAlivePeriod` is set.
 
 - A TCP flow's `Connect` leaves in one write with its first payload. With none
   within 100 ms it leaves alone, which is what a protocol where the server
@@ -3544,6 +3546,8 @@ a new socket; behind `realm` or `relay`, which cannot move, it is closed.
   What a server refuses of the early data is sent again. Up to 64 KiB of each
   stream and 64 KiB of packets are kept for that, and a write past it waits
   for the server's answer. Early data can be replayed by whoever recorded it.
+  It goes only to the server address that answered last, and a connection
+  whose early data has no answer within a dial's 10 seconds closes.
 - UDP is full cone: every packet names its peer. A packet of a session the
   client does not hold is dropped, unfinished fragments age out after five
   seconds, and past the session limit the least recently used one closes.

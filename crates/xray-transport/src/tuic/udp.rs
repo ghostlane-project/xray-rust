@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use xray_proxy::tuic::{decode_packet, fragment_packet, Packet, Reassembler, ReassemblyLimits};
 use xray_routing::{Network, Target};
 
-use super::client::{packet_command, send_command, Shared, Verdict};
+use super::client::{packet_command, send_packet, Errand, Shared};
 use super::{TuicClient, TuicError, TuicUdpRelayMode};
 use crate::hysteria::udp::Activity;
 use crate::hysteria::HysteriaLimits;
@@ -48,12 +48,11 @@ pub(super) struct Registry {
     limits: HysteriaLimits,
     epoch: Instant,
     evicted: AtomicU64,
-    /// Associations that are done, for the server to drop.
-    dissociated: mpsc::UnboundedSender<u16>,
+    errands: mpsc::UnboundedSender<Errand>,
 }
 
 impl Registry {
-    pub fn new(limits: HysteriaLimits, dissociated: mpsc::UnboundedSender<u16>) -> Self {
+    pub fn new(limits: HysteriaLimits, errands: mpsc::UnboundedSender<Errand>) -> Self {
         Self {
             entries: Mutex::new(Entries {
                 closed: false,
@@ -69,7 +68,7 @@ impl Registry {
             limits,
             epoch: Instant::now(),
             evicted: AtomicU64::new(0),
-            dissociated,
+            errands,
         }
     }
 
@@ -271,7 +270,7 @@ impl TuicUdpSession {
                     let command = packet_command(&packet)?;
                     self.keep_early(&command).await;
                     self.sent.store(true, Ordering::Release);
-                    send_command(&shared.connection, command).await
+                    send_packet(shared, &shared.udp.errands, command).await
                 }
                 TuicUdpRelayMode::Native => {
                     let limit = shared
@@ -302,12 +301,7 @@ impl TuicUdpSession {
     /// may be kept, it waits for the server's answer instead.
     async fn keep_early(&self, command: &bytes::Bytes) {
         if self.shared.is_early() && !self.shared.early_packets.keep(command) {
-            let _ = self
-                .shared
-                .verdict
-                .clone()
-                .wait_for(|verdict| *verdict != Verdict::Unknown)
-                .await;
+            self.shared.answered().await;
         }
     }
 
@@ -337,7 +331,7 @@ impl Drop for TuicUdpSession {
         if self.sent.load(Ordering::Acquire)
             && !self.shared.udp.entries().sessions.contains_key(&self.id)
         {
-            let _ = self.shared.udp.dissociated.send(self.id);
+            let _ = self.shared.udp.errands.send(Errand::Dissociate(self.id));
         }
     }
 }
