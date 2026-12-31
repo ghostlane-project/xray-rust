@@ -16,6 +16,7 @@ use super::later::Later;
 use super::memory::{Chain, Holding, Memory};
 use super::packet::{Ends, Header, Segment, Undelivered, Written, ACK, FIN, PSH, RST, SYN};
 use super::sent::{Delivery, Sent, Time};
+use ghostlane_atomic64::AtomicU64;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -49,6 +50,10 @@ const LONGEST_TIMEOUT: Time = 60 * SECOND;
 /// Timeouts one after another, each twice as long as the one before, until
 /// the other side is given up: about a quarter of an hour.
 const GIVE_UP: u8 = 15;
+/// How long the rest of what an application wrote may take to arrive once it
+/// has let go of the connection. The other side could make it last for ever,
+/// and the connection keeps its place and its memory for so long.
+const LEAVES: Time = 10 * 60 * SECOND;
 
 /// The segment size of a peer that names none (RFC 9293), and the smallest
 /// that one is believed.
@@ -63,19 +68,34 @@ const CLOCKS: usize = 12;
 const LEAST_AHEAD: u64 = 128 * 1024;
 const MOST_AHEAD: u64 = 1024 * 1024;
 
-/// An opening that took less went to the same machine or the same room.
-const NEARBY: Time = 500;
-/// A connection's way is short when its opening took no longer than this and
-/// the tunnel's other end is nearby. What it took then was time in the queue
-/// of the other connections.
+/// A round trip that took less went to the same machine or the same building.
+const NEARBY: Time = MILLISECOND;
+/// A connection's way is short when a round trip of its own took no longer
+/// than this and the tunnel's other end is nearby. The trip was that long in
+/// the queue of the other connections then.
 const SHORT_WAY: Time = 5 * MILLISECOND;
+/// It is another way by now when nothing came back sooner than this for a
+/// second.
+const LONG_WAY: Time = 20 * MILLISECOND;
 /// How long what comes over a short way may wait for what came before it. All
 /// of it waits in one queue, and a small page beside a few downloads waits for
 /// all of theirs at every step.
 const WAITS: Time = MILLISECOND;
-/// The smallest window on a short way: with less there are more acknowledgments
-/// and smaller bursts than the time is worth.
-const LEAST_WINDOW: u64 = 32 * 1024;
+/// A connection that brought less than this so far is a small one, and how long
+/// after something of it has come the others leave the way to it: the next
+/// comes when this end has answered.
+const SMALL: u64 = 256 * 1024;
+const SMALL_STAYS: Time = 3 * MILLISECOND;
+
+/// The windows on a short way, which depend on who sends there.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Nearby {
+    /// The least they are made. With less there are more acknowledgments and
+    /// smaller bursts than the time is worth.
+    pub least: u64,
+    /// The most of them for as long as a small connection is there.
+    pub beside_small: u64,
+}
 
 /// What all connections of a stack share.
 #[derive(Debug)]
@@ -89,8 +109,12 @@ pub(super) struct Common {
     /// Packets come faster than this end takes them, and have for a while:
     /// larger windows would make them wait longer and arrive no sooner.
     pub behind: AtomicBool,
-    /// The tunnel's other end is nearby: an opening took less than [`NEARBY`].
+    /// The tunnel's other end is nearby: a round trip of some connection took
+    /// less than [`NEARBY`].
     pub nearby: AtomicBool,
+    pub windows: Nearby,
+    /// Until when a small connection is taken to be there.
+    pub small_until: AtomicU64,
 }
 
 /// Where packets go.
@@ -191,9 +215,9 @@ pub(super) struct Connection {
     read_before: u64,
     read_most: u64,
     read_since: Time,
-    /// How long the opening took, and since when and where on what was told
+    /// The shortest round trip this way, and since when and where on what was told
     /// then is on its way. For a window on a short way.
-    opening: Time,
+    shortest: Time,
     round_since: Time,
     round_from: u64,
     round_to: u64,
@@ -231,6 +255,8 @@ pub(super) struct Connection {
     farewell: Option<u8>,
     /// The application has let go of the connection.
     alone: bool,
+    /// Until when it may go on then. 0 before the time was looked at.
+    leaves_at: Time,
     reader: Option<Waker>,
     writer: Option<Waker>,
 }
@@ -276,7 +302,7 @@ impl Connection {
             read_before: 0,
             read_most: 0,
             read_since: 0,
-            opening: NEVER,
+            shortest: NEVER,
             round_since: NEVER,
             round_from: 0,
             round_to: 0,
@@ -301,6 +327,7 @@ impl Connection {
             knock: true,
             farewell: None,
             alone: false,
+            leaves_at: NEVER,
             reader: None,
             writer: None,
         }
@@ -432,6 +459,7 @@ impl Connection {
             Stage::Over(_) => {}
             Stage::Opening => self.end(End::Dropped),
             Stage::Open if self.finishing && self.unread.is_empty() && self.later.is_empty() => {
+                self.leaves_at = 0;
                 self.settle();
             }
             Stage::Open => self.break_off(End::Dropped),
@@ -494,6 +522,7 @@ impl Connection {
         self.look_at = NEVER;
         self.pace_at = NEVER;
         self.answer_at = NEVER;
+        self.leaves_at = NEVER;
     }
 }
 
@@ -643,7 +672,6 @@ impl Connection {
         };
         let largest = options.largest.unwrap_or(unnamed).max(SMALLEST_SEGMENT);
         self.segment = self.segment.min(largest) - if self.clocks { CLOCKS as u16 } else { 0 };
-        self.opening = trip.unwrap_or(NEVER);
         self.bbr.open(u64::from(self.segment), trip, now);
         self.silent = 0;
         self.timeout_at = NEVER;
@@ -668,6 +696,7 @@ impl Connection {
 
     /// Takes a round trip into what is known of them (RFC 6298).
     fn took(&mut self, trip: Time) {
+        self.shortest = self.shortest.min(trip);
         if self.smoothed == 0 {
             self.smoothed = trip;
             self.deviation = trip / 2;
@@ -984,6 +1013,11 @@ impl Connection {
             return;
         }
         self.silent = 0;
+        self.shortest = NEVER;
+        self.round_since = NEVER;
+        self.read_most = 0;
+        self.read_before = self.unread.start();
+        self.read_since = now;
         self.bbr = Bbr::new(u64::from(self.segment));
         self.bbr.open(u64::from(self.segment), None, now);
         if self.next != self.acknowledged {
@@ -1011,6 +1045,7 @@ impl Connection {
             .min(self.look_at)
             .min(self.pace_at)
             .min(self.answer_at)
+            .min(self.leaves_at)
     }
 
     /// Does what is due.
@@ -1033,6 +1068,11 @@ impl Connection {
         if self.timeout_at <= now {
             self.timeout_at = NEVER;
             self.heard_nothing(now);
+        }
+        if self.leaves_at == 0 {
+            self.leaves_at = now + LEAVES;
+        } else if self.leaves_at <= now {
+            self.break_off(End::Dropped);
         }
     }
 
@@ -1238,7 +1278,7 @@ impl Connection {
 
     /// Sends bytes `from..to`, the last of which may be the end.
     fn emit(&mut self, from: u64, to: u64, now: Time, common: &Common, outlet: &mut impl Outlet) {
-        let header = self.header(common);
+        let header = self.header(now, common);
         let options = self.options(now);
         let around = self.ends.network_header() + super::packet::TCP_HEADER + options.len();
         let data_end = self.out.end();
@@ -1289,7 +1329,7 @@ impl Connection {
     fn answer(&mut self, now: Time, common: &Common, outlet: &mut impl Outlet) {
         let all = self.expected;
         let mut place = self.confirmed.max(self.fresh) + 2 * self.largest_in as u64;
-        while self.quick > 1 && place < all && outlet.room() > 1 {
+        while self.quick > 1 && place < all && self.largest_in != 0 && outlet.room() > 1 {
             self.expected = place;
             self.say(ACK, self.next, now, common, outlet);
             place += 2 * self.largest_in as u64;
@@ -1312,7 +1352,7 @@ impl Connection {
         let header = Header {
             sequence: self.number(place),
             flags,
-            ..self.header(common)
+            ..self.header(now, common)
         };
         let mut options = self.options(now);
         if self.selective && flags == ACK {
@@ -1348,8 +1388,8 @@ impl Connection {
     }
 
     /// What every segment says of what came, which is then told.
-    fn header(&mut self, common: &Common) -> Header {
-        let edge = self.offer(common);
+    fn header(&mut self, now: Time, common: &Common) -> Header {
+        let edge = self.offer(now, common);
         // Rounded up: what they were told once they may use.
         let window = edge
             .saturating_sub(self.expected)
@@ -1373,10 +1413,17 @@ impl Connection {
     /// The byte before which they may send: as many after the next one as the
     /// connection's window has room for and its share of the memory. Steps
     /// smaller than a segment are not worth telling.
-    fn offer(&self, common: &Common) -> u64 {
+    fn offer(&self, now: Time, common: &Common) -> u64 {
         let unread = self.unread.len() as u64;
         let free = self.in_holds.room();
-        let mut room = self.window.saturating_sub(unread).min(free as u64);
+        let mut window = self.window;
+        if now < common.small_until.load(Ordering::Relaxed)
+            && self.expected >= SMALL
+            && self.short_way(common).is_some()
+        {
+            window = window.min(common.windows.beside_small);
+        }
+        let mut room = window.saturating_sub(unread).min(free as u64);
         if unread == 0 {
             room = room.max(2 * common.mtu as u64);
         }
@@ -1399,7 +1446,7 @@ impl Connection {
         }
         // They are told at once when they may send twice what they knew of.
         let known = self.told.saturating_sub(self.expected);
-        let offered = self.offer(common).saturating_sub(self.expected);
+        let offered = self.offer(now, common).saturating_sub(self.expected);
         if self.stage == Stage::Open
             && self.their_end.is_none()
             && offered >= 2 * known
@@ -1409,16 +1456,30 @@ impl Connection {
         }
     }
 
+    /// What it has brought so far, and that it is open.
+    pub(super) fn brought(&self) -> u64 {
+        self.expected + u64::from(self.stage != Stage::Opening)
+    }
+
+    /// Something came: the others leave the way to a small connection.
+    pub(super) fn asks_for_the_way(&self, now: Time, common: &Common) {
+        if self.expected < SMALL && self.shortest < LONG_WAY {
+            let until = now + SMALL_STAYS;
+            common.small_until.store(until, Ordering::Relaxed);
+        }
+    }
+
     /// How long the way there and back is, if it is a short one.
     fn short_way(&self, common: &Common) -> Option<Time> {
-        if self.shift == 0 || self.opening >= SHORT_WAY {
+        let longer = self.trip != NEVER && self.trip >= LONG_WAY;
+        if self.shift == 0 || self.shortest >= SHORT_WAY || longer {
             return None;
         }
         let nearby = common.nearby.load(Ordering::Relaxed);
-        if self.opening < NEARBY && !nearby {
+        if self.shortest < NEARBY && !nearby {
             common.nearby.store(true, Ordering::Relaxed);
         }
-        (nearby || self.opening < NEARBY).then_some(self.opening)
+        (nearby || self.shortest < NEARBY).then_some(self.shortest)
     }
 
     /// On a short way the window holds what comes in `time`. A larger one
@@ -1432,7 +1493,7 @@ impl Connection {
             let took = (now - self.round_since).max(1);
             let came = self.expected - self.round_from;
             let fits = (came * time / took).clamp(self.window / 2, self.window * 2);
-            self.window = fits.clamp(LEAST_WINDOW, common.window);
+            self.window = fits.clamp(common.windows.least, common.window);
         }
         self.round_since = now;
         self.round_from = self.expected;

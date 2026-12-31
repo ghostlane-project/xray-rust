@@ -698,3 +698,133 @@ async fn memory_goes_when_nothing_does() {
     server.send(&packet(false, 1420, 2)).await;
     assert!(client.next().await == [packet(false, 1420, 2)]);
 }
+
+/// Sockets whose mask asks `peer` for an answer first, and waits for it.
+async fn silent_masks(peer: SocketAddr) -> Arc<Sockets> {
+    use xray_transport::{
+        header_custom::{CustomItem, HeaderCustomUdpConfig},
+        hysteria::{HeaderCustomCarrier, HysteriaCarrierConfig},
+    };
+    let item = |packet: &[u8]| CustomItem {
+        delay: (0, 0),
+        rand: 0,
+        rand_range: (0, 255),
+        packet: packet.to_vec(),
+        capture: String::new(),
+        reuse: String::new(),
+        transform: None,
+    };
+    let carrier = Carrier {
+        ipv4: true,
+        ipv6: false,
+        protector: None,
+        masks: Some(crate::carrier::Masks {
+            config: Arc::new(HysteriaCarrierConfig {
+                header_custom: Some(HeaderCustomCarrier {
+                    config: Arc::new(HeaderCustomUdpConfig {
+                        standalone: true,
+                        client: vec![item(b"REQ")],
+                        server: vec![item(b"ACK")],
+                    }),
+                    before_salamander: false,
+                    before_noise: false,
+                }),
+                ..Default::default()
+            }),
+            peer,
+        }),
+        stop: Stop::new(),
+        current: Mutex::default(),
+    };
+    carrier.open().await.unwrap();
+    carrier.sockets().unwrap()
+}
+
+/// The network swallows everything, the way out fills, and another network
+/// takes its place.
+#[tokio::test]
+async fn a_wait_for_room_ends_with_its_network() {
+    let (client, mut server) = plain().await;
+    let Client { line, out, comes } = client;
+    let stop = Stop::new();
+    let (near, far) = ("10.44.0.2".parse().unwrap(), "198.51.100.7:53");
+    let out = Egress::Line(Box::new(out));
+    let stack = Stack::new(&[near], 1420, FlowLimits::MOBILE, out);
+    let runner = tokio::spawn(Runner::new(Arc::clone(&stack), comes).run(stop.clone()));
+    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let flow = stack.open_udp(near, far.parse().unwrap(), place).unwrap();
+    *lock(&line.carrier.current) = Some(silent_masks(server.address()).await);
+    line.look.notify_one();
+    stack.way_changed();
+    for _ in 0..80 {
+        flow.send(&[1; 100]).unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // As a change of network does it.
+    line.open().await.unwrap();
+    stack.way_changed();
+    let came = timeout(WAIT, async {
+        loop {
+            let _ = flow.send(&[2; 100]);
+            let datagram = server.datagram().await;
+            if datagram != b"REQ" {
+                return;
+            }
+        }
+    });
+    let came = came.await;
+    stop.close();
+    runner.await.unwrap();
+    assert!(came.is_ok(), "nothing leaves by the new network");
+}
+
+/// Sockets nobody has any more say nothing.
+#[tokio::test]
+async fn masked_sockets_that_were_replaced_are_gone() {
+    let mut server = Server::new().await;
+    let sockets = silent_masks(server.address()).await;
+    let to = server.address();
+    assert_eq!(sockets.try_send(&[0; 100], 100, to), 100);
+    assert_eq!(server.datagram().await, b"REQ");
+    drop(sockets);
+    let more = timeout(Duration::from_millis(1500), server.datagram()).await;
+    assert!(more.is_err(), "a task still sends by the socket");
+}
+
+/// A persistent keepalive keeps on after a server that was away for long.
+#[tokio::test]
+async fn a_persistent_keepalive_begins_anew() {
+    let server = Server::new().await;
+    let mut client = Client::new(&config(server.address()), FlowLimits::MOBILE).await;
+    lock(&client.line.peers[0].session)
+        .tunnel
+        .dangerously_set_timer_params(gotatun::noise::TimerParams {
+            rekey_timeout: Duration::from_millis(300)..=Duration::from_millis(300),
+            handshake_attempts: Some(2..=2),
+            persistent_keepalive: Some(1..=1),
+            ..Default::default()
+        });
+    client.nothing_comes_for(Duration::from_secs(4)).await;
+    let mut before = 0;
+    while timeout(Duration::from_millis(20), server.socket.readable())
+        .await
+        .is_ok()
+    {
+        let mut bytes = [0; 2048];
+        while server.socket.try_recv_from(&mut bytes).is_ok() {
+            before += 1;
+        }
+    }
+    assert!(before >= 3, "{before}");
+    client.nothing_comes_for(Duration::from_secs(5)).await;
+    let mut bytes = [0; 2048];
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            server.socket.recv_from(&mut bytes)
+        )
+        .await
+        .is_ok(),
+        "{before} at first, and none in five seconds after"
+    );
+}
