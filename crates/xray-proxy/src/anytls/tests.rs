@@ -317,6 +317,8 @@ async fn past_the_padded_packets_a_large_write_goes_as_whole_records() {
     assert_eq!(whole_write(65536), 65529);
     assert_eq!(whole_write(16384), 16377);
     assert_eq!(whole_write(5 * 16384), 5 * 16384 - 14);
+    // What a carrier says that fills its socket's segments.
+    assert_eq!(whole_write(130144), 130144 - 14);
     assert_eq!(whole_write(8192), 8192);
 }
 

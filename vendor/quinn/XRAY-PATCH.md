@@ -27,9 +27,16 @@ reference counts, and handles a timer whose deadline has passed without
 polling it.
 
 The connection driver yields after its datagram counter reaches 64 instead of 20.
-A final GSO group may exceed that threshold by up to nine datagrams.
+A final GSO group may exceed that threshold by up to 39 datagrams.
 The quantum remains finite; socket backpressure and the congestion controller
 still bound sends. This reduces connection-lock and task scheduling handoffs.
+
+One transmit takes up to 40 datagrams instead of 10, and 64,000 bytes at most:
+with a larger MTU 40 of them would be more than a system takes at once. The
+pacer looks at every datagram of a transmit, so what may leave at once is what
+it was. An upload over Hysteria 2 through a cable of its own went from 4.43 to
+4.87 Gbit/s for 18 % less processor time, one over TUIC took 18 % less.
+
 `Connection::set_stream_receive_window` forwards to quinn-proto's setter of the
 same name, which sets the window every receive stream offers.
 

@@ -303,6 +303,10 @@ impl AsyncWrite for PrefixedStream {
 /// The direct-mode methods forward to the plain ones. Record alignment exists
 /// only for Vision, which the compatibility matrix keeps off this transport.
 impl TransportStream for PrefixedStream {
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.whole_write(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -10,6 +10,8 @@
 //! VLESS, which wants a byte stream, so text, binary and continuation payloads
 //! are concatenated and empty messages disappear.
 
+use std::mem::MaybeUninit;
+
 use rand::RngCore;
 
 use crate::TransportError;
@@ -34,17 +36,19 @@ const LENGTH_MASK: u8 = 0x7f;
 /// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
-/// The longest payload of at most `most` bytes whose frame, with its head,
-/// fills whole TLS records, or `most` where not even one is filled.
-pub(crate) fn whole_records(most: usize) -> usize {
+/// The payload whose frame, with its head, is a write of `whole` bytes, which
+/// is what the carrier sends in whole records. `whole` itself where it is less
+/// than one of those.
+pub(crate) fn payload_of(whole: usize) -> usize {
     const RECORD: usize = 16 * 1024;
 
-    let frame = most / RECORD * RECORD;
-    match frame.checked_sub(MAX_HEAD) {
-        None => most,
+    if whole < RECORD {
+        return whole;
+    }
+    match whole - MAX_HEAD {
         // The head is six bytes shorter with a length of two bytes.
-        Some(payload) if payload + 6 <= usize::from(u16::MAX) => payload + 6,
-        Some(payload) => payload,
+        payload if payload + 6 <= usize::from(u16::MAX) => payload + 6,
+        payload => payload,
     }
 }
 
@@ -53,13 +57,14 @@ pub(crate) fn whole_records(most: usize) -> usize {
 /// An empty payload still produces one empty frame, matching gorilla's
 /// `WriteMessage`.
 pub fn encode_client_frame(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MAX_HEAD + payload.len());
+    let mut out = Vec::new();
     encode_frame(&mut out, OPCODE_BINARY, payload);
     out
 }
 
 /// Appends a whole message, whatever its length: no write is split.
 pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
+    out.reserve_exact(MAX_HEAD + payload.len());
     out.push(FIN | opcode);
 
     let length = payload.len();
@@ -81,26 +86,47 @@ pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
     rand::thread_rng().fill_bytes(&mut key);
     out.extend_from_slice(&key);
 
-    let start = out.len();
-    out.extend_from_slice(payload);
-    apply_mask(&mut out[start..], key);
+    let room = &mut out.spare_capacity_mut()[..payload.len()];
+    copy_masked(room, payload, key);
+    // SAFETY: all of `room`, which is so many bytes behind the last one, was
+    // written.
+    unsafe { out.set_len(out.len() + payload.len()) };
 }
 
-/// XORs `payload` with the repeating 4-byte `key`, starting at key offset 0.
-///
+/// Writes `from` to `to`, XORed with the repeating 4-byte `key` from its first
+/// byte on. Both are of one length. Copied first and masked where it lies, an
+/// upload went through the processor twice.
+fn copy_masked(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        return unsafe { copy_masked_avx2(to, from, key) };
+    }
+    copy_masked_by_words(to, from, key);
+}
+
+/// [`copy_masked_by_words`], which the compiler does here 32 bytes at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn copy_masked_avx2(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    copy_masked_by_words(to, from, key);
+}
+
 /// Eight bytes at a time: a word of the key repeated twice keeps the key
 /// phase, since eight is a multiple of four, and the compiler vectorizes it.
-fn apply_mask(payload: &mut [u8], key: [u8; 4]) {
-    let word = u64::from_ne_bytes([
-        key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
-    ]);
-    let mut words = payload.chunks_exact_mut(8);
-    for chunk in &mut words {
-        let value = u64::from_ne_bytes((&*chunk).try_into().expect("eight-byte chunk")) ^ word;
-        chunk.copy_from_slice(&value.to_ne_bytes());
+#[inline(always)]
+fn copy_masked_by_words(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    assert_eq!(to.len(), from.len());
+    let [a, b, c, d] = key;
+    let word = u64::from_ne_bytes([a, b, c, d, a, b, c, d]);
+    let (to, to_rest) = to.as_chunks_mut::<8>();
+    let (from, from_rest) = from.as_chunks::<8>();
+    for (to, from) in to.iter_mut().zip(from) {
+        let masked = u64::from_ne_bytes(*from) ^ word;
+        *to = masked.to_ne_bytes().map(MaybeUninit::new);
     }
-    for (index, byte) in words.into_remainder().iter_mut().enumerate() {
-        *byte ^= key[index % 4];
+    for ((to, from), key) in to_rest.iter_mut().zip(from_rest).zip(key.iter().cycle()) {
+        to.write(from ^ key);
     }
 }
 
@@ -304,16 +330,51 @@ mod tests {
             .collect()
     }
 
+    /// The frame of what a relay is told to write is as long as the write the
+    /// carrier asks for, whether that fills records or segments.
+    #[test]
+    fn a_whole_write_is_one_frame_of_its_length() {
+        for whole in [16_384, 65_536, 65_540, 130_144, 131_072, 1 << 20] {
+            let payload = payload_of(whole);
+            assert_eq!(encode_client_frame(&vec![0; payload]).len(), whole);
+        }
+        // Six bytes less where the longer head has room for no more.
+        assert_eq!(
+            encode_client_frame(&vec![0; payload_of(65_545)]).len(),
+            65_539
+        );
+        assert_eq!(payload_of(8 * 1024), 8 * 1024, "less than a record");
+    }
+
     #[test]
     fn word_masking_matches_the_rfc_bytewise_definition() {
         let mut rng = rand::thread_rng();
         let source: Vec<u8> = (0..70_000).map(|i| (i * 31 % 251) as u8).collect();
-        for len in (0..=40).chain([255, 4095, 65_535, 70_000]) {
+        for len in (0..=140).chain([255, 4095, 65_535, 69_000]) {
             let mut key = [0u8; 4];
             rng.fill_bytes(&mut key);
-            let mut masked = source[..len].to_vec();
-            apply_mask(&mut masked, key);
-            assert_eq!(masked, bytewise_mask(&source[..len], key), "length {len}");
+            // Wherever the bytes lie, and with whatever the processor has.
+            for (at, copy) in [
+                (0, copy_masked as fn(&mut [_], &[_], _)),
+                (len % 64, copy_masked),
+            ]
+            .into_iter()
+            .chain([(1, copy_masked_by_words as fn(&mut [_], &[_], _))])
+            {
+                let from = &source[at..at + len];
+                let mut to = vec![MaybeUninit::new(0xa5); at + len + 1];
+                copy(&mut to[at..at + len], from, key);
+                // SAFETY: every byte had a value from the beginning.
+                let to: Vec<u8> = to
+                    .iter()
+                    .map(|byte| unsafe { byte.assume_init() })
+                    .collect();
+                assert_eq!(to[at..at + len], bytewise_mask(from, key), "length {len}");
+                assert!(to[..at]
+                    .iter()
+                    .chain(&to[at + len..])
+                    .all(|&byte| byte == 0xa5));
+            }
         }
     }
 

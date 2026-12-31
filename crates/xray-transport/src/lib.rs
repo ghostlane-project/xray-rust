@@ -285,10 +285,11 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
     fn release_record_alignment(&mut self) {}
 
     /// The longest write of at most `most` bytes that this stream sends in
-    /// whole records: what a relay with more than that at hand writes at a
-    /// time. A stream with a framing of its own answers less than `most`.
-    /// One byte more, and a record of a few bytes follows each of the
-    /// relay's writes, which the server reads, and hands on, by itself.
+    /// whole records, and its socket in whole segments: what a relay with more
+    /// than that at hand writes at a time. A socket answers less than `most`,
+    /// and so does a stream with a framing of its own. One byte more, and a
+    /// packet or a record of a few bytes follows each of the relay's writes,
+    /// which the server acknowledges, reads, and hands on, by itself.
     fn whole_write(&self, most: usize) -> usize {
         most
     }
@@ -365,6 +366,10 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
 }
 
 impl TransportStream for TcpStream {
+    fn whole_write(&self, most: usize) -> usize {
+        socket_options::whole_segments(self, most)
+    }
+
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {
         let (read, write) = (*self).into_split();
         (Box::new(read), Box::new(write))

@@ -36,7 +36,7 @@ use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 use super::http_headers::{websocket_request_target, write_upgrade_request};
 use super::websocket_frame::{
-    encode_client_frame, encode_frame, whole_records, FrameDecoder, FrameEvent, OPCODE_CLOSE,
+    encode_client_frame, encode_frame, payload_of, FrameDecoder, FrameEvent, OPCODE_CLOSE,
     OPCODE_PING, OPCODE_PONG,
 };
 use super::{apply_masquerade, serialize_request, HeaderMap};
@@ -587,7 +587,7 @@ impl AsyncWrite for WebSocketStream {
 
 impl TransportStream for WebSocketStream {
     fn whole_write(&self, most: usize) -> usize {
-        whole_records(most)
+        payload_of(self.inner.whole_write(most))
     }
 
     fn poll_read_direct(
@@ -810,7 +810,11 @@ impl AsyncWrite for DeferredWebSocketStream {
 
 impl TransportStream for DeferredWebSocketStream {
     fn whole_write(&self, most: usize) -> usize {
-        whole_records(most)
+        match &self.state {
+            DeferredState::Waiting(held) => payload_of(held.0.whole_write(most)),
+            DeferredState::Ready(stream) => stream.whole_write(most),
+            DeferredState::Dialing(_) | DeferredState::Failed => payload_of(most),
+        }
     }
 
     fn poll_read_direct(

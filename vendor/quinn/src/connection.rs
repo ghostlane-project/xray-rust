@@ -1027,7 +1027,9 @@ impl State {
         let max_datagrams = self
             .socket
             .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
+            .min(MAX_TRANSMIT_SEGMENTS)
+            .min(MAX_TRANSMIT_BYTES / usize::from(self.inner.current_mtu()))
+            .max(1);
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1343,6 +1345,12 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 64;
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
 /// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+/// memory allocations when calling `poll_transmit()`. What the pacer lets go at
+/// once does not depend on it: a transmit ends where the tokens do.
+const MAX_TRANSMIT_SEGMENTS: usize = 40;
+
+/// The maximum size of a single transmit
+///
+/// A system takes no more at once than an IP packet holds, and a socket may put
+/// a few bytes before each datagram.
+const MAX_TRANSMIT_BYTES: usize = 64_000;

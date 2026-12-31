@@ -47,14 +47,14 @@ const READS_PER_POLL: usize = 32;
 
 const CLIENT: &str = concat!("xray-rust/", env!("CARGO_PKG_VERSION"));
 
-/// The longest write of at most `most` bytes that fills whole records, `most`
-/// itself being what the carrier sends in whole records.
+/// The longest write whose frames, with their heads, are the `most` bytes that
+/// the carrier sends in whole records. `most` itself where it is less than one
+/// of those.
 pub fn whole_write(most: usize) -> usize {
-    let records = most / RECORD;
-    if records == 0 {
+    if most < RECORD {
         return most;
     }
-    records * RECORD - records.div_ceil(FRAME_RECORDS) * HEADER_LEN
+    most - most.div_ceil(FRAME_RECORDS * RECORD) * HEADER_LEN
 }
 
 /// The scheme the server last gave, which the sessions opened from then on

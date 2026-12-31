@@ -42,10 +42,9 @@ const PROOF: u64 = 1 << 20;
 /// The slowest pace that is kept, in bytes a second.
 const SLOWEST: u64 = 125_000_000;
 
-/// What the server makes before it is read again after its queue ran out, with
-/// a large window and with a small one. Some of it fills the window, and only
-/// behind a closed one does the queue gather.
-const RESERVE: [i64; 2] = [384 * 1024, 768 * 1024];
+/// What the server makes before it is read again after its queue ran out. Some
+/// of it fills the window, and only behind a closed one does the queue gather.
+const RESERVE: i64 = 768 * 1024;
 
 /// What the server makes in one rest. Its queue has room for that: it does not
 /// wait for the reader.
@@ -95,7 +94,7 @@ impl Pace {
     /// Whether the reader leaves the socket alone for now, whose window is a
     /// `large` one or not. The task of `cx` is woken when it may go on.
     pub(super) fn holds(&mut self, large: bool, cx: &mut Context<'_>) -> bool {
-        self.count.has_window(large);
+        self.count.little = LITTLE[usize::from(!large)];
         if self.resting {
             if self.clock.as_ref().is_some_and(|clock| !clock.has_rung(cx)) {
                 return true;
@@ -145,9 +144,8 @@ struct Count {
     ran_out: Instant,
     /// What they gave since the socket was last empty.
     since_empty: usize,
-    /// Of [`LITTLE`] and [`RESERVE`], for the window there is.
+    /// Of [`LITTLE`], for the window there is.
     little: usize,
-    reserve: i64,
     /// The segments that had been sent to the server when that was last asked,
     /// and what it gave since.
     said: u32,
@@ -165,15 +163,9 @@ impl Count {
             ran_out: now,
             since_empty: 0,
             little: LITTLE[0],
-            reserve: RESERVE[0],
             said: 0,
             heard: 0,
         }
-    }
-
-    fn has_window(&mut self, large: bool) {
-        let which = usize::from(!large);
-        (self.little, self.reserve) = (LITTLE[which], RESERVE[which]);
     }
 
     fn took(&mut self, bytes: usize) {
@@ -259,7 +251,7 @@ impl Count {
         self.brought = 0;
         self.ran_out = now;
         self.since = now;
-        self.allowed = -self.reserve;
+        self.allowed = -RESERVE;
         self.next_rest(now)
     }
 }
@@ -369,7 +361,7 @@ mod tests {
         fn with_window(makes: f64, large: bool) -> Self {
             let now = Instant::now();
             let mut count = Count::new(now);
-            count.has_window(large);
+            count.little = LITTLE[usize::from(!large)];
             Self {
                 count,
                 now,
@@ -487,7 +479,7 @@ mod tests {
         // however fast the answers come.
         for large in [true, false] {
             for (answer, micros) in [(1000, 30), (8 * 1024, 30), (32 * 1024, 90), (44 * 1024, 90)] {
-                count.has_window(large);
+                count.little = LITTLE[usize::from(!large)];
                 for asked in 100..5100 {
                     now += Duration::from_micros(micros);
                     count.took(answer);
