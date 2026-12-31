@@ -35,7 +35,7 @@ use std::{
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tcp::{Common, Connection, End, Outlet, NEVER};
+use tcp::{Common, Connection, End, Nearby, Outlet, NEVER};
 use tokio::{
     io::ReadBuf,
     sync::{mpsc, Notify, OwnedSemaphorePermit},
@@ -123,6 +123,20 @@ pub(crate) enum Egress {
 }
 
 impl Egress {
+    /// The windows for who is near the other end. Behind WireGuard is a
+    /// kernel, which sends large segments with the cost of small ones; the end
+    /// of another tunnel handles every packet by itself.
+    fn windows(&self) -> Nearby {
+        let (least, beside_small) = match self {
+            Self::Line(_) => (128 * 1024, 16 * 1024),
+            Self::Tunnel(_) => (24 * 1024, 4 * 1024),
+        };
+        Nearby {
+            least,
+            beside_small,
+        }
+    }
+
     fn room(&self) -> usize {
         match self {
             Self::Line(out) => out.room(),
@@ -353,6 +367,8 @@ impl Stack {
                 memory: Memory::new(limits.memory()),
                 behind: AtomicBool::new(false),
                 nearby: AtomicBool::new(false),
+                windows: egress.windows(),
+                small_until: AtomicU64::new(0),
             },
             reviewed: AtomicBool::new(false),
             sent: AtomicBool::new(false),
@@ -724,8 +740,12 @@ impl Stack {
         let mut state = flow.lock();
         match packet.content {
             Content::Segment(segment) => {
+                let before = state.connection.brought();
                 if !state.connection.receive(&segment, now) {
                     self.refuse(Ends::new(packet.local, packet.remote), &segment);
+                }
+                if state.connection.brought() != before {
+                    state.connection.asks_for_the_way(now, &self.common);
                 }
             }
             Content::Undelivered(what) => state.connection.undelivered(what, now),
@@ -784,6 +804,7 @@ impl Stack {
     /// The packets take another way from now on.
     pub(crate) fn way_changed(&self) {
         let now = self.now();
+        self.common.nearby.store(false, Ordering::Relaxed);
         let flows: Vec<_> = lock(&self.table).tcp.values().cloned().collect();
         for flow in flows {
             let mut state = flow.lock();
@@ -954,7 +975,8 @@ impl<S: Source> Runner<S> {
                     tokio::task::yield_now().await;
                 }
                 () = &mut sleep, if wakes_at != NEVER => wakes_at = NEVER,
-                () = stack.look.notified() => {}
+                // The way out may be another one, with room of its own.
+                () = stack.look.notified() => room = None,
             }
         }
     }

@@ -463,6 +463,62 @@ fn a_window_on_a_short_way_is_what_comes_in_a_millisecond() {
     assert!(told > 4 * MIB as u64, "{told}");
 }
 
+/// What was learnt nearby is worth nothing on another network, whether this
+/// end is told of it or sees it by the clocks: 32 KiB carry a megabyte a second
+/// when a round trip takes 30 ms, and 250 of them would take 4 minutes.
+#[test]
+fn a_window_grows_when_the_way_gets_longer() {
+    fn see<F: Party>(mut line: Line<F>, told: bool, most: Time) {
+        line.rate = Some((125_000_000, SECOND));
+        line.download(25_000_000);
+        assert!(line.near.most_told < 3 * 125_000);
+
+        let nearby = &line.near.common.nearby;
+        assert!(nearby.load(std::sync::atomic::Ordering::Relaxed));
+        if told {
+            nearby.store(false, std::sync::atomic::Ordering::Relaxed);
+            line.near.connection.way_changed(line.now);
+        }
+        line.delay = 15 * MILLISECOND;
+        let took = line.download(250_000_000);
+        assert!(took < most, "2 s at the line's rate: {took} us, {told}");
+    }
+    let limits = FlowLimits::DESKTOP;
+    let far = Line::with_smoltcp(limits, 50, 64 * 1024, 16 * MIB);
+    see(far, true, 6 * SECOND);
+    // The far end believes in the shortest trip of the last ten seconds.
+    see(Line::with_ours(limits, 50), false, 16 * SECOND);
+}
+
+/// A few packets there, and what comes for the others waits before them.
+#[test]
+fn a_download_leaves_a_short_way_to_a_small_connection() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (delay, leaves) in [(50, true), (LONG_WAY, false)] {
+        let mut line = Line::with_ours(FlowLimits::DESKTOP, delay);
+        line.rate = Some((125_000_000, SECOND));
+        let near = &line.near;
+        near.connection.asks_for_the_way(line.now, &near.common);
+        let until = near.common.small_until.swap(0, Relaxed);
+        assert_eq!(until > line.now, leaves, "it has brought nothing yet");
+
+        line.download(25_000_000);
+        let near = &line.near;
+        near.connection.asks_for_the_way(line.now, &near.common);
+        let until = near.common.small_until.load(Relaxed);
+        assert_eq!(until, 0, "it is a large one");
+
+        // One stays there for a second.
+        near.common.small_until.store(line.now + SECOND, Relaxed);
+        line.download(5_000_000);
+        line.near.most_told = 0;
+        line.download(5_000_000);
+        let told = line.near.most_told;
+        let most = WINDOWS.beside_small + 256;
+        assert_eq!(told <= most, leaves, "{told} bytes");
+    }
+}
+
 #[test]
 fn an_upload_fills_a_long_way() {
     // 200 Mbit/s and 100 ms: 2.5 MB are on the way.
@@ -476,6 +532,28 @@ fn an_upload_fills_a_long_way() {
             assert!(line.step(), "the last acknowledgment comes");
         }
     }
+}
+
+/// Small messages, one after another, say nothing of what the line carries.
+#[test]
+fn an_upload_after_small_talk_is_as_fast_as_before() {
+    let mut line = Line::with_ours(FlowLimits::DESKTOP, LONG_WAY);
+    line.rate = Some((25_000_000, 100 * MILLISECOND));
+    let upload = |line: &mut Line<Ours>, bytes| {
+        let took = line.upload(bytes);
+        while line.near.common.memory.held() != 0 {
+            assert!(line.step(), "the last acknowledgment comes");
+        }
+        took
+    };
+    upload(&mut line, 50_000_000);
+    let before = upload(&mut line, 5_000_000);
+    for _ in 0..20 {
+        upload(&mut line, 100);
+        line.now += SECOND;
+    }
+    let after = upload(&mut line, 5_000_000);
+    assert!(after < 2 * before, "{before} us, and {after} us after it");
 }
 
 /// One packet of a hundred lost is nothing a line's rate has to do with. A
