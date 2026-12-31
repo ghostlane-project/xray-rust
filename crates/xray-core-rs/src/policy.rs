@@ -713,7 +713,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::{atomic::Ordering, Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -1415,14 +1418,13 @@ mod tests {
         }
     }
 
-    /// A reader that has one piece of 16 KiB for each run of its task.
-    struct PieceARun {
+    /// A reader with so many pieces of 16 KiB for this run of its task.
+    struct PiecesARun {
         left: usize,
-        /// Whether it has one now, and how many it handed out.
-        pieces: Arc<Mutex<(bool, usize)>>,
+        pieces: Arc<AtomicUsize>,
     }
 
-    impl AsyncRead for PieceARun {
+    impl AsyncRead for PiecesARun {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
@@ -1430,11 +1432,11 @@ mod tests {
         ) -> Poll<std::io::Result<()>> {
             let len = self.left.min(16 * 1024).min(buf.remaining());
             if len > 0 {
-                let mut pieces = self.pieces.lock().unwrap();
-                if !std::mem::take(&mut pieces.0) {
+                let pieces = self.pieces.load(Ordering::Relaxed);
+                if pieces == 0 {
                     return Poll::Pending;
                 }
-                pieces.1 += 1;
+                self.pieces.store(pieces - 1, Ordering::Relaxed);
             }
             buf.initialize_unfilled_to(len).fill(0);
             buf.advance(len);
@@ -1448,8 +1450,8 @@ mod tests {
     /// and what came for it meanwhile would be held.
     #[tokio::test]
     async fn copy_direction_that_waits_for_its_reader_takes_no_turns() {
-        let pieces = Arc::new(Mutex::new((false, 0)));
-        let source = PieceARun {
+        let pieces = Arc::new(AtomicUsize::new(0));
+        let source = PiecesARun {
             left: 8 * TURN,
             pieces: pieces.clone(),
         };
@@ -1460,16 +1462,17 @@ mod tests {
         let activity = RelayActivity::default();
         let copy = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024);
         let mut copy = std::pin::pin!(copy);
-        let mut runs = 0;
         let copied = std::future::poll_fn(|cx| {
-            pieces.lock().unwrap().0 = true;
-            runs += 1;
             let polled = copy.as_mut().poll(cx);
-            cx.waker().wake_by_ref();
+            if polled.is_pending() {
+                // Three a run, so that no turn's end falls on the end of one.
+                let left = pieces.swap(3, Ordering::Relaxed);
+                assert_eq!(left, 0, "it gave way with more to read");
+                cx.waker().wake_by_ref();
+            }
             polled
         });
         assert_eq!(copied.await.unwrap() as usize, 8 * TURN);
-        assert_eq!(runs, pieces.lock().unwrap().1, "each took its piece");
     }
 
     /// Neither side of this copy ever waits, so nothing but the turn's end
