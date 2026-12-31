@@ -3522,8 +3522,9 @@ It never connects to Cloudflare.
 | `zeroRtt` | `false` by default. |
 | `heartbeat` | 3 to 60 seconds, 10 by default, sent while a flow is open. |
 
-`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`),
-`pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
+`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`, and no
+protocol to a server that turns out to name none, as a sing-box one without
+`alpn`), `pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
 `fingerprint` is ignored with a warning, as on Hysteria: TUIC's handshake is
 rustls's. `finalmask` takes the UDP masks and `quicParams` of Hysteria's
 windows, timeouts, `disablePathMtuDiscovery` and `udpHop`; its congestion and

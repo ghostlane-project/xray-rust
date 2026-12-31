@@ -2,7 +2,8 @@
 #[path = "tuic/support.rs"]
 mod support;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use support::{
@@ -572,6 +573,29 @@ async fn a_connection_without_flows_ends_though_the_server_keeps_talking() {
     .await
     .expect("nothing uses the connection");
     drop(talking);
+}
+
+/// A server that names no application protocol, as a panel's does whose TLS
+/// settings have no ALPN. The first dial finds that out for the next ones.
+#[tokio::test]
+async fn a_server_that_names_no_protocol_is_reached_unless_one_was_asked_for() {
+    let server = Server::start().await;
+    let unnamed = Arc::new(AtomicBool::new(false));
+    let dial = |alpn: &[&str]| {
+        let mut config = server.config();
+        config.tls.alpn = alpn.iter().map(ToString::to_string).collect();
+        config.unnamed = Arc::clone(&unnamed);
+        TuicClient::connect(config, &server.connector)
+    };
+    let h3 = &["h3"][..];
+    for (taken, found) in [(h3, false), (&[], true), (&[], true), (h3, false)] {
+        server.speak(taken);
+        dial(&[]).await.unwrap();
+        assert_eq!(unnamed.load(Ordering::Relaxed), found, "{taken:?}");
+    }
+    server.speak(&[]);
+    assert_eq!(dial(h3).await.unwrap_err(), TuicError::Connect);
+    assert!(!unnamed.load(Ordering::Relaxed));
 }
 
 #[tokio::test]

@@ -27,6 +27,8 @@ struct SessionOwner {
     domain_strategy: xray_config::DomainStrategy,
     // Synchronous ownership permits deterministic close even while a dial is pending.
     session: Mutex<Option<CachedSession>>,
+    /// Whether the server has turned out to name no application protocol.
+    unnamed: Arc<AtomicBool>,
     connecting: AsyncMutex<()>,
     closed: AtomicBool,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -125,6 +127,7 @@ impl TuicOutbound {
                 address_port: super::carrier::address_port_strategy(&config.stream),
                 domain_strategy: super::carrier::domain_strategy(&config.stream),
                 session: Mutex::new(None),
+                unnamed: Arc::default(),
                 connecting: AsyncMutex::new(()),
                 closed: AtomicBool::new(false),
                 shutdown: tokio::sync::watch::channel(false).0,
@@ -282,6 +285,7 @@ impl TuicOutbound {
             String::new(),
         );
         config.password = settings.password.clone();
+        config.unnamed = Arc::clone(&self.inner.unnamed);
         config.limits = self.inner.limits;
         config.carrier = self.inner.carrier.clone();
         config.quic = self.inner.quic.clone();

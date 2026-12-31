@@ -86,7 +86,7 @@ impl Server {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let endpoint = quinn::Endpoint::server(
-            server_config(&certificate, &key, &transport),
+            server_config(&certificate, &key, &transport, &["h3"]),
             (Ipv4Addr::LOCALHOST, 0).into(),
         )
         .unwrap();
@@ -133,6 +133,18 @@ impl Server {
             &self.certificate,
             &self.key,
             &transport,
+            &["h3"],
+        )));
+    }
+
+    /// Takes these application protocols from then on, or clients that offer
+    /// none when there are none.
+    pub fn speak(&self, alpn: &[&str]) {
+        self.endpoint.set_server_config(Some(server_config(
+            &self.certificate,
+            &self.key,
+            &self.transport,
+            alpn,
         )));
     }
 
@@ -164,6 +176,7 @@ fn server_config(
     certificate: &CertificateDer<'static>,
     key: &[u8],
     transport: &Arc<quinn::TransportConfig>,
+    alpn: &[&str],
 ) -> quinn::ServerConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -175,7 +188,7 @@ fn server_config(
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
         )
         .unwrap();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|alpn| alpn.as_bytes().to_vec()).collect();
     tls.max_early_data_size = u32::MAX;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),

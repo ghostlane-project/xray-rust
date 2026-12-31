@@ -8,7 +8,8 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use quinn::{
-    Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt, ZeroRttAccepted,
+    Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportErrorCode, VarInt,
+    ZeroRttAccepted,
 };
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -60,8 +61,12 @@ pub enum TuicUdpRelayMode {
 /// policy; the socket protector is taken from the supplied TLS connector.
 pub struct TuicConfig {
     pub remote_addr: SocketAddr,
-    /// An empty `alpn` offers `h3`.
+    /// An empty `alpn` offers `h3`, and no protocol to a server that turns
+    /// out to name none.
     pub tls: TlsClientConfig,
+    /// Whether that has turned out. The dials of one outbound share it, so
+    /// that only the first of them asks twice.
+    pub unnamed: Arc<AtomicBool>,
     pub uuid: [u8; 16],
     pub password: Zeroizing<String>,
     pub quic: H3QuicConfig,
@@ -93,6 +98,7 @@ impl TuicConfig {
         Self {
             remote_addr,
             tls,
+            unnamed: Arc::default(),
             uuid,
             password: Zeroizing::new(password),
             quic: H3QuicConfig {
@@ -387,15 +393,37 @@ struct Dialed {
     wire_peer: SocketAddr,
 }
 
+/// Why a dial brought no connection.
+enum Failed {
+    /// The two sides agree on no application protocol.
+    Protocol,
+    Other(TuicError),
+}
+
+impl From<ConnectionError> for Failed {
+    fn from(error: ConnectionError) -> Self {
+        // TLS's `no_application_protocol`: ours for a server that chose none,
+        // as Go's do that have none configured, or the server's own.
+        let none = TransportErrorCode::crypto(120);
+        match error {
+            ConnectionError::TransportError(error) if error.code == none => Self::Protocol,
+            ConnectionError::ConnectionClosed(close) if close.error_code == none => Self::Protocol,
+            _ => Self::Other(TuicError::Connect),
+        }
+    }
+}
+
 /// Awaits the handshake, or only its first flight when `early` and the
 /// session ticket allow it.
 async fn establish(
     dial: impl Future<Output = Result<QuicDial, H3Error>>,
     early: bool,
-) -> Result<Dialed, TuicError> {
-    let failed = |error| match error {
-        H3Error::Transport(TransportError::SocketProtection(_)) => TuicError::SocketProtection,
-        _ => TuicError::Connect,
+) -> Result<Dialed, Failed> {
+    let failed = |error| {
+        Failed::Other(match error {
+            H3Error::Transport(TransportError::SocketProtection(_)) => TuicError::SocketProtection,
+            _ => TuicError::Connect,
+        })
     };
     let QuicDial {
         endpoint,
@@ -418,7 +446,7 @@ async fn establish(
             Err(full) => connecting = full,
         }
     }
-    let connection = connecting.await.map_err(|_| TuicError::Connect)?;
+    let connection = connecting.await?;
     installed.install();
     Ok(Dialed {
         endpoint,
@@ -450,9 +478,6 @@ impl TuicClient {
     }
 
     async fn connect_inner(config: TuicConfig, tls: &TlsConnector) -> Result<Self, TuicError> {
-        let tls_config = tls
-            .tuic_client_config_for(&config.tls, config.zero_rtt)
-            .map_err(|_| TuicError::TlsConfiguration)?;
         let protector: Option<Arc<dyn SocketProtector>> = tls.socket_protector_arc();
         let relayed = config.carrier.relay.is_some();
         let early = config.zero_rtt && !relayed;
@@ -460,7 +485,12 @@ impl TuicClient {
         // this dials moves the connection too.
         let network = config.network_changes.as_ref().map(NetworkChanges::follow);
         let mut second = false;
+        let mut asked_again = false;
         let (session, dialed) = loop {
+            let unnamed = config.unnamed.load(Ordering::Relaxed);
+            let tls_config = tls
+                .tuic_client_config_for(&config.tls, unnamed, config.zero_rtt)
+                .map_err(|_| TuicError::TlsConfiguration)?;
             let session = CarrierSession::open(
                 &config.carrier,
                 config.remote_addr,
@@ -481,7 +511,7 @@ impl TuicClient {
                     H3ConnectConfig {
                         remote_addr: config.remote_addr,
                         server_name: config.tls.server_name.clone(),
-                        tls_config: Arc::clone(&tls_config),
+                        tls_config,
                         socket_protector: protector.clone(),
                         quic: config.quic.clone(),
                         realm: config.realm.clone(),
@@ -507,7 +537,17 @@ impl TuicClient {
             } else {
                 attempt.await
             };
-            break (session, dialed?);
+            match dialed {
+                Ok(dialed) => break (session, dialed),
+                Err(Failed::Protocol) if config.tls.alpn.is_empty() => {
+                    config.unnamed.store(!unnamed, Ordering::Relaxed);
+                    if std::mem::replace(&mut asked_again, true) {
+                        return Err(TuicError::Connect);
+                    }
+                }
+                Err(Failed::Protocol) => return Err(TuicError::Connect),
+                Err(Failed::Other(error)) => return Err(error),
+            }
         };
         let Dialed {
             endpoint,
