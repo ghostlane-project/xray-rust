@@ -12,7 +12,9 @@
 //! (`transport.ControlPlane`): the client runs a lane on each plane
 //! ([`Link::set_planes`]).
 
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -235,6 +237,71 @@ impl DataSink for Lane {
     }
 }
 
+/// One engine's join in memory of its own, given back once the room is
+/// joined.
+///
+/// The joins are long and have little in common. As parts of one future each
+/// would take, on the stack at every step and in the session's task for as
+/// long as it runs, what the largest of them needs.
+#[inline(never)]
+fn by_itself<'a, J>(
+    join: impl FnOnce() -> J,
+) -> Pin<Box<dyn Future<Output = Result<Link, LinkError>> + Send + 'a>>
+where
+    J: Future<Output = Result<Link, LinkError>> + Send + 'a,
+{
+    Box::pin(join())
+}
+
+/// SaluteJazz's join, with the room's credentials issued first where its
+/// provider is named.
+async fn salutejazz(cfg: &Config, events: mpsc::Sender<LinkEvent>) -> Result<Link, LinkError> {
+    let (url, password, room_id, refresh) = if cfg.provider == PROVIDER_SALUTEJAZZ {
+        let base = cfg
+            .preconnect_base
+            .clone()
+            .unwrap_or_else(|| olc_salutejazz::auth::API_BASE.to_owned());
+        let c = olc_salutejazz::auth::issue(&base, &cfg.url).await?;
+        // Go's provider hook: the preconnect again before each rejoin.
+        let room_ref = cfg.url.clone();
+        let refresh: olc_salutejazz::Refresh =
+            Arc::new(move || -> olc_salutejazz::RefreshFuture {
+                let room_ref = room_ref.clone();
+                let base = base.clone();
+                Box::pin(async move {
+                    olc_salutejazz::auth::issue(&base, &room_ref)
+                        .await
+                        .map_err(|e| {
+                            olc_salutejazz::Error::Other(format!(
+                                "engineconn: provider refresh: {e}"
+                            ))
+                        })
+                })
+            });
+        (c.url, c.token, c.room_id, Some(refresh))
+    } else {
+        (
+            cfg.url.clone(),
+            cfg.token.clone(),
+            cfg.room_id.clone(),
+            None,
+        )
+    };
+    let jazz = olc_salutejazz::Config {
+        url,
+        room_id,
+        password,
+        name: cfg.participant_name(),
+        host_ip: cfg.host_ip()?,
+        relay_only: cfg.relay_only()?,
+        max_joins: cfg.max_joins,
+        refresh,
+    };
+    Ok(Link::SaluteJazz(
+        olc_salutejazz::Link::connect(jazz, events).await?,
+    ))
+}
+
 impl Link {
     /// Joins the room `cfg` names with the engine it names.
     ///
@@ -263,86 +330,60 @@ impl Link {
         }
         match engine {
             ENGINE_INTEROP_P2P => {
-                let host = match cfg.host_ip()? {
-                    Some(ip) => ip,
-                    None => olc_rtc::ice::default_ipv4().map_err(LinkError::HostIp)?,
+                let join = move || async move {
+                    let host = match cfg.host_ip()? {
+                        Some(ip) => ip,
+                        None => olc_rtc::ice::default_ipv4().map_err(LinkError::HostIp)?,
+                    };
+                    let joined = crate::p2p_engine::connect(&cfg.url, host).await?;
+                    Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
                 };
-                let joined = crate::p2p_engine::connect(&cfg.url, host).await?;
-                Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
+                by_itself(join).await
             }
             ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION | ENGINE_TELEMOST => {
-                let join = CarrierJoin::from_config(cfg, engine)?;
-                let joined = carriers.join(join).await.map_err(|e| match e {
-                    JoinError::NotBuilt(engine) => LinkError::NotBuilt(engine),
-                    JoinError::Carrier(source) => LinkError::Carrier {
-                        engine: engine.to_owned(),
-                        source,
-                    },
-                })?;
-                Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
-            }
-            ENGINE_INTEROP_PIPE => Ok(Link::Pipe(PipeLink::connect(&cfg.url, events).await?)),
-            ENGINE_SALUTEJAZZ => {
-                let (url, password, room_id, refresh) = if cfg.provider == PROVIDER_SALUTEJAZZ {
-                    let base = cfg
-                        .preconnect_base
-                        .clone()
-                        .unwrap_or_else(|| olc_salutejazz::auth::API_BASE.to_owned());
-                    let c = olc_salutejazz::auth::issue(&base, &cfg.url).await?;
-                    // Go's provider hook: the preconnect again before each rejoin.
-                    let room_ref = cfg.url.clone();
-                    let refresh: olc_salutejazz::Refresh =
-                        Arc::new(move || -> olc_salutejazz::RefreshFuture {
-                            let room_ref = room_ref.clone();
-                            let base = base.clone();
-                            Box::pin(async move {
-                                olc_salutejazz::auth::issue(&base, &room_ref)
-                                    .await
-                                    .map_err(|e| {
-                                        olc_salutejazz::Error::Other(format!(
-                                            "engineconn: provider refresh: {e}"
-                                        ))
-                                    })
-                            })
-                        });
-                    (c.url, c.token, c.room_id, Some(refresh))
-                } else {
-                    (
-                        cfg.url.clone(),
-                        cfg.token.clone(),
-                        cfg.room_id.clone(),
-                        None,
-                    )
+                let join = move || async move {
+                    let join = CarrierJoin::from_config(cfg, engine)?;
+                    let joined = carriers.join(join).await.map_err(|e| match e {
+                        JoinError::NotBuilt(engine) => LinkError::NotBuilt(engine),
+                        JoinError::Carrier(source) => LinkError::Carrier {
+                            engine: engine.to_owned(),
+                            source,
+                        },
+                    })?;
+                    Ok(Link::Vp8(Vp8Link::start(cfg, joined, events)))
                 };
-                let jazz = olc_salutejazz::Config {
-                    url,
-                    room_id,
-                    password,
-                    name: cfg.participant_name(),
-                    host_ip: cfg.host_ip()?,
-                    relay_only: cfg.relay_only()?,
-                    max_joins: cfg.max_joins,
-                    refresh,
-                };
-                Ok(Link::SaluteJazz(
-                    olc_salutejazz::Link::connect(jazz, events).await?,
-                ))
+                by_itself(join).await
             }
+            ENGINE_INTEROP_PIPE => {
+                let join = move || async move {
+                    Ok(Link::Pipe(PipeLink::connect(&cfg.url, events).await?))
+                };
+                by_itself(join).await
+            }
+            ENGINE_SALUTEJAZZ => by_itself(move || salutejazz(cfg, events)).await,
             ENGINE_JITSI => {
-                let settings = if cfg.provider == PROVIDER_KTALK {
-                    ktalk_config(cfg).await?
-                } else {
-                    jitsi_config(cfg)?
+                let join = move || async move {
+                    let settings = if cfg.provider == PROVIDER_KTALK {
+                        ktalk_config(cfg).await?
+                    } else {
+                        jitsi_config(cfg)?
+                    };
+                    Ok(Link::Jitsi(
+                        olc_jitsi::link::Link::connect(settings, events).await?,
+                    ))
                 };
-                Ok(Link::Jitsi(
-                    olc_jitsi::link::Link::connect(settings, events).await?,
-                ))
+                by_itself(join).await
             }
             // Under its provider alone: there are no direct credentials to
             // join with.
-            ENGINE_BITRIX24 if cfg.provider == PROVIDER_BITRIX24 => Ok(Link::Bitrix24(
-                olc_bitrix24::Link::connect(bitrix24_config(cfg)?, events).await?,
-            )),
+            ENGINE_BITRIX24 if cfg.provider == PROVIDER_BITRIX24 => {
+                let join = move || async move {
+                    Ok(Link::Bitrix24(
+                        olc_bitrix24::Link::connect(bitrix24_config(cfg)?, events).await?,
+                    ))
+                };
+                by_itself(join).await
+            }
             other => Err(ConfigError::Engine(other.to_owned()).into()),
         }
     }
@@ -571,6 +612,17 @@ mod tests {
         let cfg = Config::from_json(json.as_bytes()).unwrap();
         let (tx, _rx) = mpsc::channel(4);
         Link::connect(&cfg, tx).await
+    }
+
+    /// The session's task has room for this call for as long as it runs, and
+    /// a joined room needs nothing of it.
+    #[test]
+    fn a_session_does_not_hold_what_a_join_needs() {
+        let room = br#"{"url":"https://meet.example/room","key":"k","provider":"jitsi"}"#;
+        let cfg = Config::from_json(room).unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let held = std::mem::size_of_val(&Link::connect(&cfg, tx));
+        assert!(held <= 512, "{held} bytes");
     }
 
     /// vp8channel rides a video track: interop-p2p, MTS Link and VK Calls
