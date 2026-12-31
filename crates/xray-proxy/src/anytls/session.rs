@@ -14,7 +14,7 @@ use std::{
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 
 use super::{frame::*, padding::PaddingScheme};
@@ -28,13 +28,18 @@ const WRITE_FRAME: usize = FRAME_RECORDS * RECORD - HEADER_LEN;
 /// The frames one write hands the carrier.
 const WRITE_FRAMES: usize = 4;
 /// How long a server of protocol version 2 has to say that a stream on a
-/// session used before is open, before the session is taken for dead.
+/// session used before is open, before the session is taken for dead. Data of
+/// the stream before, which comes ahead of the answer, starts it anew.
 pub const SYNACK_WAIT: Duration = Duration::from_secs(5);
 /// The most of an alert or of a refused stream's reason that is kept.
 const MAX_MESSAGE: usize = 256;
 /// A server that asks for answers faster than they leave gets no more until
 /// those queued are written.
 const MAX_ANSWERS: usize = 1024;
+/// What a stream the server has closed still takes of an upload, and drops, as
+/// a socket does whose peer has closed: a write that failed at once would end
+/// a relay that has the last of the download still to hand on.
+const LATE_UPLOAD: usize = 64 * 1024;
 /// The room for output a session keeps between writes.
 const KEPT_OUTPUT: usize = 4 * 1024;
 /// Reads that bring no data before a poll gives the thread back.
@@ -132,6 +137,8 @@ pub(crate) struct Session<S> {
     opening: Option<Vec<u8>>,
     /// The server closed the stream.
     ended: bool,
+    /// What was written since.
+    late: usize,
     upload_closed: bool,
     /// Why the server did not open the stream.
     refused: Option<String>,
@@ -169,6 +176,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             attached: false,
             opening: None,
             ended: false,
+            late: 0,
             upload_closed: false,
             refused: None,
             broken: None,
@@ -191,6 +199,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.attached = true;
         self.opening = Some(target);
         self.ended = false;
+        self.late = 0;
         self.upload_closed = false;
         self.refused = None;
         self.synack = None;
@@ -271,6 +280,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         if !new && self.server_version >= 2 {
             self.synack = Some(Box::pin(tokio::time::sleep(SYNACK_WAIT)));
+            // Only a read asks the wait, and one may be pending already.
+            let reader = lock(&self.wakers.read).take();
+            if let Some(reader) = reader {
+                reader.wake();
+            }
         }
     }
 
@@ -346,6 +360,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         remember(&self.wakers.write, cx.waker());
+        if self.ended && !self.upload_closed && self.late < LATE_UPLOAD {
+            let taken = data.len().min(LATE_UPLOAD - self.late);
+            self.late += taken;
+            return Poll::Ready(Ok(taken));
+        }
         if let Some(error) = self.failure() {
             return Poll::Ready(Err(error));
         }
@@ -427,6 +446,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         remember(&self.wakers.write, cx.waker());
+        if self.ended {
+            // The stream is over, whatever becomes of its session.
+            let _ = self.poll_send();
+            return Poll::Ready(Ok(()));
+        }
         if let Some((kind, reason)) = &self.broken {
             return Poll::Ready(Err(io::Error::new(*kind, reason.clone())));
         }
@@ -447,10 +471,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.ended {
+            return Poll::Ready(Ok(()));
+        }
         if let Some(error) = self.failure() {
             return Poll::Ready(Err(error));
         }
-        if self.ended || output.remaining() == 0 {
+        if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         remember(&self.wakers.read, cx.waker());
@@ -547,10 +574,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         frame.left -= length;
         let done = frame.left == 0;
+        let left_over = frame.command == CMD_PSH && !wanted;
         self.received(result, length)?;
         if wanted {
             room.advance(length);
             self.synack = None;
+        } else if let Some(deadline) = self.synack.as_mut().filter(|_| left_over) {
+            deadline.as_mut().reset(Instant::now() + SYNACK_WAIT);
         }
         if done {
             self.finish_frame();

@@ -1093,7 +1093,8 @@ enabled `mux` are refused. There is no `level`: flows take policy level 0.
 - The sizes of a session's first packets follow the padding scheme. A scheme
   the server sends shapes the outbound's later sessions.
 - A server of protocol version 2 has five seconds to answer a stream on a
-  session used before; then the session is taken for dead and the flow fails.
+  session used before, counted anew while data of the stream before still
+  arrives; then the session is taken for dead and the flow fails.
 - AnyTLS closes a stream both ways at once, so the end of an upload is not told
   to the server: the download goes on until the destination closes or the flow
   is dropped.

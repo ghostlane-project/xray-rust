@@ -346,6 +346,53 @@ mod tests {
         out
     }
 
+    /// An upload that goes on when the server has closed the stream does not
+    /// cost the program the end of its download.
+    #[tokio::test]
+    async fn a_download_is_whole_though_the_upload_goes_on_past_its_end() {
+        let sessions = Client::<BoxedTransportStream>::new(
+            "made-up",
+            IdlePolicy {
+                check_interval: Duration::from_secs(30),
+                timeout: Duration::from_secs(30),
+                min_idle: 0,
+            },
+        )
+        .unwrap();
+        let (carrier, mut server) = tokio::io::duplex(1 << 20);
+        let target = Target::new(
+            RoutingTargetAddr::Domain("example.test".into()),
+            443,
+            RoutingNetwork::Tcp,
+        );
+        let mut stream = held(sessions.open(Box::new(carrier), &target).unwrap());
+        let (mut inbound, mut program) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(async move {
+            crate::policy::copy_bidirectional_with_idle_timeout(
+                &mut inbound,
+                &mut stream,
+                crate::policy::RelayTimeouts::uniform(Duration::from_secs(5)),
+                64 * 1024,
+            )
+            .await
+        });
+        program.write_all(b"request").await.unwrap();
+        // A frame of 3000 bytes for stream 1, more than the program has room
+        // for, and its close.
+        let mut frames = vec![2, 0, 0, 0, 1, 0x0b, 0xb8];
+        frames.resize(frames.len() + 3000, 0x5a);
+        frames.extend([3, 0, 0, 0, 1, 0, 0]);
+        server.write_all(&frames).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        program.write_all(b"more").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut downloaded = vec![0; 3000];
+        program.read_exact(&mut downloaded).await.unwrap();
+        assert!(downloaded.iter().all(|byte| *byte == 0x5a));
+        drop(program);
+        relay.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn the_request_goes_with_the_first_datagram_alone() {
         let (session, mut peer) = pair();

@@ -395,11 +395,15 @@ async fn a_stream_the_server_closed_leaves_its_session_for_the_next() {
     wire.serve_frame(CMD_FIN, 1, &[]);
     assert_eq!(read_exact(&mut stream, 3).await, b"bye");
     assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+    // An upload that goes on is taken for a while, and goes nowhere.
+    wire.take_records();
+    stream.write_all(&[7; 64 * 1024]).await.unwrap();
+    stream.flush().await.unwrap();
+    assert!(wire.records().is_empty());
     assert_eq!(
         stream.write(b"late").await.unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
-    wire.take_records();
     drop(stream);
     assert_eq!(client.idle_sessions(), 1);
     let mut next = client.reuse(&target()).unwrap().expect("the idle session");
@@ -607,6 +611,55 @@ async fn a_synack_or_data_in_time_ends_the_wait() {
             .await
             .is_err());
     }
+}
+
+/// A session whose first stream has ended, on a server of protocol version 2.
+async fn used_once(client: &Client<End>, wire: &Wire) {
+    let mut stream = open(client, wire).await;
+    wire.serve_frame(CMD_SERVER_SETTINGS, 0, b"v=2");
+    wire.serve_frame(CMD_PSH, 1, b".");
+    read_exact(&mut stream, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waited_before_the_stream_was_sent_is_told_of_a_dead_session() {
+    let wire = Wire::default();
+    let client = client();
+    used_once(&client, &wire).await;
+    let next = client.reuse(&target()).unwrap().unwrap();
+    let (mut reader, mut writer) = tokio::io::split(next);
+    let reading = tokio::spawn(async move { reader.read(&mut [0; 8]).await });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    writer.write_all(b"two").await.unwrap();
+    let error = timeout(SYNACK_WAIT * 3, reading)
+        .await
+        .expect("within the deadline")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+/// What the server still had to send of the stream before comes ahead of its
+/// answer to the next one, and takes a slow network longer than the wait.
+#[tokio::test(start_paused = true)]
+async fn data_of_the_stream_before_shows_the_session_alive() {
+    let wire = Wire::default();
+    let client = client();
+    used_once(&client, &wire).await;
+    let next = client.reuse(&target()).unwrap().unwrap();
+    let (mut reader, mut writer) = tokio::io::split(next);
+    writer.write_all(b"two").await.unwrap();
+    let reading = tokio::spawn(async move {
+        let mut data = [0; 5];
+        reader.read_exact(&mut data).await.map(|_| data)
+    });
+    for _ in 0..4 {
+        tokio::time::sleep(SYNACK_WAIT * 3 / 5).await;
+        wire.serve_frame(CMD_PSH, 1, b"left over");
+    }
+    wire.serve_frame(CMD_SYNACK, 2, b"");
+    wire.serve_frame(CMD_PSH, 2, b"fresh");
+    assert_eq!(&reading.await.unwrap().unwrap(), b"fresh");
 }
 
 #[tokio::test]
