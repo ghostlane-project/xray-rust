@@ -304,7 +304,7 @@ impl Passage {
         if tests::DISTANT.get() {
             return BulkReads::distant();
         }
-        BulkReads::default()
+        BulkReads::by_the_kernel()
     }
 
     /// Moves `source`'s bytes into `sink` until `source` ends, a turn at a

@@ -7,8 +7,8 @@
 //! of every one of them at every step. With a small window the turns are short.
 //!
 //! One download alone waits for nobody, and is up to a fifth faster with a
-//! larger one. So a socket has a small window from its first byte on, and gets
-//! a larger one once it has brought a lot and is one of a few.
+//! larger one. So a socket has a small window from the beginning, and gets a
+//! larger one once it has brought a lot and is one of a few.
 //!
 //! The other way round does not go: what was told once is on its way, and what
 //! a buffer has no room for is lost.
@@ -26,7 +26,8 @@ use crate::socket_options::sys::{set_int, shortest_round_trip};
 /// answers in a third of that; between two buildings it takes longer.
 const NEARBY: Duration = Duration::from_micros(100);
 
-/// The buffer at first. The window is about as large.
+/// The buffer at first. The window is about as large, as is the one that a
+/// system begins with.
 const FIRST: usize = 64 * 1024;
 
 /// The buffer of one of a few, the most that a system gives to who asks as it
@@ -48,13 +49,10 @@ pub(super) fn is_nearby(socket: &TcpStream) -> bool {
     shortest_round_trip(socket.as_raw_fd()).is_ok_and(|trip| trip < NEARBY)
 }
 
-/// Gives `socket`, which has brought nothing yet, the window of its first
-/// bytes, if its server is nearby.
-pub(super) fn open(socket: &TcpStream) {
-    if is_nearby(socket) {
-        // Refused, the window stays as large as the system makes it.
-        set(socket, FIRST);
-    }
+/// Holds the window of `socket` to the size it has at the beginning. Refused,
+/// it is as large as the system makes it.
+pub(super) fn make_small(socket: &TcpStream) -> bool {
+    set(socket, FIRST)
 }
 
 fn set(socket: &TcpStream, buffer: usize) -> bool {
