@@ -164,7 +164,7 @@ async fn serve_tcp(
                 let target = destination(&settings, local, Network::Tcp);
                 let ctx = context.clone();
                 connections.spawn(serve_connection(handle_socks_connect::<false>(
-                    stream,
+                    stream.into(),
                     target,
                     None,
                     ctx.inbound_tag,
@@ -258,6 +258,7 @@ async fn serve_udp(
                     continue;
                 }
                 let flow_context = SocksUdpFlowContext {
+                    admission: None,
                     reply: UdpReply::Listener(Arc::clone(&socket)),
                     client_addr: client,
                     local_addr: Some(local),

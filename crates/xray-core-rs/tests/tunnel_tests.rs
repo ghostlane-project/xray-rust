@@ -1,0 +1,355 @@
+//! What the programs of a system send into its tunnel goes through the core
+//! like what comes to a proxy's port. A second tunnel stands for the system.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ghostlane_tunnel::device::memory;
+use ghostlane_tunnel::{Arrivals, Options, Tunnel};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use xray_config::parse_xray_json;
+use xray_core_rs::{Core, TunAdmissionPolicy, TunFlow};
+
+const PROGRAM: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// A core behind a tunnel, and the system in front of it.
+struct System {
+    core: Core,
+    tunnels: UnboundedSender<(Tunnel, Arrivals)>,
+    tunnel: Tunnel,
+    answers: Arrivals,
+    packets: JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        self.packets.abort();
+    }
+}
+
+/// An interface: the core's end of it is sent to `tunnels`, the system's is
+/// given back.
+fn interface(
+    segments: bool,
+    tunnels: &UnboundedSender<(Tunnel, Arrivals)>,
+) -> (Tunnel, Arrivals, JoinHandle<std::io::Result<()>>) {
+    let (one, other) = memory::pair(segments);
+    let options = Options::new(1500);
+    tunnels
+        .send(Tunnel::new(Box::new(other), &options))
+        .ok()
+        .unwrap();
+    let (tunnel, answers) = Tunnel::new(Box::new(one), &options);
+    let running = tunnel.clone();
+    let packets = tokio::spawn(async move { running.run().await });
+    (tunnel, answers, packets)
+}
+
+async fn system(segments: bool, outbounds: &str) -> System {
+    let config =
+        format!(r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":{outbounds}}}"#);
+    system_of(segments, &config).await
+}
+
+async fn system_of(segments: bool, config: &str) -> System {
+    system_asked(segments, config, None).await
+}
+
+async fn system_asked(segments: bool, config: &str, asked: Option<TunAdmissionPolicy>) -> System {
+    let mut core = Core::new(parse_xray_json(config).unwrap().config).unwrap();
+    core.set_tun_admission(asked).unwrap();
+    let tunnels = core.serve_tunnels().expect("a TUN inbound");
+    let (tunnel, answers, packets) = interface(segments, &tunnels);
+    core.start().await.unwrap();
+    assert!(
+        core.serve_tunnels().is_none(),
+        "the tunnels are served already"
+    );
+    System {
+        core,
+        tunnels,
+        tunnel,
+        answers,
+        packets,
+    }
+}
+
+/// Everything goes to `port` of this machine, whatever address it is for.
+fn to_this_machine(port: u16) -> String {
+    format!(r#"[{{"protocol":"freedom","settings":{{"redirect":"127.0.0.1:{port}"}}}}]"#)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| (index.wrapping_mul(31) ^ (index >> 11)) as u8)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_connection_goes_through_the_core_and_back() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut came = Vec::new();
+                stream.read_to_end(&mut came).await.unwrap();
+                stream.write_all(&came).await.unwrap();
+            });
+        }
+    });
+    for segments in [false, true] {
+        let system = system(segments, &to_this_machine(port)).await;
+        let talk = |size: usize| {
+            let tunnel = system.tunnel.clone();
+            tokio::spawn(async move {
+                let to = "203.0.113.7:443".parse().unwrap();
+                let mut stream = tunnel.connect(PROGRAM, to).await.unwrap();
+                let data = pattern(size);
+                stream.write_all(&data).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut came = Vec::new();
+                stream.read_to_end(&mut came).await.unwrap();
+                assert!(came == data, "{size} bytes came back as {}", came.len());
+            })
+        };
+        let talks: Vec<_> = [0, 1, 1000, 100_000, 5 << 20].map(talk).into();
+        for talk in talks {
+            timeout(LIMIT, talk).await.expect("in time").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn datagrams_go_through_the_core_and_back() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buffer = vec![0; 65536];
+        while let Ok((size, peer)) = server.recv_from(&mut buffer).await {
+            let _ = server.send_to(&buffer[..size], peer).await;
+        }
+    });
+    let mut system = system(true, &to_this_machine(port)).await;
+    let from = SocketAddr::new(PROGRAM, 5000);
+    let to: SocketAddr = "203.0.113.7:53".parse().unwrap();
+    for size in [1, 100, 1400, 4000] {
+        let data = pattern(size);
+        system.tunnel.send_datagram(from, to, &data).unwrap();
+        let answer = timeout(LIMIT, system.answers.datagrams.recv())
+            .await
+            .expect("in time")
+            .unwrap();
+        // From where it was sent to, whatever the way it took.
+        assert_eq!((answer.source, answer.destination), (to, from));
+        assert!(answer.payload == data, "{size} bytes");
+    }
+}
+
+/// The host is asked about each flow once, before anything of it leaves.
+#[tokio::test]
+async fn a_flow_that_the_host_refuses_goes_nowhere() {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let tcp = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let policy = TunAdmissionPolicy::new(
+        Arc::new(move |flow: TunFlow| {
+            seen.lock()
+                .unwrap()
+                .push((flow.protocol, flow.source, flow.destination));
+            flow.destination.port() == 443
+        }),
+        Duration::from_secs(5),
+        true,
+    );
+    let config = format!(
+        r#"{{"inbounds":[{{"protocol":"tun"}}],"outbounds":{}}}"#,
+        to_this_machine(port)
+    );
+    let mut system = system_asked(true, &config, Some(policy.unwrap())).await;
+    let to = |port| SocketAddr::from(([203, 0, 113, 7], port));
+
+    let mut refused = system.tunnel.connect(PROGRAM, to(80)).await.unwrap();
+    let mut came = Vec::new();
+    let end = timeout(LIMIT, refused.read_to_end(&mut came))
+        .await
+        .expect("in time");
+    assert!(end.is_err() && came.is_empty(), "{end:?}, {came:?}");
+    let mut carried = system.tunnel.connect(PROGRAM, to(443)).await.unwrap();
+    let (mut server, _) = timeout(LIMIT, tcp.accept())
+        .await
+        .expect("in time")
+        .unwrap();
+    server.write_all(b"carried").await.unwrap();
+    let mut answer = [0; 7];
+    timeout(LIMIT, carried.read_exact(&mut answer))
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!(&answer, b"carried");
+    assert!(timeout(Duration::from_millis(50), tcp.accept())
+        .await
+        .is_err());
+
+    let program = SocketAddr::new(PROGRAM, 5000);
+    for number in 0..5_u8 {
+        system
+            .tunnel
+            .send_datagram(program, to(53), &[number])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    system
+        .tunnel
+        .send_datagram(program, to(443), b"carried")
+        .unwrap();
+    let mut buffer = [0; 64];
+    let (size, peer) = timeout(LIMIT, udp.recv_from(&mut buffer))
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!(&buffer[..size], b"carried", "a refused datagram got out");
+    udp.send_to(b"back", peer).await.unwrap();
+    let back = timeout(LIMIT, system.answers.datagrams.recv())
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!((back.source, &back.payload[..]), (to(443), &b"back"[..]));
+
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    let ways: Vec<_> = asked
+        .iter()
+        .map(|(protocol, _, to)| (*protocol, to.port()))
+        .collect();
+    assert_eq!(ways, [(6, 80), (6, 443), (17, 53), (17, 443)]);
+    assert_eq!((asked[2].1, asked[2].2), (program, to(53)));
+    system.core.stop().await.unwrap();
+}
+
+/// A question for the IPv4 addresses of `name`.
+fn question(name: &str) -> Vec<u8> {
+    let mut question = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        question.push(label.len() as u8);
+        question.extend(label.as_bytes());
+    }
+    question.extend([0, 0, 1, 0, 1]);
+    question
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_was_asked_for_is_known_again_by_its_address() {
+    let config = r#"{
+        "dns": {"queryStrategy": "UseIPv4", "fakeIp": {"enabled": true, "ipv4Pool": "198.18.0.0/15"}},
+        "inbounds": [{"tag": "in", "protocol": "tun"}],
+        "outbounds": [{"tag": "other", "protocol": "blackhole"}, {"tag": "named", "protocol": "blackhole"},
+                      {"tag": "names", "protocol": "dns"}],
+        "routing": {"rules": [
+            {"type": "field", "inboundTag": ["in"], "port": 53, "outboundTag": "names"},
+            {"type": "field", "domain": ["full:example.com"], "outboundTag": "named"}]}}"#;
+    let mut system = system_of(true, config).await;
+    let registry = system.core.connection_registry();
+    let from = SocketAddr::new(PROGRAM, 5000);
+    let to: SocketAddr = "192.0.2.53:53".parse().unwrap();
+    system
+        .tunnel
+        .send_datagram(from, to, &question("example.com"))
+        .unwrap();
+    let answer = timeout(LIMIT, system.answers.datagrams.recv())
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!((answer.source, answer.destination), (to, from));
+    // The address stands at the end of the answer.
+    let address: [u8; 4] = answer.payload[answer.payload.len() - 4..]
+        .try_into()
+        .unwrap();
+    assert_eq!((address[0], address[1] & !1), (198, 18), "{address:?}");
+
+    let to = SocketAddr::from((address, 443));
+    let mut stream = system.tunnel.connect(PROGRAM, to).await.unwrap();
+    let end = timeout(LIMIT, stream.read(&mut [0; 1]))
+        .await
+        .expect("in time");
+    assert!(!matches!(end, Ok(1..)), "{end:?}");
+    let used = registry.accounting_snapshot().outbounds;
+    assert!(
+        used.iter()
+            .any(|one| one.outbound_tag.as_deref() == Some("named")),
+        "{used:?}"
+    );
+
+    // Nobody comes back to the port of a question that is answered.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        registry.snapshot().connections.is_empty(),
+        "{:?}",
+        registry.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn the_next_tunnel_takes_the_place_of_the_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let system = system(true, &to_this_machine(port)).await;
+    let to = "203.0.113.7:443".parse().unwrap();
+    let mut old = None;
+    // One that is still there, one that is gone, and one after a while.
+    for turn in 0..3 {
+        let (tunnel, _answers, packets) = interface(turn != 1, &system.tunnels);
+        let mut stream = timeout(LIMIT, tunnel.connect(PROGRAM, to))
+            .await
+            .expect("in time")
+            .unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let (mut server, _) = timeout(LIMIT, listener.accept())
+            .await
+            .expect("in time")
+            .unwrap();
+        server.read_exact(&mut [0; 5]).await.unwrap();
+        server.write_all(b"there").await.unwrap();
+        stream.read_exact(&mut [0; 5]).await.unwrap();
+        if let Some((mut before, _)) = old.replace((server, stream)) {
+            let end = timeout(LIMIT, before.read(&mut [0; 1]))
+                .await
+                .expect("in time");
+            assert!(!matches!(end, Ok(1..)), "{end:?}");
+        }
+        if turn == 1 {
+            packets.abort();
+            tunnel.closed().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_core_that_stops_ends_the_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut system = system(true, &to_this_machine(port)).await;
+    let to = "203.0.113.7:443".parse().unwrap();
+    let mut stream = system.tunnel.connect(PROGRAM, to).await.unwrap();
+    stream.write_all(b"hello").await.unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    server.read_exact(&mut [0; 5]).await.unwrap();
+    timeout(LIMIT, system.core.stop())
+        .await
+        .expect("in time")
+        .unwrap();
+    assert!(system.tunnels.is_closed(), "no tunnel is taken any more");
+    let end = timeout(LIMIT, stream.read(&mut [0; 5]))
+        .await
+        .expect("in time");
+    assert!(!matches!(end, Ok(1..)), "{end:?}");
+    assert_eq!(server.read(&mut [0; 5]).await.unwrap_or(0), 0);
+}

@@ -55,6 +55,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, ReadBuf};
 use xray_transport::memory_budget::{BudgetPermits, ByteBudget};
 use xray_transport::MemoryClass;
@@ -759,6 +760,36 @@ impl<'p> RelayBuffer<'p> {
         self.hold_for_unflushed();
     }
 
+    /// Gives the last read's `len` bytes away in the buffer they were read
+    /// into. It comes back to the pool, and its bytes to the budget, once
+    /// whoever has them drops them. What fills less than half of the buffer is
+    /// given in a copy: a few bytes would hold all of it.
+    pub(crate) fn lend(&mut self, len: usize) -> Bytes
+    where
+        'p: 'static,
+    {
+        let buffer = self
+            .borrowed
+            .take()
+            .expect("the last read's buffer is held until its bytes are written");
+        let size = Buffer::len(&buffer);
+        let bytes = if len < size / 2 {
+            let copy = Bytes::copy_from_slice(&buffer[..len]);
+            self.pool.give_back(buffer);
+            copy
+        } else {
+            let floor = self.permits.budget().floor();
+            Bytes::from_owner(Lent {
+                pool: self.pool,
+                buffer: Some(buffer),
+                len,
+                _permits: self.permits.split(size.saturating_sub(floor)),
+            })
+        };
+        self.hold_for_unflushed();
+        bytes
+    }
+
     fn hold_for_unflushed(&mut self) {
         let floor = self.permits.budget().floor();
         self.permits.try_hold(self.unflushed.saturating_sub(floor));
@@ -766,6 +797,30 @@ impl<'p> RelayBuffer<'p> {
 
     fn give_back(&mut self) {
         if let Some(buffer) = self.borrowed.take() {
+            self.pool.give_back(buffer);
+        }
+    }
+}
+
+/// A read's bytes, given away in the buffer they are in.
+struct Lent {
+    pool: &'static Pool,
+    buffer: Option<Buffer>,
+    len: usize,
+    _permits: BudgetPermits<'static>,
+}
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer
+            .as_ref()
+            .map_or(&[], |buffer| &buffer[..self.len])
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
             self.pool.give_back(buffer);
         }
     }
@@ -996,6 +1051,61 @@ mod tests {
         buffer.flushed();
         assert_eq!(read_held(&mut buffer, &mut reader), Some(8 * KIB));
         checked(&buffer, 8 * KIB, (SMALL % 256) as u8);
+    }
+
+    #[test]
+    fn a_read_given_away_keeps_its_buffer_until_it_is_dropped() {
+        let (pool, budget) = (pool(), plenty());
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool, budget);
+        let mut reader = Scripted::new((0..8).map(|_| FULL));
+        for _ in 0..5 {
+            read(&mut buffer, &mut reader);
+        }
+        // Two reads of the full size, both with the client at once.
+        let mut given = Vec::new();
+        for _ in 0..2 {
+            let from = reader.next;
+            let len = read_held(&mut buffer, &mut reader).unwrap();
+            assert_eq!(len, LENT_BUFFER_SIZE);
+            given.push((from, buffer.lend(len)));
+        }
+        for (from, bytes) in &given {
+            assert_eq!(bytes.len(), LENT_BUFFER_SIZE);
+            let right = |(at, byte): (usize, &u8)| *byte == from.wrapping_add(at as u8);
+            assert!(bytes.iter().enumerate().all(right));
+        }
+        assert_ne!(given[0].1.as_ptr(), given[1].1.as_ptr());
+        assert!(
+            budget.in_use() >= 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
+        // The direction ends, what it gave is still there.
+        drop(buffer);
+        drop(given.remove(0));
+        assert!(
+            budget.in_use() < 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
+        let (_, second) = given.remove(0);
+        let part = second.slice(SMALL..2 * SMALL);
+        drop(second);
+        assert_ne!(budget.in_use(), 0, "a part holds all of it");
+        drop(part);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn a_few_bytes_given_away_do_not_hold_a_buffer() {
+        let budget = plenty();
+        let mut buffer = grown(pool(), budget);
+        let mut reader = Scripted::new([Step::Bytes(100)]);
+        let len = read_held(&mut buffer, &mut reader).unwrap();
+        let bytes = buffer.lend(len);
+        assert_eq!(bytes[..], (0..100).collect::<Vec<u8>>());
+        assert_eq!(budget.in_use(), 0);
+        assert!(buffer.borrowed.is_none());
     }
 
     #[test]
