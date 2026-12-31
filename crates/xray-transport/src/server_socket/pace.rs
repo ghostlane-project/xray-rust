@@ -67,8 +67,13 @@ const BURST: i64 = 512 * 1024;
 /// The longest rest, for what the server leaves in the socket when it stops.
 const LONGEST: Duration = Duration::from_millis(1);
 
-/// The time in which the pace doubles while the server keeps it, about.
-const DOUBLES: Duration = Duration::from_millis(64);
+/// The time in which the pace doubles while the server keeps it, about: a
+/// pace that is a little too fast empties its queue every time.
+const DOUBLES: Duration = Duration::from_millis(256);
+
+/// A server that has kept the pace for so long makes more than that, and the
+/// pace doubles eight times as soon.
+const KEEPS: Duration = Duration::from_millis(64);
 
 /// Whether the server of `socket` is nearby.
 pub(super) fn is_nearby(socket: &TcpStream) -> bool {
@@ -211,7 +216,12 @@ impl Count {
     fn rested(&mut self, now: Instant) {
         let passed = now.saturating_duration_since(self.faster).min(LONGEST * 2);
         self.faster = now;
-        self.speed += self.made_in(passed) as u64 * 1_000_000_000 / DOUBLES.as_nanos() as u64;
+        let doubles = if now.saturating_duration_since(self.ran_out) < KEEPS {
+            DOUBLES
+        } else {
+            DOUBLES / 8
+        };
+        self.speed += self.made_in(passed) as u64 * 1_000_000_000 / doubles.as_nanos() as u64;
     }
 
     /// The socket is empty. The rest that is due, if the server has no more
@@ -227,7 +237,8 @@ impl Count {
         if speed < SLOWEST {
             self.speed = 0;
         } else if self.brought >= PROOF {
-            self.speed = speed;
+            // One that only hesitated is soon as fast again.
+            self.speed = speed.max(self.speed / 10 * 9);
         } else if self.speed == 0 {
             // Fast so far, and not long enough to tell.
             return None;
@@ -420,6 +431,18 @@ mod tests {
         play.run(Duration::from_millis(100));
         play.read = 0.0;
         let time = Duration::from_millis(100);
+        play.run(time);
+        assert!(play.read / time.as_secs_f64() > 0.95e9, "{}", play.read);
+    }
+
+    #[test]
+    fn a_server_that_hesitates_is_read_as_fast_as_before() {
+        let mut play = Play::new(1.0e9);
+        play.run(Duration::from_millis(100));
+        (play.read, play.makes) = (0.0, 0.1e9);
+        play.run(Duration::from_millis(5));
+        play.makes = 1.0e9;
+        let time = Duration::from_millis(50);
         play.run(time);
         assert!(play.read / time.as_secs_f64() > 0.95e9, "{}", play.read);
     }
