@@ -58,6 +58,9 @@ const LINE_LOOK: i64 = 250 * MILLISECOND;
 /// in front of its peer. Times are nanoseconds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LineWindow {
+    /// How much longer a round trip gets in the relay itself under load: a
+    /// queue is what comes on top of it.
+    pub(crate) slack: i64,
     /// The window, 0 before the first change, and whether it has met a queue.
     pub(crate) limit: usize,
     queued: bool,
@@ -94,6 +97,14 @@ impl LineWindow {
         }
     }
 
+    /// A window that knows nothing but the path's slack.
+    pub(crate) fn anew(&self) -> Self {
+        Self {
+            slack: self.slack,
+            ..Self::default()
+        }
+    }
+
     /// What holds the lane back is not the window.
     pub(crate) fn rest(&mut self) {
         self.held_at = None;
@@ -122,7 +133,7 @@ impl LineWindow {
             return false;
         }
         self.low = shorter(self.low, trip);
-        if self.low >= self.least + LINE_CLEAR && settled < LINE_LOOK {
+        if self.low >= self.least + self.slack + LINE_CLEAR && settled < LINE_LOOK {
             return false;
         }
         self.held_at = None;
@@ -138,8 +149,8 @@ impl LineWindow {
         clippy::cast_sign_loss
     )]
     fn next(&mut self, limit: usize, underway: usize) -> usize {
-        let over = self.low - self.least;
-        let aim = self.least + LINE_AIM;
+        let over = self.low - self.least - self.slack;
+        let aim = self.least + self.slack + LINE_AIM;
         if over <= LINE_QUEUED {
             self.before = 0;
             if over >= LINE_CLEAR || (self.queued && limit < 2 * MIN_CAP_WINDOW) {
@@ -215,9 +226,13 @@ mod tests {
         /// base round trip whose last part carries `rate` Mbit/s: how many
         /// Mbit/s came through, and the longest round trip.
         fn drive(&mut self, base: i64, rate: i64, secs: i64) -> (f64, i64) {
+            self.drive_ticks(base, rate, secs * 60)
+        }
+
+        fn drive_ticks(&mut self, base: i64, rate: i64, ticks: i64) -> (f64, i64) {
             let each = KCP_MTU as i64 * 8 * 1000 / rate;
             let (before, mut longest) = (self.answered, 0);
-            for _ in 0..secs * 60 {
+            for _ in 0..ticks {
                 self.now += TICK;
                 while let Some((sent, _)) = self.pushes.pop_front_if(|p| p.1 <= self.now) {
                     let rtt = self.now - sent;
@@ -235,7 +250,7 @@ mod tests {
                 longest = longest.max(self.trip);
             }
             let came = (self.answered - before) as f64 * KCP_MTU as f64 * 8.0;
-            (came / secs as f64 / 1e6, longest)
+            (came / (ticks as f64 / 60.0) / 1e6, longest)
         }
     }
 
@@ -263,6 +278,50 @@ mod tests {
             let allowed = (base + LINE_QUEUED) * 9 / 8 + TICK;
             assert!(longest <= allowed, "{line}: {longest} ns of {allowed}");
         }
+    }
+
+    /// A relay that holds what it forwards under load, now and then for a
+    /// moment not, looks like a line with a queue. A window that knows of the
+    /// delay grows all the same, and takes for a queue what comes on top of
+    /// it.
+    #[test]
+    fn a_relays_delay_under_load_is_no_queue() {
+        const RELAY: i64 = 350 * MILLISECOND;
+        const SLACK: i64 = 600 * MILLISECOND;
+        let sparing = |slack| Run {
+            w: LineWindow {
+                slack,
+                ..LineWindow::default()
+            },
+            ..Run::default()
+        };
+        // The rate of the tenth of ten rounds: 1.5 s held, 0.5 s not.
+        let fast = |slack| {
+            let mut r = sparing(slack);
+            let mut came = 0.0;
+            for _ in 0..10 {
+                let (held, _) = r.drive_ticks(NEAR + RELAY, 100, 90);
+                let (free, _) = r.drive_ticks(NEAR, 100, 30);
+                came = (3.0 * held + free) / 4.0;
+            }
+            came
+        };
+        let came = fast(0);
+        assert!(
+            came <= 5.0,
+            "{came} Mbit/s with the delay taken for a queue"
+        );
+        let came = fast(SLACK);
+        assert!(came >= 18.0, "{came} Mbit/s over a fast path");
+
+        let mut r = sparing(SLACK);
+        r.drive(NEAR + RELAY, 5, 8);
+        let (came, longest) = r.drive(NEAR + RELAY, 5, 16);
+        let allowed = (NEAR + RELAY + SLACK + LINE_QUEUED) * 9 / 8 + TICK;
+        assert!(
+            came >= 4.8 && longest <= allowed,
+            "{came} Mbit/s, {longest} ns"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::conn::{Packet, Plane};
 use crate::lane::{DataLane, LaneParams};
 use crate::wire::{
     append_batch_packet, same_epoch_header, EpochHeader, DATAGRAM_BATCH_MAGIC, EPOCH_HDR_LEN,
-    MAX_PAYLOAD_SIZE,
+    MAX_PAYLOAD_SIZE, VP8_INTERFRAME,
 };
 
 /// `keepaliveIdlePeriod`, ns.
@@ -56,6 +56,10 @@ pub struct Tick<'a> {
     pub keepalive: EpochHeader,
     /// A relay asked for a keyframe (`keyframeWanted`).
     pub keyframe_wanted: &'a mut bool,
+    /// The relay takes few keyframes ([`crate::Carrier::Vp8Sparing`]).
+    pub sparing: bool,
+    /// The handshake confirmed a peer.
+    pub peer_confirmed: bool,
     /// The track.
     pub sink: &'a mut dyn SampleSink,
     /// Now, on the channel's clock.
@@ -84,7 +88,8 @@ impl Writer {
             keepalive_every: (KEEPALIVE_IDLE / frame_interval).max(1),
             idle_ticks: 0,
             force_keepalive_every: (FORCE_KEEPALIVE / frame_interval).max(1),
-            ticks_since_keepalive: 0,
+            // A request before the first beat waits for no gap.
+            ticks_since_keepalive: (KEYFRAME_REQUEST_GAP / frame_interval).max(1),
             keyframe_gap: (KEYFRAME_REQUEST_GAP / frame_interval).max(1),
             pending_control: None,
             data: DataLane::new("data"),
@@ -114,16 +119,22 @@ impl Writer {
     /// `forceKeepalive`.
     fn force_keepalive(&mut self, t: &mut Tick<'_>) {
         self.ticks_since_keepalive += 1;
-        let mut due = self.ticks_since_keepalive >= self.force_keepalive_every;
-        if !due && self.ticks_since_keepalive >= self.keyframe_gap && *t.keyframe_wanted {
-            due = true;
+        let asked = self.ticks_since_keepalive >= self.keyframe_gap && *t.keyframe_wanted;
+        if !asked && self.ticks_since_keepalive < self.force_keepalive_every {
+            return;
         }
-        if !due {
+        self.ticks_since_keepalive = 0;
+        // Where the relay takes few keyframes the beat is a frame like any
+        // other. A client nobody has answered goes on with keyframes: the
+        // relay's request, or its answer, may be lost.
+        if !asked && t.sparing && t.peer_confirmed {
+            let _ = t.sink.write(&t.keepalive, false);
             return;
         }
         *t.keyframe_wanted = false;
-        self.ticks_since_keepalive = 0;
-        let _ = t.sink.write(&t.keepalive, true);
+        let mut beat = t.keepalive;
+        beat[0] &= !VP8_INTERFRAME;
+        let _ = t.sink.write(&beat, true);
     }
 
     /// `drainControl`: false when a frame failed and waits for the next tick.
@@ -282,6 +293,8 @@ mod tests {
                 params: &self.params,
                 keepalive: epoch_header(1, 2, 0),
                 keyframe_wanted: &mut self.wanted,
+                sparing: false,
+                peer_confirmed: false,
                 sink: &mut sink,
                 now,
             };
@@ -326,16 +339,18 @@ mod tests {
     fn a_keyframe_request_is_answered_after_the_gap() {
         let mut r = Rig::new();
         let mut w = Writer::new(1_000_000_000 / 60);
+        let keyframes = |r: &Rig| r.written.iter().filter(|(_, k)| *k).count();
         r.wanted = true;
-        for i in 0..6 {
-            r.tick(&mut w, 1 + i);
-        }
-        assert_eq!(
-            r.written.iter().filter(|(_, k)| *k).count(),
-            1,
-            "on the sixth tick"
-        );
+        r.tick(&mut w, 1);
+        assert_eq!(keyframes(&r), 1, "the first waits for nothing");
         assert!(!r.wanted);
+        r.wanted = true;
+        for i in 0..5 {
+            r.tick(&mut w, 2 + i);
+        }
+        assert_eq!(keyframes(&r), 1, "not within the gap");
+        r.tick(&mut w, 7);
+        assert_eq!(keyframes(&r), 2);
     }
 
     #[test]

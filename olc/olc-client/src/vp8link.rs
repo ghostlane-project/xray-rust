@@ -496,7 +496,7 @@ mod tests {
                 return true;
             };
             let frame = match self.carrier {
-                Carrier::Vp8 => Some(sample),
+                Carrier::Vp8 | Carrier::Vp8Sparing => Some(sample),
                 Carrier::Vp9 => vp9::undress(sample),
             };
             let handler = locked(&peer.on_frame).clone();

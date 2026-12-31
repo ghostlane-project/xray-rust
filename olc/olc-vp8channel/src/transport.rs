@@ -292,7 +292,11 @@ impl Transport {
     /// The provider reconnected (its reconnect callback): the planes
     /// restart, then the owner hears [`Event::Reconnected`].
     pub fn provider_reconnected(&self) {
-        self.core().restart_planes(now());
+        {
+            let mut core = self.core();
+            core.restart_planes(now());
+            core.start_with_keyframe();
+        }
         self.wake_all();
         if self.inner.events.try_send(Event::Reconnected).is_err() {
             info!("vp8channel: reconnect event dropped: the owner is not reading");
