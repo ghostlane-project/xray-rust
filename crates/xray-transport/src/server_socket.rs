@@ -55,13 +55,20 @@ const REST: Duration = Duration::from_millis(100);
 /// ([`took`](Self::took)) and of every wait ([`waits`](Self::waits)).
 #[derive(Default)]
 pub struct BulkReads {
+    /// What the reads gave since the clock was last read.
+    taken: usize,
+    /// Made once a socket has brought [`PROOF`]. Most never do.
+    bulk: Option<Box<Bulk>>,
+}
+
+/// A socket that brought a lot.
+struct Bulk {
     /// `SO_RCVLOWAT`, where this set it.
     mark: Option<usize>,
-    /// What the reads gave after `since`.
-    taken: usize,
-    since: Option<Instant>,
+    /// When the clock was last read.
+    since: Instant,
     rests_until: Option<Instant>,
-    /// Ends the wait for a mark. Most sockets never have one.
+    /// Ends the wait for a mark.
     alarm: Option<Pin<Box<Sleep>>>,
     /// Whether the alarm is set for the wait under way.
     waiting: bool,
@@ -70,17 +77,52 @@ pub struct BulkReads {
 impl BulkReads {
     /// A read of `socket` gave `bytes`.
     pub fn took(&mut self, socket: &TcpStream, bytes: usize) {
-        self.waiting = false;
         self.taken += bytes;
+        if let Some(bulk) = &mut self.bulk {
+            bulk.waiting = false;
+        }
         if self.taken < PROOF {
             return;
         }
         let taken = std::mem::take(&mut self.taken);
+        match &mut self.bulk {
+            Some(bulk) => bulk.brought(socket, taken),
+            // The first of them only starts the clock.
+            None => self.bulk = Some(Box::new(Bulk::new())),
+        }
+    }
+
+    /// `socket` had nothing to read, and the task of `cx` waits for it.
+    pub fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
+        if let Some(bulk) = &mut self.bulk {
+            bulk.waits(socket, cx);
+        }
+    }
+
+    /// `socket` wakes its reader for any byte again, one that is queued
+    /// already included.
+    fn stop(&mut self, socket: &TcpStream) {
+        if let Some(bulk) = &mut self.bulk {
+            bulk.stop(socket);
+        }
+    }
+}
+
+impl Bulk {
+    fn new() -> Self {
+        Self {
+            mark: None,
+            since: Instant::now(),
+            rests_until: None,
+            alarm: None,
+            waiting: false,
+        }
+    }
+
+    /// `socket` brought `taken` bytes since the last time.
+    fn brought(&mut self, socket: &TcpStream, taken: usize) {
         let now = Instant::now();
-        // The first of them only starts the clock.
-        let Some(since) = self.since.replace(now) else {
-            return;
-        };
+        let since = std::mem::replace(&mut self.since, now);
         if self.rests_until.is_some_and(|until| now < until) {
             return;
         }
@@ -90,8 +132,7 @@ impl BulkReads {
         }
     }
 
-    /// `socket` had nothing to read, and the task of `cx` waits for it.
-    pub fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
+    fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
         if self.mark.is_none() {
             return;
         }
@@ -107,8 +148,6 @@ impl BulkReads {
         }
     }
 
-    /// `socket` wakes its reader for any byte again, one that is queued
-    /// already included.
     fn stop(&mut self, socket: &TcpStream) {
         self.waiting = false;
         if self.mark.is_some() {
@@ -450,14 +489,15 @@ mod tests {
     async fn a_socket_is_handed_over_without_a_mark() {
         let (client, _server) = pair().await;
         let mut client = ServerSocket::from(client);
-        client.reads.set(&client.socket, Some(16 * 1024));
-        assert_eq!(mark_of(&client.socket), 16 * 1024);
+        client.reads.took(&client.socket, PROOF);
+        client.reads.took(&client.socket, PROOF);
+        assert!(mark_of(&client.socket) > 1);
 
         let RawRead::Socket(socket) = TransportStream::raw_read(&mut client) else {
             panic!("a bare socket hides itself");
         };
         assert_eq!(mark_of(socket), 1);
-        BulkReads::default().set(socket, Some(16 * 1024));
+        Bulk::new().set(socket, Some(16 * 1024));
         let RawRead::Socket(socket) = TransportStream::raw_read(&mut client) else {
             panic!("a bare socket hides itself");
         };

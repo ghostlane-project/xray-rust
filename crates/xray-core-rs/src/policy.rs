@@ -485,13 +485,8 @@ where
     );
     let flush_deadline = tokio::time::sleep(COPY_FLUSH_INTERVAL);
     tokio::pin!(flush_deadline);
-    let mut left = TURN;
 
     loop {
-        if left == 0 {
-            tokio::task::yield_now().await;
-            left = TURN;
-        }
         if taken_over() {
             if let Some(Err(error)) = buffer.take_end() {
                 return Err(error);
@@ -508,14 +503,7 @@ where
             buffer.flushed();
         }
         tokio::select! {
-            read = std::future::poll_fn(|cx| {
-                let read = buffer.poll_read(cx, std::pin::Pin::new(&mut *reader));
-                if read.is_pending() {
-                    // While this waits the thread is the others' anyway.
-                    left = TURN;
-                }
-                read
-            }) => {
+            read = std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader))) => {
                 let len = read?;
                 if len == 0 {
                     if buffer.unflushed() > 0 {
@@ -527,7 +515,6 @@ where
                 }
 
                 writer.write_all(buffer.filled(len)).await?;
-                left = left.saturating_sub(len);
                 total = total.saturating_add(len as u64);
                 if let Some(counter) = counter {
                     counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -543,6 +530,11 @@ where
                     flush_deadline
                         .as_mut()
                         .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
+                }
+                // Told from the total: a count of its own would be held by
+                // every connection for as long as it is open.
+                if total % (TURN as u64) < len as u64 {
+                    tokio::task::yield_now().await;
                 }
             }
             () = &mut flush_deadline, if buffer.unflushed() > 0 => {
