@@ -57,6 +57,13 @@ const RESERVE: i64 = 384 * 1024;
 /// wait for the reader.
 const SHARE: i64 = 256 * 1024;
 
+/// The most that is read at once of what the server made while it was not
+/// read. One that serves several downloads has each of them wait for its turn
+/// at the processor. If the reader then took all of it as it is made, that turn
+/// would last until the scheduler ends it, ten milliseconds in a Go server, and
+/// a small page would wait for the turn of every download at every step.
+const BURST: i64 = 512 * 1024;
+
 /// The longest rest, for what the server leaves in the socket when it stops.
 const LONGEST: Duration = Duration::from_millis(1);
 
@@ -101,7 +108,7 @@ impl Pace {
             self.resting = false;
             self.count.rested(Instant::now());
         }
-        match self.count.next_rest() {
+        match self.count.next_rest(Instant::now()) {
             Some(rest) => self.rest(rest, cx),
             None => false,
         }
@@ -145,8 +152,9 @@ struct Count {
     /// What may be read before the next rest. Less than nothing is what the
     /// server is to make first.
     allowed: i64,
-    /// When `allowed` was last added to.
+    /// When `allowed` was last added to, and `speed`.
     since: Instant,
+    faster: Instant,
     /// What the reads gave since the server's queue ran out, and when it did.
     brought: u64,
     ran_out: Instant,
@@ -160,6 +168,7 @@ impl Count {
             speed: 0,
             allowed: 0,
             since: now,
+            faster: now,
             brought: 0,
             ran_out: now,
             since_empty: 0,
@@ -173,8 +182,20 @@ impl Count {
     }
 
     /// The rest that is due before the next read.
-    fn next_rest(&self) -> Option<Duration> {
-        (self.speed > 0 && self.allowed <= 0).then(|| self.time_for(SHARE - self.allowed))
+    fn next_rest(&mut self, now: Instant) -> Option<Duration> {
+        if self.speed == 0 {
+            return None;
+        }
+        let passed = now.saturating_duration_since(self.since).min(LONGEST * 2);
+        self.since = now;
+        self.allowed = BURST.min(self.allowed + self.made_in(passed));
+        (self.allowed <= 0).then(|| self.time_for(SHARE - self.allowed))
+    }
+
+    /// What the server makes in `time`.
+    fn made_in(&self, time: Duration) -> i64 {
+        let made = u128::from(self.speed) * time.as_nanos() / 1_000_000_000;
+        i64::try_from(made).unwrap_or(i64::MAX)
     }
 
     /// How long the server takes to make `bytes`, within [`LONGEST`].
@@ -185,13 +206,12 @@ impl Count {
         ))
     }
 
-    /// A rest is over, and the server has made what it could since the last.
+    /// A rest is over that was due: the server has kept the pace, and may have
+    /// more to give.
     fn rested(&mut self, now: Instant) {
-        let passed = now.saturating_duration_since(self.since).min(DOUBLES);
-        self.since = now;
-        let made = u128::from(self.speed) * passed.as_nanos();
-        self.allowed = self.allowed.min(0) + (made / 1_000_000_000) as i64;
-        self.speed += (made / DOUBLES.as_nanos()) as u64;
+        let passed = now.saturating_duration_since(self.faster).min(LONGEST * 2);
+        self.faster = now;
+        self.speed += self.made_in(passed) as u64 * 1_000_000_000 / DOUBLES.as_nanos() as u64;
     }
 
     /// The socket is empty. The rest that is due, if the server has no more
@@ -216,7 +236,7 @@ impl Count {
         self.ran_out = now;
         self.since = now;
         self.allowed = -RESERVE;
-        self.next_rest()
+        self.next_rest(now)
     }
 }
 
@@ -351,7 +371,7 @@ mod tests {
         fn run(&mut self, time: Duration) {
             let until = self.now + time;
             while self.now < until {
-                if let Some(rest) = self.count.next_rest() {
+                if let Some(rest) = self.count.next_rest(self.now) {
                     self.rest(rest);
                     continue;
                 }
@@ -432,7 +452,23 @@ mod tests {
             count.took(1000);
             count.ran_empty(now);
         }
-        assert_eq!((count.speed, count.next_rest()), (0, None));
+        assert_eq!((count.speed, count.next_rest(now)), (0, None));
+    }
+
+    #[test]
+    fn a_server_that_was_waited_for_is_not_read_faster_for_long() {
+        let mut play = Play::new(1.0e9);
+        play.run(Duration::from_millis(20));
+        assert!(play.count.speed > 900_000_000, "{}", play.count.speed);
+        // Nothing for twenty milliseconds, and then more than can be read.
+        let mut now = play.now + Duration::from_millis(20);
+        let mut read = 0;
+        while play.count.next_rest(now).is_none() {
+            play.count.took(64 * 1024);
+            read += 64 * 1024;
+            now += Duration::from_micros(1);
+        }
+        assert!(read <= BURST as usize + 128 * 1024, "{read}");
     }
 
     /// Records one by one, faster than any pace, and the end of each stretch
