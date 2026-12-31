@@ -2,7 +2,7 @@
 //! other reads. The link in between can lose, delay and mix up packets, and
 //! looks at each of them as a system would.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
@@ -584,6 +584,318 @@ async fn many_that_nobody_reads_hold_little_together() {
     }
 }
 
+/// Opens `count` connections whose programs all write `data` at once.
+async fn all_at_once(
+    pair: &mut Pair,
+    count: usize,
+    data: &[u8],
+) -> Vec<(Stream, JoinHandle<Stream>)> {
+    let mut open = Vec::new();
+    for _ in 0..count {
+        open.push(pair.open().await);
+    }
+    let write = |(mut client, server): (Stream, Stream)| {
+        let data = data.to_vec();
+        let writer = tokio::spawn(async move {
+            client.write_all(&data).await.unwrap();
+            client
+        });
+        (server, writer)
+    };
+    open.into_iter().map(write).collect()
+}
+
+/// Reads what [`all_at_once`] has them write, of all of them at once.
+async fn all_is_there(open: Vec<(Stream, JoinHandle<Stream>)>, data: &[u8]) {
+    let read = |(mut server, writer): (Stream, JoinHandle<Stream>)| {
+        let mut came = vec![0; data.len()];
+        tokio::spawn(async move {
+            server.read_exact(&mut came).await.unwrap();
+            writer.await.unwrap();
+            came
+        })
+    };
+    let all: Vec<_> = open.into_iter().map(read).collect();
+    for one in all {
+        let came = timeout(Duration::from_secs(60), one)
+            .await
+            .expect("it goes on once it is read");
+        assert!(came.unwrap() == data);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_at_once_are_held_to_a_bound() {
+    for kind in KINDS {
+        let mut options = Options::new(kind.mtu);
+        options.unread = 1 << 20;
+        let mut pair = Pair::held_to(kind, &options);
+        // Each was told of room as if it were alone.
+        let data = Dice(21).bytes(100_000);
+        let mut open = all_at_once(&mut pair, 300, &data).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let held = pair.server.0.held();
+        assert!(held > options.unread, "only {held} bytes were taken");
+        assert!(
+            held <= 2 * options.unread + (300 + 1) * kind.mtu,
+            "{held} bytes wait to be read"
+        );
+        // One that is read goes on while nobody reads the others.
+        let others = open.split_off(1);
+        let started = Instant::now();
+        all_is_there(open, &data).await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?} for one");
+        all_is_there(others, &data).await;
+        assert_eq!(pair.server.0.held(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_waits_for_a_lost_segment_is_held_to_a_bound() {
+    for kind in [SMALL, SPLIT] {
+        let mut options = Options::new(kind.mtu);
+        options.unread = 1 << 20;
+        let mut pair = Pair::held_to(kind, &options);
+        // The first bytes of each connection are lost, again and again.
+        let lossy = Arc::new(Mutex::new(true));
+        let still = Arc::clone(&lossy);
+        let mut first = HashMap::new();
+        pair.rule(
+            move |packet| {
+                let tcp = &packet[Packet::parse(packet).unwrap().payload()];
+                if tcp.len() == usize::from(tcp[12] >> 4) * 4 {
+                    return Fate::Passes;
+                }
+                let seq = packet::u32_at(tcp, 4);
+                let start = *first.entry(u16_at(tcp, 0)).or_insert(seq);
+                if start == seq && *still.lock().unwrap() {
+                    Fate::Lost
+                } else {
+                    Fate::Passes
+                }
+            },
+            |_| Fate::Passes,
+        );
+        let data = Dice(22).bytes(60_000);
+        let open = all_at_once(&mut pair, 100, &data).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let held = pair.server.0.held();
+        assert!(held > options.unread, "only {held} bytes were taken");
+        assert!(
+            held <= 2 * options.unread + (100 + 1) * kind.mtu,
+            "{held} bytes wait for what is before them"
+        );
+        *lossy.lock().unwrap() = false;
+        all_is_there(open, &data).await;
+        assert_eq!(pair.server.0.held(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_taken_that_was_not_asked_for() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, mut server) = ByHand::open(&mut pair, 5555).await;
+    // What a window without a scale can say, a byte less than it is.
+    let told = usize::from(u16::MAX);
+    let data = Dice(23).bytes(3 * told);
+    let segments = || data.chunks(1000).zip((1001..).step_by(1000));
+    // Ahead of the first, and then all of them.
+    for (bytes, seq) in segments().skip(1) {
+        hand.give(seq, 0, 16, u16::MAX, bytes);
+    }
+    assert_eq!(pair.server.0.held(), told - 1000);
+    for (bytes, seq) in segments() {
+        hand.give(seq, 0, 16, u16::MAX, bytes);
+    }
+    assert_eq!(pair.server.0.held(), told + 1);
+    let mut came = vec![0; told + 1];
+    server.read_exact(&mut came).await.unwrap();
+    assert!(came == data[..=told]);
+    assert_eq!(pair.server.0.held(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_way_that_is_back_is_soon_used_as_before() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let (mut client, mut server) = pair.open().await;
+        client.write_all(b"before").await.unwrap();
+        server.read_exact(&mut [0; 6]).await.unwrap();
+        // For three minutes nothing arrives, and then not all at once.
+        let back = Instant::now() + Duration::from_secs(180);
+        let mut tries = 0;
+        pair.rule(
+            move |_| {
+                tries += usize::from(Instant::now() > back);
+                if tries % 3 == 1 {
+                    Fate::Passes
+                } else {
+                    Fate::Lost
+                }
+            },
+            |_| Fate::Passes,
+        );
+        let data = Dice(34).bytes(20_000);
+        let out = data.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&out).await.unwrap();
+            client
+        });
+        let mut came = vec![0; data.len()];
+        server.read_exact(&mut came).await.unwrap();
+        assert!(came == data);
+        let took = back.elapsed();
+        assert!(took < Duration::from_secs(60), "{took:?} after it was back");
+        writer.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_has_the_end_and_reads_late_is_not_reset() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        pair.down.lock().unwrap().keeps = true;
+        let (mut client, mut server) = pair.open().await;
+        let data = Dice(31).bytes(50_000);
+        server.write_all(&data).await.unwrap();
+        drop(server);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(pair.server.0.count(), 0, "it is waited for no longer");
+        assert!(flags(&pair.down).iter().all(|flags| flags & 4 == 0));
+        let mut came = Vec::new();
+        client.read_to_end(&mut came).await.unwrap();
+        assert!(came == data);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_written_last_waits_for_a_slow_reader() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let data = Dice(32).bytes(600_000);
+        // All of it is sent at once and the stream dropped.
+        let written = |server: Stream| {
+            server.send(Bytes::from(data.clone())).unwrap();
+            drop(server);
+        };
+        let (mut client, server) = pair.open().await;
+        written(server);
+        let mut came = vec![0; data.len()];
+        for piece in came.chunks_mut(40_000) {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            client.read_exact(piece).await.unwrap();
+        }
+        assert!(came == data);
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+        // One that reads nothing at all is waited for a few minutes.
+        let (mut client, server) = pair.open().await;
+        written(server);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(pair.server.0.count(), 0, "they are waited for no longer");
+        let error = client.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn datagrams_that_nobody_takes_are_held_to_a_bound() {
+    let mut options = Options::new(1500);
+    options.datagrams = 1 << 20;
+    let mut pair = Pair::held_to(SMALL, &options);
+    let to: SocketAddr = "10.0.0.1:53".parse().unwrap();
+    let send = |port: u16, bytes: &[u8]| {
+        let from = SocketAddr::new(CLIENT.parse().unwrap(), port);
+        pair.client.send_datagram(from, to, bytes).unwrap();
+    };
+    for port in 1..=100 {
+        send(port, &[7; 60_000]);
+    }
+    // The large ones of one program leave room for the small ones of others.
+    send(101, b"small");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut taken = Vec::new();
+    while let Ok(one) = pair.arrivals.datagrams.try_recv() {
+        taken.push(one);
+    }
+    assert_eq!(taken.pop().unwrap().payload, &b"small"[..]);
+    let bytes: usize = taken.iter().map(|one| one.payload.len()).sum();
+    assert!((400_000..1 << 20).contains(&bytes), "{bytes} bytes");
+    // They count for as long as somebody has any of them.
+    let parts: Vec<_> = taken.iter().map(|one| one.payload.slice(..9)).collect();
+    drop(taken);
+    for (parts, comes) in [(parts, false), (Vec::new(), true)] {
+        send(1, &[8; 60_000]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(pair.arrivals.datagrams.try_recv().is_ok(), comes);
+        drop(parts);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fragments_whose_others_are_lost_are_let_go_of() {
+    let mut options = Options::new(1500);
+    options.datagrams = 1 << 20;
+    let pair = Pair::held_to(SMALL, &options);
+    // Of each datagram the first fragment is lost.
+    let more = |packet: &[u8]| u16_at(packet, 6) & 0x1fff != 0;
+    pair.rule(
+        move |packet| {
+            if more(packet) {
+                Fate::Passes
+            } else {
+                Fate::Lost
+            }
+        },
+        |_| Fate::Passes,
+    );
+    let to: SocketAddr = "10.0.0.1:53".parse().unwrap();
+    for port in 1..=20 {
+        let from = SocketAddr::new(CLIENT.parse().unwrap(), port);
+        pair.client.send_datagram(from, to, &[7; 60_000]).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let bytes = pair.server.0.fragmented();
+    assert!((180_000..=256 * 1024).contains(&bytes), "{bytes} bytes");
+    // Nothing else comes that would have them looked at.
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    assert_eq!(pair.server.0.fragmented(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_waits_for_the_program_to_leave_is_told() {
+    let mut pair = Pair::new(SMALL);
+    let (mut client, mut server) = pair.open().await;
+    let gone = tokio::spawn(server.gone());
+    client.shutdown().await.unwrap();
+    assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+    server.write_all(b"an answer").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!gone.is_finished(), "it still waits for the answer");
+    // It leaves without having read it.
+    drop(client);
+    timeout(Duration::from_secs(1), gone)
+        .await
+        .expect("at once")
+        .unwrap();
+    server.gone().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_interface_that_has_ended_is_read_no_more() {
+    use crate::device::{Descriptor, Framing};
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    let device = Descriptor::new(ours.into(), Framing::None, 1500).unwrap();
+    let (tunnel, _arrivals) = Tunnel::new(Box::new(device), &Options::new(1500));
+    let ended = timeout(Duration::from_secs(20), tunnel.run()).await;
+    let error = ended.expect("at once").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(tunnel.traffic().packets(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_is_carried_is_counted() {
     for kind in KINDS {
@@ -959,8 +1271,10 @@ async fn nobody_waits_for_a_segment_to_be_written() {
         }));
         let data = Dice(14).bytes(2 << 20);
         let (server, client) = carry(server, client, &data, 15).await;
-        carry(client, server, &data, 16).await;
+        let _open = carry(client, server, &data, 16).await;
         assert!(*written.lock().unwrap() > 40);
+        // The end of a connection is written as it comes.
+        pair.down.lock().unwrap().full = None;
     }
 }
 
@@ -1031,21 +1345,57 @@ async fn an_end_is_said_once_and_answered() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
-    // It does not say that it understands what is missing (SACK).
-    let mut pair = Pair::new(SMALL);
-    pair.down.lock().unwrap().keeps = true;
-    let header = packet::IpHeader::new(TCP, CLIENT.parse().unwrap(), "10.0.0.1".parse().unwrap());
-    let segment = |seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+/// A connection whose program is written by hand, for what no system does
+/// when it is asked to. It does not say that it understands what is missing
+/// (SACK), and its first byte is at 1001.
+struct ByHand {
+    tunnel: Tunnel,
+    port: u16,
+    /// Where the other side's first byte is.
+    ack: u32,
+    /// Where TCP begins in a packet.
+    tcp: usize,
+    down: Arc<Mutex<Way>>,
+}
+
+impl ByHand {
+    async fn open(pair: &mut Pair, port: u16) -> (Self, Stream) {
+        // The tunnel at the other end knows nothing of it, and would say so.
+        pair.rule(|_| Fate::Passes, |_| Fate::Lost);
+        pair.down.lock().unwrap().keeps = true;
+        let mut one = Self {
+            tunnel: pair.server.clone(),
+            port,
+            ack: 0,
+            tcp: 20,
+            down: Arc::clone(&pair.down),
+        };
+        one.give(1000, 0, 2, u16::MAX, &[]);
+        let answer = one.last().expect("an answer to the SYN");
+        assert_eq!(Packet::parse(&answer).unwrap().payload().start, one.tcp);
+        one.ack = packet::u32_at(&answer, one.tcp + 4).wrapping_add(1);
+        one.give(1001, 0, 16, u16::MAX, &[]);
+        let server = pair.arrivals.streams.recv().await.unwrap();
+        (one, server)
+    }
+
+    /// The packet the other side sent last.
+    fn last(&self) -> Option<Vec<u8>> {
+        self.down.lock().unwrap().seen.pop()
+    }
+
+    /// A segment that has taken `acked` bytes of the other side's.
+    fn segment(&self, seq: u32, acked: u32, flags: u8, window: u16, payload: &[u8]) -> Vec<u8> {
+        let (from, to) = (CLIENT.parse().unwrap(), "10.0.0.1".parse().unwrap());
+        let header = packet::IpHeader::new(TCP, from, to);
         let mut tcp = vec![0; 20];
-        tcp[..2].copy_from_slice(&5555_u16.to_be_bytes());
+        tcp[..2].copy_from_slice(&self.port.to_be_bytes());
         tcp[2..4].copy_from_slice(&443_u16.to_be_bytes());
         tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[8..12].copy_from_slice(&self.ack.wrapping_add(acked).to_be_bytes());
         tcp[12] = 5 << 4;
         tcp[13] = flags;
-        tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        tcp[14..16].copy_from_slice(&window.to_be_bytes());
         tcp.extend_from_slice(payload);
         let check = checksum(sum(&tcp, header.pseudo(tcp.len())));
         tcp[16..18].copy_from_slice(&check.to_ne_bytes());
@@ -1055,23 +1405,28 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
         whole.extend_from_slice(&tcp);
         sound(&whole, 1500);
         whole
-    };
-    give(&pair.server, &segment(1000, 0, 2, &[]));
-    let answer = pair
-        .down
-        .lock()
-        .unwrap()
-        .seen
-        .pop()
-        .expect("an answer to the SYN");
-    let tcp = Packet::parse(&answer).unwrap().payload().start;
-    let ack = packet::u32_at(&answer, tcp + 4).wrapping_add(1);
-    give(&pair.server, &segment(1001, ack, 16, &[]));
-    let mut server = pair.arrivals.streams.recv().await.unwrap();
+    }
+
+    fn give(&self, seq: u32, acked: u32, flags: u8, window: u16, payload: &[u8]) {
+        give(
+            &self.tunnel,
+            &self.segment(seq, acked, flags, window, payload),
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, mut server) = ByHand::open(&mut pair, 5555).await;
+    let tcp = hand.tcp;
     // The first of five is lost. They come while a segment is being written,
     // when nothing else can be.
     let mut late: Vec<_> = (1..5)
-        .map(|number| segment(1001 + 100 * number, ack, 16, &[number as u8; 100]))
+        .map(|number| {
+            let seq = 1001 + 100 * number;
+            hand.segment(seq, 0, 16, u16::MAX, &[number as u8; 100])
+        })
         .collect();
     let (tunnel, connection) = (pair.server.clone(), Arc::downgrade(&server.0));
     pair.down.lock().unwrap().full = Some(Box::new(move || {
@@ -1095,21 +1450,49 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
             .collect()
     };
     assert_eq!(said, [1001; 4], "the same acknowledgment for each");
-    give(&pair.server, &segment(1001, ack, 16, &[0; 100]));
+    hand.give(1001, 0, 16, u16::MAX, &[0; 100]);
     let mut came = [9; 500];
     server.read_exact(&mut came).await.unwrap();
     assert!(came
         .chunks(100)
         .zip(0..)
         .all(|(part, number)| part == [number; 100]));
-    let last = pair
-        .down
-        .lock()
-        .unwrap()
-        .seen
-        .pop()
-        .expect("all of it is acknowledged");
+    let last = hand.last().expect("all of it is acknowledged");
     assert_eq!(packet::u32_at(&last, tcp + 8), 1501);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_behind_the_end() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, mut server) = ByHand::open(&mut pair, 5555).await;
+    let data = Dice(33).bytes(300);
+    // A part comes ahead of the rest, then all of it at once and the end.
+    hand.give(1101, 0, 16, u16::MAX, &data[100..200]);
+    assert_eq!(pair.server.0.held(), 100);
+    hand.give(1001, 0, 17, u16::MAX, &data);
+    assert_eq!(pair.server.0.held(), 300);
+    let mut came = Vec::new();
+    server.read_to_end(&mut came).await.unwrap();
+    assert!(came == data);
+    assert_eq!(pair.server.0.held(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_that_says_it_has_no_room_is_waited_for() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, mut server) = ByHand::open(&mut pair, 5555).await;
+    server.write_all(b"some").await.unwrap();
+    // It has lost the segment, and has no room for it either.
+    for _ in 0..1200 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        hand.give(1001, 0, 16, 0, &[]);
+    }
+    hand.give(1001, 4, 16, u16::MAX, &[]);
+    server.write_all(b"more").await.expect("still open");
+    // One that says nothing at all is given up.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let error = server.write_all(b"more").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1197,6 +1580,36 @@ async fn the_quietest_connection_makes_room_for_a_new_one() {
     assert_eq!(pair.server.0.count(), 3);
     for (at, one) in open.iter_mut().enumerate() {
         assert_eq!(talk(one).await.is_ok(), at != 1, "connection {at}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connections_nobody_answers_do_not_end_the_open_ones() {
+    let mut options = Options::new(1500);
+    options.connections = 8;
+    let mut pair = Pair::held_to(SMALL, &options);
+    let mut open = Vec::new();
+    for _ in 0..6 {
+        open.push(pair.open().await);
+    }
+    // Two more find room. The rest is not answered.
+    let (hand, _open) = {
+        let mut other = Pair::new(SMALL);
+        ByHand::open(&mut other, 1).await
+    };
+    for port in 1..=100 {
+        let one = ByHand {
+            tunnel: pair.server.clone(),
+            port,
+            down: Arc::clone(&pair.down),
+            ..hand
+        };
+        one.give(1000, 0, 2, u16::MAX, &[]);
+    }
+    assert_eq!(pair.server.0.count(), 8);
+    for (client, server) in &mut open {
+        client.write_all(b"here").await.unwrap();
+        server.read_exact(&mut [0; 4]).await.unwrap();
     }
 }
 

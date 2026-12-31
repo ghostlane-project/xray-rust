@@ -236,6 +236,139 @@ async fn a_flow_that_the_host_refuses_goes_nowhere() {
     system.core.stop().await.unwrap();
 }
 
+/// A core whose host is asked about each flow of the tunnel, and that sends
+/// all that is carried to `port` of this machine.
+async fn asked(
+    port: u16,
+    limit: Duration,
+    host: impl Fn(TunFlow) -> bool + Send + Sync + 'static,
+) -> System {
+    let policy = TunAdmissionPolicy::new(Arc::new(host), limit, false).unwrap();
+    let config = format!(
+        r#"{{"inbounds":[{{"protocol":"tun"}}],"outbounds":{}}}"#,
+        to_this_machine(port)
+    );
+    system_asked(true, &config, Some(policy)).await
+}
+
+#[tokio::test]
+async fn many_connections_at_once_all_wait_for_the_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move { stream.write_all(b"here").await });
+        }
+    });
+    let slow = |_: TunFlow| {
+        std::thread::sleep(Duration::from_millis(2));
+        true
+    };
+    let system = asked(port, Duration::from_secs(5), slow).await;
+    let mut programs = tokio::task::JoinSet::new();
+    for _ in 0..300 {
+        let tunnel = system.tunnel.clone();
+        programs.spawn(async move {
+            let to = "203.0.113.7:443".parse().unwrap();
+            let mut stream = tunnel.connect(PROGRAM, to).await?;
+            let mut came = Vec::new();
+            stream.read_to_end(&mut came).await?;
+            Ok::<_, std::io::Error>(came)
+        });
+    }
+    let all = timeout(LIMIT, programs.join_all()).await.expect("in time");
+    let served = all
+        .iter()
+        .filter(|one| matches!(one, Ok(came) if came == b"here"));
+    assert_eq!(
+        served.count(),
+        300,
+        "{:?}",
+        all.iter().find(|one| one.is_err())
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_was_silent_is_asked_again() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let times = std::sync::atomic::AtomicUsize::new(0);
+    let late = move |_: TunFlow| {
+        if times.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        true
+    };
+    let system = asked(port, Duration::from_millis(100), late).await;
+    let program = SocketAddr::new(PROGRAM, 5000);
+    let to = "203.0.113.7:443".parse().unwrap();
+    system.tunnel.send_datagram(program, to, b"first").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // As programs do, again and again: other tests ask the same workers.
+    let mut buffer = [0; 64];
+    let answered = async {
+        loop {
+            system.tunnel.send_datagram(program, to, b"second").unwrap();
+            let came = server.recv_from(&mut buffer);
+            if let Ok(came) = timeout(Duration::from_millis(200), came).await {
+                break came.unwrap().0;
+            }
+        }
+    };
+    let size = timeout(LIMIT, answered).await.expect("in time");
+    assert_eq!(&buffer[..size], b"second");
+}
+
+#[tokio::test]
+async fn connections_are_opened_so_many_at_once_and_not_for_nobody() {
+    // A server that takes connections and says nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (dialed, ended) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let (count, left) = (Arc::clone(&dialed), Arc::clone(&ended));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            let left = Arc::clone(&left);
+            tokio::spawn(async move {
+                let _ = stream.read_to_end(&mut Vec::new()).await;
+                *left.lock().unwrap() += 1;
+            });
+        }
+    });
+    let line = format!(
+        r#"[{{"protocol":"trojan","settings":{{"servers":[{{"address":"127.0.0.1","port":{port},"password":"synthetic"}}]}},
+            "streamSettings":{{"network":"tcp","security":"tls","tlsSettings":{{"serverName":"example.com"}}}}}}]"#
+    );
+    let system = system(true, &line).await;
+    let mut programs = Vec::new();
+    for _ in 0..600 {
+        let to = "203.0.113.7:443".parse().unwrap();
+        programs.push(system.tunnel.connect(PROGRAM, to).await.unwrap());
+    }
+    let reaches = |count: &Arc<Mutex<usize>>, most: usize| {
+        let count = Arc::clone(count);
+        async move {
+            let all = async {
+                while *count.lock().unwrap() < most {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(4), all).await.is_ok()
+        }
+    };
+    assert!(reaches(&dialed, 512).await, "{}", dialed.lock().unwrap());
+    // The programs leave before anything is open, first those that wait.
+    for some in [programs.split_off(512), programs] {
+        for stream in some {
+            stream.refuse();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(reaches(&ended, 512).await, "{}", ended.lock().unwrap());
+    assert_eq!(*dialed.lock().unwrap(), 512, "one was opened for nobody");
+}
+
 /// A question for the IPv4 addresses of `name`.
 fn question(name: &str) -> Vec<u8> {
     let mut question = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];

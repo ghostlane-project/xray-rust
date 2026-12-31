@@ -117,7 +117,13 @@ fn read(connection: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
             return Err(error);
         };
         // SAFETY: the call has filled the header, whose buffer is still there.
-        for descriptor in unsafe { descriptors(&message) } {
+        let came = unsafe { descriptors(&message) };
+        if message.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::other(
+                "more descriptors come with the answer than one",
+            ));
+        }
+        for descriptor in came {
             handed.get_or_insert(descriptor);
         }
         if read == 0 {
@@ -140,15 +146,18 @@ fn read(connection: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
 #[allow(clippy::unnecessary_cast)] // Not of one size on every system.
 unsafe fn descriptors(message: &libc::msghdr) -> Vec<OwnedFd> {
     let mut came = Vec::new();
-    // SAFETY: the system has written whole headers with what they say they
-    // hold, and the macros stay within the buffer. A descriptor may stand
-    // where no `c_int` may, and is nobody else's yet.
+    let end = message.msg_control as usize + message.msg_controllen as usize;
+    // SAFETY: the system has written whole headers, and the macros stay within
+    // the buffer. A header may say that it holds more than there was room for:
+    // only what lies before the end is read. A descriptor may stand where no
+    // `c_int` may, and is nobody else's yet.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(message);
         while !header.is_null() {
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let held = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let held = ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let first = libc::CMSG_DATA(header).cast::<libc::c_int>();
+                let held = held.min(end.saturating_sub(first as usize));
                 for index in 0..held / size_of::<libc::c_int>() {
                     let descriptor = first.add(index).read_unaligned();
                     libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -368,9 +377,10 @@ mod tests {
         let (one, other) = UnixDatagram::pair().unwrap();
         let (sent, asked) = std::sync::mpsc::channel::<(String, usize)>();
         let answering = std::thread::spawn(move || {
-            let pair: [&dyn AsRawFd; 2] = [&one, &other];
-            for (line, given) in asked {
-                drop(maker.answer(&line, &pair[..given]));
+            let mut given: [&dyn AsRawFd; 12] = [&one; 12];
+            given[1] = &other;
+            for (line, count) in asked {
+                drop(maker.answer(&line, &given[..count]));
             }
         });
         for (line, given, why) in [
@@ -383,6 +393,8 @@ mod tests {
                 "another program has it",
             ),
             (r#"{"mtu":1500}"#, 1, "missing field `ok`"),
+            // More than there is room for.
+            (r#"{"ok":true,"mtu":1500}"#, 12, "more descriptors"),
             ("nothing", 0, "expected"),
         ] {
             sent.send((line.to_owned(), given)).unwrap();

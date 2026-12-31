@@ -48,6 +48,7 @@ use crate::{
         tcp_outbound_policy, AcceptBackoff, EffectivePolicy, RelayTimeouts,
     },
     runtime_log::{monotonic_millis, LogThrottle},
+    tun_admission::Verdict,
     udp_ingress::{sniff_udp_flow, UdpIngress},
     ConnectionRegistry, OutboundRouter, RuntimeLogger, TcpOutbound, UdpOutbound, VlessTcpOutbound,
     VlessUdpFraming,
@@ -1965,12 +1966,18 @@ async fn bridge_socks_udp_flow(
         return;
     };
     if let Some(admission) = context.admission.take() {
-        if !admission.0.admit(admission.1, shutdown.clone()).await {
-            drop(pending_open_permit);
-            while let Ok(Some(_)) =
-                tokio::time::timeout(REFUSED_FLOW_IDLE, from_client.recv()).await
-            {}
-            return;
+        match admission.0.ask(admission.1, shutdown.clone()).await {
+            Verdict::Carried => {}
+            Verdict::Refused => {
+                drop(pending_open_permit);
+                while let Ok(Some(_)) =
+                    tokio::time::timeout(REFUSED_FLOW_IDLE, from_client.recv()).await
+                {
+                }
+                return;
+            }
+            // The next datagram of the flow is asked about again.
+            Verdict::Unanswered => return,
         }
     }
     let restored_target = context

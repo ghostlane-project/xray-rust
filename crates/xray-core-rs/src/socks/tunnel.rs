@@ -6,6 +6,30 @@ use crate::{TunAdmissionPolicy, TunFlow};
 use ghostlane_tunnel::{Arrivals, Stream, Tunnel};
 use xray_proxy::inbound::ProgramSide;
 use xray_routing::Network;
+use xray_transport::{memory_class, MemoryClass};
+
+/// How much of the programs' traffic there is at once.
+struct Bounds {
+    /// Connections that are being opened. The next ones wait.
+    opening: usize,
+    /// Flows of datagrams. A new one ends the one that was silent longest.
+    flows: usize,
+}
+
+impl Bounds {
+    fn of(class: MemoryClass) -> Self {
+        match class {
+            MemoryClass::Constrained => Self {
+                opening: 64,
+                flows: 512,
+            },
+            MemoryClass::Standard => Self {
+                opening: 512,
+                flows: SOCKS_UDP_MAX_FLOWS_GLOBAL,
+            },
+        }
+    }
+}
 
 fn target(address: SocketAddr, network: Network) -> Target {
     Target::new(TargetAddr::Ip(address.ip()), address.port(), network)
@@ -87,9 +111,11 @@ async fn serve_one(
     let mut flows = HashMap::new();
     let mut flow_tasks = JoinSet::new();
     let mut activity_sequence = 0;
+    let bounds = Bounds::of(memory_class());
+    let opening = Arc::new(Semaphore::new(bounds.opening));
     let budgets = SocksUdpBudgets {
         // One tunnel has the flows of every program.
-        flows_per_association: SOCKS_UDP_MAX_FLOWS_GLOBAL,
+        flows_per_association: bounds.flows,
         ..SocksUdpBudgets::default()
     };
     // Its packets are read in a task of their own, which has nothing else to
@@ -122,21 +148,36 @@ async fn serve_one(
                 let (from, to) = (stream.peer_addr(), stream.local_addr());
                 let user = context.program_at(from, false);
                 let ctx = context.clone();
+                let places = Arc::clone(&opening);
                 let carry = move |stream: Stream| {
-                    serve_connection(handle_socks_connect::<false>(
-                        stream.into(),
-                        target(to, Network::Tcp),
-                        user,
-                        ctx.inbound_tag,
-                        ctx.config,
-                        ctx.router,
-                        ctx.dns,
-                        ctx.dialer,
-                        ctx.sniffing,
-                        ctx.policy,
-                        ctx.logger,
-                        ctx.registry,
-                    ))
+                    let gone = stream.gone();
+                    let opened = async move {
+                        // Given back once the connection is open.
+                        let _place = places.acquire_owned().await.ok()?;
+                        handle_socks_connect::<false>(
+                            stream.into(),
+                            target(to, Network::Tcp),
+                            user,
+                            ctx.inbound_tag,
+                            ctx.config,
+                            ctx.router,
+                            ctx.dns,
+                            ctx.dialer,
+                            ctx.sniffing,
+                            ctx.policy,
+                            ctx.logger,
+                            ctx.registry,
+                        )
+                        .await
+                    };
+                    serve_connection(async move {
+                        tokio::select! {
+                            biased;
+                            established = opened => established,
+                            // Its program does not wait for it any more.
+                            () = gone => None,
+                        }
+                    })
                 };
                 match &mut asked {
                     None => connections.spawn(carry(stream)),

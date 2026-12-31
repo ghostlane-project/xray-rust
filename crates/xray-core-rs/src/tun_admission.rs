@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore, SemaphorePermit};
+use tokio::time::{timeout_at, Instant};
 
 /// Addresses are the original application tuple, before FakeDNS restoration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +28,22 @@ impl<F: Fn(TunFlow) -> bool + Send + Sync + 'static> TunFlowAdmission for F {
     }
 }
 
+/// What is known of a flow the host was asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Carried,
+    Refused,
+    /// The host has said nothing, and the flow is not carried now. It was
+    /// refused by nobody, and may be asked about again.
+    Unanswered,
+}
+
 /// A timeout bounds the decision, not the execution of arbitrary host code.
 /// Four process-wide workers and 64 queued jobs bound stalled callbacks, even
 /// across repeated core recreation. Queued cancelled jobs do not call the host.
+/// A flow that finds no place among them waits for one within the timeout.
+/// Without one the host was not asked, and the flow is not carried, whatever
+/// `fail_open` says: many flows at once would get past the host otherwise.
 #[derive(Clone)]
 pub struct TunAdmissionPolicy {
     callback: Arc<dyn TunFlowAdmission>,
@@ -53,31 +67,45 @@ impl TunAdmissionPolicy {
         })
     }
 
-    pub(crate) async fn admit(&self, flow: TunFlow, mut shutdown: watch::Receiver<bool>) -> bool {
-        if *shutdown.borrow() {
-            return false;
+    pub(crate) async fn admit(&self, flow: TunFlow, shutdown: watch::Receiver<bool>) -> bool {
+        self.ask(flow, shutdown).await == Verdict::Carried
+    }
+
+    pub(crate) async fn ask(&self, flow: TunFlow, mut shutdown: watch::Receiver<bool>) -> Verdict {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => Verdict::Unanswered,
+            verdict = self.answer(flow) => verdict,
         }
-        let (tx, rx) = oneshot::channel();
+    }
+
+    async fn answer(&self, flow: TunFlow) -> Verdict {
+        let silent = if self.fail_open {
+            Verdict::Carried
+        } else {
+            Verdict::Unanswered
+        };
+        let Some(pool) = WORKERS.get_or_init(worker_pool) else {
+            return silent;
+        };
+        let deadline = Instant::now() + self.timeout;
+        let Ok(Ok(place)) = timeout_at(deadline, PLACES.acquire()).await else {
+            return Verdict::Unanswered;
+        };
+        let (result, answered) = oneshot::channel();
         let job = Job {
             callback: Arc::clone(&self.callback),
             flow,
-            result: tx,
-        };
-        let Some(pool) = WORKERS.get_or_init(worker_pool) else {
-            return self.fail_open;
+            result,
+            _place: place,
         };
         if pool.try_send(job).is_err() {
-            return self.fail_open;
+            return silent;
         }
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => false,
-            result = tokio::time::timeout(self.timeout, rx) => {
-                match result {
-                    Ok(Ok(allowed)) => allowed,
-                    _ => self.fail_open,
-                }
-            }
+        match timeout_at(deadline, answered).await {
+            Ok(Ok(true)) => Verdict::Carried,
+            Ok(Ok(false)) => Verdict::Refused,
+            _ => silent,
         }
     }
 }
@@ -86,14 +114,22 @@ struct Job {
     callback: Arc<dyn TunFlowAdmission>,
     flow: TunFlow,
     result: oneshot::Sender<bool>,
+    /// Held until the host has answered, or need not any more.
+    _place: SemaphorePermit<'static>,
 }
 
+const HOST_WORKERS: usize = 4;
+/// What the workers have in hand and what waits for them.
+const JOBS: usize = HOST_WORKERS + 64;
+static PLACES: Semaphore = Semaphore::const_new(JOBS);
 static WORKERS: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
 
 fn worker_pool() -> Option<mpsc::SyncSender<Job>> {
-    let (tx, rx) = mpsc::sync_channel::<Job>(64);
+    // Room for every job there can be: a place is free again before its
+    // worker has taken the next one.
+    let (tx, rx) = mpsc::sync_channel::<Job>(JOBS);
     let rx = Arc::new(Mutex::new(rx));
-    for index in 0..4 {
+    for index in 0..HOST_WORKERS {
         let rx = Arc::clone(&rx);
         std::thread::Builder::new()
             .name(format!("xray-tun-policy-{index}"))
@@ -124,6 +160,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn flow() -> TunFlow {
         TunFlow {
             id: 1,
@@ -135,6 +173,7 @@ mod tests {
 
     #[tokio::test]
     async fn admission_timeout_cancel_and_panic_are_bounded() {
+        let _turn = TURN.lock().await;
         let (stop, shutdown) = watch::channel(false);
         for fail_open in [false, true] {
             let policy = TunAdmissionPolicy::new(
@@ -159,68 +198,91 @@ mod tests {
         assert!(!panic_policy.admit(flow(), shutdown).await);
     }
 
-    #[test]
-    fn blocking_workers_and_queue_are_bounded_and_cancelled_jobs_skip_host() {
-        let pool = worker_pool().unwrap();
+    /// A host that answers `allowed` once `gate` is open, and counts what it
+    /// was asked.
+    fn held_back(
+        allowed: bool,
+    ) -> (
+        Arc<dyn TunFlowAdmission>,
+        Arc<AtomicUsize>,
+        impl Fn() + Send + 'static,
+    ) {
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let entered = Arc::new(AtomicUsize::new(0));
-        let callback: Arc<dyn TunFlowAdmission> = {
-            let gate = Arc::clone(&gate);
-            let entered = Arc::clone(&entered);
-            Arc::new(move |_| {
-                entered.fetch_add(1, Ordering::SeqCst);
-                let (lock, wake) = &*gate;
-                let mut ready = lock.lock().unwrap();
-                while !*ready {
-                    ready = wake.wait(ready).unwrap();
-                }
-                true
-            })
+        let asked = Arc::new(AtomicUsize::new(0));
+        let callback = {
+            let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+            move |_| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let (open, opened) = &*gate;
+                let guard = open.lock().unwrap();
+                drop(opened.wait_while(guard, |open| !*open).unwrap());
+                allowed
+            }
         };
-        let mut running = Vec::new();
-        for _ in 0..4 {
-            let (result, rx) = oneshot::channel();
-            assert!(pool
-                .try_send(Job {
-                    callback: Arc::clone(&callback),
-                    flow: flow(),
-                    result
-                })
-                .is_ok());
-            running.push(rx);
+        let open = move || {
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+        };
+        (Arc::new(callback), asked, open)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_flows_at_once_wait_for_the_host_and_none_gets_past_it() {
+        // The workers are one process's: the tests that hold them take turns.
+        let _turn = TURN.lock().await;
+        let (_stop, shutdown) = watch::channel(false);
+        for (allowed, verdict) in [(true, Verdict::Carried), (false, Verdict::Refused)] {
+            for fail_open in [false, true] {
+                let host = move |_| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    allowed
+                };
+                let limit = Duration::from_secs(5);
+                let policy = TunAdmissionPolicy::new(Arc::new(host), limit, fail_open).unwrap();
+                let mut asked = tokio::task::JoinSet::new();
+                for _ in 0..5 * JOBS {
+                    let (policy, shutdown) = (policy.clone(), shutdown.clone());
+                    asked.spawn(async move { policy.ask(flow(), shutdown).await });
+                }
+                let said = asked.join_all().await;
+                assert!(said.iter().all(|one| *one == verdict), "{said:?}");
+            }
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while entered.load(Ordering::SeqCst) < 4 {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_without_a_place_is_not_carried_and_nobody_has_refused_it() {
+        let _turn = TURN.lock().await;
+        let (_stop, shutdown) = watch::channel(false);
+        let (host, asked, open) = held_back(true);
+        let policy = |limit, fail_open| {
+            TunAdmissionPolicy::new(Arc::clone(&host), limit, fail_open).unwrap()
+        };
+        let slow = policy(Duration::from_secs(5), true);
+        let mut first = tokio::task::JoinSet::new();
+        for _ in 0..JOBS {
+            let (slow, shutdown) = (slow.clone(), shutdown.clone());
+            first.spawn(async move { slow.ask(flow(), shutdown).await });
         }
-        let mut queued = Vec::new();
-        for _ in 0..64 {
-            let (result, rx) = oneshot::channel();
-            assert!(pool
-                .try_send(Job {
-                    callback: Arc::clone(&callback),
-                    flow: flow(),
-                    result
-                })
-                .is_ok());
-            queued.push(rx);
+        while PLACES.available_permits() > 0 || asked.load(Ordering::SeqCst) < HOST_WORKERS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let (result, _rx) = oneshot::channel();
-        assert!(pool
-            .try_send(Job {
-                callback,
-                flow: flow(),
-                result
-            })
-            .is_err());
-        drop(queued); // Simulate timed out or stopped cores.
-        *gate.0.lock().unwrap() = true;
-        gate.1.notify_all();
-        for result in running {
-            assert!(result.blocking_recv().unwrap());
+        for fail_open in [false, true] {
+            let hasty = policy(Duration::from_millis(20), fail_open);
+            let said = hasty.ask(flow(), shutdown.clone()).await;
+            assert_eq!(said, Verdict::Unanswered, "fail_open: {fail_open}");
         }
-        drop(pool);
-        assert_eq!(entered.load(Ordering::SeqCst), 4);
+        assert_eq!(asked.load(Ordering::SeqCst), HOST_WORKERS);
+        // Whoever does not wait any more is not asked about, and its place is
+        // another's once a worker has passed it by.
+        first.abort_all();
+        while first.join_next().await.is_some() {}
+        open();
+        let next = policy(Duration::from_secs(5), false);
+        assert_eq!(next.ask(flow(), shutdown).await, Verdict::Carried);
+        assert_eq!(asked.load(Ordering::SeqCst), HOST_WORKERS + 1);
+        while PLACES.available_permits() < JOBS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }

@@ -340,18 +340,34 @@ where
 /// between the directions and the timer cost every connection its own
 /// allocations and woke the task once more for every burst it relayed.
 #[derive(Default)]
-struct RelayActivity(std::sync::atomic::AtomicBool);
+struct RelayActivity {
+    moved: std::sync::atomic::AtomicBool,
+    /// Whether the client takes no more of the download for now.
+    client_waits: std::sync::atomic::AtomicBool,
+}
 
 impl RelayActivity {
     /// Whether a direction recorded bytes since the last call.
     fn take(&self) -> bool {
         // One task polls the directions and asks: nothing runs between the
         // load and the store.
-        let moved = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let moved = self.moved.load(std::sync::atomic::Ordering::Relaxed);
         if moved {
-            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.moved
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         moved
+    }
+
+    /// Says whether the download waits for the client, which has not read
+    /// what it was sent.
+    fn wait_for_client(&self, waits: bool) {
+        self.client_waits
+            .store(waits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn client_waits(&self) -> bool {
+        self.client_waits.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -374,6 +390,7 @@ async fn relay_until_done_or_idle(
     let mut a_to_b_result = None;
     let mut b_to_a_result = None;
     let mut idle = timeouts.conn_idle;
+    let mut client_waits = false;
     let idle_sleep = tokio::time::sleep(idle);
     tokio::pin!(idle_sleep);
     // The direction polled first changes with every poll. A direction with
@@ -413,12 +430,23 @@ async fn relay_until_done_or_idle(
         if let (Some(a_to_b), Some(b_to_a)) = (a_to_b_result, b_to_a_result) {
             return Poll::Ready(Ok((a_to_b, b_to_a)));
         }
+        // A client that has ended its upload may still read slowly. What is
+        // left of the download is held for it as long as anything is.
+        if client_waits != activity.client_waits() {
+            client_waits = !client_waits;
+            restart = true;
+        }
+        let bound = if client_waits {
+            timeouts.conn_idle
+        } else {
+            idle
+        };
         // Asked before the timer is, so bytes moved in this poll keep a
         // timer that came due during it from ending the relay.
         if activity.take() || restart {
             idle_sleep
                 .as_mut()
-                .reset(tokio::time::Instant::now() + idle);
+                .reset(tokio::time::Instant::now() + bound);
         }
         idle_sleep.as_mut().poll(cx).map(|()| {
             Err(io::Error::new(
@@ -450,7 +478,7 @@ trait CopyActivity {
 impl CopyActivity for &RelayActivity {
     #[inline]
     fn record(&mut self, _: usize) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.moved.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

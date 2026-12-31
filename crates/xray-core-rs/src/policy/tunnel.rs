@@ -80,7 +80,12 @@ async fn copy_download(
     let mut reader = ReadSide(outbound);
     let mut buffer = RelayBuffer::new(size, &PROCESS_POOL, ByteBudget::process());
     loop {
-        poll_fn(|cx| client.poll_room(cx)).await?;
+        poll_fn(|cx| {
+            let room = client.poll_room(cx);
+            delivered.activity.wait_for_client(room.is_pending());
+            room
+        })
+        .await?;
         let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader))).await?;
         if len == 0 {
             client.finish();
@@ -380,6 +385,52 @@ mod tests {
         assert!(came == data[..sent]);
         drop((program, server));
         let _ = relay.await.unwrap();
+    }
+
+    /// A program says that it sends no more, and reads the answer later.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_waits_for_a_program_that_reads_it_late() {
+        for size in [400_000, 3 << 20] {
+            // It never ends the stream, and sends no more than the answer.
+            let (outbound, mut server) = tokio::io::duplex(64 * 1024);
+            let mut outbound: BoxedTransportStream = Box::new(outbound);
+            let (mut program, mut here, _tunnels) = connection(true).await;
+            let relay = tokio::spawn(async move {
+                let timeouts = RelayTimeouts {
+                    conn_idle: Duration::from_secs(300),
+                    uplink_only: Duration::from_secs(1),
+                    downlink_only: Duration::from_secs(1),
+                };
+                let traffic = ConnectionTraffic::default();
+                copy_bidirectional_with_tunnel(
+                    &mut here,
+                    &mut outbound,
+                    timeouts,
+                    128 * 1024,
+                    &traffic,
+                )
+                .await
+            });
+            program.shutdown().await.unwrap();
+            let answer = pattern(size);
+            let data = answer.clone();
+            let serving = tokio::spawn(async move {
+                server.read_to_end(&mut Vec::new()).await.unwrap();
+                server.write_all(&data).await.unwrap();
+                server
+            });
+            let mut came = vec![0; size];
+            for part in came.chunks_mut(size / 4) {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                program.read_exact(part).await.unwrap();
+            }
+            assert!(came == answer);
+            // Once it waits for the server again, that has a second.
+            let _server = serving.await.unwrap();
+            let waited = tokio::time::Instant::now();
+            assert!(relay.await.unwrap().is_err());
+            assert!(waited.elapsed() < Duration::from_secs(5));
+        }
     }
 
     #[tokio::test]
