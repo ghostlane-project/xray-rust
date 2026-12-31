@@ -47,6 +47,9 @@ pub struct Peer {
     ///
     /// See [TimerParams].
     pub danger_timer_params: Option<TimerParams>,
+
+    /// Shapes the plaintext of the peer's transport messages.
+    pub transport_shape: Option<std::sync::Arc<dyn crate::noise::TransportShape>>,
 }
 
 impl Peer {
@@ -63,6 +66,7 @@ impl Peer {
             #[cfg(feature = "daita")]
             daita_settings: None,
             danger_timer_params: None,
+            transport_shape: None,
         }
     }
 

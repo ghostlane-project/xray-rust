@@ -292,7 +292,6 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
                 || self.index_table.is_some()
                 || cfg!(feature = "daita")
                 || cfg!(feature = "tun")
-                || self.peers.iter().any(|p| p.danger_timer_params.is_some())
             {
                 return Err(Error::InvalidMemoryLimits);
             }

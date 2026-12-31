@@ -479,6 +479,10 @@ impl<T: DeviceTransports> DeviceState<T> {
             tunn.dangerously_set_timer_params(timer_params);
         }
 
+        if let Some(shape) = peer_builder.transport_shape.clone() {
+            tunn.set_transport_shape(shape);
+        }
+
         PeerState::new(
             tunn,
             peer_builder.endpoint,

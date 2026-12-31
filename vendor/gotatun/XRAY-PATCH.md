@@ -13,7 +13,8 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-windows-msgsize.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-tai64n-base.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-windows-build.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-amneziawg.patch`.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -73,3 +74,10 @@ archive for offline provenance checks.
 MPL-2.0 and upstream BSD notices are retained in LICENSE and LICENSE-CLOUDFLARE.
 Production selects only `ring,device`; no kernel TUN, UAPI, PCAP or DAITA feature
 is enabled. The runtime accepts one peer with optional PSK and rejects nonzero reserved bytes.
+The AmneziaWG patch lets a tunnel append zeros to the plaintext of its
+transport messages (`TransportShape`, set per peer), treats a plaintext that
+starts with a zero byte as a keepalive, and adds to `TimerParams` the session
+age at which keys are rejected, a count of handshake attempts and a persistent
+keepalive interval drawn from a range; a device with bounded resources takes
+a peer's timer parameters. With the defaults and no shape, nothing
+changes.
