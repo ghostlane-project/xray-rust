@@ -204,6 +204,12 @@ fn probe(core: *mut XrayCoreHandle, addr: SocketAddr) {
 
 #[test]
 fn two_running_cores_keep_their_own_inbound_and_protector_and_one_budget() {
+    // On Linux a relay between two bare sockets leaves its bytes to the kernel
+    // and takes nothing of the budget. Here it copies them, as it does
+    // elsewhere. Set before any thread that could read it exists.
+    #[cfg(target_os = "linux")]
+    std::env::set_var("XRAY_BUF_SPLICE", "disable");
+
     static CALLS_A: AtomicUsize = AtomicUsize::new(0);
     static CALLS_B: AtomicUsize = AtomicUsize::new(0);
     let stop = Arc::new(AtomicBool::new(false));

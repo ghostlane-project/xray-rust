@@ -475,7 +475,13 @@ mod tests {
         assert!(marks.iter().any(|mark| *mark > 1));
         sender.await.unwrap();
         // The kernel's own time, not the test's.
-        std::thread::sleep(Duration::from_millis(50));
+        let mut end = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `end` is one writable `pollfd`, and its socket is open.
+        assert_eq!(unsafe { libc::poll(&mut end, 1, 20_000) }, 1);
 
         let before = Instant::now();
         let mut rest = Vec::new();

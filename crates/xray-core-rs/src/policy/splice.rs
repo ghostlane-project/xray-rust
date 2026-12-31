@@ -753,17 +753,26 @@ mod tests {
         assert_eq!(spliced(), response.len() as u64);
     }
 
-    /// A fast download's socket wakes the relay for tens of kilobytes at a
+    /// A fast download's socket wakes its reader for tens of kilobytes at a
     /// time, and its end, smaller than that, is not left in the socket. The
-    /// clock moves only while everything waits.
+    /// clock moves only while everything waits, and then to the next alarm:
+    /// the download runs without a relay's idle limit, which it would come to
+    /// where the kernel is late with a packet.
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_fast_download_arrives_while_the_server_stays() {
         let (outbound, mut server) = tcp_pair().await;
         let watched = outbound.as_fd().try_clone_to_owned().unwrap();
-        let (mut client, inbound) = tcp_pair().await;
-        let traffic = Arc::new(ConnectionTraffic::default());
-        let idle = timeouts(Duration::from_secs(20));
-        let relay = spawn_relay(inbound, Box::new(outbound), idle, traffic);
+        let (mut client, mut inbound) = tcp_pair().await;
+        let download = tokio::spawn(async move {
+            let mut outbound: BoxedTransportStream = Box::new(outbound);
+            let delivered = Delivered {
+                total: 0,
+                counter: &AtomicU64::new(0),
+                activity: &RelayActivity::default(),
+            };
+            let outbound = SharedStream(Mutex::new(&mut outbound));
+            copy_download(&outbound, &mut inbound.split().1, 128 * 1024, delivered).await
+        });
 
         let bulk = pattern(32 * 1024 * 1024);
         let mut received = vec![0; bulk.len()];
@@ -784,10 +793,10 @@ mod tests {
         client.read_exact(&mut end).await.unwrap();
         assert_eq!(&end, b"the end");
         assert!(before.elapsed() <= Duration::from_millis(4));
-        // It may have come before the relay went to wait for it.
+        // It may have come before the download went to wait for it.
         tokio::time::sleep(Duration::from_millis(4)).await;
         assert_eq!(wakes_for(&watched), 1);
-        relay.abort();
+        download.abort();
     }
 
     /// How many bytes a socket wakes its reader for.
