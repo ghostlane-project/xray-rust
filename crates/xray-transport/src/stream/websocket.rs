@@ -36,8 +36,8 @@ use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 use super::http_headers::{websocket_request_target, write_upgrade_request};
 use super::websocket_frame::{
-    encode_client_frame, encode_frame, FrameDecoder, FrameEvent, OPCODE_CLOSE, OPCODE_PING,
-    OPCODE_PONG,
+    encode_client_frame, encode_frame, whole_records, FrameDecoder, FrameEvent, OPCODE_CLOSE,
+    OPCODE_PING, OPCODE_PONG,
 };
 use super::{apply_masquerade, serialize_request, HeaderMap};
 use crate::{BoxedTransportStream, TransportError, TransportStream};
@@ -547,6 +547,10 @@ impl AsyncWrite for WebSocketStream {
 }
 
 impl TransportStream for WebSocketStream {
+    fn whole_write(&self, most: usize) -> usize {
+        whole_records(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -766,6 +770,10 @@ impl AsyncWrite for DeferredWebSocketStream {
 }
 
 impl TransportStream for DeferredWebSocketStream {
+    fn whole_write(&self, most: usize) -> usize {
+        whole_records(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -824,6 +832,28 @@ mod tests {
             wire.len() > 100 + 32 * 1024 + 128 * 1024,
             "the frames arrived"
         );
+    }
+
+    /// What a relay is told to write at a time leaves nothing behind the last
+    /// full TLS record, with a head of eight bytes and with one of fourteen,
+    /// and is as much of what the relay has as that allows.
+    #[tokio::test]
+    async fn a_whole_write_fills_whole_tls_records() {
+        const RECORD: usize = 16 * 1024;
+        for records in [1, 2, 3, 4, 5, 8, 64] {
+            let (mut stream, seen) = Wire::stream(&[], 1, false);
+            let whole = stream.whole_write(records * RECORD);
+            assert!((records * RECORD - 14..=records * RECORD - 8).contains(&whole));
+            for _ in 0..2 {
+                stream.write_all(&vec![7; whole]).await.expect("write");
+            }
+            stream.flush().await.expect("flush");
+            let written = seen.lock().unwrap().written.len();
+            assert_eq!(written, 2 * records * RECORD, "{records} records a write");
+        }
+        // Too little to fill one is taken as it is.
+        let (stream, _) = Wire::stream(&[], 1, false);
+        assert_eq!(stream.whole_write(8 * 1024), 8 * 1024);
     }
 
     /// A connection whose reads bring at most `piece` bytes each, and nothing

@@ -282,6 +282,15 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
     /// for a lossless direct-mode unwrap can be dropped. Default: no-op.
     fn release_record_alignment(&mut self) {}
 
+    /// The longest write of at most `most` bytes that this stream sends in
+    /// whole records: what a relay with more than that at hand writes at a
+    /// time. A stream with a framing of its own answers less than `most`.
+    /// One byte more, and a record of a few bytes follows each of the
+    /// relay's writes, which the server reads, and hands on, by itself.
+    fn whole_write(&self, most: usize) -> usize {
+        most
+    }
+
     /// The application protocol that this stream's own TLS handshake
     /// negotiated (ALPN). Only the raw transport's TLS reports one, the
     /// session Xray-core's HTTP outbound reads it from; any other stream,

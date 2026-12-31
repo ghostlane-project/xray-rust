@@ -32,6 +32,10 @@ impl<S> VlessResponseStream<S> {
     }
 
     /// The stream under this one, which every write goes to as it is.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }

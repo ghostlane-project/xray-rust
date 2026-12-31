@@ -700,7 +700,7 @@ mod stream_grpc_h2_tests {
         encode_hunk, open_grpc_h2_stream, GrpcStream, HunkDecoder, HunkMode,
     };
     use xray_transport::stream::GrpcConfig;
-    use xray_transport::BoxedTransportStream;
+    use xray_transport::{BoxedTransportStream, TransportStream};
 
     /// `grpcSettings.authority` when it is set; the tests never exercise the
     /// fallbacks (`Xray-core/transport/internet/grpc/dial.go:159-167`), which
@@ -1698,6 +1698,10 @@ mod stream_grpc_h2_tests {
         });
 
         let mut stream = within_deadline(open(client_io)).await;
+        // What a relay writes at a time is full messages and no short one.
+        assert_eq!(stream.whole_write(128 * 1024), 8 * PAYLOAD);
+        assert_eq!(stream.whole_write(32 * 1024), 2 * PAYLOAD);
+        assert_eq!(stream.whole_write(PAYLOAD - 1), PAYLOAD - 1);
         let wire = within_deadline(async {
             // `write_all` would hide the short count by looping over it, so
             // the first write is driven by hand.

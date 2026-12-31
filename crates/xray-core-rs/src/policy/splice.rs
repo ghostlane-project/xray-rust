@@ -100,6 +100,7 @@ pub(crate) async fn copy_bidirectional_with_splice(
     traffic: &ConnectionTraffic,
 ) -> io::Result<(u64, u64)> {
     let (mut inbound_read, mut inbound_write) = inbound.split();
+    let upload_size = outbound.whole_write(buffer_size);
     let outbound = SharedStream(Mutex::new(outbound));
     let activity = RelayActivity::default();
     let delivered = |counter| Delivered {
@@ -110,7 +111,7 @@ pub(crate) async fn copy_bidirectional_with_splice(
     let upload = pin!(copy_upload(
         &mut inbound_read,
         &outbound,
-        buffer_size,
+        upload_size,
         delivered(&traffic.uplink_bytes),
     ));
     let download = pin!(copy_download(
@@ -1408,6 +1409,106 @@ mod tests {
         mode: Mode,
         ended: bool,
         socket: TcpStream,
+    }
+
+    /// A stream that sends no record of its own shorter than `RECORD` while
+    /// it is written `RECORD` bytes at a time or a multiple of it.
+    #[derive(Default)]
+    struct Framed(std::sync::Arc<Mutex<Vec<usize>>>);
+
+    const RECORD: usize = 10_000;
+
+    impl AsyncRead for Framed {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Framed {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().push(input.len());
+            Poll::Ready(Ok(input.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl xray_transport::TransportStream for Framed {
+        fn whole_write(&self, most: usize) -> usize {
+            most / RECORD * RECORD
+        }
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            AsyncRead::poll_read(self, cx, output)
+        }
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            AsyncWrite::poll_write(self, cx, input)
+        }
+    }
+
+    /// An upload with more at hand than a relay writes at once is written in
+    /// the lengths its stream asked for, by both relays.
+    #[tokio::test]
+    async fn a_fast_upload_is_written_in_whole_records() {
+        const UPLOAD: usize = 2 << 20;
+        let timeouts = RelayTimeouts::uniform(Duration::from_secs(10));
+        for spliced in [true, false] {
+            let (mut client, mut inbound) = tcp_pair().await;
+            // All of it lies in the sockets before the relay starts.
+            for socket in [&client, &inbound] {
+                let socket = socket2::SockRef::from(socket);
+                socket.set_send_buffer_size(UPLOAD).unwrap();
+                socket.set_recv_buffer_size(UPLOAD).unwrap();
+            }
+            client.write_all(&pattern(UPLOAD / 4)).await.unwrap();
+            client.shutdown().await.unwrap();
+            let framed = Framed::default();
+            let writes = framed.0.clone();
+            let mut stream: BoxedTransportStream = Box::new(framed);
+            let traffic = ConnectionTraffic::default();
+            let relayed = if spliced {
+                copy_bidirectional_with_splice(
+                    &mut inbound,
+                    &mut stream,
+                    timeouts,
+                    128 * 1024,
+                    &traffic,
+                )
+                .await
+            } else {
+                super::super::copy_bidirectional_with_idle_timeout_and_traffic(
+                    &mut inbound,
+                    &mut stream,
+                    timeouts,
+                    128 * 1024,
+                    &traffic,
+                )
+                .await
+            };
+            assert_eq!(relayed.unwrap().0, (UPLOAD / 4) as u64);
+            let writes = writes.lock().unwrap().clone();
+            let largest = 128 * 1024 / RECORD * RECORD;
+            assert_eq!(writes.iter().max(), Some(&largest), "{writes:?}");
+        }
     }
 
     impl AsyncRead for Scripted {

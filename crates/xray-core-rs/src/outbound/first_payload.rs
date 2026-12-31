@@ -234,6 +234,10 @@ impl TransportStream for HeldHeader {
         self.inner.release_record_alignment();
     }
 
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.whole_write(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -381,6 +385,10 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
         self.inner.release_record_alignment();
     }
 
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.whole_write(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -483,6 +491,9 @@ mod tests {
     }
 
     impl TransportStream for Recorder {
+        fn whole_write(&self, most: usize) -> usize {
+            most - 1
+        }
         fn poll_read_direct(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -510,6 +521,16 @@ mod tests {
             flush_header_alone,
         );
         (stream, writes)
+    }
+
+    /// The relay above asks the carrier through both of them, and through
+    /// VLESS, how much to write at a time.
+    #[tokio::test]
+    async fn a_whole_write_is_the_carriers() {
+        let (stream, _) = held(TROJAN_FIRST_PAYLOAD_WAIT);
+        assert_eq!(stream.whole_write(128 * 1024), 128 * 1024 - 1);
+        let stream = VlessOutboundStream::new(VlessResponseStream::new(Box::new(stream)));
+        assert_eq!(stream.whole_write(128 * 1024), 128 * 1024 - 1);
     }
 
     #[tokio::test(start_paused = true)]

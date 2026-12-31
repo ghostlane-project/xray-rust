@@ -179,6 +179,10 @@ impl AsyncWrite for VlessOutboundStream {
 }
 
 impl TransportStream for VlessOutboundStream {
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.get_ref().whole_write(most)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

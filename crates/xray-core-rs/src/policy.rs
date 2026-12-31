@@ -271,30 +271,34 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, None).await
+    let sizes = (buffer_size, buffer_size);
+    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, sizes, None).await
 }
 
+/// Relays between a client and the outbound's stream, which says how much of
+/// an upload it is given at a time.
+///
 /// The relay itself, not a future around it: a second one would hold the
 /// arguments again for as long as the connection lives.
-pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A, B>(
-    a: &'a mut A,
-    b: &'a mut B,
+pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A>(
+    client: &'a mut A,
+    outbound: &'a mut xray_transport::BoxedTransportStream,
     timeouts: RelayTimeouts,
     buffer_size: usize,
     traffic: &'a ConnectionTraffic,
 ) -> impl std::future::Future<Output = io::Result<(u64, u64)>> + 'a
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, Some(traffic))
+    let sizes = (outbound.whole_write(buffer_size), buffer_size);
+    copy_bidirectional_with_idle_timeout_inner(client, outbound, timeouts, sizes, Some(traffic))
 }
 
 async fn copy_bidirectional_with_idle_timeout_inner<A, B>(
     a: &mut A,
     b: &mut B,
     timeouts: RelayTimeouts,
-    buffer_size: usize,
+    (a_to_b_size, b_to_a_size): (usize, usize),
     traffic: Option<&ConnectionTraffic>,
 ) -> io::Result<(u64, u64)>
 where
@@ -308,7 +312,7 @@ where
         &mut a_read,
         &mut b_write,
         &activity,
-        buffer_size,
+        a_to_b_size,
         traffic.map(|traffic| &traffic.uplink_bytes),
         to_the_end,
     ));
@@ -316,7 +320,7 @@ where
         &mut b_read,
         &mut a_write,
         &activity,
-        buffer_size,
+        b_to_a_size,
         traffic.map(|traffic| &traffic.downlink_bytes),
         to_the_end,
     ));
@@ -948,7 +952,8 @@ mod tests {
     #[tokio::test]
     async fn relay_preserves_half_close_backpressure_and_traffic_counts() {
         let (mut left, mut client) = tokio::io::duplex(16);
-        let (mut right, mut server) = tokio::io::duplex(16);
+        let (right, mut server) = tokio::io::duplex(16);
+        let mut right: xray_transport::BoxedTransportStream = Box::new(right);
         let traffic = Arc::new(crate::connection::ConnectionTraffic::default());
         let relay_traffic = traffic.clone();
         let relay = tokio::spawn(async move {

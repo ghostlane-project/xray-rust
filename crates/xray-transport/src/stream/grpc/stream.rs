@@ -986,6 +986,14 @@ impl AsyncWrite for GrpcStream {
 /// WebSocket and HTTPUpgrade adapters: record alignment exists only for
 /// Vision, which the compatibility matrix keeps off this transport.
 impl TransportStream for GrpcStream {
+    /// As many full `Hunk`s as fit.
+    fn whole_write(&self, most: usize) -> usize {
+        match most / HUNK_PAYLOAD {
+            0 => most,
+            hunks => hunks * HUNK_PAYLOAD,
+        }
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -34,6 +34,20 @@ const LENGTH_MASK: u8 = 0x7f;
 /// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// The longest payload of at most `most` bytes whose frame, with its head,
+/// fills whole TLS records, or `most` where not even one is filled.
+pub(crate) fn whole_records(most: usize) -> usize {
+    const RECORD: usize = 16 * 1024;
+
+    let frame = most / RECORD * RECORD;
+    match frame.checked_sub(MAX_HEAD) {
+        None => most,
+        // The head is six bytes shorter with a length of two bytes.
+        Some(payload) if payload + 6 <= usize::from(u16::MAX) => payload + 6,
+        Some(payload) => payload,
+    }
+}
+
 /// Encodes one write as a masked binary message in a frame of its own.
 ///
 /// An empty payload still produces one empty frame, matching gorilla's
