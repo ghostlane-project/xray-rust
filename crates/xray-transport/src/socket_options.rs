@@ -553,6 +553,38 @@ pub(crate) mod sys {
         }
     }
 
+    /// The shortest round trip of late to the other side of a connected TCP
+    /// socket, by the kernel's own count.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn shortest_round_trip(fd: RawFd) -> io::Result<std::time::Duration> {
+        /// Where `tcpi_min_rtt` stands in the kernel's `struct tcp_info`,
+        /// which grows at its end alone. The libc crate's ends before it.
+        const MIN_RTT: usize = 148;
+        let mut info = [0u8; MIN_RTT + 4];
+        let mut length = info.len() as socklen_t;
+        // SAFETY: `fd` is a live socket, and `info` and `length` are local and
+        // describe writable bytes.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast::<c_void>(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [.., a, b, c, d] = info;
+        // Kernels before 4.6 tell less.
+        if (length as usize) < info.len() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let micros = u32::from_ne_bytes([a, b, c, d]);
+        Ok(std::time::Duration::from_micros(micros.into()))
+    }
+
     /// Whether `fd` is a TCP socket or a datagram one, and of which family.
     /// A raw socket, the `xicmp` mask's without `dgram`, takes what a UDP
     /// socket takes: left alone, it went out unbound and unmarked.
