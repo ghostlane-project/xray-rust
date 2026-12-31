@@ -42,9 +42,10 @@ const PROOF: u64 = 1 << 20;
 /// The slowest pace that is kept, in bytes a second.
 const SLOWEST: u64 = 125_000_000;
 
-/// What the server makes before it is read again after its queue ran out. Some
-/// of it fills the window, and only behind a closed one does the queue gather.
-const RESERVE: i64 = 384 * 1024;
+/// What the server makes before it is read again after its queue ran out, with
+/// a large window and with a small one. Some of it fills the window, and only
+/// behind a closed one does the queue gather.
+const RESERVE: [i64; 2] = [384 * 1024, 768 * 1024];
 
 /// What the server makes in one rest. Its queue has room for that: it does not
 /// wait for the reader.
@@ -94,7 +95,7 @@ impl Pace {
     /// Whether the reader leaves the socket alone for now, whose window is a
     /// `large` one or not. The task of `cx` is woken when it may go on.
     pub(super) fn holds(&mut self, large: bool, cx: &mut Context<'_>) -> bool {
-        self.count.little = LITTLE[usize::from(!large)];
+        self.count.has_window(large);
         if self.resting {
             if self.clock.as_ref().is_some_and(|clock| !clock.has_rung(cx)) {
                 return true;
@@ -142,11 +143,15 @@ struct Count {
     /// What the reads gave since the server's queue ran out, and when it did.
     brought: u64,
     ran_out: Instant,
-    /// What they gave since the socket was last empty, and what is little.
+    /// What they gave since the socket was last empty.
     since_empty: usize,
+    /// Of [`LITTLE`] and [`RESERVE`], for the window there is.
     little: usize,
-    /// The segments that were sent to the server, when that was last asked.
+    reserve: i64,
+    /// The segments that had been sent to the server when that was last asked,
+    /// and what it gave since.
     said: u32,
+    heard: u64,
 }
 
 impl Count {
@@ -159,14 +164,22 @@ impl Count {
             brought: 0,
             ran_out: now,
             since_empty: 0,
-            little: LITTLE[1],
+            little: LITTLE[0],
+            reserve: RESERVE[0],
             said: 0,
+            heard: 0,
         }
+    }
+
+    fn has_window(&mut self, large: bool) {
+        let which = usize::from(!large);
+        (self.little, self.reserve) = (LITTLE[which], RESERVE[which]);
     }
 
     fn took(&mut self, bytes: usize) {
         self.since_empty += bytes;
         self.brought += bytes as u64;
+        self.heard += bytes as u64;
         self.allowed -= bytes as i64;
     }
 
@@ -208,6 +221,18 @@ impl Count {
         self.speed += self.made_in(passed) as u64 * 1_000_000_000 / doubles.as_nanos() as u64;
     }
 
+    /// Whether little comes for each thing that was said to the server, now
+    /// that enough has come to tell. What a client of HTTP/2 says of its
+    /// windows comes a few times in a megabyte.
+    fn answers(&mut self, sent: impl FnOnce() -> u32) -> bool {
+        if self.heard < PROOF {
+            return false;
+        }
+        let sent = sent();
+        let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
+        u64::from(said) * self.little as u64 >= std::mem::take(&mut self.heard)
+    }
+
     /// The socket is empty. The rest that is due, if the server has no more
     /// ready and is fast enough for a pace. `sent` tells how many segments went
     /// to it so far.
@@ -224,21 +249,17 @@ impl Count {
         } else if self.brought < PROOF && self.speed == 0 {
             // Fast so far, and not long enough to tell.
             return None;
-        } else {
-            let sent = sent();
-            let said = sent.wrapping_sub(std::mem::replace(&mut self.said, sent));
-            if u64::from(said) * self.little as u64 >= self.brought {
-                // Answers: the next begins when the reader has asked for it.
-                self.speed = 0;
-            } else if self.brought >= PROOF {
-                // One that only hesitated is soon as fast again.
-                self.speed = speed.max(self.speed / 10 * 9);
-            }
+        } else if self.answers(sent) {
+            // The next one begins when the reader has asked for it.
+            self.speed = 0;
+        } else if self.brought >= PROOF {
+            // One that only hesitated is soon as fast again.
+            self.speed = speed.max(self.speed / 10 * 9);
         }
         self.brought = 0;
         self.ran_out = now;
         self.since = now;
-        self.allowed = -RESERVE;
+        self.allowed = -self.reserve;
         self.next_rest(now)
     }
 }
@@ -348,7 +369,7 @@ mod tests {
         fn with_window(makes: f64, large: bool) -> Self {
             let now = Instant::now();
             let mut count = Count::new(now);
-            count.little = LITTLE[usize::from(!large)];
+            count.has_window(large);
             Self {
                 count,
                 now,
@@ -466,7 +487,7 @@ mod tests {
         // however fast the answers come.
         for large in [true, false] {
             for (answer, micros) in [(1000, 30), (8 * 1024, 30), (32 * 1024, 90), (44 * 1024, 90)] {
-                count.little = LITTLE[usize::from(!large)];
+                count.has_window(large);
                 for asked in 100..5100 {
                     now += Duration::from_micros(micros);
                     count.took(answer);
@@ -498,7 +519,8 @@ mod tests {
     #[tokio::test]
     async fn all_that_a_server_nearby_sends_arrives() {
         const STRETCH: usize = 24 << 20;
-        for in_halves in [false, true] {
+        const LARGE: libc::c_int = 2 * 208 * 1024;
+        for (in_halves, small_pieces) in [(false, false), (true, false), (false, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap())
                 .await
@@ -507,7 +529,12 @@ mod tests {
             assert!(window::is_nearby(&client));
             let fd = client.as_raw_fd();
             let room = || get_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
-            let client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));
+            let mut client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));
+            // The kernel counts twice what it is told.
+            let first = if small_pieces { 2 * 64 * 1024 } else { LARGE };
+            if small_pieces {
+                client.expect_small_pieces();
+            }
             let mut before = 0;
             let (mut read, mut write) = if in_halves {
                 client.into_io_halves()
@@ -535,8 +562,7 @@ mod tests {
                     let read = read.await.expect("the rest arrives").unwrap();
                     assert!(read > 0, "the stream ended at {at}");
                     if at + read >= BEGINNING as usize {
-                        // The kernel counts twice what it is told.
-                        assert!(before > 0 || room() == 128 * 1024, "{}", room());
+                        assert!(before > 0 || room() == first, "{}", room());
                         // What was told may be on its way.
                         assert!(room() >= before, "a buffer became smaller at {at}");
                         before = room();
@@ -550,6 +576,7 @@ mod tests {
                 write.write_all(&[1]).await.unwrap();
             }
             sender.await.unwrap();
+            assert_eq!(before, LARGE, "a single one is one of a few");
         }
     }
 

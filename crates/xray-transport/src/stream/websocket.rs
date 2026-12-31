@@ -124,9 +124,11 @@ pub struct WebSocketConfig {
 }
 
 pub async fn connect_websocket(
-    stream: BoxedTransportStream,
+    mut stream: BoxedTransportStream,
     config: &WebSocketConfig,
 ) -> Result<BoxedTransportStream, TransportError> {
+    // Xray's server has 4 KiB for what goes into a frame.
+    stream.expect_small_pieces();
     if config.early_data_bytes == 0 {
         let ready = handshake(stream, config.clone(), None).await?;
         return Ok(Box::new(ready));

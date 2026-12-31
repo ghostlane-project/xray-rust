@@ -4,11 +4,14 @@
 //! that the server's system lets a connection fill: a dozen windows and more.
 //! A server that has more to do than its readers writes for one download until
 //! that queue is full, then for the next, and a small page waits for the turn
-//! of every one of them at every step. With a small window the turns are short.
+//! of every one of them at every step. With a smaller window the turns are
+//! short, and the most a system gives to who asks as it comes is enough for
+//! any speed over a way as short as that.
 //!
-//! One download alone waits for nobody, and is up to a fifth faster with a
-//! larger one. So a socket has a small window from the beginning, and gets a
-//! larger one once it has brought a lot and is one of a few.
+//! A server that writes a few kilobytes at a time takes twice as long to fill
+//! the same queue. Its window is a small one, until it has brought a lot and is
+//! one of a few: one download alone waits for nobody, and is faster with the
+//! larger one.
 //!
 //! The other way round does not go: what was told once is on its way, and what
 //! a buffer has no room for is lost.
@@ -26,14 +29,6 @@ use crate::socket_options::sys::{set_int, shortest_round_trip};
 /// answers in a third of that; between two buildings it takes longer.
 const NEARBY: Duration = Duration::from_micros(100);
 
-/// The buffer at first. The window is about as large, as is the one that a
-/// system begins with.
-const FIRST: usize = 64 * 1024;
-
-/// The buffer of one of a few, the most that a system gives to who asks as it
-/// comes.
-const LARGE: usize = 208 * 1024;
-
 /// So many downloads at once are more than a few.
 const MANY: usize = 4;
 
@@ -49,20 +44,40 @@ pub(super) fn is_nearby(socket: &TcpStream) -> bool {
     shortest_round_trip(socket.as_raw_fd()).is_ok_and(|trip| trip < NEARBY)
 }
 
-/// Holds the window of `socket` to the size it has at the beginning. Refused,
-/// it is as large as the system makes it.
-pub(super) fn make_small(socket: &TcpStream) -> bool {
-    set(socket, FIRST)
+/// The sizes of a window that is made for a server nearby.
+pub(super) enum Size {
+    /// 64 KiB, as large as the one that a system begins with.
+    Small,
+    /// 208 KiB, the most that a system gives to who asks as it comes.
+    Large,
 }
 
-fn set(socket: &TcpStream, buffer: usize) -> bool {
-    set_int(
-        socket.as_raw_fd(),
-        libc::SOL_SOCKET,
-        libc::SO_RCVBUF,
-        buffer as libc::c_int,
-    )
-    .is_ok()
+impl Size {
+    /// For a server that writes a few kilobytes at a time, or not.
+    pub(super) fn for_pieces(small: bool) -> Self {
+        if small {
+            Self::Small
+        } else {
+            Self::Large
+        }
+    }
+
+    /// Gives `socket` a window of that size. Refused, it is as large as the
+    /// system makes it.
+    pub(super) fn make(&self, socket: &TcpStream) -> bool {
+        let fd = socket.as_raw_fd();
+        let buffer: libc::c_int = match self {
+            Self::Small => 64 * 1024,
+            Self::Large => 208 * 1024,
+        };
+        if set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, buffer).is_err() {
+            return false;
+        }
+        // The system does not let the window grow past what the buffer was
+        // good for before.
+        let clamp = libc::TCP_WINDOW_CLAMP;
+        matches!(self, Self::Small) || set_int(fd, libc::IPPROTO_TCP, clamp, 2 * buffer).is_ok()
+    }
 }
 
 /// When each of the sockets that bring a lot did so last, in milliseconds of
@@ -102,11 +117,10 @@ fn clock() -> u32 {
     (passed as u32).wrapping_add(LATELY + 1)
 }
 
-/// The window of one socket whose server is nearby and that has brought a lot.
+/// The small window of a socket that has brought a lot.
 pub(super) struct Window {
     place: usize,
     since_look: usize,
-    large: bool,
 }
 
 impl Window {
@@ -118,26 +132,19 @@ impl Window {
         Self {
             place: downloads.place(),
             since_look: 0,
-            large: false,
         }
     }
 
-    pub(super) fn is_large(&self) -> bool {
-        self.large
+    /// The socket has brought `bytes` more. Whether it is to have a large
+    /// window from now on.
+    pub(super) fn is_due(&mut self, bytes: usize) -> bool {
+        self.is_due_among(&DOWNLOADS, clock(), bytes)
     }
 
-    /// `socket` has brought `bytes` more.
-    pub(super) fn brought(&mut self, socket: &TcpStream, bytes: usize) {
-        if self.is_due(&DOWNLOADS, clock(), bytes) {
-            self.large = set(socket, LARGE);
-        }
-    }
-
-    /// Whether the window is to be larger from now on.
-    fn is_due(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
+    fn is_due_among(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
         downloads.places[self.place].store(now, Ordering::Relaxed);
         self.since_look += bytes;
-        if self.large || self.since_look < LOOK {
+        if self.since_look < LOOK {
             return false;
         }
         self.since_look = 0;
@@ -160,9 +167,9 @@ mod tests {
             let mut window = Window::among(&downloads);
             for step in 1..=LOOK / STEP {
                 for other in &mut others {
-                    other.is_due(&downloads, now, STEP);
+                    other.is_due_among(&downloads, now, STEP);
                 }
-                let due = window.is_due(&downloads, now, STEP);
+                let due = window.is_due_among(&downloads, now, STEP);
                 assert_eq!(due, large && step == LOOK / STEP, "{} others", others.len());
             }
             if large {
@@ -171,7 +178,7 @@ mod tests {
             // The others come to their end, and it is alone.
             let now = now + LATELY + 1;
             for step in 1..=LOOK / STEP {
-                let due = window.is_due(&downloads, now, STEP);
+                let due = window.is_due_among(&downloads, now, STEP);
                 assert_eq!(due, step == LOOK / STEP);
             }
         }
