@@ -31,7 +31,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
-use xray_proxy::wireguard::{Amnezia, HeaderRange, MessageKind, HEADER_NONCE, MAX_PADDING};
+use xray_proxy::wireguard::{Amnezia, HeaderRange, MessageKind, HEADER_NONCE};
 
 /// How long a cookie is good for, WireGuard's COOKIE_EXPIRATION_TIME.
 const COOKIE_LIFETIME: Duration = Duration::from_secs(120);
@@ -116,8 +116,6 @@ struct Shape {
     trailers: bool,
     /// The longest datagram of the peer's so far, which neither goes over.
     window: Arc<AtomicU32>,
-    /// Keepalives that were given bytes.
-    keepalives: Arc<AtomicU64>,
 }
 impl Shape {
     fn grow(&self, length: u32) -> u32 {
@@ -141,9 +139,6 @@ impl TransportShape for Shape {
             Some((from, to)) => rand::thread_rng().gen_range(from..=to).min(space),
             None => below(space),
         };
-        if len == 0 && extra != 0 {
-            self.keepalives.fetch_add(1, Ordering::Relaxed);
-        }
         Some(extra as usize)
     }
     fn opened(&self, len: usize) {
@@ -213,7 +208,6 @@ pub(crate) struct Wire {
     peers: Vec<Peer>,
     /// Signature and junk packets so far, which a signature's counter says.
     ahead: AtomicU64,
-    padding: Mutex<Vec<u8>>,
 }
 
 impl Wire {
@@ -235,17 +229,12 @@ impl Wire {
                 })
                 .collect(),
             ahead: AtomicU64::new(0),
-            padding: Mutex::default(),
         }
     }
 
     /// What the engine appends inside the encryption for the peer at
     /// `index`; `None` when it pads as WireGuard does.
-    pub(crate) fn shape(
-        &self,
-        index: usize,
-        keepalives: Arc<AtomicU64>,
-    ) -> Option<Arc<dyn TransportShape>> {
+    pub(crate) fn shape(&self, index: usize) -> Option<Arc<dyn TransportShape>> {
         let addition = self.parameters.content_padding().map(HeaderRange::bounds);
         let trailers = self.parameters.random_trailers();
         (addition.is_some() || trailers).then(|| {
@@ -254,7 +243,6 @@ impl Wire {
                 addition,
                 trailers,
                 window: self.peers[index].window.clone(),
-                keepalives,
             }) as Arc<dyn TransportShape>
         })
     }
@@ -264,6 +252,11 @@ impl Wire {
     pub(crate) fn withholds(&self, datagram: &[u8]) -> bool {
         self.parameters.cookies_disabled()
             && MessageKind::of_standard(datagram) == Some(MessageKind::CookieReply)
+    }
+
+    /// The bytes that go before a transport message.
+    pub(crate) fn transport_padding(&self) -> usize {
+        self.parameters.padding(MessageKind::Transport)
     }
 
     /// Whether messages themselves differ on the wire. When they do not, only
@@ -344,25 +337,13 @@ impl Wire {
         })
     }
 
-    /// Runs `send` with `length` random bytes that start with `nonce`, the
-    /// padding of one message.
-    pub(crate) fn with_padding<R>(
-        &self,
-        length: usize,
-        nonce: Option<[u8; NONCE]>,
-        send: impl FnOnce(&[u8]) -> R,
-    ) -> R {
-        let length = length.min(MAX_PADDING.into());
-        let mut padding = lock(&self.padding);
-        if padding.len() < length {
-            padding.resize(length, 0);
-        }
-        let padding = &mut padding[..length];
+    /// Fills `padding`, which goes before one message, with random bytes that
+    /// start with `nonce`.
+    pub(crate) fn pad(padding: &mut [u8], nonce: Option<[u8; NONCE]>) {
         rand::thread_rng().fill_bytes(padding);
         if let Some((front, nonce)) = padding.first_chunk_mut().zip(nonce) {
             *front = nonce;
         }
-        send(padding)
     }
 
     /// Makes a received datagram the engine's: says where in it the WireGuard

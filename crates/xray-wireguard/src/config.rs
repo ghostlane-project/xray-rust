@@ -190,6 +190,15 @@ impl FlowLimits {
     pub fn memory(self) -> usize {
         self.memory
     }
+    /// How many datagrams, or batches of them, are read at once: while they
+    /// come, each has 64 KiB to come to.
+    pub(crate) fn reads(self) -> usize {
+        if self.memory < Self::DESKTOP.memory {
+            8
+        } else {
+            32
+        }
+    }
 }
 /// [`FlowLimits::MOBILE`] on Android and Apple's mobile systems,
 /// [`FlowLimits::DESKTOP`] elsewhere.

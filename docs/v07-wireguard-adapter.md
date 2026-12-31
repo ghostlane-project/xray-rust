@@ -50,7 +50,8 @@ handshake, rate-limiter, rekey, replay and peer-validation paths. Its lower-leve
 `noise::Tunn` API also exists, but wrapping it directly would make our code own
 receiver-index demultiplexing, cookie/rate checks, timers, queued-packet draining,
 endpoint roaming and authenticated source validation. That is a materially larger
-implementation and review surface.
+implementation and review surface. The runtime has such a loop today, for its
+speed: see [from the stack to the socket](#from-the-stack-to-the-socket).
 
 ## Memory and contract work before adoption
 
@@ -73,8 +74,8 @@ Endpoint bootstrap DNS stays outside the tunnel, under the selected core resolve
 and protected-socket policy. Target DNS follows the outbound's tunnel/routing
 contract. Do not import v26.9.8-only `remoteDNS` or `dialerProxy` options. Standard
 WireGuard was the initial protocol. Xray's `reserved` bytes are supported since
-0.12.0: the adapter writes them over bytes 1..3 of each datagram at its own UDP
-boundary (`crates/xray-wireguard/src/io.rs`) and clears those bytes on each
+0.12.0: the adapter writes them over bytes 1..3 of each datagram
+(`crates/xray-wireguard/src/line.rs`) and clears those bytes on each
 datagram received, so the GotaTun engine and fork are unchanged; see
 [reserved bytes](config-compatibility.md#wireguard-reserved-bytes).
 Nonstandard obfuscation beyond the UDP masks stays an explicitly rejected option.
@@ -138,51 +139,52 @@ bash scripts/check-wireguard-adapter-prototype.sh
 `WIREGUARD_PROBE_TARGET_DIR` selects a reusable build cache. Reference binaries
 cannot bypass the script's checkout/version guard.
 
-## Implemented bounded-memory increment
+## From the stack to the socket
 
-The local patch adds opt-in `DeviceBuilder::with_limits(DeviceLimits::mobile())`.
-Its packet allocation and transport changes leave the Noise/WireGuard algorithms,
-crypto dependencies, upstream revision and lockfile unchanged. The patch and tests
-are applied to the vendored production engine as well as the isolated probe; see the
-[patch provenance](../tools/wireguard-adapter-prototype/patches/README.md).
+The runtime drives GotaTun's sessions (`noise::Tunn`) with a loop of its own,
+`crates/xray-wireguard/src/line.rs`, and does not build the engine's `device`
+feature. Handshakes, keys, replay windows and timers are the engine's. The
+order of checks is that of its device: rate limit and cookies, the peer by the
+index or the key a message names, authentication, and the source address last.
 
-| Resource | Production adapter limit |
+- **On the way out** a packet is written where it leaves from: behind those
+  that go with it, with room for WireGuard's header and tag around it. What the
+  flows have to say at one time is sealed there under one hold of the session,
+  and up to 64 messages of one size go to the system in one call
+  (`UDP_SEGMENT`, on Linux and Android since kernel 4.18). A socket that
+  refuses such a call gets one for each message from then on, as on every
+  other system. Nothing waits for a batch to fill.
+- **On the way in** Linux and Android read up to 32 batches of messages in one
+  call, eight with a phone's memory (`recvmmsg`, with `UDP_GRO` for messages
+  the kernel puts together); other systems read one message a call and as many
+  in a row. A message is opened where it was read, and the stack has seen all of
+  them before it answers.
+- **On the wire** nothing differs but how close together messages leave: their
+  order, sizes, keepalives and timers are as before.
+- **Sockets without room** make the flows wait. What is sealed by then stays
+  where it is and goes first, by the new sockets if the network has changed.
+  Masked sockets (`finalmask.udp`) take one datagram after another, from a
+  task of their own.
+
+| Resource | Limit |
 | --- | --- |
-| Each internal I/O queue | 16 packets |
-| Shared packet reservations | 256, including 8 reserved for handshake/cookies (generic preset: 64) |
-| Recycling cache | 32 buffers of 4096 bytes |
-| Pending handshake backlog | 16 packets across all peers |
-| Pending backlog per peer | floor(16 / configured peers) packets and 12 KiB |
-| Inner IP / outer UDP admission | 1420 / 1500 bytes |
+| Memory for what is sent together | 64 KiB, given back when nothing is sent |
+| Memory for what is read together | 32 × 64 KiB, or 8 × 64 KiB with a phone's memory; given back after five seconds without anything |
+| Packets that wait for a session | 16 across all peers, divided among them |
+| Handshake messages that wait for room | 256 |
+| Datagrams that wait for the masks | 32 |
 | Configured peers / total allowed-IP prefixes | 8 / 256 |
-| Handshake source-IP counters | 128 entries |
+| Addresses whose handshakes are counted | 128 |
 
-Each reservation accounts for a normalized allocation of up to 4096 bytes and a
-simultaneously live encryption copy of up to 4096 bytes. Thus the reservation
-budget is **2 MiB**, plus up to **128 KiB** of cached pool storage. These are
-bounds on requested packet-buffer storage, **not process RSS**. Fixed receive and
-handshake working buffers, allocator metadata, queue/table metadata, crypto state,
-tasks, caller adapters, sockets and the userspace TCP/UDP stack require
-separate accounting and measurement. No whole-device memory ceiling is claimed.
-
-The production adapter keeps sixteen packets per engine queue. Both carrier
-families, the two 32-packet inner queues, one bounded 32-packet IP batch,
-in-flight operations and the handshake backlog have headroom inside 248 data
-reservations. The IP reader drains already available packets into a reused vector
-and notifies newly available capacity once per batch; it never waits to fill a
-batch. A decrypted packet no longer holds the peer/device
-locks while waiting for inner delivery.
-
-The handshake backlog is divided among configured peers, so an unreachable peer
+The backlog is divided among the configured peers, so an unreachable peer
 cannot starve a healthy peer's first UDP packet. Tests saturate one, two and seven
-unreachable peers without losing the healthy peer's response.
-The UDP sender dequeues up to sixteen already available packets at a time,
-without waiting for a full batch; per-packet destination selection,
-cancellation and carrier replacement remain intact.
+unreachable peers without losing the healthy peer's response. When the counter
+table is full, a new source must prove a valid cookie, without adding an entry
+or evicting another source's counter.
 Each enabled carrier family requests 7 MiB kernel UDP receive and send buffers,
 matching the pinned wireguard-go requests. The OS can clamp or reject them;
 kernel storage is excluded from process RSS. During carrier
-replacement, the existing three-second drain can temporarily retain an old
+replacement, the three-second drain can temporarily retain an old
 socket set as well.
 
 ### The TCP and UDP of a tunnel
@@ -198,8 +200,8 @@ the tests.
   packets, and those that wait for a time have one entry in an ordered map, so
   an open flow with nothing to do costs no work, and little more than a
   kilobyte. Applications read and write under the flow's own lock and send
-  from their own thread; the stack's task takes what comes, up to 64 packets
-  at a time, and acknowledges those of one flow together.
+  from their own thread; the stack's task takes what comes, all that one look
+  at the sockets brings, and acknowledges the packets of one flow together.
 - **Memory.** All flows share one budget
   ([flow limits](config-compatibility.md#wireguard-flow-limits)). Bytes lie in
   blocks of 512 bytes to 64 KiB, taken when bytes come and given back when
@@ -242,6 +244,20 @@ capacity explicitly wakes a backpressured TUN stack without waiting for another
 packet or TCP probe. Other outbounds retain their existing bridge limits.
 
 
+## The device's bounded-memory patch
+
+The [bounded-memory patch](../tools/wireguard-adapter-prototype/patches/README.md)
+adds opt-in `DeviceBuilder::with_limits(DeviceLimits::mobile())` to the engine's
+`device`. The isolated probe uses it, and so do the servers in the tests.
+Its packet allocation and transport changes leave the Noise/WireGuard algorithms,
+crypto dependencies, upstream revision and lockfile unchanged.
+
+Every packet the device holds has a reservation, 64 of them with these limits
+and 8 of those for handshakes and cookies. Each accounts for a normalized
+allocation of up to 4096 bytes and a simultaneously live encryption copy of the
+same size; up to 32 buffers of 4096 bytes are kept for reuse. These are
+bounds on requested packet-buffer storage, **not process RSS**.
+
 Admission copies externally supplied packets into a normalized allocation, so a
 small slice cannot retain a huge backing allocation. Reservations survive IP/WG
 casts, in-place decryption and the encryption copy; they are released only when
@@ -255,15 +271,11 @@ owners remain alive. UDP receive uses one packet per call and send batching is
 clamped. Injected adapters must themselves bound their allocations and input
 batches; our probe returns one IP packet and uses eight-packet external channels.
 
-When the source counter table is full, a new source must prove a valid cookie,
-without adding an entry or evicting another source's counter. Expired receiver-index
-mappings are pruned whenever a new handshake index is registered. Peer/prefix caps
-and immutable configuration prevent dynamic configuration from bypassing limits.
-Bounded mode rejects UAPI, external index tables, custom timer parameters and
-TUN/DAITA feature combinations. Core reconfiguration will rebuild the device.
+Expired receiver-index mappings are pruned whenever a new handshake index is
+registered. Bounded mode rejects UAPI, external index tables and TUN/DAITA
+feature combinations.
 
-Observed locally on macOS arm64, 2026-09-08, with the earlier 64-reservation
-probe configuration (current production bounds are listed above):
+Observed locally on macOS arm64, 2026-09-08:
 
 - All 86 library tests pass, including 12 new memory/pressure tests. They cover
   160,000 contended admissions, all 64 slots including the control reserve,
@@ -299,12 +311,10 @@ isolation. Direct reference coverage and mobile SDK profiles are implemented;
 broader independent protocol cases, application integration and physical-device
 acceptance remain pending.
 
-Already writable UDP sockets use a nonblocking send before registering a
-cancellation waiter. Each call still consumes Tokio's cooperative budget and
-checks stop state. A blocked send keeps the cancelable async path; each packet
-selects the current protected carrier and its own destination. Tests cover ready
-socket cancellation, carrier replacement, separate destinations, and progress
-of another task during continuous sending.
+Sending never waits: a socket that has no room is asked again when it has.
+Tests cover a carrier that is replaced while a batch waits, a batch the system
+does not cut, one that holds the messages of a handshake, and what strangers
+send.
 
 The one-way stop state uses an atomic flag and a notification shared by all
 waiters. Waiters register before rechecking the flag, so closure racing with

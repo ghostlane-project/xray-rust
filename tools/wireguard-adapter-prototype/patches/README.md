@@ -131,9 +131,23 @@ where no path into this workspace resolves. The workspace's other crates take
 the same types from `crates/ghostlane-atomic64`;
 `scripts/ghostlane/check-atomic64.py` allows only these two aliases.
 
+## AmneziaWG patch
+
 Apply [gotatun-amneziawg.patch](gotatun-amneziawg.patch) after the router
 atomics patch. It adds `noise::TransportShape` (zeros appended to a transport
 message's plaintext, set per peer), reads a plaintext that starts with a zero
 byte as a keepalive, and gives `TimerParams` a rejection age, a count of
 handshake attempts and a persistent keepalive range. With the defaults and no
 shape, nothing changes on the wire or in the timers.
+
+## In-place patch
+
+Apply [gotatun-in-place.patch](gotatun-in-place.patch) after the AmneziaWG
+patch. It lets a caller that has a buffer of its own seal and open transport
+messages where they lie: `Tunn::seal_in_place` and `Tunn::open_in_place` do
+what `handle_outgoing_packet` and `handle_incoming_packet` do with a packet
+there is a session for, timers, counters and `TransportShape` included, and the
+functions that take a `Packet` go through the same code. For a loop other than
+the `device` feature's there are also `Tunn::set_queue_limit`, how many packets
+wait for a session, and `RateLimiter::set_source_limit`, which only the device
+could set. Nothing changes on the wire, in the timers or for the device.

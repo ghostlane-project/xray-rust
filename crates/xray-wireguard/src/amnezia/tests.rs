@@ -72,9 +72,8 @@ impl End {
         let message: Packet = message.into();
         let mut message = message.to_vec();
         let sealed = self.wire.seal(&mut message).expect("sealed");
-        let mut datagram = self
-            .wire
-            .with_padding(sealed.padding, sealed.nonce, <[u8]>::to_vec);
+        let mut datagram = vec![0; sealed.padding];
+        Wire::pad(&mut datagram, sealed.nonce);
         datagram.extend(message);
         datagram.extend(vec![0x7e; sealed.trailer]);
         datagram
@@ -445,10 +444,9 @@ fn a_transport_message_longer_than_a_handshake_is_not_taken_for_one() {
 fn content_padding_and_trailers_stay_under_the_longest_datagram_seen() {
     let shaped = |fields: AmneziaFields<'_>| {
         let wire = wire(&parameters(fields), CLIENT, SERVER);
-        let keepalives = Arc::new(AtomicU64::new(0));
-        (wire.shape(0, keepalives.clone()).unwrap(), keepalives)
+        wire.shape(0).unwrap()
     };
-    let (padding, keepalives) = shaped(AmneziaFields {
+    let padding = shaped(AmneziaFields {
         content_padding_addition: "30-40",
         ..Default::default()
     });
@@ -459,11 +457,9 @@ fn content_padding_and_trailers_stay_under_the_longest_datagram_seen() {
     assert_eq!(padding.extra(450), Some(18));
     assert_eq!(padding.extra(1000), Some(0));
     assert!((30..=40).contains(&padding.extra(100).unwrap()));
-    assert_eq!(keepalives.load(Ordering::Relaxed), 0);
     assert!(padding.extra(0).unwrap() >= 30);
-    assert_eq!(keepalives.load(Ordering::Relaxed), 1);
 
-    let (trailers, _) = shaped(AmneziaFields {
+    let trailers = shaped(AmneziaFields {
         s: [None, None, None, Some(8)],
         random_trailers: true,
         ..Default::default()
@@ -475,7 +471,7 @@ fn content_padding_and_trailers_stay_under_the_longest_datagram_seen() {
     assert!((0..100).any(|_| trailers.extra(400).unwrap() > 500));
 
     let plain = wire(&everything(), CLIENT, SERVER);
-    assert!(plain.shape(0, Arc::new(AtomicU64::new(0))).is_none());
+    assert!(plain.shape(0).is_none());
 }
 
 #[test]
@@ -487,9 +483,7 @@ fn a_padded_keepalive_is_a_keepalive_and_content_padding_is_dropped() {
     let mut client = End::new(&parameters, CLIENT, SERVER);
     let mut server = End::new(&parameters, SERVER, CLIENT);
     for end in [&mut client, &mut server] {
-        let keepalives = Arc::new(AtomicU64::new(0));
-        end.tunnel
-            .set_transport_shape(end.wire.shape(0, keepalives).unwrap());
+        end.tunnel.set_transport_shape(end.wire.shape(0).unwrap());
     }
     let initiation: Packet = client
         .tunnel

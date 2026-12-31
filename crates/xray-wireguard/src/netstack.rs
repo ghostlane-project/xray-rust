@@ -67,13 +67,11 @@ impl Netstack {
         let (outgoing_tx, outgoing) = mpsc::channel(IP_PACKET_QUEUE);
         let (incoming, incoming_rx) = mpsc::channel(IP_PACKET_QUEUE);
         let stack = stack::Stack::new(&addresses, mtu, limits, stack::Egress::Tunnel(outgoing_tx));
-        let runner = stack::Runner::<Bytes>::new(stack.clone(), incoming_rx);
+        let runner = stack::Runner::new(stack.clone(), stack::Packets::new(incoming_rx));
         let (finished, done) = watch::channel(false);
         let task_stop = stop.clone();
         tokio::spawn(async move {
-            if let Some(stopped) = runner.run(task_stop.clone()).await {
-                stopped.into_incoming();
-            }
+            drop(runner.run(task_stop.clone()).await);
             task_stop.close();
             finished.send_replace(true);
         });

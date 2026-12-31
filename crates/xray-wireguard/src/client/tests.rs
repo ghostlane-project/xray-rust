@@ -1,10 +1,9 @@
 use super::*;
-use gotatun::packet::Packet;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-// Real segments through the channels the engine uses, without relying on a
+// Real segments through the stack's channels, without relying on a
 // proxy server's FIN/RST translation.
 #[tokio::test]
 async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
@@ -16,9 +15,10 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
             &["10.44.0.2".parse().unwrap()],
             1420,
             FlowLimits::MOBILE,
-            stack::Egress::Engine(out),
+            stack::Egress::Tunnel(out),
         );
-        let task = tokio::spawn(Runner::new(stack.clone(), input).run(stop.clone()));
+        let runner = stack::Runner::new(stack.clone(), stack::Packets::new(input));
+        let task = tokio::spawn(runner.run(stop.clone()));
         let slots = Arc::new(Semaphore::new(1));
         let mut stream = TcpStream(
             stack
@@ -29,8 +29,7 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
                 )
                 .unwrap(),
         );
-        let syn = packets.recv().await.unwrap();
-        let bytes = syn.into_bytes();
+        let bytes = packets.recv().await.unwrap();
         let ip = Ipv4Packet::new_checked(&bytes[..]).unwrap();
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
         let ack = tcp.seq_number() + 1;
@@ -82,7 +81,7 @@ fn reply_packet(
     syn: bool,
     rst: bool,
     payload: &[u8],
-) -> Packet<gotatun::packet::Ip> {
+) -> Bytes {
     let mut bytes = bytes::BytesMut::zeroed(40 + payload.len());
     let mut ip = Ipv4Packet::new_unchecked(&mut bytes[..]);
     ip.set_version(4);
@@ -107,98 +106,7 @@ fn reply_packet(
     tcp.set_window_len(65535);
     tcp.payload_mut().copy_from_slice(payload);
     tcp.fill_checksum(&source, &dest);
-    Packet::from_bytes(bytes).try_into_ip().unwrap()
-}
-
-#[tokio::test]
-async fn idle_carrier_receive_follows_rebind_and_releases_old_sockets() {
-    use crate::io::Factory;
-    use gotatun::{
-        packet::PacketBufPool,
-        udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams},
-    };
-    use std::future::Future;
-    use tokio::{net::UdpSocket, time::timeout};
-    timeout(Duration::from_secs(10), async {
-        for ip in ["127.0.0.1", "::1"] {
-            let remote = UdpSocket::bind((ip, 0)).await.unwrap();
-            let mut factory = Factory {
-                ipv4: true,
-                ipv6: true,
-                protector: None,
-                protection_failed: Arc::new(AtomicBool::new(false)),
-                stop: Stop::new(),
-                carrier: watch::channel(None).0,
-                masks: None,
-                reserved: None,
-                amnezia: None,
-                outgoing: Arc::default(),
-            };
-            let (send, mut receive) = factory
-                .bind(&UdpTransportFactoryParams {
-                    addr: None,
-                    port: 0,
-                    #[cfg(target_os = "linux")]
-                    fwmark: None,
-                })
-                .await
-                .unwrap();
-            let old = Arc::downgrade(factory.carrier.borrow().as_ref().unwrap());
-            let mut bytes = [0; 32];
-            send.send_to(
-                Packet::from_bytes(bytes::BytesMut::from(&b"old request"[..])),
-                remote.local_addr().unwrap(),
-            )
-            .await
-            .unwrap();
-            let (_, old_address) = remote.recv_from(&mut bytes).await.unwrap();
-            let mut pool = PacketBufPool::new(1);
-            let mut pending = Box::pin(receive.recv_from(&mut pool));
-            std::future::poll_fn(|cx| {
-                assert!(
-                    pending.as_mut().poll(cx).is_pending(),
-                    "no old socket traffic"
-                );
-                Poll::Ready(())
-            })
-            .await;
-            factory.rebind().await.unwrap();
-            send.send_to(
-                Packet::from_bytes(bytes::BytesMut::from(&b"new socket"[..])),
-                remote.local_addr().unwrap(),
-            )
-            .await
-            .unwrap();
-            let mut bytes = [0; 32];
-            let (n, address) = remote.recv_from(&mut bytes).await.unwrap();
-            assert_eq!(&bytes[..n], b"new socket");
-            remote
-                .send_to(b"reply on new socket", address)
-                .await
-                .unwrap();
-            let (packet, _) = pending.await.unwrap();
-            // Bytes 1..3 of each datagram received are cleared, as
-            // Xray-core's bind clears WireGuard's reserved bytes.
-            assert_eq!(&packet[..], b"r\0\0\0y on new socket");
-            remote
-                .send_to(b"delayed old reply", old_address)
-                .await
-                .unwrap();
-            let (packet, _) = receive.recv_from(&mut pool).await.unwrap();
-            assert_eq!(&packet[..], b"d\0\0\0yed old reply");
-            assert!(
-                timeout(Duration::from_millis(3200), receive.recv_from(&mut pool))
-                    .await
-                    .is_err()
-            );
-            assert!(
-                old.upgrade().is_none(),
-                "retired socket set must expire even without traffic"
-            );
-        }
-    })
-    .await
-    .expect("idle receive must wake on carrier replacement");
+    bytes.freeze()
 }
 
 /// A client whose stack is served, but whose packets go to the caller, who
@@ -207,15 +115,15 @@ fn bare_client(
     limits: FlowLimits,
 ) -> (
     Client,
-    mpsc::Receiver<Packet<gotatun::packet::Ip>>,
-    mpsc::Sender<Packet<gotatun::packet::Ip>>,
-    Runner,
+    mpsc::Receiver<Bytes>,
+    mpsc::Sender<Bytes>,
+    stack::Runner<stack::Packets>,
 ) {
     let addresses = vec!["10.44.0.2".parse().unwrap()];
     let (out, packets) = mpsc::channel(IP_PACKET_QUEUE);
     let (incoming, input) = mpsc::channel(IP_PACKET_QUEUE);
-    let stack = stack::Stack::new(&addresses, 1420, limits, stack::Egress::Engine(out));
-    let runner = Runner::new(stack.clone(), input);
+    let stack = stack::Stack::new(&addresses, 1420, limits, stack::Egress::Tunnel(out));
+    let runner = stack::Runner::new(stack.clone(), stack::Packets::new(input));
     let flows = Flows::new(
         addresses,
         1420,
@@ -238,7 +146,7 @@ fn limited_client(limits: FlowLimits) -> Client {
     tokio::spawn(runner.run(client.0.flows.stop.clone()));
     tokio::spawn(async move {
         while let Some(packet) = packets.recv().await {
-            let bytes = packet.into_bytes();
+            let bytes = packet;
             let ip = Ipv4Packet::new_checked(&bytes[..]).unwrap();
             let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
             if tcp.syn() {
@@ -271,25 +179,18 @@ async fn a_udp_flow_past_the_limit_is_busy_until_one_closes() {
 
 #[tokio::test(start_paused = true)]
 async fn pending_rebind_keeps_stack_and_shutdown_responsive() {
-    for stop_device in [false, true] {
-        let (client, _packets, _incoming, stack) = bare_client(FlowLimits::MOBILE);
+    for line_ends in [false, true] {
+        let (client, _packets, incoming, stack) = bare_client(FlowLimits::MOBILE);
         let flows = &client.0.flows;
-        let (device_done, device) = oneshot::channel::<()>();
         let (started, mut attempts) = mpsc::unbounded_channel();
         let stop = flows.stop.clone();
         let requests = client.0.rebind.clone();
-        let actor = run_client(
-            stack,
-            async { device.await.unwrap() },
-            &stop,
-            &requests,
-            || async {
-                let (finish, wait) = oneshot::channel();
-                started.send(finish).unwrap();
-                wait.await.unwrap();
-                Ok(())
-            },
-        );
+        let actor = run_client(stack, &stop, &requests, || async {
+            let (finish, wait) = oneshot::channel();
+            started.send(finish).unwrap();
+            wait.await.unwrap();
+            Ok(())
+        });
         tokio::pin!(actor);
         let poll_actor = |actor: Pin<&mut _>| {
             assert!(
@@ -318,8 +219,8 @@ async fn pending_rebind_keeps_stack_and_shutdown_responsive() {
         assert!(client.rebind());
         poll_actor(actor.as_mut());
         let unfinished = attempts.try_recv().unwrap();
-        if stop_device {
-            device_done.send(()).unwrap();
+        if line_ends {
+            drop(incoming);
         } else {
             drop(client);
         }

@@ -1,6 +1,8 @@
-use crate::amnezia::{timer_params, Wire};
-use crate::{io as transport, stack};
-use crate::{Config, FlowLimits};
+use crate::{
+    carrier::{Carrier, Masks},
+    line::{In, Line, Out},
+    stack, Config, FlowLimits,
+};
 use bytes::Bytes;
 use std::{
     fmt,
@@ -10,14 +12,14 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{watch, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use xray_transport::{SocketProtector, TransportStream};
 
@@ -37,12 +39,12 @@ pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const TCP_SLOT_WAIT: Duration = Duration::from_secs(3);
 const _: () = assert!(TCP_SLOT_WAIT.as_millis() < OPEN_TIMEOUT.as_millis());
 /// How long a stopping client gives its TCP flows' resets at most, from the
-/// stop to the last of them on the carrier, before the device stops. Reading
-/// the sessions and encrypting and sending one RST per flow takes well under
-/// a millisecond for 64 flows on a laptop; the rest is room for a slow phone
-/// and a busy runtime. It is short beside the seconds a mobile platform
-/// gives a tunnel to stop, and nothing in it waits for the network: a reset
-/// that is not out by then is dropped.
+/// stop to the last of them on the carrier, before its sockets close. Sealing
+/// and sending one RST per flow takes well under a millisecond for 64 flows
+/// on a laptop; the rest is room for a slow phone and a busy runtime. It is
+/// short beside the seconds a mobile platform gives a tunnel to stop, and
+/// nothing in it waits for the network: a reset that is not out by then is
+/// dropped.
 pub(crate) const RESET_GRACE: Duration = Duration::from_millis(250);
 /// A session older than this may expire before its resets are encrypted, and
 /// a packet with no session starts a handshake: WireGuard's keys are good for
@@ -147,30 +149,23 @@ struct RebindRequest {
     wake: Notify,
 }
 
-/// A stack whose packets go through WireGuard's engine.
-type Runner = stack::Runner<gotatun::packet::Packet<gotatun::packet::Ip>>;
-
-/// Runs the stack and the device until either fails or the client is
-/// stopped. A stop hands the stack back, to reset its flows while the device
-/// still runs.
-async fn run_client<F: Future<Output = io::Result<()>>>(
-    stack: Runner,
-    device: impl Future<Output = ()>,
+/// Runs the stack until it fails or the client is stopped. A stop hands the
+/// stack back, to reset its flows while the line still has its sockets.
+async fn run_client<S: stack::Source, F: Future<Output = Result<(), Error>>>(
+    stack: stack::Runner<S>,
     stop: &Stop,
     requests: &RebindRequest,
     rebind: impl Fn() -> F,
-) -> Option<Runner> {
+) -> Option<stack::Runner<S>> {
     let mut stack_task = Box::pin(stack.run(stop.clone()));
-    tokio::pin!(device);
     // `None` until the stack ends; it hands itself back only on the stop,
     // which it may see before this loop does.
     let ended = loop {
         tokio::select! { biased;
             _ = stop.cancelled() => break None,
             stack = &mut stack_task => break Some(stack),
-            _ = &mut device => break Some(None),
             // Opening a masked carrier can wait on the network. Keep polling
-            // the same stack and device until the replacement finishes.
+            // the same stack until the replacement finishes.
             result = async {
                 requests.wake.notified().await;
                 requests.pending.store(false, Ordering::Release);
@@ -186,67 +181,21 @@ async fn run_client<F: Future<Output = io::Result<()>>>(
     }
 }
 
-/// The peers' allowed IPs, by public key: where cryptokey routing sends an
-/// inner packet.
-type PeerRoutes = Vec<([u8; 32], Vec<xray_proxy::wireguard::AllowedIp>)>;
-
-/// Whether the peer that cryptokey routing picks for `ip`, the one with the
-/// longest prefix that holds it, is among `live`.
-fn routed_to_live_peer(routes: &PeerRoutes, live: &[[u8; 32]], ip: IpAddr) -> bool {
-    routes
-        .iter()
-        .flat_map(|(key, allowed)| {
-            allowed
-                .iter()
-                .filter(move |prefix| prefix.contains(ip))
-                .map(move |prefix| (prefix.prefix_length(), key))
-        })
-        .max_by_key(|(length, _)| *length)
-        .is_some_and(|(_, key)| live.contains(key))
-}
-
-/// Resets the TCP flows of a stopping client through the device, which still
-/// runs: one RST each to a peer it has a session with, encrypted and sent
-/// within [`RESET_GRACE`] of the stop. A peer without a session gets none, as
-/// a packet to it would start a handshake. WireGuard has no close of its
-/// own, and without this the remote end of each flow learns nothing.
-///
-/// The resets queue behind what the stack and the device already hold, so
-/// the wait is for the device's whole outgoing path to be empty: the stack
-/// goes, which closes its channel, and the wait ends once every packet the
-/// device took has left as a datagram, or at the deadline.
-async fn reset_flows<T: gotatun::device::DeviceTransports>(
-    mut stack: Runner,
-    device: &gotatun::device::Device<T>,
-    routes: &PeerRoutes,
-    session_age: Duration,
-    outgoing: &transport::Outgoing,
-) {
+/// Resets the TCP flows of a stopping client: one RST each to a peer it has a
+/// session with, sealed and sent within [`RESET_GRACE`] of the stop. A peer
+/// without a session gets none, as a packet to it would start a handshake.
+/// WireGuard has no close of its own, and without this the remote end of each
+/// flow learns nothing.
+async fn reset_flows(mut stack: stack::Runner<In>, line: &Line, session_age: Duration) {
     let deadline = tokio::time::Instant::now() + RESET_GRACE;
-    let Ok(peers) =
-        tokio::time::timeout_at(deadline, device.read(async |device| device.peers().await)).await
-    else {
-        return;
-    };
-    let live: Vec<[u8; 32]> = peers
-        .iter()
-        .filter(|peer| {
-            peer.stats
-                .last_handshake
-                .is_some_and(|age| age < session_age)
-        })
-        .map(|peer| *peer.peer.public_key.as_bytes())
-        .collect();
-    if live.is_empty() {
-        return;
-    }
     let resets = stack
-        .reset_flows(|ip| routed_to_live_peer(routes, &live, ip), deadline)
+        .reset_flows(|ip| line.has_session(ip, session_age), deadline)
         .await;
-    // The stack holds the only sender of its channel to the device.
-    let _incoming = stack.into_incoming();
+    drop(stack);
     if resets != 0 {
-        let _ = tokio::time::timeout_at(deadline, outgoing.flushed()).await;
+        if let Some(sockets) = line.carrier.sockets() {
+            let _ = tokio::time::timeout_at(deadline, sockets.finish()).await;
+        }
     }
 }
 
@@ -302,120 +251,35 @@ impl Client {
         // `stop` for as long as the flows' resets take.
         let stop = Stop::new();
         let wire = Stop::new();
-        let outgoing = Arc::new(transport::Outgoing::default());
         // If creation is cancelled or fails, every injected I/O boundary is cancelled.
         let mut guard = StartGuard(Some(stop.clone()), Some(wire.clone()));
-        let (to_engine, ip_rx) = mpsc::channel(IP_PACKET_QUEUE);
-        let (ip_tx, from_engine) = mpsc::channel(IP_PACKET_QUEUE);
+        let carrier = Carrier {
+            ipv4: config.peers.iter().any(|p| p.endpoint.is_ipv4()),
+            ipv6: config.peers.iter().any(|p| p.endpoint.is_ipv6()),
+            protector,
+            masks: masks.map(|config_masks| Masks {
+                config: config_masks,
+                peer: config.peers[0].endpoint,
+            }),
+            stop: wire.clone(),
+            current: Mutex::default(),
+        };
+        let line = Line::new(&config, carrier)?;
+        line.open().await.map_err(|error| match error {
+            Error::SocketProtection => error,
+            _ => Error::Connect,
+        })?;
         let stack = stack::Stack::new(
             &config.addresses,
             config.mtu,
             limits,
-            stack::Egress::Engine(to_engine),
+            stack::Egress::Line(Box::new(Out::new(line.clone()))),
         );
-        let runner = Runner::new(stack.clone(), from_engine);
-        let protection_failed = Arc::new(AtomicBool::new(false));
-        let amnezia = config.amnezia.clone().map(|parameters| {
-            let secret = x25519_dalek::StaticSecret::from(*config.secret_key.expose_bytes());
-            Arc::new(Wire::new(
-                parameters,
-                x25519_dalek::PublicKey::from(&secret).as_bytes(),
-                config
-                    .peers
-                    .iter()
-                    .map(|peer| *peer.public_key.expose_bytes()),
-            ))
-        });
-        let peers = config.peers.iter().enumerate().map(|(index, settings)| {
-            let mut peer = gotatun::device::Peer::new(x25519_dalek::PublicKey::from(
-                *settings.public_key.expose_bytes(),
-            ))
-            .with_endpoint(settings.endpoint)
-            .with_allowed_ips(settings.allowed_ips.iter().map(|p| {
-                format!("{}/{}", p.network(), p.prefix_length())
-                    .parse()
-                    .expect("validated prefix")
-            }));
-            peer.preshared_key = settings
-                .preshared_key
-                .as_ref()
-                .map(|key| gotatun::PresharedKey::new(key.expose_bytes()));
-            peer.keepalive = (settings.keepalive != 0).then_some(settings.keepalive);
-            peer.danger_timer_params = timer_params(
-                config.amnezia.as_ref(),
-                (settings.keepalive_max > settings.keepalive)
-                    .then_some((settings.keepalive, settings.keepalive_max)),
-            );
-            peer.transport_shape = amnezia
-                .as_ref()
-                .and_then(|wire| wire.shape(index, outgoing.keepalives.clone()));
-            peer
-        });
-        let carrier = transport::Factory {
-            ipv4: config.peers.iter().any(|p| p.endpoint.is_ipv4()),
-            ipv6: config.peers.iter().any(|p| p.endpoint.is_ipv6()),
-            protector,
-            stop: wire.clone(),
-            protection_failed: protection_failed.clone(),
-            carrier: watch::channel(None).0,
-            masks: masks.map(|config_masks| transport::Masks {
-                config: config_masks,
-                peer: config.peers[0].endpoint,
-            }),
-            reserved: config.reserved,
-            amnezia: amnezia.clone(),
-            outgoing: outgoing.clone(),
-        };
-        let mut device_limits = gotatun::device::DeviceLimits::mobile();
-        // Keep queue storage bounded while allowing larger batches to cross
-        // the TCP/encryption boundary without waking the actor for each 8 KiB.
-        // 248 data reservations cover five sixteen-packet engine queues, both
-        // 32-packet inner queues, one IP batch, the handshake backlog and I/O.
-        device_limits.packet_reservations = 256;
-        device_limits.io_queue_packets = 16;
-        // Let one peer retain all 16 SYNs, while reserving an equal share for
-        // every configured peer. An unreachable peer must not consume the
-        // entire global handshake backlog and starve healthy peers' first UDP.
-        device_limits.pending_packets_per_peer = device_limits.pending_packets / config.peers.len();
-        let mut device = gotatun::device::DeviceBuilder::new()
-            .with_limits(device_limits)
-            .with_private_key(x25519_dalek::StaticSecret::from(
-                *config.secret_key.expose_bytes(),
-            ))
-            .with_peers(peers)
-            .with_udp(carrier.clone())
-            .with_ip_pair(
-                transport::IpTx {
-                    tx: ip_tx,
-                    stop: wire.clone(),
-                },
-                transport::IpRx {
-                    batch: Vec::with_capacity(IP_PACKET_QUEUE),
-                    rx: ip_rx,
-                    mtu: config.mtu,
-                    stop: wire.clone(),
-                    wake: Arc::default(),
-                    outgoing: outgoing.clone(),
-                },
-            )
-            .build()
-            .await
-            .map_err(|_| {
-                if protection_failed.load(Ordering::Acquire) {
-                    Error::SocketProtection
-                } else {
-                    Error::Connect
-                }
-            })?;
+        let runner = stack::Runner::new(stack.clone(), In::new(line.clone(), limits.reads()));
         let (finished, done) = watch::channel(false);
         let task_stop = stop.clone();
         let rebind = Arc::new(RebindRequest::default());
         let rebind_request = rebind.clone();
-        let peer_routes: PeerRoutes = config
-            .peers
-            .iter()
-            .map(|peer| (*peer.public_key.expose_bytes(), peer.allowed_ips.clone()))
-            .collect();
         let task_stack = stack.clone();
         // Resets go only where the server still takes the session.
         let session_age = config
@@ -428,17 +292,16 @@ impl Client {
             });
         tokio::spawn(async move {
             let rebind = || async {
-                carrier.rebind().await?;
+                line.open().await?;
                 task_stack.way_changed();
                 Ok(())
             };
-            let stopped =
-                run_client(runner, device.wait(), &task_stop, &rebind_request, rebind).await;
+            let stopped = run_client(runner, &task_stop, &rebind_request, rebind).await;
             if let Some(stack) = stopped {
-                reset_flows(stack, &device, &peer_routes, session_age, &outgoing).await;
+                reset_flows(stack, &line, session_age).await;
             }
             wire.close();
-            device.stop().await;
+            line.carrier.close();
             finished.send_replace(true);
         });
         // Drop must no longer cancel after the owner has taken responsibility.
@@ -766,28 +629,6 @@ mod tests;
 #[cfg(test)]
 mod stop_tests {
     use super::*;
-    #[test]
-    fn resets_go_only_where_cryptokey_routing_finds_a_live_peer() {
-        let routes: PeerRoutes = vec![
-            ([1; 32], vec!["0.0.0.0/0".parse().unwrap()]),
-            ([2; 32], vec!["10.0.0.0/8".parse().unwrap()]),
-            ([3; 32], vec!["fd00::/8".parse().unwrap()]),
-        ];
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        // The longest prefix decides, whether or not a broader peer is live.
-        assert!(!routed_to_live_peer(&routes, &[[1; 32]], ip("10.1.2.3")));
-        assert!(routed_to_live_peer(&routes, &[[1; 32]], ip("192.0.2.1")));
-        assert!(routed_to_live_peer(&routes, &[[2; 32]], ip("10.1.2.3")));
-        assert!(!routed_to_live_peer(&routes, &[[2; 32]], ip("192.0.2.1")));
-        // No peer holds the address, or none is live.
-        assert!(!routed_to_live_peer(
-            &routes,
-            &[[1; 32], [2; 32]],
-            ip("2001:db8::1")
-        ));
-        assert!(!routed_to_live_peer(&routes, &[], ip("fd00::1")));
-        assert!(routed_to_live_peer(&routes, &[[3; 32]], ip("fd00::1")));
-    }
     #[tokio::test]
     async fn close_wakes_all_live_waiters_and_is_sticky_for_late_waiters() {
         tokio::time::timeout(Duration::from_secs(2), async {

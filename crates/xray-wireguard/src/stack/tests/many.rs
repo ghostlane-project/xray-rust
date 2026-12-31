@@ -74,15 +74,16 @@ impl Drop for World {
     }
 }
 
-type Packets = mpsc::Receiver<Bytes>;
+type FromStack = mpsc::Receiver<Bytes>;
 type ToStack = mpsc::Sender<Bytes>;
+type Bare = (Arc<Stack>, Runner<Packets>, FromStack, ToStack);
 
-fn stack(address: &str, limits: FlowLimits) -> (Arc<Stack>, Runner<Bytes>, Packets, ToStack) {
+fn stack(address: &str, limits: FlowLimits) -> Bare {
     let (out, packets) = mpsc::channel(IP_PACKET_QUEUE);
     let (to_stack, incoming) = mpsc::channel(IP_PACKET_QUEUE);
     let address = address.parse().unwrap();
     let stack = Stack::new(&[address], MTU, limits, Egress::Tunnel(out));
-    let runner = Runner::new(Arc::clone(&stack), incoming);
+    let runner = Runner::new(Arc::clone(&stack), Packets::new(incoming));
     (stack, runner, packets, to_stack)
 }
 
@@ -90,8 +91,8 @@ fn stack(address: &str, limits: FlowLimits) -> (Arc<Stack>, Runner<Bytes>, Packe
 /// segment opens the connection at the far end too.
 async fn join(
     far: Arc<Stack>,
-    (mut from_near, to_far): (Packets, ToStack),
-    (mut from_far, to_near): (Packets, ToStack),
+    (mut from_near, to_far): (FromStack, ToStack),
+    (mut from_far, to_near): (FromStack, ToStack),
     delay: Duration,
     sent: Arc<AtomicU64>,
 ) {
@@ -559,7 +560,8 @@ async fn flows_take_turns_at_a_narrow_way_out() {
     let address: IpAddr = NEAR.parse().unwrap();
     let near = Stack::new(&[address], MTU, FlowLimits::DESKTOP, Egress::Tunnel(out));
     let stop = Stop::new();
-    tokio::spawn(Runner::<Bytes>::new(Arc::clone(&near), incoming).run(stop.clone()));
+    let runner = Runner::new(Arc::clone(&near), Packets::new(incoming));
+    tokio::spawn(runner.run(stop.clone()));
     let places = Arc::new(Semaphore::new(4));
     let place = || Arc::clone(&places).try_acquire_owned().unwrap();
     let far = |port| SocketAddr::new(FAR.parse().unwrap(), port);

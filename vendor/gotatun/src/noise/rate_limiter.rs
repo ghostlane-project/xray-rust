@@ -140,14 +140,16 @@ impl RateLimiter {
         b2s_mac_24(&self.nonce_key, &ctr.to_le_bytes())
     }
 
+    /// Count handshakes of no more than `sources` IPs at a time; any further one is under load
+    /// from its first.
+    pub fn set_source_limit(&mut self, sources: usize) {
+        self.source_limit = sources;
+    }
+
     /// Increment the per-source-IP handshake counter and return whether it exceeds `self.limit`.
     ///
     /// Counters are cleared every `RESET_PERIOD` by [`try_reset_count`](Self::try_reset_count),
     /// so each IP is independently allowed `limit` handshakes per period.
-    #[cfg(feature = "device")]
-    pub(crate) fn set_source_limit(&mut self, sources: usize) {
-        self.source_limit = sources;
-    }
     fn is_under_load(&self, src_addr: IpAddr) -> bool {
         let mut ip_counts = self.ip_counts.lock();
         if ip_counts.counts.len() >= self.source_limit && !ip_counts.counts.contains_key(&src_addr)

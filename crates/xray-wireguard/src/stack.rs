@@ -14,10 +14,10 @@ mod sent;
 mod tcp;
 
 use crate::client::{Error, Stop, UdpSendOutcome, IP_PACKET_QUEUE, PACKET_QUEUE};
+use crate::line::Out;
 use crate::FlowLimits;
 use bytes::{Bytes, BytesMut};
 use ghostlane_atomic64::AtomicU64;
-use gotatun::packet::{Ip, Packet};
 use memory::{Holding, Memory};
 use packet::{Content, Ends, Header, Segment, Written};
 use sent::Time;
@@ -43,8 +43,6 @@ use tokio::{
     time::Instant,
 };
 
-/// Packets taken in at a time. Those of one flow are acknowledged together.
-const BATCH: usize = 64;
 /// Packets one flow sends before another has its turn.
 const TURN: usize = 64;
 /// Segments for nobody that wait to be refused.
@@ -64,68 +62,115 @@ const BEGINNING: Time = 1_000_000;
 const FIRST_PORT: u16 = 32_768;
 const PORT_STEP: u16 = 8;
 
-/// An IP packet as it crosses the stack's channel: WireGuard's engine has its
-/// own type, a CONNECT-IP tunnel plain bytes.
-pub(crate) trait IpPacket: Send + 'static {
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R;
+/// Where a stack's packets come from.
+pub(crate) trait Source: Send + 'static {
+    /// Waits until some have come; `false` if no more will. A wait that is
+    /// given up loses none.
+    fn wait(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// Hands over those that came. The ones of one flow are acknowledged
+    /// together.
+    fn each(&mut self, take: impl FnMut(&[u8]));
+
+    /// Whether more had come than were read: this end is what is slow.
+    fn is_behind(&self) -> bool;
 }
-impl IpPacket for Packet<Ip> {
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self.into_bytes())
+
+/// Packets that come through a channel.
+pub(crate) struct Packets {
+    incoming: mpsc::Receiver<Bytes>,
+    batch: Vec<Bytes>,
+}
+
+impl Packets {
+    pub(crate) fn new(incoming: mpsc::Receiver<Bytes>) -> Self {
+        Self {
+            incoming,
+            batch: Vec::with_capacity(IP_PACKET_QUEUE),
+        }
     }
 }
-impl IpPacket for Bytes {
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self)
+
+impl Source for Packets {
+    async fn wait(&mut self) -> bool {
+        let count = self.incoming.recv_many(&mut self.batch, IP_PACKET_QUEUE);
+        count.await != 0
+    }
+
+    fn each(&mut self, mut take: impl FnMut(&[u8])) {
+        for packet in self.batch.drain(..) {
+            take(&packet);
+        }
+    }
+
+    fn is_behind(&self) -> bool {
+        self.incoming.len() >= IP_PACKET_QUEUE / 2
     }
 }
 
 /// Where the stack's packets go.
 #[derive(Debug)]
 pub(crate) enum Egress {
-    Engine(mpsc::Sender<Packet<Ip>>),
+    /// To WireGuard's peers.
+    Line(Box<Out>),
+    /// Into a tunnel that takes them as they are.
     Tunnel(mpsc::Sender<Bytes>),
 }
 
 impl Egress {
     fn room(&self) -> usize {
         match self {
-            Self::Engine(packets) => packets.capacity(),
+            Self::Line(out) => out.room(),
             Self::Tunnel(packets) => packets.capacity(),
         }
     }
 
     fn is_closed(&self) -> bool {
         match self {
-            Self::Engine(packets) => packets.is_closed(),
+            Self::Line(out) => out.is_closed(),
             Self::Tunnel(packets) => packets.is_closed(),
         }
     }
 
     fn send(&mut self, size: usize, write: impl FnOnce(&mut [u8])) {
-        let mut bytes = BytesMut::zeroed(size);
-        write(&mut bytes);
-        // The room was asked for, and nobody else sends.
         match self {
-            Self::Engine(packets) => {
-                if let Ok(packet) = Packet::from_bytes(bytes).try_into_ip() {
-                    let _ = packets.try_send(packet);
-                }
-            }
+            Self::Line(out) => out.packet(size, write),
             Self::Tunnel(packets) => {
+                let mut bytes = BytesMut::zeroed(size);
+                write(&mut bytes);
+                // The room was asked for, and nobody else sends.
                 let _ = packets.try_send(bytes.freeze());
             }
         }
     }
 
+    /// Has everything leave that was sent. Whether it has.
+    fn flush(&mut self) -> bool {
+        match self {
+            Self::Line(out) => out.flush(),
+            Self::Tunnel(_) => true,
+        }
+    }
+
     /// Waits until there is room, or nobody takes the packets any more.
     fn wait(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        async fn room<P>(packets: mpsc::Sender<P>) {
-            let _ = packets.reserve().await;
-        }
         match self {
-            Self::Engine(packets) => Box::pin(room(packets.clone())),
-            Self::Tunnel(packets) => Box::pin(room(packets.clone())),
+            Self::Line(out) => out.wait(),
+            Self::Tunnel(packets) => {
+                let packets = packets.clone();
+                Box::pin(async move {
+                    let _ = packets.reserve().await;
+                })
+            }
+        }
+    }
+
+    /// Gives memory back that was not used since this was asked last. Whether
+    /// there is any left.
+    fn rest(&mut self) -> bool {
+        match self {
+            Self::Line(out) => out.rest(),
+            Self::Tunnel(_) => false,
         }
     }
 }
@@ -269,6 +314,8 @@ pub(crate) struct Stack {
     common: Common,
     /// Somebody looks at the spare memory when its time comes.
     reviewed: AtomicBool,
+    /// The way out may hold some.
+    sent: AtomicBool,
     table: Mutex<Table>,
     queue: Mutex<Queue>,
     egress: Mutex<Option<Egress>>,
@@ -302,6 +349,7 @@ impl Stack {
                 behind: AtomicBool::new(false),
             },
             reviewed: AtomicBool::new(false),
+            sent: AtomicBool::new(false),
             table: Mutex::new(Table {
                 port: rand::random::<u16>() | FIRST_PORT,
                 ..Table::default()
@@ -474,7 +522,8 @@ impl Stack {
     /// Lets go of memory kept for the next flow when there is none for a
     /// while.
     fn review_later(&self) {
-        if !self.common.memory.spare.is_empty() && !self.reviewed.swap(true, Ordering::Relaxed) {
+        let any = self.sent.load(Ordering::Relaxed) || !self.common.memory.spare.is_empty();
+        if any && !self.reviewed.swap(true, Ordering::Relaxed) {
             let at = self.now() + REVIEW.as_micros() as Time;
             lock(&self.alarms).insert((at, 0), None);
             self.wake_before(at);
@@ -498,6 +547,11 @@ impl Stack {
             let Some(flow) = flow else {
                 self.reviewed.store(false, Ordering::Relaxed);
                 self.common.memory.spare.review();
+                // Whoever is sending uses it.
+                if let Ok(mut egress) = self.egress.try_lock() {
+                    let left = egress.as_mut().is_some_and(Egress::rest);
+                    self.sent.store(left, Ordering::Relaxed);
+                }
                 self.review_later();
                 continue;
             };
@@ -531,7 +585,34 @@ impl Stack {
         }
     }
 
+    /// Goes on after a wait for room.
+    fn go_on(&self) {
+        self.blocked.store(false, Ordering::SeqCst);
+        if let Some(egress) = &mut *lock(&self.egress) {
+            self.speak(egress);
+        }
+    }
+
     fn speak(&self, egress: &mut Egress) {
+        self.sent.store(true, Ordering::Relaxed);
+        loop {
+            self.speak_in_turn(egress);
+            // What was said goes when nobody has more to say, or when there
+            // is no room for it.
+            let gone = egress.flush();
+            let more = !lock(&self.queue).speakers.is_empty();
+            if !gone || (more && egress.room() == 0) {
+                self.blocked.store(true, Ordering::SeqCst);
+                self.look.notify_one();
+                return;
+            }
+            if !more {
+                return;
+            }
+        }
+    }
+
+    fn speak_in_turn(&self, egress: &mut Egress) {
         while egress.room() != 0 {
             let Some(speaker) = ({
                 let mut queue = lock(&self.queue);
@@ -569,10 +650,6 @@ impl Stack {
                 }
             }
         }
-        if !lock(&self.queue).speakers.is_empty() {
-            self.blocked.store(true, Ordering::SeqCst);
-            self.look.notify_one();
-        }
     }
 
     fn speak_tcp(&self, flow: Arc<TcpFlow>, egress: &mut Egress) {
@@ -594,13 +671,11 @@ impl Stack {
 
     // ----------------------------------------------------------- the way in
 
-    /// Takes a batch of packets: `touched` is a list to work with.
-    fn take<P: IpPacket>(&self, packets: &mut Vec<P>, touched: &mut Vec<Arc<TcpFlow>>) {
+    /// Takes what came: `touched` is a list to work with.
+    fn take(&self, packets: &mut impl Source, touched: &mut Vec<Arc<TcpFlow>>) {
         let now = self.now();
         let mut last = None;
-        for packet in packets.drain(..) {
-            packet.with_bytes(|bytes| self.take_one(bytes, now, &mut last, touched));
-        }
+        packets.each(|packet| self.take_one(packet, now, &mut last, touched));
         drop(last);
         for flow in touched.drain(..) {
             self.after(&flow, flow.lock());
@@ -709,7 +784,9 @@ impl Stack {
             state.connection.way_changed(now);
             self.after(&flow, state);
         }
-        self.pump();
+        // Whoever waited for room did so where it is not needed any more.
+        self.go_on();
+        self.look.notify_one();
     }
 
     /// Ends every flow. The remote end of a TCP connection that `tell` names
@@ -766,16 +843,16 @@ impl Drop for Served {
 }
 
 /// The task of a stack: takes what comes and keeps the time.
-pub(crate) struct Runner<P> {
+pub(crate) struct Runner<S> {
     stack: Served,
-    incoming: mpsc::Receiver<P>,
+    source: S,
 }
 
-impl<P: IpPacket> Runner<P> {
-    pub(crate) fn new(stack: Arc<Stack>, incoming: mpsc::Receiver<P>) -> Self {
+impl<S: Source> Runner<S> {
+    pub(crate) fn new(stack: Arc<Stack>, source: S) -> Self {
         Self {
             stack: Served(stack),
-            incoming,
+            source,
         }
     }
 
@@ -788,7 +865,6 @@ impl<P: IpPacket> Runner<P> {
 
     async fn serve(&mut self, stop: &Stop) -> bool {
         let stack = Arc::clone(&self.stack.0);
-        let mut packets = Vec::with_capacity(BATCH);
         let mut touched = Vec::new();
         let sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(sleep);
@@ -814,21 +890,23 @@ impl<P: IpPacket> Runner<P> {
             if first.is_some_and(|(at, _)| at < next) {
                 continue;
             }
-            if stack.blocked.load(Ordering::SeqCst) && room.is_none() {
+            if !stack.blocked.load(Ordering::SeqCst) {
+                room = None;
+            } else if room.is_none() {
                 room = lock(&stack.egress).as_ref().map(Egress::wait);
             }
             tokio::select! { biased;
                 () = stop.cancelled() => return true,
                 () = async { match &mut room { Some(room) => room.await, None => std::future::pending().await } } => {
                     room = None;
-                    stack.blocked.store(false, Ordering::SeqCst);
+                    stack.go_on();
                 }
-                count = self.incoming.recv_many(&mut packets, BATCH) => {
-                    if count == 0 {
+                more = self.source.wait() => {
+                    if !more {
                         return false;
                     }
-                    stack.common.behind.store(self.incoming.len() >= IP_PACKET_QUEUE / 2, Ordering::Relaxed);
-                    stack.take(&mut packets, &mut touched);
+                    stack.common.behind.store(self.source.is_behind(), Ordering::Relaxed);
+                    stack.take(&mut self.source, &mut touched);
                     stack.review_later();
                     stack.pump();
                     // The applications read before the next batch comes.
@@ -854,10 +932,9 @@ impl<P: IpPacket> Runner<P> {
         *lock(&stack.queue) = Queue::default();
         let told = stack.stop(live);
         loop {
-            stack.blocked.store(false, Ordering::SeqCst);
-            stack.pump();
+            stack.go_on();
             let left = lock(&stack.queue).speakers.len();
-            if left == 0 {
+            if !stack.blocked.load(Ordering::SeqCst) {
                 return told;
             }
             let Some(room) = lock(&stack.egress).as_ref().map(Egress::wait) else {
@@ -869,14 +946,6 @@ impl<P: IpPacket> Runner<P> {
                 return told - left.min(told);
             }
         }
-    }
-
-    /// Gives the stack up but for its receiver of incoming packets, and
-    /// closes its way out. The receiver is to be kept while the device still
-    /// runs: GotaTun ends its outgoing pump with its incoming one when a
-    /// packet finds nowhere to go.
-    pub(crate) fn into_incoming(self) -> mpsc::Receiver<P> {
-        self.incoming
     }
 }
 

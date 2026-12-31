@@ -100,20 +100,20 @@ relay; native per-protocol transports retain their own framing and budgets.
 
 ## Peer routing and isolation
 
-Configuration order is preserved when installing peers in GotaTun's shared
-cryptokey routing table. The most specific matching `allowedIPs` prefix selects
+The peers' prefixes stand in one cryptokey routing table, in the order of the
+configuration. The most specific matching `allowedIPs` prefix selects
 an outbound peer. For identical normalized prefixes, the last configured peer
 owns the prefix, matching the pinned Xray `wireguard-go` insertion behavior.
 For example, a later `198.51.100.99/24` replaces the owner of
 `198.51.100.1/24`, but does not replace another peer's `198.51.100.7/32`.
 IPv4 and IPv6 tables remain distinct.
 
-The same engine table checks the source IP after packet authentication. Only the
+The same table checks the source IP after packet authentication. Only the
 peer that owns that source prefix may inject the packet. A broad/default peer
 cannot impersonate a peer with a more specific prefix, and a replaced equal-prefix
 owner cannot impersonate the new owner. Authorization uses the authenticated key,
-not the outer UDP address. The adapter keeps one engine for all peers so this
-reverse-path check sees every prefix. No separate adapter routing table is used.
+not the outer UDP address. One table serves all peers, so this reverse-path
+check sees every prefix.
 
 An unreachable selected peer does not fall back to a broader peer. Handshake and
 pending-packet budgets stay bounded; other peers can continue while aggregate
@@ -125,7 +125,7 @@ configured endpoint set; network-transition acceptance remains release work.
 
 These are the limits of 0.7. Today's are the
 [flow limits](config-compatibility.md#wireguard-flow-limits) and those of the
-[adapter](v07-wireguard-adapter.md#implemented-bounded-memory-increment).
+[adapter](v07-wireguard-adapter.md#from-the-stack-to-the-socket).
 
 | Per configured WireGuard outbound | Bound |
 | --- | --- |
@@ -140,8 +140,8 @@ These are the limits of 0.7. Today's are the
 | Command channel | 32 commands; send storage reserved before payload copy |
 | Each external IP channel | 8 packets; at most one additional input retained by the stack |
 
-The [engine's separate limits](v07-wireguard-adapter.md#implemented-bounded-memory-increment)
-remain enabled. These are bounds on requested storage and counts, not measured
+The [engine's separate limits](v07-wireguard-adapter.md#the-devices-bounded-memory-patch)
+were enabled as well. These are bounds on requested storage and counts, not measured
 RSS. Runtime metadata, keys, tasks, sockets and allocator overhead are additional.
 
 The UDP limit was raised from 16 to 512 after physical RC testing found that
