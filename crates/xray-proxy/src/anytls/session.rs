@@ -459,12 +459,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 return Poll::Ready(Err(error));
             }
         }
-        for _ in 0..READS_PER_POLL {
-            // The carrier reads into the caller's room, and the frames are
-            // taken apart where they lie.
-            let room = output.initialize_unfilled();
-            let mut read = ReadBuf::new(room);
-            match Pin::new(&mut self.carrier).poll_read(cx, &mut read) {
+        let start = output.filled().len();
+        let mut reads = 0;
+        loop {
+            let read = self.poll_frame(cx, output);
+            if !self.output.is_empty() {
+                // A failure is kept, and told once the data is delivered.
+                let _ = self.poll_send();
+            }
+            let delivered = output.filled().len() > start;
+            match read {
+                Poll::Ready(Ok(())) => {}
+                _ if delivered => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => {
                     if let Some(deadline) = &mut self.synack {
                         if deadline.as_mut().poll(cx).is_ready() {
@@ -476,23 +483,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     }
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(self.carrier_failed(error))),
-                Poll::Ready(Ok(())) => {}
             }
-            let length = read.filled().len();
-            if length == 0 {
-                return Poll::Ready(Err(self.fail(
-                    io::ErrorKind::UnexpectedEof,
-                    "AnyTLS server closed the session",
-                )));
-            }
-            let data = self.take_frames(&mut room[..length]);
-            if !self.output.is_empty() {
-                // A failure is kept, and told once the data is delivered.
-                let _ = self.poll_send();
-            }
-            if data > 0 {
-                output.advance(data);
+            reads += 1;
+            let over = self.ended || self.failure().is_some();
+            if delivered && (over || output.remaining() == 0 || reads >= READS_PER_POLL) {
                 return Poll::Ready(Ok(()));
             }
             if let Some(error) = self.failure() {
@@ -501,9 +495,79 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if self.ended {
                 return Poll::Ready(Ok(()));
             }
+            if reads >= READS_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+    }
+
+    /// Reads the carrier once: a frame's head into its own place, or as much
+    /// of its data as `room` takes, read straight into it. Only the current
+    /// stream's data is left filled there.
+    fn poll_frame(&mut self, cx: &mut Context<'_>, room: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let Some(frame) = &mut self.frame else {
+            let mut read = ReadBuf::new(&mut self.head[self.head_length..]);
+            let result = ready!(Pin::new(&mut self.carrier).poll_read(cx, &mut read));
+            let length = read.filled().len();
+            self.received(result, length)?;
+            self.head_length += length;
+            if self.head_length == HEADER_LEN {
+                self.head_length = 0;
+                let [command, a, b, c, d, high, low] = self.head;
+                let left = usize::from(u16::from_be_bytes([high, low]));
+                self.frame = Some(Frame {
+                    command,
+                    stream: u32::from_be_bytes([a, b, c, d]),
+                    left,
+                });
+                if left == 0 {
+                    self.finish_frame();
+                }
+            }
+            return Poll::Ready(Ok(()));
+        };
+        let wanted = frame.command == CMD_PSH
+            && frame.stream == self.stream
+            && self.attached
+            && !self.ended
+            && self.refused.is_none();
+        let length = frame.left.min(room.remaining());
+        let mut read = ReadBuf::new(room.initialize_unfilled_to(length));
+        let result = ready!(Pin::new(&mut self.carrier).poll_read(cx, &mut read));
+        let data = read.filled();
+        let length = data.len();
+        match frame.command {
+            CMD_ALERT | CMD_SYNACK | CMD_SERVER_SETTINGS => {
+                let room = MAX_MESSAGE.saturating_sub(self.body.len());
+                self.body.extend_from_slice(&data[..length.min(room)]);
+            }
+            CMD_UPDATE_PADDING_SCHEME => self.body.extend_from_slice(data),
+            _ => {}
+        }
+        frame.left -= length;
+        let done = frame.left == 0;
+        self.received(result, length)?;
+        if wanted {
+            room.advance(length);
+            self.synack = None;
+        }
+        if done {
+            self.finish_frame();
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// What a read of the carrier that brought `length` bytes means.
+    fn received(&mut self, result: io::Result<()>, length: usize) -> io::Result<()> {
+        match result {
+            Err(error) => Err(self.carrier_failed(error)),
+            Ok(()) if length == 0 => Err(self.fail(
+                io::ErrorKind::UnexpectedEof,
+                "AnyTLS server closed the session",
+            )),
+            Ok(()) => Ok(()),
+        }
     }
 
     /// Reads what an idle session was sent and answers it. `false` once the
@@ -515,85 +579,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if let Poll::Ready(Err(_)) = self.poll_send() {
                 return false;
             }
-            let mut read = ReadBuf::new(scratch);
-            match Pin::new(&mut self.carrier).poll_read(cx, &mut read) {
+            match self.poll_frame(cx, &mut ReadBuf::new(scratch)) {
                 Poll::Pending => return true,
                 Poll::Ready(Err(_)) => return false,
                 Poll::Ready(Ok(())) => {}
             }
-            let length = read.filled().len();
-            if length == 0 {
-                return false;
-            }
-            self.take_frames(&mut scratch[..length]);
             if self.broken.is_some() {
                 return false;
             }
         }
         cx.waker().wake_by_ref();
         true
-    }
-
-    /// Takes apart what the carrier gave, moving the stream's data to the
-    /// front of `bytes`, and says how long it is.
-    fn take_frames(&mut self, bytes: &mut [u8]) -> usize {
-        let (mut read, mut data) = (0, 0);
-        while read < bytes.len() && self.broken.is_none() {
-            if let Some(frame) = &mut self.frame {
-                let length = frame.left.min(bytes.len() - read);
-                frame.left -= length;
-                let done = frame.left == 0;
-                match frame.command {
-                    CMD_PSH => {
-                        let wanted = frame.stream == self.stream
-                            && self.attached
-                            && !self.ended
-                            && self.refused.is_none();
-                        if wanted {
-                            if data != read {
-                                bytes.copy_within(read..read + length, data);
-                            }
-                            data += length;
-                            self.synack = None;
-                        }
-                    }
-                    CMD_ALERT | CMD_SYNACK | CMD_SERVER_SETTINGS => {
-                        let room = MAX_MESSAGE.saturating_sub(self.body.len());
-                        self.body
-                            .extend_from_slice(&bytes[read..read + length.min(room)]);
-                    }
-                    CMD_UPDATE_PADDING_SCHEME => {
-                        self.body.extend_from_slice(&bytes[read..read + length]);
-                    }
-                    _ => {}
-                }
-                read += length;
-                if done {
-                    self.finish_frame();
-                }
-                continue;
-            }
-            let length = (HEADER_LEN - self.head_length).min(bytes.len() - read);
-            self.head[self.head_length..self.head_length + length]
-                .copy_from_slice(&bytes[read..read + length]);
-            self.head_length += length;
-            read += length;
-            if self.head_length < HEADER_LEN {
-                break;
-            }
-            self.head_length = 0;
-            let [command, a, b, c, d, high, low] = self.head;
-            let left = usize::from(u16::from_be_bytes([high, low]));
-            self.frame = Some(Frame {
-                command,
-                stream: u32::from_be_bytes([a, b, c, d]),
-                left,
-            });
-            if left == 0 {
-                self.finish_frame();
-            }
-        }
-        data
     }
 
     fn finish_frame(&mut self) {

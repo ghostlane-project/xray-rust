@@ -560,17 +560,37 @@ async fn transfer(core: &Core, peer: SocketAddr, download: bool) -> f64 {
     TRANSFER as f64 * 8.0 / seconds / 1e9
 }
 
-/// Each run of a line, and its middle one.
-async fn measure(name: &str, core: &Core, peer: SocketAddr) {
+/// The processor seconds a process has used, from Linux's accounting, in
+/// ticks of 10 ms; zero elsewhere.
+fn processor_seconds(process: u32) -> f64 {
+    let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap_or_default();
+    let fields = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let ticks: u64 = fields
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .filter_map(|field| field.parse::<u64>().ok())
+        .sum();
+    ticks as f64 / 100.0
+}
+
+/// Each run of a line, its middle one, and the processor time the client (with
+/// the two ends of the transfer) and the server spend on a run.
+async fn measure(name: &str, core: &Core, peer: SocketAddr, server: &Server) {
     for (direction, download) in [("download", true), ("upload", false)] {
         let mut runs = Vec::new();
+        let (client, served) = (std::process::id(), server.child.id());
+        let before = (processor_seconds(client), processor_seconds(served));
         for _ in 0..5 {
             runs.push(transfer(core, peer, download).await);
         }
+        let client = (processor_seconds(client) - before.0) / 5.0;
+        let served = (processor_seconds(served) - before.1) / 5.0;
         let all: Vec<String> = runs.iter().map(|run| format!("{run:.2}")).collect();
         runs.sort_by(f64::total_cmp);
         println!(
-            "speed {name} {direction}: median {:.2} Gbit/s (runs {})",
+            "speed {name} {direction}: median {:.2} Gbit/s (runs {}); \
+             processor s/GiB client {client:.2}, server {served:.2}",
             runs[runs.len() / 2],
             all.join(", ")
         );
@@ -591,7 +611,7 @@ async fn speed() {
         ("anytls to mihomo", "anytls", &other),
     ] {
         let mut core = core(protocol, server.address, pinned(&identity)).await;
-        measure(name, &core, peer).await;
+        measure(name, &core, peer, server).await;
         core.stop().await.unwrap();
     }
     peer_task.abort();
