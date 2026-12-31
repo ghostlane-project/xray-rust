@@ -6,7 +6,7 @@
 //! signalling socket, a subscriber peer connection the SFU offers and a
 //! publisher peer connection this end offers, both made again by a rejoin.
 //!
-//! One join is one [`Generation`]. The hello goes out, the server's hello
+//! One join is one `Generation`. The hello goes out, the server's hello
 //! names the ICE servers, the SFU offers the subscriber; the answer is
 //! followed by the slots asked for and, after a pause, by the publisher's
 //! offer. The join stands once the subscriber's media is up. A lost
