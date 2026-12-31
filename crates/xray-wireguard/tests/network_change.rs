@@ -44,6 +44,7 @@ fn config(endpoint: SocketAddr) -> Config {
             endpoint,
             allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
             keepalive: 1,
+            keepalive_max: 0,
         }],
         addresses: vec!["10.44.0.2".parse().unwrap(), "fd44::2".parse().unwrap()],
         mtu: 1420,

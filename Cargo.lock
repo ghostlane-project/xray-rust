@@ -4850,6 +4850,7 @@ dependencies = [
  "base64 0.23.1",
  "blake2 0.11.0",
  "bytes",
+ "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "ghostlane-atomic64",
  "libc",

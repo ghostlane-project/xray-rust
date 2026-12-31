@@ -145,6 +145,7 @@ async fn unavailable_specific_peer_never_falls_back_to_broader_peer_and_budgets_
                     allowed_ips: vec![format!("198.51.100.{}/32", 7 + i).parse().unwrap()],
                     preshared_key: None,
                     keepalive: 0,
+                    keepalive_max: 0,
                 });
             }
             let client = Client::start(

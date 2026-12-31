@@ -194,6 +194,7 @@ impl<T: DeviceTransports> DeviceRead<'_, T> {
                     #[cfg(feature = "daita")]
                     daita_settings: daita,
                     danger_timer_params: Some(p.tunnel.timer_params().clone()),
+                    transport_shape: p.tunnel.transport_shape(),
                 },
                 stats,
             });

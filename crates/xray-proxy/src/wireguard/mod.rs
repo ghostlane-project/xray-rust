@@ -5,8 +5,8 @@ mod keys;
 mod peers;
 
 pub use amnezia::{
-    Amnezia, AmneziaError, AmneziaFields, HeaderRange, MessageKind, Signature, MAX_DATAGRAM,
-    MAX_JUNK_PACKETS, MAX_PADDING,
+    Amnezia, AmneziaError, AmneziaFields, AmneziaTimers, HeaderRange, MessageKind, Signature,
+    HEADER_NONCE, MAX_DATAGRAM, MAX_JUNK_PACKETS, MAX_PADDING,
 };
 pub use keys::{KeyError, KeyMaterial};
 pub use peers::{AllowedIp, PeerRoutes, RouteError, MAX_ALLOWED_IPS, MAX_PEERS};

@@ -20,6 +20,7 @@ fn config(endpoint: SocketAddr) -> Config {
             endpoint,
             allowed_ips: vec!["198.51.100.0/24".parse().unwrap()],
             keepalive: 0,
+            keepalive_max: 0,
         }],
         addresses: vec!["10.44.0.2".parse().unwrap()],
         mtu: 1420,

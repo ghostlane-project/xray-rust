@@ -36,6 +36,16 @@ use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::timers::{TimerName, Timers};
 
 pub use crate::noise::timers::TimerParams;
+
+/// What a tunnel appends to the plaintext of its transport messages in place of
+/// WireGuard's padding to 16 bytes, as AmneziaWG 3 does. The bytes are zeros.
+pub trait TransportShape: Send + Sync + std::fmt::Debug {
+    /// Bytes to append to an inner packet of `len` bytes, 0 for a keepalive;
+    /// `None` pads it to 16 bytes as WireGuard does.
+    fn extra(&self, len: usize) -> Option<usize>;
+    /// A transport message with `len` bytes of plaintext was opened.
+    fn opened(&self, len: usize);
+}
 use crate::packet::{Packet, WgCookieReply, WgData, WgHandshakeInit, WgHandshakeResp, WgKind};
 use crate::tun::MtuWatcher;
 use crate::x25519;
@@ -90,6 +100,7 @@ pub struct Tunn<R: RngCore + Send = StdRng> {
     rate_limiter: Arc<RateLimiter>,
     /// RNG used for handshake retry jitter.
     jitter_rng: R,
+    shape: Option<Arc<dyn TransportShape>>,
 }
 
 impl Tunn<StdRng> {
@@ -148,7 +159,18 @@ impl<R: RngCore + Send> Tunn<R> {
 
             rate_limiter,
             jitter_rng,
+            shape: None,
         }
+    }
+
+    /// Shape the plaintext of transport messages; see [`TransportShape`].
+    pub fn set_transport_shape(&mut self, shape: Arc<dyn TransportShape>) {
+        self.shape = Some(shape);
+    }
+
+    /// The shape given to [`Self::set_transport_shape`].
+    pub fn transport_shape(&self) -> Option<Arc<dyn TransportShape>> {
+        self.shape.clone()
     }
 
     /// Check if the tunnel handshake has expired.
@@ -207,14 +229,10 @@ impl<R: RngCore + Send> Tunn<R> {
     /// clamped to not exceed MTU.
     pub fn handle_outgoing_packet(
         &mut self,
-        mut packet: Packet,
+        packet: Packet,
         tun_mtu: Option<&mut MtuWatcher>,
     ) -> Option<WgKind> {
-        if let Some(tun_mtu) = tun_mtu {
-            packet = pad_to_x16(packet, tun_mtu);
-        }
-
-        match self.encapsulate_with_session(packet) {
+        match self.encapsulate(packet, tun_mtu) {
             Ok(encapsulated_packet) => Some(encapsulated_packet.into()),
             Err(packet) => {
                 // If there is no session, queue the packet for future retry
@@ -230,18 +248,34 @@ impl<R: RngCore + Send> Tunn<R> {
     /// Returns `Err(original_packet)` if there is no active session, or if the active session's
     /// sending counter has reached `REJECT_AFTER_MESSAGES`.
     pub fn encapsulate_with_session(&mut self, packet: Packet) -> Result<Packet<WgData>, Packet> {
+        self.encapsulate(packet, None)
+    }
+
+    fn encapsulate(
+        &mut self,
+        mut packet: Packet,
+        tun_mtu: Option<&mut MtuWatcher>,
+    ) -> Result<Packet<WgData>, Packet> {
         let current = self.current;
         if let Some(ref session) = self.sessions[current % N_SESSIONS] {
             // Send the packet using an established session
-            let packet = session.format_packet_data(packet)?;
+            let keepalive = packet.is_empty();
+            let extra = self.shape.as_ref().and_then(|s| s.extra(packet.len()));
+            if extra.is_none()
+                && let Some(tun_mtu) = tun_mtu
+            {
+                packet = pad_to_x16(packet, tun_mtu);
+            }
+            let packet = session.format_packet_data(packet, extra.unwrap_or(0))?;
             self.timer_tick(TimerName::TimeLastPacketSent);
             // Exclude Keepalive packets from timer update.
-            if !packet.is_keepalive() {
+            if !keepalive {
                 self.timer_tick(TimerName::TimeLastDataPacketSent);
             }
             self.tx_bytes += packet.as_bytes().len();
             Ok(packet)
         } else {
+            // A queued packet is padded when it is sent.
             Err(packet)
         }
     }
@@ -298,8 +332,9 @@ impl<R: RngCore + Send> Tunn<R> {
         let mut p = p.into_bytes();
         p.truncate(0);
 
+        let extra = self.shape.as_ref().and_then(|s| s.extra(0));
         let keepalive_packet = session
-            .format_packet_data(p)
+            .format_packet_data(p, extra.unwrap_or(0))
             .expect("a freshly established session's counter cannot be exhausted");
         // Store new session in next slot
         let slot = self.next_session_slot();
@@ -358,7 +393,14 @@ impl<R: RngCore + Send> Tunn<R> {
     /// Decrypt a data packet, and return a [`TunnResult::WriteToTunnel`] (`Ipv4` or `Ipv6`) if
     /// successful.
     fn handle_data(&mut self, packet: Packet<WgData>) -> Result<TunnResult, WireGuardError> {
-        let decapsulated_packet = self.decapsulate_with_session(packet)?;
+        let mut decapsulated_packet = self.decapsulate_with_session(packet)?;
+        if let Some(shape) = &self.shape {
+            shape.opened(decapsulated_packet.len());
+        }
+        // AmneziaWG pads a keepalive too: no IP packet starts with a zero byte.
+        if decapsulated_packet.first() == Some(&0) {
+            decapsulated_packet.truncate(0);
+        }
 
         if !decapsulated_packet.is_empty() {
             self.timer_tick(TimerName::TimeLastDataPacketReceived);
@@ -418,6 +460,9 @@ impl<R: RngCore + Send> Tunn<R> {
         }
 
         let starting_new_handshake = !self.handshake.is_in_progress();
+        if starting_new_handshake {
+            self.start_attempts();
+        }
 
         let packet = self.handshake.format_handshake_initiation();
         tracing::debug!("Sending handshake_initiation");

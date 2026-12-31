@@ -77,6 +77,7 @@ impl RawPeer {
             endpoint: socket.local_addr().unwrap(),
             allowed_ips: prefixes.iter().map(|p| p.parse().unwrap()).collect(),
             keepalive: 0,
+            keepalive_max: 0,
         };
         let mut peer = Peer::new(PublicKey::from(&StaticSecret::from([0x42; 32])))
             .with_allowed_ips([

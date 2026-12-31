@@ -17,6 +17,7 @@ async fn tcp_reset_is_an_error_after_buffered_bytes_and_releases_flow() {
                 endpoint: "127.0.0.1:51820".parse().unwrap(),
                 allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
                 keepalive: 0,
+                keepalive_max: 0,
             }],
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
