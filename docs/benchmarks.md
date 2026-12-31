@@ -219,6 +219,40 @@ Do not commit to the repository while a `compare` runs: each run records the
 workspace revision and state, and a summary refuses runs whose provenance
 differs ("cannot summarize mixed benchmark provenance").
 
+## WireGuard on loopback against amneziawg-go, 2026-12-31
+
+`scripts/interop/awg-peer/speed.sh`: this core, Xray-core 26.12.22 and
+sing-box 1.14.12, each a SOCKS proxy with a plain WireGuard outbound, against
+amneziawg-go v3.1.20261221 over its userspace netstack, MTU 1420, one TCP
+flow, two runs of 5 s. One x86-64 Linux host with 8 cores that was doing other
+work (load 4 to 7), so the figures compare the engines and are not what a
+device reaches. CPU is seconds per gigabyte moved, user plus kernel.
+
+| | Download, Gbit/s | CPU s/GB | Upload, Gbit/s | CPU s/GB |
+| --- | --- | --- | --- | --- |
+| This core | 0.92, 0.99 | 5.5 + 7.7 | 1.20, 1.20 | 3.4 + 8.1 |
+| Xray-core | 0.71, 0.80 | 5.9 + 10.2 | 1.18, 1.18 | 5.7 + 9.9 |
+| sing-box | 0.92, 0.98 | 10.3 + 8.7 | 0.96, 0.94 | 12.6 + 9.9 |
+
+The peer spent 20 to 24 s/GB sending and 17 to 20 receiving.
+
+What limits this core's WireGuard here:
+
+- The peer spends 1.5 to 1.8 times the CPU this core does for each byte, so
+  these figures are not this core's ceiling.
+- Inside the core, the kernel: 58 to 71 % of its CPU time. The carrier makes
+  one `sendto` or `recvfrom` for each datagram of about 1.4 KB, with no UDP
+  segmentation or receive offload and no `sendmmsg` or `recvmmsg`. Batching
+  there is the next thing to do.
+- The rest is the userspace TCP stack, ChaCha20-Poly1305 and copies. It was
+  not profiled further: the host has no profiler.
+
+AmneziaWG's parameters cost nothing that these runs can tell apart. The
+outbound driven directly (`cargo test --release -p xray-wireguard --test
+amnezia_interop speed -- --ignored --nocapture`) with padding on all four
+messages, ranges of types, junk and signatures moved 0.97 and 0.89 Gbit/s down
+and 1.07 and 1.06 up; plain WireGuard 0.95 and 0.97 down, 1.07 and 1.11 up.
+
 ## Android device protocol comparison, 2026-11-01
 
 The [2026-11-01 OnePlus 15 group](benchmarks/results/2026-11-01-android-oneplus15-protocols/README.md)

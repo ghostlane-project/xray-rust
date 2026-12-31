@@ -3,11 +3,14 @@
 #
 # Plain WireGuard of this core, Xray-core and sing-box against the same peer,
 # each a SOCKS proxy on loopback: Gbit/s down and up through the tunnel, and
-# the CPU seconds the proxy and the peer spent for each gigabyte. With mihomo,
-# then this core and mihomo with AmneziaWG 2.0 and 3.1 parameters.
+# the CPU seconds the proxy (in user and kernel code) and the peer spent for
+# each gigabyte. With mihomo, then this core and mihomo with plain WireGuard and
+# AmneziaWG 2.0 and 3.1 parameters.
 set -eu
 peer=$1 ours=$2 xray=$3 singbox=$4 seconds=${5:-5} mihomo=${6:-}
 version=plain
+# The Go programs take every core, as the core does.
+unset GOMAXPROCS
 work=$(mktemp -d)
 pids=
 stop() {
@@ -22,7 +25,8 @@ client_public_hex=132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f4
 server_public=JhzZzS6TX5wkVYdqgPAqTWeGuKuHfwcidzfKC1d78WE=
 server_secret_hex=$(printf '53%.0s' $(seq 32))
 
-ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
+# User and kernel ticks of a process, all its threads.
+ticks() { awk '{print $14, $15}' "/proc/$1/stat"; }
 hertz=$(getconf CLK_TCK)
 
 run() {
@@ -47,17 +51,18 @@ run() {
 	sleep 1
 	flag=
 	[ "$direction" = upload ] && flag=-upload
-	before_engine=$(ticks "$engine") before_peer=$(ticks "$server")
+	engine_before=$(ticks "$engine") peer_before=$(ticks "$server")
 	if ! speed=$("$peer" -socks "127.0.0.1:$socks" $flag -seconds "$seconds"); then
 		cat "$work/engine.log" >&2
 		exit 1
 	fi
-	awk -v name="$name" -v direction="$direction" -v speed="${speed% Gbit/s}" \
-		-v engine="$(($(ticks "$engine") - before_engine))" -v peer="$(($(ticks "$server") - before_peer))" \
-		-v hertz="$hertz" -v seconds="$seconds" 'BEGIN {
-		gigabytes = speed * seconds / 8
-		printf "%-9s %-8s %6.3f Gbit/s, CPU s/GB: proxy %.2f, peer %.2f\n",
-			name, direction, speed, engine / hertz / gigabytes, peer / hertz / gigabytes
+	echo "$engine_before $(ticks "$engine") $peer_before $(ticks "$server")" |
+		awk -v name="$name" -v direction="$direction" -v speed="${speed% Gbit/s}" \
+			-v hertz="$hertz" -v seconds="$seconds" '{
+		second = hertz * speed * seconds / 8
+		printf "%-9s %-8s %6.3f Gbit/s, CPU s/GB: proxy %.2f user + %.2f kernel, peer %.2f\n",
+			name, direction, speed, ($3 - $1) / second, ($4 - $2) / second,
+			($7 + $8 - $5 - $6) / second
 	}'
 	exec 3>&-
 	stop
