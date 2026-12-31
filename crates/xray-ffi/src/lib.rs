@@ -2,6 +2,8 @@ mod log_callback;
 pub use log_callback::*;
 mod tun_admission;
 pub use tun_admission::*;
+mod tunnel;
+pub use tunnel::{xray_core_serve_tunnel, xray_core_tunnel_traffic};
 mod profile_import;
 pub use profile_import::xray_profile_import_json;
 
@@ -36,8 +38,9 @@ pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
 /// runtime, the TUN path counters and `xray_core_network_changed`. 1.21 is the
 /// first minor that also promises `xray_core_reset_network`,
 /// `xray_core_set_log_callback` and the hosts' own geodata folder, which this
-/// line had under 1.18 and 1.19 before it took those three.
-pub const XRAY_FFI_ABI_MINOR: u32 = 21;
+/// line had under 1.18 and 1.19 before it took those three. 1.22 adds
+/// `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`.
+pub const XRAY_FFI_ABI_MINOR: u32 = 22;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -75,6 +78,8 @@ pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
 pub const XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS: u64 = 1 << 31;
 /// ABI 1.20: `xray_core_network_changed`.
 pub const XRAY_FFI_CAPABILITY_NETWORK_CHANGE: u64 = 1 << 32;
+/// ABI 1.22: `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`.
+pub const XRAY_FFI_CAPABILITY_TUNNEL: u64 = 1 << 33;
 
 pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_GEODATA_SEARCH
@@ -108,7 +113,8 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_TUN_MTU
     | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
     | HANDLE_RUNTIME_WORKER_THREADS
-    | XRAY_FFI_CAPABILITY_NETWORK_CHANGE;
+    | XRAY_FFI_CAPABILITY_NETWORK_CHANGE
+    | XRAY_FFI_CAPABILITY_TUNNEL;
 
 /// A handle's worker threads can be set only where a handle has a runtime of
 /// its own.
@@ -570,6 +576,7 @@ pub struct XrayCoreHandle {
     file_log_config: Option<RuntimeLogConfig>,
     tun_fd_config: Option<TunFdConfig>,
     tun_fd_runtime: Option<TunFdRuntime>,
+    tunnels: Option<tunnel::Tunnels>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<xray_core_rs::TunAdmissionPolicy>,
     config_warnings: String,
@@ -786,6 +793,7 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
         file_log_config: None,
         tun_fd_config: None,
         tun_fd_runtime: None,
+        tunnels: None,
         tun_runtime_options: TunRuntimeOptions::default(),
         tun_admission: None,
         config_warnings: String::new(),
