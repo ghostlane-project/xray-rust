@@ -31,10 +31,8 @@ const OPCODE_MASK: u8 = 0x0f;
 const MASKED: u8 = 0x80;
 const LENGTH_MASK: u8 = 0x7f;
 
-/// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5), and a
-/// data frame longer than this is a peer we do not want to allocate for.
+/// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
-const MAX_INBOUND_PAYLOAD: u64 = 64 * 1024 * 1024;
 
 /// Encodes one write as a masked binary message in a frame of its own.
 ///
@@ -92,11 +90,11 @@ fn apply_mask(payload: &mut [u8], key: [u8; 4]) {
     }
 }
 
-/// What one decoded frame asks the connection to do.
-#[derive(Debug)]
+/// What a frame asks the connection to do.
+#[derive(Debug, PartialEq, Eq)]
 pub enum FrameEvent {
-    /// Data for the layer above.
-    Payload(Vec<u8>),
+    /// So many bytes for the layer above come next, one at least.
+    Payload(u64),
     /// A ping arrived; echo this payload back in a pong.
     Pong(Vec<u8>),
     /// A graceful close: status 1000, or a body with no status. Any other
@@ -110,11 +108,11 @@ enum CloseEnd {
     Rejected(String),
 }
 
-/// Accumulates bytes from the socket and yields one event per complete frame.
+/// Reads the frames a server sends: a control frame whole, of a data frame its
+/// head alone. The payload behind it is the caller's to take, so that it goes
+/// where it belongs as it arrives and is never held here.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
-    buffer: Vec<u8>,
-    consumed: usize,
     /// Set by the first close frame. Later bytes are not events.
     close_end: Option<CloseEnd>,
 }
@@ -142,40 +140,55 @@ impl FrameDecoder {
         Self::default()
     }
 
-    pub fn extend(&mut self, bytes: &[u8]) {
-        if self.close_end.is_none() {
-            self.buffer.extend_from_slice(bytes);
-        }
-    }
-
-    /// Decodes the next complete frame, or `None` when more bytes are needed.
+    /// Takes frames off the front of `bytes` up to the next event. `None` when
+    /// what is left there is not a whole head or control frame yet: at most
+    /// 126 bytes.
     ///
     /// Empty data messages are skipped rather than surfaced: an empty
-    /// `Payload` would read as end-of-stream to a caller filling a `ReadBuf`.
-    pub fn next_event(&mut self) -> Result<Option<FrameEvent>, TransportError> {
-        if let Some(end) = &self.close_end {
-            return match end {
-                CloseEnd::Graceful => Ok(None),
-                CloseEnd::Rejected(reason) => {
-                    Err(TransportError::WebSocketProtocol(reason.clone()))
-                }
-            };
+    /// payload would read as end-of-stream to a caller filling a `ReadBuf`.
+    pub fn next_event(&mut self, bytes: &mut &[u8]) -> Result<Option<FrameEvent>, TransportError> {
+        match &self.close_end {
+            Some(CloseEnd::Graceful) => {
+                *bytes = &[];
+                return Ok(None);
+            }
+            Some(CloseEnd::Rejected(reason)) => {
+                return Err(TransportError::WebSocketProtocol(reason.clone()))
+            }
+            None => {}
         }
         loop {
-            let Some((frame, length)) = self.parse_frame()? else {
-                self.compact();
+            let Some(head) = FrameHead::parse(bytes)? else {
                 return Ok(None);
             };
-            self.consumed += length;
+            if !head.is_control() {
+                if !matches!(
+                    head.opcode,
+                    OPCODE_TEXT | OPCODE_BINARY | OPCODE_CONTINUATION
+                ) {
+                    return Err(unknown_opcode(head.opcode));
+                }
+                *bytes = &bytes[head.length..];
+                if head.payload_length == 0 {
+                    continue;
+                }
+                return Ok(Some(FrameEvent::Payload(head.payload_length)));
+            }
 
-            match frame.opcode {
+            // Its length was checked: it is at most 125.
+            let total = head.length + head.payload_length as usize;
+            let Some(payload) = bytes.get(head.length..total) else {
+                return Ok(None);
+            };
+            *bytes = &bytes[total..];
+            match head.opcode {
                 // RFC 6455 §5.5.1: a close body is absent, or a 2-byte status
                 // plus an optional UTF-8 reason. Xray turns 1000 and a missing
                 // status into EOF. A one-byte body, any other status, or a
                 // reserved code on the wire (1005, 1006, 1015) is an error.
                 // Bytes framed ahead of this close are already returned.
                 OPCODE_CLOSE => {
-                    let outcome = permitted_close(&frame.payload);
+                    let outcome = permitted_close(payload);
                     self.close_end = Some(match &outcome {
                         Ok(()) => CloseEnd::Graceful,
                         Err(reason) => CloseEnd::Rejected(reason.clone()),
@@ -184,109 +197,85 @@ impl FrameDecoder {
                         .map(|()| Some(FrameEvent::Close))
                         .map_err(TransportError::WebSocketProtocol);
                 }
-                OPCODE_PING => return Ok(Some(FrameEvent::Pong(frame.payload))),
+                OPCODE_PING => return Ok(Some(FrameEvent::Pong(payload.to_vec()))),
                 OPCODE_PONG => continue,
-                OPCODE_TEXT | OPCODE_BINARY | OPCODE_CONTINUATION => {
-                    if frame.payload.is_empty() {
-                        continue;
-                    }
-                    return Ok(Some(FrameEvent::Payload(frame.payload)));
-                }
-                opcode => {
-                    return Err(TransportError::WebSocketProtocol(format!(
-                        "unknown opcode 0x{opcode:x}"
-                    )))
-                }
+                opcode => return Err(unknown_opcode(opcode)),
             }
         }
     }
+}
 
-    /// Drops the bytes already handed out, so a long-lived connection does not
-    /// grow its buffer without bound.
-    fn compact(&mut self) {
-        if self.consumed == 0 {
-            return;
-        }
-        self.buffer.drain(..self.consumed);
-        self.consumed = 0;
+fn unknown_opcode(opcode: u8) -> TransportError {
+    TransportError::WebSocketProtocol(format!("unknown opcode 0x{opcode:x}"))
+}
+
+/// The head of a server's frame.
+struct FrameHead {
+    opcode: u8,
+    /// Of the head itself.
+    length: usize,
+    payload_length: u64,
+}
+
+impl FrameHead {
+    fn is_control(&self) -> bool {
+        self.opcode & 0x8 != 0
     }
 
-    fn parse_frame(&self) -> Result<Option<(DecodedFrame, usize)>, TransportError> {
-        let bytes = &self.buffer[self.consumed..];
-        if bytes.len() < 2 {
+    /// `None` while the head is not whole.
+    fn parse(bytes: &[u8]) -> Result<Option<Self>, TransportError> {
+        let &[first, second, ref rest @ ..] = bytes else {
             return Ok(None);
-        }
-
-        if bytes[0] & RSV_MASK != 0 {
+        };
+        if first & RSV_MASK != 0 {
             return Err(TransportError::WebSocketProtocol(
                 "reserved bit set with no extension negotiated".to_owned(),
             ));
         }
         // RFC 6455 §5.1: a server must not mask. Accepting one would mean
         // unmasking payload the server never masked.
-        if bytes[1] & MASKED != 0 {
+        if second & MASKED != 0 {
             return Err(TransportError::WebSocketProtocol(
                 "server frames must not be masked".to_owned(),
             ));
         }
 
-        let opcode = bytes[0] & OPCODE_MASK;
-        let is_control = opcode & 0x8 != 0;
-        let short_length = (bytes[1] & LENGTH_MASK) as usize;
-        let (payload_length, header) = match short_length {
-            126 => {
-                if bytes.len() < 4 {
-                    return Ok(None);
-                }
-                (u64::from(u16::from_be_bytes([bytes[2], bytes[3]])), 4)
-            }
-            127 => {
-                if bytes.len() < 10 {
-                    return Ok(None);
-                }
-                let mut length = [0u8; 8];
-                length.copy_from_slice(&bytes[2..10]);
-                (u64::from_be_bytes(length), 10)
-            }
-            length => (length as u64, 2),
+        let (length, payload_length) = match second & LENGTH_MASK {
+            126 => match rest.first_chunk() {
+                Some(length) => (4, u64::from(u16::from_be_bytes(*length))),
+                None => return Ok(None),
+            },
+            127 => match rest.first_chunk() {
+                Some(length) => (10, u64::from_be_bytes(*length)),
+                None => return Ok(None),
+            },
+            length => (2, u64::from(length)),
+        };
+        let head = Self {
+            opcode: first & OPCODE_MASK,
+            length,
+            payload_length,
         };
 
-        if is_control {
-            if payload_length as usize > MAX_CONTROL_PAYLOAD {
+        if head.is_control() {
+            if payload_length > MAX_CONTROL_PAYLOAD as u64 {
                 return Err(TransportError::WebSocketProtocol(
                     "control frame payload exceeds 125 bytes".to_owned(),
                 ));
             }
-            if bytes[0] & FIN == 0 {
+            if first & FIN == 0 {
                 return Err(TransportError::WebSocketProtocol(
                     "control frames must not be fragmented".to_owned(),
                 ));
             }
-        } else if payload_length > MAX_INBOUND_PAYLOAD {
-            return Err(TransportError::WebSocketProtocol(format!(
-                "frame payload of {payload_length} bytes exceeds the 64 MiB limit"
-            )));
+        } else if payload_length > i64::MAX as u64 {
+            // RFC 6455 §5.2: the most significant bit must be 0.
+            return Err(TransportError::WebSocketProtocol(
+                "a frame's length has its highest bit set".to_owned(),
+            ));
         }
-
-        let payload_length = payload_length as usize;
-        let total = header + payload_length;
-        if bytes.len() < total {
-            return Ok(None);
-        }
-
-        Ok(Some((
-            DecodedFrame {
-                opcode,
-                payload: bytes[header..total].to_vec(),
-            },
-            total,
-        )))
+        Ok(Some(head))
     }
-}
-
-struct DecodedFrame {
-    opcode: u8,
-    payload: Vec<u8>,
 }
 
 #[cfg(test)]

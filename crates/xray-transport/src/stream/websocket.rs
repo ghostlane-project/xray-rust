@@ -27,7 +27,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
 use rand::{rngs::OsRng, RngCore};
@@ -45,7 +45,10 @@ use crate::{BoxedTransportStream, TransportError, TransportStream};
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
-const READ_CHUNK: usize = 16 * 1024;
+/// How much is read at once where a frame's head is due. A control frame fits
+/// whole, and most small messages do. What a longer message brings beyond it
+/// goes straight into the caller's buffer.
+const READ_AHEAD: usize = 512;
 
 /// `websocket.CloseNormalClosure` with no reason text.
 const CLOSE_NORMAL: u16 = 1000;
@@ -293,13 +296,14 @@ fn token_list_contains(header: &str, wanted: &str) -> bool {
 pub(crate) struct WebSocketStream {
     inner: BoxedTransportStream,
     decoder: FrameDecoder,
-    /// Decoded payload not yet handed to the caller.
-    pending: Vec<u8>,
-    pending_pos: usize,
+    /// What is left of the payload of the data frame being read.
+    payload_left: u64,
+    /// Read and not looked at yet, from `ahead_pos` on.
+    ahead: Vec<u8>,
+    ahead_pos: usize,
     /// Encoded frames not yet written to the socket.
     out: Vec<u8>,
     out_pos: usize,
-    scratch: Vec<u8>,
     heartbeat: Option<Interval>,
     peer_closed: bool,
     close_queued: bool,
@@ -307,9 +311,6 @@ pub(crate) struct WebSocketStream {
 
 impl WebSocketStream {
     fn new(inner: BoxedTransportStream, leftover: Vec<u8>, heartbeat_period_secs: u32) -> Self {
-        let mut decoder = FrameDecoder::new();
-        decoder.extend(&leftover);
-
         // Xray sleeps one period *before* its first ping, so the interval must
         // not fire immediately the way `tokio::time::interval` would. Tying it
         // to the stream instead of a spawned task also means it cannot outlive
@@ -323,32 +324,74 @@ impl WebSocketStream {
 
         Self {
             inner,
-            decoder,
-            pending: Vec::new(),
-            pending_pos: 0,
+            decoder: FrameDecoder::new(),
+            payload_left: 0,
+            ahead: leftover,
+            ahead_pos: 0,
             out: Vec::new(),
             out_pos: 0,
-            scratch: vec![0u8; READ_CHUNK],
             heartbeat,
             peer_closed: false,
             close_queued: false,
         }
     }
 
-    fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
-        let remaining = &self.pending[self.pending_pos..];
-        let take = remaining.len().min(output.remaining());
-        if take == 0 {
-            return false;
-        }
+    /// Reads the payload of the data frame at hand: what was read ahead of it
+    /// first, then from the connection into `output` itself.
+    fn poll_payload(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let room = output.remaining();
+        let left = usize::try_from(self.payload_left).unwrap_or(usize::MAX);
+        let ahead = &self.ahead[self.ahead_pos..];
+        let taken = if ahead.is_empty() {
+            // Over the payload's end where there is room, so that the next
+            // frame's head needs no read of its own.
+            let room = room.min(left.saturating_add(READ_AHEAD));
+            let mut into = ReadBuf::new(output.initialize_unfilled_to(room));
+            ready!(Pin::new(&mut self.inner).poll_read(cx, &mut into))?;
+            let read = into.filled();
+            if read.is_empty() {
+                return Poll::Ready(Err(ended_without_a_close()));
+            }
+            let taken = read.len().min(left);
+            self.ahead.clear();
+            self.ahead.extend_from_slice(&read[taken..]);
+            self.ahead_pos = 0;
+            output.advance(taken);
+            taken
+        } else {
+            let taken = ahead.len().min(left).min(room);
+            output.put_slice(&ahead[..taken]);
+            self.ahead_pos += taken;
+            taken
+        };
+        self.payload_left -= taken as u64;
+        Poll::Ready(Ok(()))
+    }
 
-        output.put_slice(&remaining[..take]);
-        self.pending_pos += take;
-        if self.pending_pos == self.pending.len() {
-            self.pending = Vec::new();
-            self.pending_pos = 0;
+    /// Reads on behind the bytes at hand, which are part of a head or of a
+    /// control frame, or none.
+    fn poll_read_ahead(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.ahead.drain(..self.ahead_pos);
+        self.ahead_pos = 0;
+        let held = self.ahead.len();
+        debug_assert!(held < READ_AHEAD, "a frame's head is not {held} bytes long");
+
+        self.ahead.resize(READ_AHEAD, 0);
+        // What came along with the answer to the handshake may have been more.
+        self.ahead.shrink_to(READ_AHEAD);
+        let mut into = ReadBuf::new(&mut self.ahead[held..]);
+        let result = Pin::new(&mut self.inner).poll_read(cx, &mut into);
+        let read = into.filled().len();
+        self.ahead.truncate(held + read);
+        ready!(result)?;
+        if read == 0 {
+            return Poll::Ready(Err(ended_without_a_close()));
         }
-        true
+        Poll::Ready(Ok(()))
     }
 
     fn poll_flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -405,17 +448,22 @@ impl AsyncRead for WebSocketStream {
         }
 
         loop {
-            if this.deliver(output) {
-                return Poll::Ready(Ok(()));
+            if this.payload_left > 0 {
+                return this.poll_payload(cx, output);
             }
             if this.peer_closed {
                 return Poll::Ready(Ok(()));
             }
 
-            match this.decoder.next_event().map_err(protocol_io_error)? {
-                Some(FrameEvent::Payload(payload)) => {
-                    this.pending = payload;
-                    this.pending_pos = 0;
+            let mut ahead = &this.ahead[this.ahead_pos..];
+            let event = this
+                .decoder
+                .next_event(&mut ahead)
+                .map_err(protocol_io_error)?;
+            this.ahead_pos = this.ahead.len() - ahead.len();
+            match event {
+                Some(FrameEvent::Payload(length)) => {
+                    this.payload_left = length;
                     continue;
                 }
                 Some(FrameEvent::Pong(payload)) => {
@@ -429,30 +477,20 @@ impl AsyncRead for WebSocketStream {
                     this.peer_closed = true;
                     return Poll::Ready(Ok(()));
                 }
-                None => {}
+                None => ready!(this.poll_read_ahead(cx))?,
             }
-
-            let filled = {
-                let mut buffer = ReadBuf::new(&mut this.scratch);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut buffer) {
-                    Poll::Ready(Ok(())) => buffer.filled().len(),
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            };
-            if filled == 0 {
-                // No close frame. Gorilla reports this socket end as close
-                // 1006, and Xray keeps the error. A close frame already taken
-                // stays a clean end above, including when that peer then drops.
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "WebSocket connection closed without a close frame",
-                )));
-            }
-            let (chunk, decoder) = (&this.scratch[..filled], &mut this.decoder);
-            decoder.extend(chunk);
         }
     }
+}
+
+/// The connection ended with no close frame. Gorilla reports this as close
+/// 1006, and Xray keeps the error. A close frame already taken stays a clean
+/// end, including when that peer then drops.
+fn ended_without_a_close() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "WebSocket connection closed without a close frame",
+    )
 }
 
 impl AsyncWrite for WebSocketStream {
@@ -751,9 +789,16 @@ fn protocol_io_error(error: TransportError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::collections::VecDeque;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
 
-    use super::WebSocketStream;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+    use super::{WebSocketStream, READ_AHEAD};
+    use crate::TransportStream;
 
     /// A write's frames, once its carrier has taken them, leave the stream
     /// no buffer. A data write encodes its frames into a buffer of its own,
@@ -779,5 +824,282 @@ mod tests {
             wire.len() > 100 + 32 * 1024 + 128 * 1024,
             "the frames arrived"
         );
+    }
+
+    /// A connection whose reads bring at most `piece` bytes each, and nothing
+    /// for now once `wire` is empty, or its end if it `ends`.
+    struct Wire {
+        wire: VecDeque<u8>,
+        piece: usize,
+        ends: bool,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        reads: usize,
+        written: Vec<u8>,
+    }
+
+    impl Wire {
+        fn stream(wire: &[u8], piece: usize, ends: bool) -> (WebSocketStream, Arc<Mutex<Seen>>) {
+            Self::stream_behind(Vec::new(), wire, piece, ends)
+        }
+
+        fn stream_behind(
+            leftover: Vec<u8>,
+            wire: &[u8],
+            piece: usize,
+            ends: bool,
+        ) -> (WebSocketStream, Arc<Mutex<Seen>>) {
+            let seen = Arc::new(Mutex::new(Seen::default()));
+            let wire = Self {
+                wire: wire.iter().copied().collect(),
+                piece,
+                ends,
+                seen: seen.clone(),
+            };
+            (WebSocketStream::new(Box::new(wire), leftover, 0), seen)
+        }
+    }
+
+    impl AsyncRead for Wire {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = &mut *self;
+            if this.wire.is_empty() && !this.ends {
+                return Poll::Pending;
+            }
+            this.seen.lock().unwrap().reads += 1;
+            let length = this.wire.len().min(this.piece).min(output.remaining());
+            for byte in this.wire.drain(..length) {
+                output.put_slice(&[byte]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Wire {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.seen.lock().unwrap().written.extend_from_slice(input);
+            Poll::Ready(Ok(input.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl TransportStream for Wire {
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_read(cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write(cx, input)
+        }
+    }
+
+    /// One read into `buffer`, or `None` when there is nothing for now.
+    fn read(stream: &mut WebSocketStream, buffer: &mut [u8]) -> Option<io::Result<usize>> {
+        let mut output = ReadBuf::new(buffer);
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::new(stream).poll_read(&mut cx, &mut output) {
+            Poll::Ready(result) => Some(result.map(|()| output.filled().len())),
+            Poll::Pending => None,
+        }
+    }
+
+    fn server_frame(first: u8, payload: &[u8]) -> Vec<u8> {
+        let length = payload.len();
+        let mut frame = vec![first];
+        match length {
+            0..=125 => frame.push(length as u8),
+            126..=0xffff => {
+                frame.push(126);
+                frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            _ => {
+                frame.push(127);
+                frame.extend_from_slice(&(length as u64).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// The payloads of the pongs a client wrote, each a frame of its own.
+    fn pongs(mut wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut pongs = Vec::new();
+        while let [0x8a, length, rest @ ..] = wire {
+            let (key, rest) = rest.split_at(4);
+            let (payload, behind) = rest.split_at(usize::from(length & 0x7f));
+            pongs.push(
+                payload
+                    .iter()
+                    .zip(key.iter().cycle())
+                    .map(|(byte, key)| byte ^ key)
+                    .collect(),
+            );
+            wire = behind;
+        }
+        assert!(wire.is_empty(), "nothing but pongs was written");
+        pongs
+    }
+
+    /// Frames of every form of length with control frames between them and
+    /// within a message, however the connection cuts them and however much
+    /// each read has room for.
+    #[test]
+    fn the_payload_comes_whole_whatever_the_cuts() {
+        let mut wire = Vec::new();
+        let mut sent = Vec::new();
+        let mut asked = Vec::new();
+        for (index, length) in [
+            1, 0, 125, 126, 507, 508, 509, 511, 512, 513, 0, 1023, 8192, 65_535, 65_536, 7,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let payload: Vec<u8> = (0..length).map(|at| (at * 7 + index) as u8).collect();
+            // A message of its own, or one that goes on in the next frame.
+            wire.extend(server_frame([0x82, 0x02, 0x80, 0x81][index % 4], &payload));
+            sent.extend_from_slice(&payload);
+            let ping = vec![index as u8; index * 125 / 15];
+            wire.extend(server_frame(0x89, &ping));
+            asked.push(ping);
+            wire.extend(server_frame(0x8a, b"nobody asked"));
+        }
+        wire.extend(server_frame(0x88, &1000u16.to_be_bytes()));
+        wire.extend(server_frame(0x82, b"late"));
+
+        for with_the_handshake in [0, 1, 3, 700, 20_000, wire.len()] {
+            for piece in [1, 2, 5, 126, 511, 512, 513, 8196, usize::MAX] {
+                for room in [1, 3, 512, 8192, 128 * 1024] {
+                    let (leftover, rest) = wire.split_at(with_the_handshake);
+                    let (mut stream, seen) =
+                        Wire::stream_behind(leftover.to_vec(), rest, piece, true);
+                    let mut buffer = vec![0; room];
+                    let mut received = Vec::new();
+                    loop {
+                        match read(&mut stream, &mut buffer).expect("all of it is there") {
+                            Ok(0) => break,
+                            Ok(length) => received.extend_from_slice(&buffer[..length]),
+                            Err(error) => panic!("{error}"),
+                        }
+                    }
+                    let case = (with_the_handshake, piece, room);
+                    assert!(received == sent, "{case:?}: another payload");
+                    assert_eq!(pongs(&seen.lock().unwrap().written), asked, "{case:?}");
+                    assert_eq!(read(&mut stream, &mut buffer).unwrap().unwrap(), 0);
+                }
+            }
+        }
+    }
+
+    /// A long message is not waited for: a frame is as long as the server's
+    /// write, and what it is part of may be waiting for these very bytes.
+    #[test]
+    fn a_payload_goes_on_as_it_arrives() {
+        let frame = server_frame(0x82, &[7; 100_000]);
+        let (mut stream, _) = Wire::stream(&frame[..10 + 1000], usize::MAX, false);
+        let mut buffer = vec![0; 128 * 1024];
+        let mut received = 0;
+        while let Some(length) = read(&mut stream, &mut buffer) {
+            received += length.unwrap();
+        }
+        assert_eq!(received, 1000);
+    }
+
+    /// A read goes on over the end of a payload, where the next frame's head
+    /// is, so a download takes one read of the connection for a frame.
+    #[test]
+    fn a_frame_takes_one_read_of_the_connection() {
+        const FRAMES: usize = 100;
+        let wire = server_frame(0x82, &[7; 8192]).repeat(FRAMES);
+        let (mut stream, seen) = Wire::stream(&wire, usize::MAX, false);
+        let mut buffer = vec![0; 128 * 1024];
+        let mut received = 0;
+        while let Some(length) = read(&mut stream, &mut buffer) {
+            received += length.unwrap();
+        }
+        assert_eq!(received, FRAMES * 8192);
+        let reads = seen.lock().unwrap().reads;
+        assert!(reads <= FRAMES + 1, "{reads} reads for {FRAMES} frames");
+    }
+
+    /// What was good before it goes out first, and the error stays for every
+    /// read after it.
+    #[test]
+    fn a_broken_frame_or_an_early_end_stays_an_error() {
+        let good = server_frame(0x82, b"good");
+        for (ending, ends, expected) in [
+            (vec![0xc2, 1, 1], false, "reserved bit"),
+            (vec![0x82, 0x81], false, "must not be masked"),
+            (vec![0x85, 1, 1], false, "unknown opcode 0x5"),
+            (server_frame(0x88, &[3, 234]), false, "close status 1002"),
+            (Vec::new(), true, "without a close frame"),
+            (vec![0x82], true, "without a close frame"),
+            (vec![0x82, 126, 1], true, "without a close frame"),
+            (vec![0x89, 5, 1], true, "without a close frame"),
+            (vec![0x82, 126, 1, 1], true, "without a close frame"),
+        ] {
+            let wire = [&good[..], &ending].concat();
+            for piece in [1, usize::MAX] {
+                let (mut stream, _) = Wire::stream(&wire, piece, ends);
+                let mut buffer = [0; 64];
+                let mut received = Vec::new();
+                let error = loop {
+                    match read(&mut stream, &mut buffer).expect("an answer") {
+                        Ok(length) => {
+                            assert!(length > 0, "{ending:?}: a clean end");
+                            received.extend_from_slice(&buffer[..length]);
+                        }
+                        Err(error) => break error,
+                    }
+                };
+                assert_eq!(received, b"good");
+                assert!(error.to_string().contains(expected), "{ending:?}: {error}");
+                for _ in 0..2 {
+                    let again = read(&mut stream, &mut buffer).unwrap().unwrap_err();
+                    assert_eq!(again.to_string(), error.to_string());
+                }
+            }
+        }
+    }
+
+    /// A connection keeps room for a head and for no more, also when a server
+    /// that spoke first had sent much along with its answer to the handshake.
+    #[test]
+    fn a_quiet_connection_holds_no_payload() {
+        let frame = server_frame(0x82, &[7; 60_000]);
+        let (mut stream, _) = Wire::stream_behind(frame.clone(), &frame, usize::MAX, false);
+        let mut buffer = vec![0; 16 * 1024];
+        let mut received = 0;
+        while let Some(length) = read(&mut stream, &mut buffer) {
+            received += length.unwrap();
+        }
+        assert_eq!(received, 2 * 60_000);
+        assert!(stream.ahead.is_empty());
+        assert!(stream.ahead.capacity() <= READ_AHEAD);
     }
 }

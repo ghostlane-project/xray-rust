@@ -72,6 +72,13 @@ mod stream_websocket_tests {
         assert_eq!(frames.len(), 6, "header plus the mask key, no payload");
     }
 
+    /// The payload a frame's head announced, from behind it.
+    fn take<'a>(rest: &mut &'a [u8], length: u64) -> &'a [u8] {
+        let (payload, behind) = rest.split_at(length as usize);
+        *rest = behind;
+        payload
+    }
+
     #[test]
     fn message_boundaries_do_not_reach_the_layer_above() {
         // To the VLESS layer this is a byte stream: two messages, a
@@ -82,26 +89,29 @@ mod stream_websocket_tests {
         wire.extend(server_frame(0x0, true, b"three"));
         wire.extend(server_frame(0x2, true, b""));
         wire.extend(server_frame(0x1, true, b"four"));
-        decoder.extend(&wire);
 
+        let mut rest = &wire[..];
         let mut payload = Vec::new();
-        while let Some(event) = decoder.next_event().expect("the frames must decode") {
+        while let Some(event) = decoder
+            .next_event(&mut rest)
+            .expect("the frames must decode")
+        {
             match event {
-                FrameEvent::Payload(bytes) => payload.extend_from_slice(&bytes),
+                FrameEvent::Payload(length) => payload.extend_from_slice(take(&mut rest, length)),
                 other => panic!("unexpected {other:?}"),
             }
         }
 
         assert_eq!(payload, b"onetwothreefour");
+        assert!(rest.is_empty());
     }
 
     #[test]
     fn a_ping_asks_for_a_pong_echoing_its_payload() {
         let mut decoder = FrameDecoder::new();
-        decoder.extend(&server_frame(0x9, true, b"ping-payload"));
 
         let event = decoder
-            .next_event()
+            .next_event(&mut &server_frame(0x9, true, b"ping-payload")[..])
             .expect("the ping must decode")
             .expect("a ping produces an event");
 
@@ -116,11 +126,10 @@ mod stream_websocket_tests {
         let mut decoder = FrameDecoder::new();
         let mut wire = server_frame(0xa, true, b"unsolicited");
         wire.extend(server_frame(0x8, true, &1000u16.to_be_bytes()));
-        decoder.extend(&wire);
 
         assert!(matches!(
             decoder
-                .next_event()
+                .next_event(&mut &wire[..])
                 .expect("the frames must decode")
                 .expect("close is an event"),
             FrameEvent::Close
@@ -129,15 +138,18 @@ mod stream_websocket_tests {
 
     #[test]
     fn websocket_close_reports_status_once_and_ignores_trailing_data() {
+        let late = server_frame(0x2, true, b"late");
         for body in [vec![], vec![3, 232], vec![3, 232, b'o', b'k']] {
             let mut decoder = FrameDecoder::new();
-            decoder.extend(&server_frame(0x8, true, &body));
+            let wire = [server_frame(0x8, true, &body), late.clone()].concat();
+            let mut rest = &wire[..];
             assert!(matches!(
-                decoder.next_event().unwrap(),
+                decoder.next_event(&mut rest).unwrap(),
                 Some(FrameEvent::Close)
             ));
-            decoder.extend(&server_frame(0x2, true, b"late"));
-            assert!(decoder.next_event().unwrap().is_none());
+            assert_eq!(rest, late);
+            assert!(decoder.next_event(&mut rest).unwrap().is_none());
+            assert!(rest.is_empty(), "nothing behind a close is looked at");
         }
         let mut invalid = vec![vec![0xff], vec![3, 232, 0xff]];
         invalid.extend(
@@ -145,10 +157,10 @@ mod stream_websocket_tests {
         );
         for body in invalid {
             let mut decoder = FrameDecoder::new();
-            decoder.extend(&server_frame(0x8, true, &body));
-            assert!(decoder.next_event().is_err(), "{body:?}");
-            decoder.extend(&server_frame(0x2, true, b"late"));
-            assert!(decoder.next_event().is_err());
+            let wire = [server_frame(0x8, true, &body), late.clone()].concat();
+            let mut rest = &wire[..];
+            assert!(decoder.next_event(&mut rest).is_err(), "{body:?}");
+            assert!(decoder.next_event(&mut rest).is_err());
         }
     }
 
@@ -156,11 +168,8 @@ mod stream_websocket_tests {
     fn a_masked_frame_from_the_server_is_a_protocol_error() {
         // RFC 6455 forbids it, and accepting one would mean a server could
         // hand us payload our unmasking would silently corrupt.
-        let mut decoder = FrameDecoder::new();
-        decoder.extend(&[0x82, 0x80 | 3, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00]);
-
-        decoder
-            .next_event()
+        FrameDecoder::new()
+            .next_event(&mut &[0x82, 0x80 | 3, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00][..])
             .expect_err("a masked server frame must be refused");
     }
 
@@ -168,42 +177,57 @@ mod stream_websocket_tests {
     fn a_reserved_bit_is_a_protocol_error() {
         // No extension was negotiated, so RSV1 set means the peer is speaking
         // a protocol we did not agree to.
-        let mut decoder = FrameDecoder::new();
-        decoder.extend(&[0x40 | 0x82, 0x03, b'a', b'b', b'c']);
-
-        decoder
-            .next_event()
+        FrameDecoder::new()
+            .next_event(&mut &[0x40 | 0x82, 0x03, b'a', b'b', b'c'][..])
             .expect_err("a reserved bit must be refused");
     }
 
     #[test]
-    fn a_frame_split_across_reads_is_held_until_complete() {
-        let mut decoder = FrameDecoder::new();
-        let wire = server_frame(0x2, true, b"split across reads");
-
-        for chunk in wire.chunks(3) {
-            decoder.extend(chunk);
-        }
-
-        let event = decoder
-            .next_event()
-            .expect("the frame must decode")
-            .expect("a complete frame produces an event");
-        match event {
-            FrameEvent::Payload(payload) => assert_eq!(&payload[..], b"split across reads"),
-            other => panic!("unexpected {other:?}"),
+    fn what_no_frame_may_say_is_a_protocol_error() {
+        for (what, head) in [
+            ("a data opcode nobody knows", &[0x83, 1][..]),
+            ("a control opcode nobody knows", &[0x8b, 0]),
+            ("a ping in pieces", &[0x09, 0]),
+            ("a ping of 126 bytes", &[0x89, 126, 0, 126]),
+            (
+                "a length with its highest bit set",
+                &[0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0],
+            ),
+        ] {
+            assert!(
+                FrameDecoder::new().next_event(&mut &head[..]).is_err(),
+                "{what}"
+            );
         }
     }
 
+    /// Nothing is taken of what is not whole, so that it is there when the
+    /// rest has come. Of a data frame that is the head alone, whatever the
+    /// length says of the payload behind it.
     #[test]
-    fn a_partial_frame_yields_no_event_yet() {
-        let mut decoder = FrameDecoder::new();
-        decoder.extend(&[0x82, 0x05, b'h', b'i']);
-
-        assert!(decoder
-            .next_event()
-            .expect("an incomplete frame is not an error")
-            .is_none());
+    fn what_is_cut_short_is_left_for_when_it_is_whole() {
+        for (whole, frame) in [
+            (2, server_frame(0x2, true, &[7; 125])),
+            (4, server_frame(0x2, true, &[7; 126])),
+            (10, server_frame(0x2, true, &[7; 70_000])),
+            (6, server_frame(0x9, true, b"ping")),
+            (127, server_frame(0x9, true, &[7; 125])),
+            (4, server_frame(0x8, true, &1000u16.to_be_bytes())),
+        ] {
+            for cut in 0..whole {
+                let mut rest = &frame[..cut];
+                assert_eq!(
+                    FrameDecoder::new()
+                        .next_event(&mut rest)
+                        .expect("what is cut short is not an error"),
+                    None
+                );
+                assert_eq!(rest.len(), cut);
+            }
+            let mut rest = &frame[..whole];
+            assert!(FrameDecoder::new().next_event(&mut rest).unwrap().is_some());
+            assert!(rest.is_empty());
+        }
     }
 }
 
@@ -603,12 +627,17 @@ mod stream_websocket_handshake_tests {
     #[tokio::test]
     async fn websocket_close_preserves_payload_and_distinguishes_eof() {
         use std::io::ErrorKind;
-        for (ending, expected) in [
-            (&[][..], Some(ErrorKind::UnexpectedEof)),
-            (&[0x82, 5, b'h', b'i'], Some(ErrorKind::UnexpectedEof)),
-            (&[0x88, 2, 3, 234], Some(ErrorKind::Other)),
-            (&[0x88, 2, 3, 232], None),
-            (&[0x88, 0], None),
+        for (ending, received, expected) in [
+            (&[][..], &b"ok"[..], Some(ErrorKind::UnexpectedEof)),
+            // What a frame brought counts, whole or not.
+            (
+                &[0x82, 5, b'h', b'i'],
+                b"okhi",
+                Some(ErrorKind::UnexpectedEof),
+            ),
+            (&[0x88, 2, 3, 234], b"ok", Some(ErrorKind::Other)),
+            (&[0x88, 2, 3, 232], b"ok", None),
+            (&[0x88, 0], b"ok", None),
         ] {
             let (listener, addr) = loopback().await;
             let server = tokio::spawn(async move {
@@ -625,7 +654,7 @@ mod stream_websocket_handshake_tests {
             let result = tokio::time::timeout(Duration::from_secs(3), ws.read_to_end(&mut payload))
                 .await
                 .unwrap();
-            assert_eq!(payload, b"ok");
+            assert_eq!(payload, received);
             assert_eq!(
                 result.err().map(|error| error.kind()),
                 expected,
