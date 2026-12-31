@@ -245,13 +245,11 @@ async fn a_new_session_sends_the_password_then_its_first_packets_padded() {
     assert!(records[0][34..].iter().all(|&byte| byte == 0));
 
     // Packet 1: the settings and the stream's start, in one record of the
-    // size line 1 draws.
-    assert!(
-        (100..=400).contains(&records[1].len()),
-        "{}",
-        records[1].len()
-    );
-    let packet = sent(&records[1..2]);
+    // size line 1 draws. It may draw less than they are, and the rest is a
+    // record of its own then.
+    let (last, start) = records[1..].split_last().unwrap();
+    assert!((100..=400).contains(&start[0].len()), "{}", start[0].len());
+    let packet = sent(start);
     let settings = format!(
         "v=2\nclient=xray-rust/{}\npadding-md5={}",
         env!("CARGO_PKG_VERSION"),
@@ -261,15 +259,19 @@ async fn a_new_session_sends_the_password_then_its_first_packets_padded() {
     assert_eq!(packet[1], (CMD_SYN, 1, vec![]));
     assert_eq!(packet[2], (CMD_PSH, 1, socks_target()));
     assert_eq!(packet.len(), 3);
+    if let [first, rest] = start {
+        let whole: usize = packet.iter().map(|frame| 7 + frame.2.len()).sum();
+        assert_eq!(first.len() + rest.len(), whole, "no padding behind it");
+    } else {
+        assert_eq!(start.len(), 1);
+    }
 
     // Packet 2: the first data, under line 2.
-    assert!(
-        (400..=500).contains(&records[2].len()),
-        "{}",
-        records[2].len()
+    assert!((400..=500).contains(&last.len()), "{}", last.len());
+    assert_eq!(
+        sent(&records[records.len() - 1..]),
+        [(CMD_PSH, 1, b"hello".to_vec())]
     );
-    assert_eq!(sent(&records[2..]), [(CMD_PSH, 1, b"hello".to_vec())]);
-    assert_eq!(records.len(), 3);
 
     // Packet 3: a record of 9 bytes and the rest.
     stream.write_all(b"again").await.unwrap();
