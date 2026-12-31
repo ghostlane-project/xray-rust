@@ -1198,6 +1198,37 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
     }
 }
 
+/// The other side takes 1 MiB, and what it has acknowledged is news of 100 ms
+/// ago: without a limit all of that would be held here.
+#[tokio::test(start_paused = true)]
+async fn what_is_on_its_way_is_held_to_its_limit() {
+    let mut pair = Pair::new(SPLIT);
+    pair.slow(Duration::from_millis(50), None);
+    let (mut client, server) = pair.open().await;
+    let held = Arc::new(Mutex::new(0));
+    let data = Dice(17).bytes(12 << 20);
+    let out = data.clone();
+    let writer = tokio::spawn(async move {
+        let mut most = 0;
+        for piece in out.chunks(10_000) {
+            poll_fn(|cx| server.poll_room(cx)).await.unwrap();
+            *held.lock().unwrap() += piece.len();
+            most = most.max(*held.lock().unwrap());
+            let piece = Watched(piece.to_vec(), Arc::clone(&held));
+            server.send(Bytes::from_owner(piece)).unwrap();
+        }
+        server.finish();
+        (server, most)
+    });
+    let mut came = Vec::new();
+    client.read_to_end(&mut came).await.unwrap();
+    assert!(came == data);
+    let (_server, most) = writer.await.unwrap();
+    // A piece is held until the last of it has arrived.
+    let flight = Options::new(SPLIT.mtu).flight as usize;
+    assert!(most > flight * 9 / 10 && most <= flight + 20_000, "{most}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_size_that_leaves_in_whole_segments() {
     for (kind, sizes) in [
