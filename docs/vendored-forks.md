@@ -12,7 +12,7 @@ a crates.io package itself. All seven are, and the root manifest has no
 
 | Directory | Package | Version | Upstream release | On crates.io |
 | --- | --- | --- | --- | --- |
-| `vendor/h2` | `xray-h2` | 0.4.2001 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857` |
+| `vendor/h2` | `xray-h2` | 0.4.2002 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857`; 0.4.2002 not yet |
 | `vendor/h3` | `xray-h3` | 0.0.800 | h3 0.0.8 | 2026-11-23, from `06ad5e23` |
 | `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1000 | h3-quinn 0.0.10 | 2026-11-23, from `06ad5e23` |
 | `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23`; 0.11.1901 not yet |
@@ -30,7 +30,9 @@ commit in `.cargo_vcs_info.json`.
 
 `xray-h2` 0.4.2001 differs from 0.4.2000 in one added
 method, `FlowControl::grant_capacity`, which raises one stream's receive
-window (`vendor/h2/XRAY-PATCH.md`).
+window, and 0.4.2002 from 0.4.2001 in another,
+`client::Builder::gather_data_frames`, which lets one write take several DATA
+frames (`vendor/h2/XRAY-PATCH.md`).
 
 `xray-quinn-proto` 0.11.1901 differs from 0.11.1900 in how a stream merges the
 chunks it holds behind a gap: into blocks of 64 KiB while those fit its chunk
@@ -53,7 +55,7 @@ by path, and it is not published.
 ## How the workspace takes a fork
 
 ```toml
-h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2001" }
+h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2002" }
 ```
 
 The path is what this workspace builds. The version is what a published crate

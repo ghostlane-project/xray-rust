@@ -75,9 +75,9 @@ const MAX_RECEIVE_MESSAGE_SIZE: usize = 1024 * 1024 * 4;
 /// released once they no longer hold useful bytes.
 const MAX_RETAINED_DECODER_CAPACITY: usize = 64 * 1024;
 
-/// The largest payload one `Hunk` may carry, which
-/// [`GrpcStream::poll_write`](super::test_only::GrpcStream) clamps every write
-/// to.
+/// The largest payload one `Hunk` may carry.
+/// [`GrpcStream::poll_write`](super::test_only::GrpcStream) puts far less in
+/// one.
 ///
 /// The bound is the peer's receive cap rather than gRPC's own `u32` length
 /// prefix, because that is the one a real call reaches: an Xray gRPC inbound is
@@ -92,10 +92,6 @@ const MAX_RETAINED_DECODER_CAPACITY: usize = 64 * 1024;
 /// length this size takes. [`encode_hunk`] of exactly this many bytes therefore
 /// produces a body of exactly the cap.
 pub const MAX_HUNK_PAYLOAD_LEN: usize = MAX_RECEIVE_MESSAGE_SIZE - 5;
-
-/// The most that goes ahead of a `Hunk`'s payload: gRPC's prefix, and the tag
-/// and the length [`MAX_HUNK_PAYLOAD_LEN`] leaves room for.
-pub(super) const MAX_HUNK_HEAD: usize = GRPC_HEADER_LEN + 5;
 
 /// Writes `value` into `out` and reports how many bytes it took.
 ///
@@ -163,12 +159,11 @@ fn put_varint(out: &mut [u8; MAX_VARINT_LEN], mut value: usize) -> usize {
 ///
 /// The one input this cannot frame is a payload past gRPC's `u32` length
 /// prefix, and the guard for it lives in the caller rather than here:
-/// [`GrpcStream::poll_write`](super::test_only::GrpcStream) clamps to
-/// [`MAX_HUNK_PAYLOAD_LEN`] and returns the shorter count, which `AsyncWrite`
-/// permits and `write_all` loops on. A transport crate in a proxy should not
-/// crash on how large a caller's buffer is, and the clamp is three orders of
-/// magnitude below the prefix's ceiling, so the assertion below is a statement
-/// of that contract rather than a check anything is expected to reach.
+/// [`GrpcStream::poll_write`](super::test_only::GrpcStream) takes 16 KiB of a
+/// write at most and returns the shorter count, which `AsyncWrite` permits and
+/// `write_all` loops on. A transport crate in a proxy should not crash on how
+/// large a caller's buffer is, so the assertion below is a statement of that
+/// contract rather than a check anything is expected to reach.
 pub fn encode_hunk(payload: &[u8]) -> Vec<u8> {
     let mut varint = [0u8; MAX_VARINT_LEN];
     let varint_len = put_varint(&mut varint, payload.len());
@@ -194,8 +189,7 @@ pub fn encode_hunk(payload: &[u8]) -> Vec<u8> {
     let written_body = out.len() - GRPC_HEADER_LEN;
     debug_assert!(
         u32::try_from(written_body).is_ok(),
-        "a Hunk body of {written_body} bytes cannot state its own length in gRPC's u32 prefix; \
-         `poll_write` clamps every payload to {MAX_HUNK_PAYLOAD_LEN} bytes"
+        "a Hunk body of {written_body} bytes cannot state its own length in gRPC's u32 prefix"
     );
     out[1..GRPC_HEADER_LEN].copy_from_slice(&(written_body as u32).to_be_bytes());
     debug_assert_eq!(

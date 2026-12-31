@@ -29,7 +29,8 @@ use tokio::time::{Duration, Instant};
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::stream::h2_budget::{AdaptiveWindow, SharedGate};
-use crate::{BoxedTransportStream, MemoryClass};
+use crate::stream::h2_writes::data_frames_a_write;
+use crate::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::config::{
     h2_stream_receive_window, XhttpConfig, XhttpConfigError, DEFAULT_H2_STREAM_RECEIVE_WINDOW,
@@ -399,7 +400,8 @@ pub async fn connect_h2_with_window(
         .initial_window_size(window.initial())
         .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
         .stream_window_update_threshold(window.update_threshold())
-        .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
+        .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)
+        .gather_data_frames(data_frames_a_write(memory_class()));
     let (send_request, mut connection) = builder
         .handshake::<_, Bytes>(io)
         .await

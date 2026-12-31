@@ -38,13 +38,13 @@
 //! once the whole Hunk is h2's under gRPC (`stream/grpc/stream.rs`). h2's
 //! connection writes them into the session later. Until then h2 queues at
 //! most what it grants a stream: the peer's window, and 400 KiB
-//! (`max_send_buffer_size`). The session holds one of h2's writes: its
-//! frame buffer, 16 KiB, and one DATA frame, a piece the transport handed
-//! h2 cut to the peer's largest frame. XHTTP hands h2 16 KiB at a time, so
-//! a write is 32 KiB and its framing; gRPC hands it what it grants, so a
-//! write is 32 KiB against grpc-go's 16 KiB frames and up to 416 KiB
-//! through a peer that advertises larger ones. XHTTP over HTTP/1.1 writes a
-//! request 16 KiB at a time (`stream/xhttp/h1.rs`), so the session holds
+//! (`max_send_buffer_size`). The session holds one of h2's writes: the
+//! frames it gathered, at most nine full DATA frames of 16 KiB and three on
+//! a phone (`stream/h2_writes.rs`), with 4 KiB of others. Neither transport
+//! makes a larger frame, whatever the peer allows: XHTTP hands h2 16 KiB at
+//! a time and gRPC a Hunk of that size. A carrier that makes the session
+//! wait takes those writes down to a frame each. XHTTP over HTTP/1.1 writes
+//! a request 16 KiB at a time (`stream/xhttp/h1.rs`), so the session holds
 //! 16,406 B of it at most; a packet-up body, 1,000,000 B by default, waits
 //! in its uploader for the response, not also sealed in the session.
 //!

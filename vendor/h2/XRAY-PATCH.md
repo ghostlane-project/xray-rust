@@ -1,4 +1,4 @@
-# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client, Go's request headers, stream window grants and the read side's memory
+# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client, Go's request headers, stream window grants, the read side's memory and writes of several frames
 
 Source: the complete unchanged-version crates.io `h2` **0.4.20** archive,
 SHA256 `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118`.
@@ -10,8 +10,8 @@ and the library tests from an isolated copy.
 
 ## Package
 
-The copy is the package `xray-h2` 0.4.2001: h2 0.4.20, fork
-release 1 (`docs/vendored-forks.md`). The library is still named `h2`.
+The copy is the package `xray-h2` 0.4.2002: h2 0.4.20, fork
+release 2 (`docs/vendored-forks.md`). The library is still named `h2`.
 `XRAY-PATCH.diff` carries that in three more files: the manifest, the root
 entry of `Cargo.lock`, and a notice above upstream's README. The manifest
 changes the name, version, description, `documentation` and `repository`, and
@@ -176,3 +176,26 @@ to be sent), kept every slot it had grown to: one per frame queued at once, 512
 for a 4 MiB window of 8 KiB frames. Once it is empty it now keeps at most 4 KiB
 of slots, and gives the rest back. A unit test in `buffer.rs` covers both
 sides of that bound.
+
+## Several DATA frames in one write
+
+Upstream writes every DATA frame by itself, its head from the codec's buffer
+and its payload from where it lies. An upload then costs a call of the carrier
+every 16 KiB, and over TLS a record of its own for what a frame's 9-byte head
+pushes out of the first.
+
+`client::Builder::gather_data_frames(most)` copies frames of up to 16 KiB into
+the buffer until one write holds `most` of them, or everything that is due:
+nothing waits for company. How many a write may take starts at one. It doubles
+with every full write the carrier takes at once, halves with every one it makes
+wait, since what is gathered behind a queue is only further ahead of the next
+stream's frame, and halves after four writes of a frame or less in a row. The
+buffer grows with it and is given back once it is down to one. A larger frame
+goes out as upstream sends it.
+
+gRPC and XHTTP over HTTP/2 set nine, a relay's 128 KiB in frames of 16 KiB with
+the short one its end leaves, and three on a memory-constrained host, whose
+relay reads 32 KiB. Callers that leave it unset, and every server, keep
+upstream behavior. Unit tests in `codec/framed_write.rs` cover how a write
+grows, the bytes on the wire, a carrier that waits, the buffer's return, a
+frame larger than the default and the unset option.

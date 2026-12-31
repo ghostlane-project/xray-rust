@@ -3,7 +3,8 @@
 //! Xray's `HunkReaderWriter` turns a bidirectional `Hunk` stream into a
 //! `net.Conn` (`Xray-core/transport/internet/grpc/encoding/hunkconn.go:
 //! 28-141`), and this is the same adapter over h2: every write becomes one
-//! `Hunk`, every read is served out of whatever `Hunk`s have arrived.
+//! `Hunk`, of at most [`HUNK_PAYLOAD`] bytes, and every read is served out of
+//! whatever `Hunk`s have arrived.
 //!
 //! It is separate from `h2client.rs` because the two have different lifetimes.
 //! Everything here runs on every read and every write for the life of a
@@ -23,17 +24,25 @@ use h2::{RecvStream, SendStream};
 use http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::framing::{encode_hunk, HunkDecoder, HunkMode, MAX_HUNK_HEAD, MAX_HUNK_PAYLOAD_LEN};
+use super::framing::{encode_hunk, HunkDecoder, HunkMode};
 use super::h2client::H2ConnectionDriver;
 use super::keepalive::OpenCall;
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_budget::SharedGate;
 use crate::{TransportError, TransportStream};
 
-/// What a write that finds less room than this is begun with all the same. Its
-/// `Hunk` fills one DATA frame of the smallest limit a peer may set, which with
-/// the frame's own head fills one TLS record.
-const LEAST_HUNK: usize = 16 * 1024 - 9 - 8;
+/// The most of a write that one `Hunk` takes.
+///
+/// With its own head, eight bytes, and its DATA frame's, nine, that is
+/// 16 KiB: one frame within the smallest limit a peer may set, and one TLS
+/// record. The peer then has the whole message once it opened one record, and
+/// takes it in one piece.
+///
+/// A `Hunk` says its length ahead of its bytes, so one that is begun waits
+/// here for the window with all of them, and every retry of its write
+/// compares them with the caller's. An upload always has more than there is
+/// room for: with a write taken whole, that was a tenth of what it cost.
+const HUNK_PAYLOAD: usize = 16 * 1024 - 9 - 8;
 
 /// Where [`GrpcStream::poll_drain_uplink`] stopped.
 enum Uplink {
@@ -287,20 +296,6 @@ impl GrpcStream {
         true
     }
 
-    /// How much of a write of `len` bytes its `Hunk` takes: what the stream
-    /// has room for now, or [`LEAST_HUNK`] of it where that is less.
-    ///
-    /// A `Hunk` says its length ahead of its bytes, so one that is begun waits
-    /// here for the window with all of them, and every retry of its write
-    /// compares them with the caller's. An upload always has more than there
-    /// is room for: taken whole, its writes were compared with themselves for
-    /// a tenth of what the upload cost.
-    fn hunk_for(&mut self, len: usize) -> usize {
-        self.uplink.reserve_capacity(MAX_HUNK_HEAD + len);
-        let room = self.uplink.capacity().saturating_sub(MAX_HUNK_HEAD);
-        len.min(room.max(LEAST_HUNK))
-    }
-
     fn retries_accepted_input(&self, input: &[u8], accepted: usize) -> bool {
         if input.len() < accepted {
             return false;
@@ -414,8 +409,7 @@ impl GrpcStream {
         match ready!(self.poll_drain_uplink(cx, true))? {
             Uplink::Drained => Poll::Ready(Ok(())),
             Uplink::Closed => {
-                // Dropped rather than kept: nothing will ever carry them, and
-                // a relay's last frame can be a megabyte.
+                // Dropped rather than kept: nothing will ever carry them.
                 //
                 // **This is the one place a frame leaves the queue unsent, so
                 // it is the one place [`Self::accepted`] is void.** The count
@@ -920,23 +914,12 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
 
-        // Clamped, not refused and not panicked on: a short write is what
-        // `AsyncWrite` is for, `write_all` loops until the tail follows, and
-        // nothing has to thread a `Result` back out of the framing. What it
-        // keeps off the wire is a `Hunk` past the 4 MiB a stock grpc-go peer
-        // will receive — and past what our own decoder accepts — see
-        // `MAX_HUNK_PAYLOAD_LEN`. No caller in this crate reaches it, since the
-        // relay caps a single write at 1 MiB
-        // (`crates/xray-core-rs/src/policy.rs:15`), but that is a property of
-        // today's callers rather than of this transport. One that did would see
-        // its write split across two `Hunk`s, which is the only framing a peer
-        // capped at 4 MiB per message could have taken in the first place.
-        let input = &input[..input.len().min(MAX_HUNK_PAYLOAD_LEN)];
-        let input = &input[..this.hunk_for(input.len())];
-
-        // One write, one `Hunk`: `HunkReaderWriter.Write` hands the whole
-        // buffer to a single `Send` (`hunkconn.go:131-141`), so the peer's
-        // reads see the same boundaries ours did.
+        // One write, one `Hunk`: `HunkReaderWriter.Write` hands its buffer to
+        // a single `Send` (`hunkconn.go:131-141`), and Xray's relay writes
+        // 8 KiB at a time through it. A longer write is taken in part, which
+        // is what `AsyncWrite` is for: `write_all` loops until the tail
+        // follows.
+        let input = &input[..input.len().min(HUNK_PAYLOAD)];
         let frame = Bytes::from(encode_hunk(input));
         this.pending_write = frame;
         this.pending_write_started = false;

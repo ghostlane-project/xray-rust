@@ -35,6 +35,7 @@ use crate::memory_budget::ByteBudget;
 use crate::stream::h2_bdp::{
     connection_window_for, grpc_bdp_limit, BdpEstimator, BdpPings, BdpSampler,
 };
+use crate::stream::h2_writes::data_frames_a_write;
 use crate::{memory_class, BoxedTransportStream, TransportError};
 
 /// grpc-go's `defaultWindowSize`
@@ -260,7 +261,9 @@ pub(crate) async fn h2_handshake(
     io.release_record_alignment();
 
     let mut builder = client::Builder::new();
-    builder.initial_connection_window_size(CONNECTION_WINDOW_SIZE);
+    builder
+        .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
+        .gather_data_frames(data_frames_a_write(memory_class()));
     if config.initial_windows_size > DEFAULT_WINDOW_SIZE {
         builder.initial_window_size(config.initial_windows_size);
     }
