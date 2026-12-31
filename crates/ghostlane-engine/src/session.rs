@@ -83,6 +83,10 @@ pub struct Tunnel {
     /// The interface's name. It is made by whoever has the right to and left
     /// to the user the engine runs as; it may come after the engine's start.
     pub interface: String,
+    /// The Unix socket its maker hands it over at, on a system where nobody
+    /// takes an interface by its name: a Mac.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
 }
 
 // The halves hold keys and passwords: a debug line says only which are there.

@@ -68,7 +68,8 @@ pub fn check(
     geodata_dir: Option<&Path>,
     tunnel: Option<&session::Tunnel>,
 ) -> Vec<Diagnostic> {
-    let mut unserved = tunnel.and_then(|_| tunnel::supported().err().map(|refusal| refusal.message));
+    let refused = tunnel.and_then(|tunnel| tunnel::supported(tunnel).err());
+    let mut unserved = refused.map(|refusal| refusal.message);
     let found = match parse(config, geodata_dir) {
         Ok(parsed) => {
             let mut inbounds = parsed.config.inbounds.iter();
@@ -128,8 +129,8 @@ impl CoreLine {
         geodata_dir: Option<&Path>,
         ctx: &Ctx,
     ) -> Result<Self, Failure> {
-        if tunnel.is_some() {
-            tunnel::supported()?;
+        if let Some(tunnel) = tunnel {
+            tunnel::supported(tunnel)?;
         }
         let parsed = parse(config, geodata_dir).map_err(|refusal| {
             let findings: Vec<_> = refusal.diagnostics.into_iter().map(diagnostic).collect();

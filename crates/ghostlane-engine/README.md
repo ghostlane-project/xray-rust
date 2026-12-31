@@ -56,7 +56,7 @@ write.
 | `core` | The core half: an Xray JSON config. Alone, the session is a core line. |
 | `room` | The room half. Alone, the session is a room whose SOCKS port the parent uses directly. With `core`, the core runs in front of the room in the same process, and its rules decide what goes to the room. |
 | `bind` | The interface every socket but loopback's leaves by, for when a tunnel holds the default route. |
-| `tunnel` | The system's tunnel, served by the core's `tun` inbound. On Linux and Windows: see "The system's tunnel". |
+| `tunnel` | The system's tunnel, served by the core's `tun` inbound. On Linux, macOS and Windows: see "The system's tunnel". |
 | `geodata_dir` | The one directory `ext:` and `geosite:` lists are read from. Without it the core searches the working directory, then the program's own. |
 
 `core` or `room` must be present, and a half that is `null` is absent. A field
@@ -120,6 +120,20 @@ ghostlane-engine interface --session interface.json
 It prints `ready` once the interface is there with its addresses, and takes it
 away when it ends, which it does as `run` does. The routes are its parent's to
 lay. The engine that takes the interface has to be an administrator's too.
+
+On a Mac an interface is made by root and nobody else opens it by its name. Its
+maker hands it over at a Unix socket, which the session names:
+
+```json
+"tunnel": { "interface": "utun9", "socket": "/var/run/maker.sock" }
+```
+
+The engine connects, writes `{"verb":"take","interface":"utun9"}` and a line's
+end, and is answered with one line: `{"ok":true,"mtu":1500}` with the
+interface's descriptor beside it (`SCM_RIGHTS`), or `{"ok":false,"error":"…"}`,
+with `"state":"idle"` where the interface is not there yet. Both keep the
+connection for as long as the interface is theirs: the maker closes it to have
+the interface given up, and the engine has given it up when it closes it.
 
 - The interface may come after the engine's start. The engine takes it when it
   is there, prints `tunnel` with `taken: true`, and again with `taken: false`

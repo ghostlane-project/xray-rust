@@ -4,15 +4,20 @@
 //!
 //! The engine that runs a session does not make the interface. Whoever has the
 //! right to makes it, gives it its addresses and routes, and leaves it to the
-//! user the engine runs as; on Windows, where an interface goes with who made
-//! it, that is another run of this program ([`crate::interface`]). The engine
-//! takes it as soon as it is there and says so in a `tunnel` event. When it is
-//! gone the engine says that too, and waits for another of the name. An
-//! interface that outlives its engine loses what it is sent meanwhile: nothing
-//! leaves by another way.
+//! user the engine runs as. On Windows, where an interface goes with who made
+//! it, that is another run of this program ([`crate::interface`]); on a Mac its
+//! maker hands it over ([`handed`]). The engine takes it as soon as it is there
+//! and says so in a `tunnel` event. When it is gone the engine says that too,
+//! and waits for another of the name. An interface that outlives its engine
+//! loses what it is sent meanwhile: nothing leaves by another way.
+
+#[cfg(unix)]
+mod handed;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::time::Duration;
 
 use ghostlane_tunnel::device::Device;
@@ -26,6 +31,7 @@ use crate::{session, Ctx, Failure};
 /// How often it is looked whether the interface is there.
 const EVERY: Duration = Duration::from_millis(100);
 /// How often it is looked whether the interface that was taken still is.
+#[cfg(target_os = "linux")]
 const STILL: Duration = Duration::from_secs(1);
 /// How long an interface may refuse before it is said: whoever makes it has
 /// it for a moment.
@@ -35,71 +41,76 @@ const REFUSING: Duration = Duration::from_secs(2);
 pub(crate) const NO_INBOUND: &str =
     "the session names a `tunnel`, and its `core` has no `tun` inbound to serve it";
 
-/// Whether this build serves the system's tunnel.
+/// Whether this build serves the system's tunnel that `tunnel` names.
 ///
 /// # Errors
 /// [`crate::events::FailureCode::Unsupported`] when it does not.
-pub fn supported() -> Result<(), Failure> {
-    if cfg!(any(target_os = "linux", windows)) {
-        return Ok(());
-    }
-    Err(Failure::unsupported(
-        "this build does not serve the system's tunnel",
-    ))
+pub fn supported(tunnel: &session::Tunnel) -> Result<(), Failure> {
+    let refusal = match &tunnel.socket {
+        None if cfg!(any(target_os = "linux", windows)) => return Ok(()),
+        Some(_) if cfg!(unix) => return Ok(()),
+        None => "this system's tunnel is handed over by its maker: the session's `tunnel` needs a `socket`",
+        Some(_) => "this build takes no tunnel from a `socket`",
+    };
+    Err(Failure::unsupported(refusal))
 }
 
 /// An interface that was taken.
 struct Taken {
     device: Box<dyn Device>,
     mtu: usize,
-    index: u32,
+    /// Resolves when the interface is no more. Its packets end then, and not
+    /// every system says so to who waits for one.
+    gone: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+fn take(tunnel: &session::Tunnel) -> io::Result<Taken> {
+    match &tunnel.socket {
+        #[cfg(unix)]
+        Some(socket) => handed::take(socket, &tunnel.interface),
+        // Refused before it is asked for ([`supported`]).
+        #[cfg(not(unix))]
+        Some(_) => Err(io::ErrorKind::Unsupported.into()),
+        None => take_by_name(&tunnel.interface),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn take(name: &str) -> io::Result<Taken> {
+fn take_by_name(name: &str) -> io::Result<Taken> {
     let device = ghostlane_tunnel::device::Descriptor::attach(name)?;
+    let index = ghostlane_tunnel::device::index(name)?;
+    let name = name.to_owned();
     Ok(Taken {
         mtu: device.mtu(),
-        index: ghostlane_tunnel::device::index(name)?,
         device: Box::new(device),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn still(name: &str, index: u32) -> bool {
-    ghostlane_tunnel::device::index(name).is_ok_and(|now| now == index)
-}
-
-#[cfg(windows)]
-fn take(name: &str) -> io::Result<Taken> {
-    let device = ghostlane_tunnel::device::Wintun::attach(name)?;
-    Ok(Taken {
-        mtu: device.mtu(),
-        index: 0,
-        device: Box::new(device),
+        gone: Box::pin(async move {
+            while ghostlane_tunnel::device::index(&name).is_ok_and(|now| now == index) {
+                tokio::time::sleep(STILL).await;
+            }
+        }),
     })
 }
 
 /// Who waits for a packet of an adapter that goes is told.
 #[cfg(windows)]
-fn still(_name: &str, _index: u32) -> bool {
-    true
+fn take_by_name(name: &str) -> io::Result<Taken> {
+    let device = ghostlane_tunnel::device::Wintun::attach(name)?;
+    Ok(Taken {
+        mtu: device.mtu(),
+        device: Box::new(device),
+        gone: Box::pin(std::future::pending()),
+    })
 }
 
 // Refused before it is asked for ([`supported`]).
 #[cfg(not(any(target_os = "linux", windows)))]
-fn take(_name: &str) -> io::Result<Taken> {
+fn take_by_name(_name: &str) -> io::Result<Taken> {
     Err(io::ErrorKind::Unsupported.into())
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn still(_name: &str, _index: u32) -> bool {
-    false
 }
 
 /// The tunnel of a running session.
 pub(crate) struct Served {
-    name: String,
+    tunnel: session::Tunnel,
     tunnels: UnboundedSender<(Tunnel, Arrivals)>,
     ctx: Ctx,
 }
@@ -112,7 +123,7 @@ impl Served {
         ctx: &Ctx,
     ) -> Self {
         Self {
-            name: tunnel.interface.clone(),
+            tunnel: tunnel.clone(),
             tunnels,
             ctx: ctx.clone(),
         }
@@ -129,7 +140,7 @@ impl Served {
             self.tell(true);
             tokio::select! {
                 () = tunnel.closed() => {}
-                () = self.gone(taken.index) => tunnel.close(),
+                () = taken.gone => tunnel.close(),
             }
             self.tell(false);
         }
@@ -137,7 +148,7 @@ impl Served {
 
     fn tell(&self, taken: bool) {
         self.ctx.events.emit(&Event::Tunnel {
-            interface: self.name.clone(),
+            interface: self.tunnel.interface.clone(),
             taken,
         });
     }
@@ -147,28 +158,24 @@ impl Served {
         let mut refusing = None;
         let mut said = String::new();
         loop {
-            match take(&self.name) {
+            // Its maker may let the engine wait.
+            let tunnel = self.tunnel.clone();
+            let taken = tokio::task::spawn_blocking(move || take(&tunnel)).await;
+            match taken.unwrap_or_else(|error| Err(io::Error::other(error))) {
                 Ok(taken) => return taken,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => refusing = None,
                 Err(error) => {
                     let why = error.to_string();
                     let since = *refusing.get_or_insert_with(Instant::now);
                     if since.elapsed() >= REFUSING && why != said {
-                        let line = format!("the interface {} cannot be taken: {why}", self.name);
+                        let name = &self.tunnel.interface;
+                        let line = format!("the interface {name} cannot be taken: {why}");
                         self.ctx.events.log(Level::Warning, line);
                         said = why;
                     }
                 }
             }
             tokio::time::sleep(EVERY).await;
-        }
-    }
-
-    /// Waits until the interface with this number is no more. Its packets end
-    /// then, and not every system says so to who waits for one.
-    async fn gone(&self, index: u32) {
-        while still(&self.name, index) {
-            tokio::time::sleep(STILL).await;
         }
     }
 }
