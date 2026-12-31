@@ -869,9 +869,15 @@ flow admission".
   of the other paths.
 - In a process of the memory class of phones all connections together take
   about 4 MiB before it is read, and one alone 256 KiB; elsewhere it is four
-  times and twice as much. There are at most 768 connections on a phone and
-  16,384 elsewhere: one more ends the one that was not heard from for the
-  longest time.
+  times and twice as much. When twice that waits, nothing more is taken but a
+  packet of each connection that has none waiting: the programs send the rest
+  again. There are at most 768 connections on a phone and 16,384 elsewhere: one
+  more ends the one that was not heard from for the longest time. 64 and 512 of
+  them are opened to the server at once, the next ones wait, and one whose
+  program has left is not opened any further.
+- Datagrams that came and are not carried yet take at most 4 MiB on a phone and
+  16 MiB elsewhere, and there are 512 and 1,024 flows of them. What there is no
+  room for is lost.
 - `xray_core_tunnel_traffic(handle, packets, sent, received, error)` reads what
   the last tunnel has carried so far: the packets the programs sent, their
   bytes with the headers, and the bytes the programs were sent.
@@ -925,8 +931,10 @@ always deny. Unsupported IP protocols (including local ICMP), IPv4 fragments
 and IPv6 extension/fragment chains are dropped when this policy is enabled;
 they cannot reach an unchecked local responder or reassembly path.
 
-Four process-wide blocking workers and 64 queued jobs bound host work. A timeout
-cancels the decision, not arbitrary host execution. Stop/free do not wait for a
+Four process-wide blocking workers and 64 queued jobs bound host work. A flow
+that finds no place among these waits for one within the timeout. Without one
+the host was not asked, and the flow is not carried, whatever `fail_open` says.
+A timeout cancels the decision, not arbitrary host execution. Stop/free do not wait for a
 blocked callback: its owned context is retained until that callback returns.
 The mandatory release callback runs exactly once after all references retire,
 on any thread, possibly after core free. Registration failure retains ownership
@@ -945,7 +953,8 @@ The tunnel of `xray_core_serve_tunnel` asks the same callback, once for each
 connection and each flow of datagrams. It puts fragments together first, so it
 asks about the flow they belong to, and answers an echo request by itself, as
 it does without a policy. A refused connection is reset, and a refused flow of
-datagrams forgotten 60 seconds after its last one.
+datagrams forgotten 60 seconds after its last one. A flow the host has said
+nothing of, for the timeout, is not refused: its next datagram is asked about.
 
 ## Runtime log (ABI 1.21)
 

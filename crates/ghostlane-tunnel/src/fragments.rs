@@ -13,15 +13,17 @@ use crate::packet::{finish, Fragment, Packet, FRAGMENT_HEADER, IPV4_HEADER, IPV6
 
 /// How many packets wait for the rest of their fragments, and how long.
 const MOST: usize = 64;
-const WAIT: Duration = Duration::from_secs(30);
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
 /// What the fragments of a packet have in common.
 type Key = (IpAddr, IpAddr, u8, u32);
 
 /// Puts the packets that come in fragments together.
-#[derive(Default)]
 pub(crate) struct Reassembly {
     packets: HashMap<Key, Parts>,
+    /// How many bytes these take, and may take at most.
+    bytes: usize,
+    most: usize,
 }
 
 /// A packet of which not every fragment has come yet.
@@ -35,6 +37,45 @@ struct Parts {
 }
 
 impl Reassembly {
+    pub(crate) fn new(most: usize) -> Self {
+        Self {
+            packets: HashMap::new(),
+            bytes: 0,
+            most,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        let bytes = self.packets.values().map(|parts| parts.data.len()).sum();
+        assert_eq!(bytes, self.bytes);
+        bytes
+    }
+
+    /// Lets go of what is left of the packets whose other fragments were
+    /// lost. Answers whether others still wait.
+    pub(crate) fn expire(&mut self, now: Duration) -> bool {
+        let bytes = &mut self.bytes;
+        self.packets.retain(|_, parts| {
+            let waits = now.saturating_sub(parts.since) <= WAIT;
+            if !waits {
+                *bytes -= parts.data.len();
+            }
+            waits
+        });
+        !self.is_empty()
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<BytesMut> {
+        let parts = self.packets.remove(key)?;
+        self.bytes -= parts.data.len();
+        Some(parts.data)
+    }
+
     /// Takes a fragment, and answers what the packet carries with the last
     /// one that was missing. A packet whose fragments do not fit each other is
     /// given up.
@@ -61,15 +102,17 @@ impl Reassembly {
             packet.protocol,
             fragment.id,
         );
-        // What is left of a packet whose other fragments were lost.
-        self.packets
-            .retain(|_, parts| now.saturating_sub(parts.since) <= WAIT);
-        if !self.packets.contains_key(&key) && self.packets.len() >= MOST {
+        self.expire(now);
+        let known = self.packets.get(&key).map(|parts| parts.data.len());
+        let more = end.saturating_sub(known.unwrap_or(0));
+        while known.is_none() && self.packets.len() >= MOST || self.bytes + more > self.most {
             // The one that is waited for the longest makes room.
-            let longest = self.packets.iter().min_by_key(|(_, parts)| parts.since);
-            if let Some(longest) = longest.map(|(key, _)| *key) {
-                self.packets.remove(&longest);
-            }
+            let others = self.packets.iter().filter(|(one, _)| **one != key);
+            let longest = others.min_by_key(|(_, parts)| parts.since);
+            let Some(longest) = longest.map(|(key, _)| *key) else {
+                break;
+            };
+            self.remove(&longest);
         }
         let parts = self.packets.entry(key).or_insert_with(|| Parts {
             data: BytesMut::new(),
@@ -92,13 +135,14 @@ impl Reassembly {
             || parts.size.is_some_and(|size| end > size)
             || !fragment.more && parts.data.len() > end;
         if odd {
-            self.packets.remove(&key);
+            self.remove(&key);
             return None;
         }
         if !fragment.more {
             parts.size = Some(end);
         }
         if parts.data.len() < end {
+            self.bytes += end - parts.data.len();
             parts.data.resize(end, 0);
         }
         parts.data[start..end].copy_from_slice(bytes);
@@ -112,7 +156,7 @@ impl Reassembly {
         if parts.size.is_none_or(|size| parts.have[0] != (0, size)) {
             return None;
         }
-        self.packets.remove(&key).map(|parts| parts.data)
+        self.remove(&key)
     }
 }
 

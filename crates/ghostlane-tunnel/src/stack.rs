@@ -18,17 +18,22 @@ use ghostlane_atomic64::AtomicU64;
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::device::{Device, Offload};
-use crate::fragments::{self, Reassembly};
+use crate::fragments::{self, Reassembly, WAIT};
 use crate::packet::{
     checksum, finish, sum, u16_at, u32_at, IpHeader, Packet, ICMPV4, ICMPV6, IPV4_HEADER,
     IPV6_HEADER, TCP, TCP_HEADER, UDP, UDP_HEADER,
 };
 use crate::stream::Stream;
-use crate::tcp::{Connection, Flow, Segment, ACK, FIN, RST, SYN, TICK};
+use crate::tcp::{Connection, Flow, Segment, ACK, FIN, FIRST_WINDOW, RST, SYN, TICK};
 use crate::{Datagram, Traffic};
 
-/// How many connections can wait for the answer to their SYN's answer.
+/// How many connections can wait for the answer to their SYN's answer: so
+/// many, and no more than this part of all there can be, as an open one makes
+/// room for a new one.
 const OPENING: usize = 4096;
+const OPENING_PART: usize = 4;
+/// What a datagram takes besides its bytes, about.
+const DATAGRAM: usize = 256;
 /// How many packets are taken before the runtime looks at what else there is.
 const TURN: usize = 64;
 /// How many bytes are taken before the tasks they are for have a turn: what
@@ -37,7 +42,7 @@ pub(crate) const BULK: usize = 256 * 1024;
 /// How many buffers whose packets were kept are read into again.
 const BUFFERS: usize = 16;
 /// The smallest packets a link is believed to take whatever is said about it.
-const SMALLEST_MTU_V4: usize = 576;
+const SMALLEST_MTU_V4: usize = crate::SMALLEST_MTU;
 const SMALLEST_MTU_V6: usize = 1280;
 
 pub(crate) struct Stack {
@@ -50,9 +55,13 @@ pub(crate) struct Stack {
     /// much of it there is.
     unread: usize,
     held: AtomicUsize,
+    /// Of how many connections something waits to be read.
+    unfinished: AtomicUsize,
     /// How many connections there can be at once.
     most: usize,
     connections: Mutex<HashMap<Flow, Arc<Connection>>>,
+    /// How many there are.
+    many: AtomicUsize,
     opening: AtomicUsize,
     /// How many segments have come: which of the connections was heard from
     /// last is told by it.
@@ -64,6 +73,9 @@ pub(crate) struct Stack {
     closed: watch::Sender<bool>,
     streams: mpsc::UnboundedSender<Stream>,
     datagrams: mpsc::Sender<Datagram>,
+    /// What the datagrams take that somebody has, and may take at most.
+    carried: Arc<AtomicUsize>,
+    carries: usize,
     fragments: Mutex<Reassembly>,
     /// Numbers the packets that leave in fragments, and makes the sequence
     /// numbers nobody can guess.
@@ -89,8 +101,10 @@ impl Stack {
             window: options.window,
             unread: options.unread,
             held: AtomicUsize::new(0),
+            unfinished: AtomicUsize::new(0),
             most: options.connections,
             connections: Mutex::default(),
+            many: AtomicUsize::new(0),
             opening: AtomicUsize::new(0),
             segments_heard: AtomicU64::new(0),
             armed: Mutex::default(),
@@ -98,7 +112,9 @@ impl Stack {
             closed: watch::Sender::new(false),
             streams,
             datagrams,
-            fragments: Mutex::default(),
+            carried: Arc::default(),
+            carries: options.datagrams,
+            fragments: Mutex::new(Reassembly::new(options.datagrams / 4)),
             identification: AtomicU32::new(secret.hash_one(0_u8) as u32),
             secret,
             clock: tokio::time::Instant::now(),
@@ -145,24 +161,44 @@ impl Stack {
     }
 
     /// What of `window` a connection is given: all of it while there is room,
-    /// and less for each the fewer of them are read.
+    /// and less for each the fewer of them are read. What is free is for all
+    /// that something waits of, as they are told of it at the same time, and
+    /// as long as little was read of a connection, for all there are.
     pub(crate) fn share(&self, window: u32) -> u32 {
+        if self.full() {
+            return window.min(self.mtu as u32);
+        }
         let free = self
             .unread
             .saturating_sub(self.held.load(Ordering::Relaxed));
+        let parts = if window > FIRST_WINDOW {
+            self.unfinished.load(Ordering::Relaxed) + 1
+        } else {
+            self.many.load(Ordering::Relaxed)
+        };
         // Two segments, so that it goes on.
-        let share = (free / 2).max(2 * self.mtu);
+        let share = (free / parts.max(2)).max(2 * self.mtu);
         u32::try_from(share).map_or(window, |share| share.min(window))
     }
 
-    /// So many bytes more wait to be read.
-    pub(crate) fn hold(&self, bytes: usize) {
-        self.held.fetch_add(bytes, Ordering::Relaxed);
+    /// Of a connection `now` bytes wait to be read, and `before` did.
+    pub(crate) fn waits(&self, before: usize, now: usize) {
+        if now > before {
+            self.held.fetch_add(now - before, Ordering::Relaxed);
+        } else if now < before {
+            self.held.fetch_sub(before - now, Ordering::Relaxed);
+        }
+        if before == 0 && now > 0 {
+            self.unfinished.fetch_add(1, Ordering::Relaxed);
+        } else if before > 0 && now == 0 {
+            self.unfinished.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
-    /// So many bytes wait no longer.
-    pub(crate) fn let_go(&self, bytes: usize) {
-        self.held.fetch_sub(bytes, Ordering::Relaxed);
+    /// Whether as much waits to be read as may, but for a packet of each: twice
+    /// what is given out, as all that were told of room can use it at once.
+    pub(crate) fn full(&self) -> bool {
+        self.held.load(Ordering::Relaxed) >= 2 * self.unread
     }
 
     fn connections(&self) -> MutexGuard<'_, HashMap<Flow, Arc<Connection>>> {
@@ -184,6 +220,12 @@ impl Stack {
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes wait for the rest of their fragments.
+    #[cfg(test)]
+    pub(crate) fn fragmented(&self) -> usize {
+        self.fragments().bytes()
     }
 
     /// Takes the packets of the device until it is closed.
@@ -227,13 +269,23 @@ impl Stack {
         }
     }
 
+    fn fragments(&self) -> MutexGuard<'_, Reassembly> {
+        self.fragments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Looks at the connections that wait for something, for as long as any
-    /// does.
+    /// does, and at the fragments whose others do not come.
     pub(crate) async fn tick(&self) {
         loop {
             let waiting = std::mem::take(&mut *self.armed());
             if waiting.is_empty() {
-                self.ticking.notified().await;
+                let more = self.fragments().expire(self.clock.elapsed());
+                tokio::select! {
+                    () = self.ticking.notified() => {}
+                    () = tokio::time::sleep(WAIT), if more => {}
+                }
                 tokio::time::sleep(TICK).await;
                 continue;
             }
@@ -297,11 +349,15 @@ impl Stack {
             self.whole(&packet, buffer, payload);
             return;
         };
-        let whole = self
-            .fragments
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .add(&packet, fragment, &buffer[payload], self.clock.elapsed());
+        let whole = {
+            let mut fragments = self.fragments();
+            let none = fragments.is_empty();
+            let whole = fragments.add(&packet, fragment, &buffer[payload], self.clock.elapsed());
+            if none && !fragments.is_empty() {
+                self.ticking.notify_one();
+            }
+            whole
+        };
         // It may be of two packets with one number, its checksum tells.
         if let Some(mut whole) = whole.filter(|whole| packet.verified(whole)) {
             let all = 0..whole.len();
@@ -340,7 +396,7 @@ impl Stack {
             }
             return;
         }
-        if self.opening.load(Ordering::Relaxed) >= OPENING {
+        if self.opening.load(Ordering::Relaxed) >= OPENING.min(self.most / OPENING_PART).max(1) {
             return;
         }
         let connection = Arc::new(Connection::answering(
@@ -357,6 +413,7 @@ impl Stack {
                 return;
             }
             connections.insert(flow, Arc::clone(&connection));
+            self.many.store(connections.len(), Ordering::Relaxed);
         }
         self.opening.fetch_add(1, Ordering::Relaxed);
         connection.begin();
@@ -412,6 +469,7 @@ impl Stack {
             };
             let connection = Arc::new(Connection::opening(self, flow, self.start(&flow)));
             connections.insert(flow, Arc::clone(&connection));
+            self.many.store(connections.len(), Ordering::Relaxed);
             connection
         };
         self.opening.fetch_add(1, Ordering::Relaxed);
@@ -438,11 +496,13 @@ impl Stack {
         if !open {
             self.opened();
         }
-        if let Entry::Occupied(entry) = self.connections().entry(connection.flow) {
+        let mut connections = self.connections();
+        if let Entry::Occupied(entry) = connections.entry(connection.flow) {
             if std::ptr::eq(Arc::as_ptr(entry.get()), connection) {
                 entry.remove();
             }
         }
+        self.many.store(connections.len(), Ordering::Relaxed);
     }
 
     /// Answers a segment of a connection nobody knows with a reset.
@@ -479,11 +539,30 @@ impl Stack {
         let Ok(place) = self.datagrams.try_reserve() else {
             return;
         };
+        let Some(payload) = self.carried(&bytes[UDP_HEADER..size]) else {
+            return;
+        };
         place.send(Datagram {
             source: SocketAddr::new(packet.source, u16_at(bytes, 0)),
             destination: SocketAddr::new(packet.destination, u16_at(bytes, 2)),
-            payload: Bytes::copy_from_slice(&bytes[UDP_HEADER..size]),
+            payload,
         });
+    }
+
+    /// A copy of what a datagram carries, counted for as long as somebody has
+    /// it. `None` when it takes more than a part of what there is room for: a
+    /// few large ones leave room for the small ones of others.
+    fn carried(&self, bytes: &[u8]) -> Option<Bytes> {
+        let size = bytes.len() + DATAGRAM;
+        let carried = self.carried.load(Ordering::Relaxed);
+        if size > self.carries.saturating_sub(carried) / 8 {
+            return None;
+        }
+        self.carried.fetch_add(size, Ordering::Relaxed);
+        Some(Bytes::from_owner(Carried {
+            bytes: bytes.into(),
+            all: Arc::clone(&self.carried),
+        }))
     }
 
     /// Writes a datagram from one address to another, in fragments when it is
@@ -605,6 +684,25 @@ impl Stack {
             Some(mtu) => connection.shrink(u32_at(tcp, 4), mtu),
             None => connection.unreachable(u32_at(tcp, 4)),
         }
+    }
+}
+
+/// What a datagram carries, and what all take that somebody has.
+struct Carried {
+    bytes: Box<[u8]>,
+    all: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for Carried {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        self.all
+            .fetch_sub(self.bytes.len() + DATAGRAM, Ordering::Relaxed);
     }
 }
 

@@ -1,6 +1,7 @@
 //! A connection as what uses it sees it.
 
 use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -63,6 +64,14 @@ impl Stream {
     /// When the connection is gone, or its sending has ended.
     pub fn send(&self, bytes: Bytes) -> io::Result<()> {
         self.0.send_bytes(bytes)
+    }
+
+    /// Waits until the connection is gone: its program has reset it, or does
+    /// not answer. The end of what its program sends is none. It is for
+    /// someone who does not have the stream.
+    pub fn gone(&self) -> impl Future<Output = ()> + Send + 'static {
+        let connection = Arc::clone(&self.0);
+        poll_fn(move |cx| connection.poll_gone(cx))
     }
 
     /// Ends what is sent, after all that was.
