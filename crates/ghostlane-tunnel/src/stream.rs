@@ -1,11 +1,13 @@
 //! A connection as what uses it sees it.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::tcp::Connection;
@@ -24,6 +26,50 @@ impl Stream {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.0.flow.ours
+    }
+
+    /// Takes what has come in the pieces it is held in, until these are
+    /// `most` bytes or more. Answers how many bytes they are: none is the end.
+    ///
+    /// # Errors
+    /// When the connection is gone and all that had come is taken.
+    pub fn poll_take(
+        &self,
+        cx: &mut Context<'_>,
+        most: usize,
+        pieces: &mut VecDeque<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        self.0.poll_take(cx, most, pieces)
+    }
+
+    /// Waits until the other side takes more than what was sent.
+    ///
+    /// # Errors
+    /// When the connection is gone, or its sending has ended.
+    pub fn poll_room(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll_room(cx)
+    }
+
+    /// Sends `bytes` where they are: they are held until the other side has
+    /// them. What it does not take yet leaves later by itself, so that who
+    /// sends without end waits for [`Self::poll_room`] before each.
+    ///
+    /// # Errors
+    /// When the connection is gone, or its sending has ended.
+    pub fn send(&self, bytes: Bytes) -> io::Result<()> {
+        self.0.send_bytes(bytes)
+    }
+
+    /// Ends what is sent, after all that was.
+    pub fn finish(&self) {
+        self.0.finish();
+    }
+
+    /// The most of `size` bytes that leaves in whole segments, as large as
+    /// the system takes them: sent as many at a time, no segment is a rest.
+    #[must_use]
+    pub fn whole(&self, size: usize) -> usize {
+        self.0.whole(size)
     }
 }
 
@@ -80,6 +126,17 @@ impl Drop for WriteHalf {
 impl std::fmt::Debug for Stream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Stream").finish_non_exhaustive()
+    }
+}
+
+/// Who reads it and who writes it can be two.
+impl AsyncRead for &Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0.poll_read(cx, out)
     }
 }
 

@@ -55,6 +55,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, ReadBuf};
 use xray_transport::memory_budget::{BudgetPermits, ByteBudget};
 use xray_transport::MemoryClass;
@@ -759,6 +760,36 @@ impl<'p> RelayBuffer<'p> {
         self.hold_for_unflushed();
     }
 
+    /// Gives the last read's `len` bytes away in the buffer they were read
+    /// into. It comes back to the pool, and its bytes to the budget, once
+    /// whoever has them drops them. What fills less than half of the buffer is
+    /// given in a copy: a few bytes would hold all of it.
+    pub(crate) fn lend(&mut self, len: usize) -> Bytes
+    where
+        'p: 'static,
+    {
+        let buffer = self
+            .borrowed
+            .take()
+            .expect("the last read's buffer is held until its bytes are written");
+        let size = Buffer::len(&buffer);
+        let bytes = if len < size / 2 {
+            let copy = Bytes::copy_from_slice(&buffer[..len]);
+            self.pool.give_back(buffer);
+            copy
+        } else {
+            let floor = self.permits.budget().floor();
+            Bytes::from_owner(Lent {
+                pool: self.pool,
+                buffer: Some(buffer),
+                len,
+                _permits: self.permits.split(size.saturating_sub(floor)),
+            })
+        };
+        self.hold_for_unflushed();
+        bytes
+    }
+
     fn hold_for_unflushed(&mut self) {
         let floor = self.permits.budget().floor();
         self.permits.try_hold(self.unflushed.saturating_sub(floor));
@@ -766,6 +797,28 @@ impl<'p> RelayBuffer<'p> {
 
     fn give_back(&mut self) {
         if let Some(buffer) = self.borrowed.take() {
+            self.pool.give_back(buffer);
+        }
+    }
+}
+
+/// A read's bytes, given away in the buffer they are in.
+struct Lent {
+    pool: &'static Pool,
+    buffer: Option<Buffer>,
+    len: usize,
+    _permits: BudgetPermits<'static>,
+}
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_ref().map_or(&[], |buffer| &buffer[..self.len])
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
             self.pool.give_back(buffer);
         }
     }

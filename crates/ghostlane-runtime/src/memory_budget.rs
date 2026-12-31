@@ -680,6 +680,18 @@ impl<'b> BudgetPermits<'b> {
         self.held
     }
 
+    /// Hands `bytes` of what is held to a holder of their own.
+    #[must_use]
+    pub fn split(&mut self, bytes: usize) -> Self {
+        let held = bytes.min(self.held);
+        self.held -= held;
+        Self {
+            budget: self.budget,
+            held,
+            waiter: None,
+        }
+    }
+
     /// Has the task of `cx` woken once the budget can give this holder
     /// `bytes` in all, counting what it holds: the holders that wait are
     /// handed the bytes given back in the order they began to wait, and

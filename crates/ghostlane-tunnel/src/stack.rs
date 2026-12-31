@@ -11,6 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, Notify};
@@ -27,12 +28,13 @@ use crate::Datagram;
 
 /// How many connections can wait for the answer to their SYN's answer.
 const OPENING: usize = 4096;
-/// How many packets are taken before the runtime's other tasks have a turn.
+/// How many packets are taken before the runtime looks at what else there is.
 const TURN: usize = 64;
-/// How many packets a buffer has room for, when they may stay in it.
-const PACKETS: usize = 4;
-/// How many such buffers are kept to be read into again.
-const BUFFERS: usize = 8;
+/// How many bytes are taken before the tasks they are for have a turn: what
+/// they find is still near the processor, and its buffers are soon free.
+pub(crate) const BULK: usize = 256 * 1024;
+/// How many buffers whose packets were kept are read into again.
+const BUFFERS: usize = 16;
 /// The smallest packets a link is believed to take whatever is said about it.
 const SMALLEST_MTU_V4: usize = 576;
 const SMALLEST_MTU_V6: usize = 1280;
@@ -40,6 +42,7 @@ const SMALLEST_MTU_V6: usize = 1280;
 pub(crate) struct Stack {
     device: Box<dyn Device>,
     mtu: usize,
+    packet: usize,
     segments: bool,
     window: u32,
     /// How many connections there can be at once.
@@ -71,6 +74,7 @@ impl Stack {
             segments: device.segments(),
             device,
             mtu: options.mtu,
+            packet: options.packet.min(options.mtu),
             window: options.window,
             most: options.connections,
             connections: Mutex::default(),
@@ -96,6 +100,11 @@ impl Stack {
 
     pub(crate) fn segments(&self) -> bool {
         self.segments
+    }
+
+    /// The largest packet that is written to a link of single packets.
+    pub(crate) fn packet(&self) -> usize {
+        self.packet
     }
 
     pub(crate) fn window(&self) -> u32 {
@@ -125,27 +134,34 @@ impl Stack {
 
     /// Takes the packets of the device until it is closed.
     pub(crate) async fn read(self: &Arc<Self>) -> io::Result<()> {
+        // A packet has a buffer of its own: it may stay in it. The one that
+        // came free last is the next to be read into, as its memory is still
+        // near the processor.
         let room = self.device.room();
-        // What comes in small packets is copied out of the one buffer.
-        let size = if self.segments { PACKETS * room } else { room };
-        let mut buffer = BytesMut::with_capacity(size);
+        let mut buffer = BytesMut::with_capacity(room);
         let mut used: Vec<BytesMut> = Vec::new();
+        let mut left = BULK;
         loop {
             for _ in 0..TURN {
+                if left == 0 {
+                    left = BULK;
+                    give_way().await;
+                }
                 let at = poll_fn(|cx| self.device.poll_read(cx, &mut buffer)).await?;
+                left = left.saturating_sub(at.len());
                 self.input(&mut buffer, at);
                 // What was kept is no longer in it.
                 buffer.clear();
                 if buffer.capacity() < room {
                     let next = used
                         .iter_mut()
-                        .position(|old| old.try_reclaim(size))
-                        .map(|free| used.swap_remove(free))
-                        .unwrap_or_else(|| BytesMut::with_capacity(size));
-                    let old = std::mem::replace(&mut buffer, next);
-                    if used.len() < BUFFERS {
-                        used.push(old);
+                        .rposition(|old| old.try_reclaim(room))
+                        .map(|free| used.remove(free))
+                        .unwrap_or_else(|| BytesMut::with_capacity(room));
+                    if used.len() == BUFFERS {
+                        used.remove(0);
                     }
+                    used.push(std::mem::replace(&mut buffer, next));
                 }
             }
             tokio::task::yield_now().await;
@@ -476,6 +492,19 @@ impl Stack {
             None => connection.unreachable(u32_at(tcp, 4)),
         }
     }
+}
+
+/// Lets the tasks that can run do so before this one goes on.
+async fn give_way() {
+    let mut gave = false;
+    poll_fn(|cx| {
+        if std::mem::replace(&mut gave, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Whether a packet can come from or go to an address: not one that stands

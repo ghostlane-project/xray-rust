@@ -358,8 +358,15 @@ fn attach_tunnel(
     let file = unsafe { OwnedFd::from_raw_fd(fd) };
     let device = Descriptor::new(file, framing, mtu)
         .map_err(|error| CliError::InvalidArguments(error.to_string()))?;
-    let (tunnel, arrivals) =
-        ghostlane_tunnel::Tunnel::new(Box::new(device), &ghostlane_tunnel::Options::new(mtu));
+    let knob = |name| env::var(name).ok().and_then(|value| value.parse::<usize>().ok());
+    let mut options = ghostlane_tunnel::Options::new(mtu);
+    if let Some(kib) = knob("GL_WINDOW") {
+        options.window = (kib << 10) as u32;
+    }
+    if let Some(size) = knob("GL_SEGMENT") {
+        options.packet = size;
+    }
+    let (tunnel, arrivals) = ghostlane_tunnel::Tunnel::new(Box::new(device), &options);
     core.set_tunnel(tunnel, arrivals);
     Ok(None)
 }

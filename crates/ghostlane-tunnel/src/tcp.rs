@@ -14,7 +14,7 @@ use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -42,10 +42,11 @@ const SMALLEST_MSS: usize = 48;
 const START: u32 = 10;
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
-/// How large a payload is at least to stay in the buffer it was read into.
-/// A smaller one is copied behind the one before it, so that a connection
-/// nobody reads does not hold a large buffer for a few bytes.
-const KEPT: usize = 32 * 1024;
+/// How large a payload is at least to stay in the buffer it was read into,
+/// half of which it fills at least. A smaller one is copied behind the one
+/// before it, so that a connection nobody reads does not hold a large buffer
+/// for a few bytes.
+const KEPT: usize = 8 * 1024;
 /// The largest buffer that small payloads are gathered in.
 const GATHERED: usize = 32 * 1024;
 
@@ -234,10 +235,12 @@ struct State {
     /// Nothing more is written: the end follows what was.
     ending: bool,
     snd_fin: bool,
-    /// A segment is being written without the lock, and an acknowledgment
-    /// was wanted meanwhile.
+    /// A segment is being written without the lock. Who does it sends what
+    /// is to be sent after it as well.
     sending: bool,
-    ack_wanted: bool,
+    /// How many acknowledgments are to be sent. More than one only to a side
+    /// that counts them, as nothing else tells it of a loss.
+    acks: u32,
     /// The writer waits for the window.
     blocked: bool,
 
@@ -284,6 +287,8 @@ struct Received {
     whole: VecDeque<Bytes>,
     /// Small payloads, one behind the other, after all of `whole`.
     gathered: BytesMut,
+    /// How much of them there was the last time they were taken.
+    expected: usize,
     len: usize,
 }
 
@@ -300,7 +305,7 @@ impl Received {
     fn copy(&mut self, bytes: &[u8]) {
         self.len += bytes.len();
         if self.gathered.capacity() - self.gathered.len() < bytes.len() {
-            let grown = (self.gathered.len() * 2).clamp(2048, GATHERED);
+            let grown = (self.gathered.len() * 2).max(self.expected).clamp(2048, GATHERED);
             if !self.gathered.is_empty() {
                 let gathered = std::mem::take(&mut self.gathered).freeze();
                 self.whole.push_back(gathered);
@@ -337,6 +342,25 @@ impl Received {
             self.gathered = BytesMut::new();
         }
         before - self.len
+    }
+
+    /// Moves the pieces to `out`, until these are `most` bytes or more.
+    fn take(&mut self, most: usize, out: &mut VecDeque<Bytes>) {
+        let mut taken = 0;
+        while taken < most {
+            let piece = match self.whole.pop_front() {
+                Some(piece) => piece,
+                None if self.gathered.is_empty() => break,
+                // As much may come before the next time.
+                None => {
+                    self.expected = self.gathered.len();
+                    std::mem::take(&mut self.gathered).freeze()
+                }
+            };
+            taken += piece.len();
+            self.len -= piece.len();
+            out.push_back(piece);
+        }
     }
 
     fn clear(&mut self) {
@@ -396,7 +420,7 @@ impl State {
             ending: false,
             snd_fin: false,
             sending: false,
-            ack_wanted: false,
+            acks: 0,
             blocked: false,
             duplicates: 0,
             cwnd: START * mss as u32,
@@ -650,7 +674,8 @@ impl Connection {
 
     fn new(stack: &Arc<Stack>, flow: Flow, start: u32) -> Self {
         let header = IpHeader::new(TCP, flow.ours.ip(), flow.theirs.ip());
-        let mss = stack.mtu() - header.size() - TCP_HEADER;
+        let packet = if stack.segments() { stack.mtu() } else { stack.packet() };
+        let mss = packet - header.size() - TCP_HEADER;
         Self {
             flow,
             header,
@@ -667,6 +692,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn unread(&self) -> usize {
         self.lock().received.len
+    }
+
+    /// Whether nobody holds the lock.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> bool {
+        self.state.try_lock().is_ok()
     }
 
     /// Sends the SYN, or the answer to theirs, and waits for what follows.
@@ -686,7 +717,7 @@ impl Connection {
         let mut state = self.lock();
         let mut wakes = Wakes::default();
         let taken = self.take(&mut state, segment, packet, &mut wakes);
-        // What the window kept back, or the device.
+        // The answer, and what the window kept back, or the device.
         let state = self.push(state);
         drop(state);
         if wakes.arrived {
@@ -750,7 +781,13 @@ impl Connection {
         }
         self.receive(state, segment, packet, wakes);
         if state.snd_fin && state.rcv_fin && state.snd_una == state.snd_nxt {
-            // Both sides have closed it and nothing waits.
+            // Both sides have closed it, and nothing waits but the word that
+            // their end has come.
+            if state.acks > 0 {
+                let mut out = Headers::default();
+                let headers = self.acknowledgment(state, &mut out);
+                let _ = self.write(&mut out.0[..headers], &[], 0, state.mss);
+            }
             self.abort(state, io::ErrorKind::BrokenPipe, wakes);
         }
         true
@@ -1013,7 +1050,7 @@ impl Connection {
             return;
         }
         state.rcv_nxt = state.rcv_nxt.wrapping_add(at.len() as u32);
-        if at.len() >= KEPT {
+        if at.len() >= KEPT.max(packet.capacity() / 2) {
             let kept = packet.split_to(at.end).freeze().slice(at);
             state.received.keep(kept);
         } else if !at.is_empty() {
@@ -1055,20 +1092,51 @@ impl Connection {
         Poll::Pending
     }
 
-    pub(crate) fn poll_read(&self, cx: &Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    pub(crate) fn poll_read(
+        self: &Arc<Self>,
+        cx: &Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_received(cx, |received| {
+            received.read(out);
+        })
+        .map_ok(|_| ())
+    }
+
+    pub(crate) fn poll_take(
+        self: &Arc<Self>,
+        cx: &Context<'_>,
+        most: usize,
+        out: &mut VecDeque<Bytes>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_received(cx, |received| {
+            received.take(most, out);
+        })
+    }
+
+    /// Has `take` take of what has come. Answers how much it took: nothing is
+    /// the end.
+    fn poll_received(
+        self: &Arc<Self>,
+        cx: &Context<'_>,
+        take: impl FnOnce(&mut Received),
+    ) -> Poll<io::Result<usize>> {
         let mut state = self.lock();
-        if state.received.len > 0 {
-            state.received.read(out);
+        let had = state.received.len;
+        if had > 0 {
+            take(&mut state.received);
+            let taken = had - state.received.len;
             // They may also have stopped at the window they were told.
             if state.gone.is_none()
                 && (state.rcv_acked != state.rcv_nxt || state.rcv_window < self.window / 2)
             {
                 self.send_ack(&mut state);
+                drop(self.push(state));
             }
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(taken));
         }
         if state.rcv_fin {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(0));
         }
         if let Some(gone) = state.gone {
             return Poll::Ready(Err(gone.into()));
@@ -1077,94 +1145,157 @@ impl Connection {
         Poll::Pending
     }
 
-    pub(crate) fn poll_write(self: &Arc<Self>, cx: &Context<'_>, input: &[u8]) -> Poll<io::Result<usize>> {
+    pub(crate) fn poll_write(
+        self: &Arc<Self>,
+        cx: &Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let (mut state, room) = ready!(self.poll_window(cx, input.len()))?;
+        let size = input.len().min(room);
+        if size > 0 {
+            state.queue.push_back(Bytes::copy_from_slice(&input[..size]));
+            state.snd_end = state.snd_end.wrapping_add(size as u32);
+            drop(self.push(state));
+        }
+        Poll::Ready(Ok(size))
+    }
+
+    pub(crate) fn poll_room(self: &Arc<Self>, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_window(cx, usize::MAX).map_ok(|_| ())
+    }
+
+    /// Waits until some of `size` bytes can be sent, and says how much.
+    fn poll_window<'a>(
+        self: &'a Arc<Self>,
+        cx: &Context<'_>,
+        size: usize,
+    ) -> Poll<io::Result<(MutexGuard<'a, State>, usize)>> {
         let mut state = self.lock();
-        if let Some(gone) = state.gone {
-            return Poll::Ready(Err(gone.into()));
-        }
-        if state.ending {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
+        self.writable(&state)?;
         // Not a part of a segment when all of it can go later, with what is
         // acknowledged by then.
-        let space = state.space(self.window).saturating_sub(state.unsent()) as usize;
+        let room = state.space(self.window).saturating_sub(state.unsent()) as usize;
         let idle = state.snd_una == state.snd_end;
-        if state.phase != Phase::Open || space < input.len().min(state.mss) && !(idle && space > 0) {
+        if state.phase != Phase::Open || room < size.min(state.mss) && !(idle && room > 0) {
             state.blocked = true;
             keep(&mut state.writer, cx);
             self.arm(&mut state);
             return Poll::Pending;
         }
-        let size = input.len().min(space);
-        state.queue.push_back(Bytes::copy_from_slice(&input[..size]));
-        state.snd_end = state.snd_end.wrapping_add(size as u32);
-        drop(self.push(state));
-        Poll::Ready(Ok(size))
+        Poll::Ready(Ok((state, room)))
     }
 
-    /// Sends what was written and not sent, as far as the window goes, and
-    /// the end after all of it. The lock is released while a segment is
-    /// written: what comes meanwhile is taken, and acknowledged after it.
+    fn writable(&self, state: &State) -> io::Result<()> {
+        match state.gone {
+            Some(gone) => Err(gone.into()),
+            None if state.ending => Err(io::ErrorKind::BrokenPipe.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Sends `bytes`, now as far as the window goes and the rest as it opens.
+    pub(crate) fn send_bytes(self: &Arc<Self>, bytes: Bytes) -> io::Result<()> {
+        let mut state = self.lock();
+        self.writable(&state)?;
+        if !bytes.is_empty() {
+            state.snd_end = state.snd_end.wrapping_add(bytes.len() as u32);
+            state.queue.push_back(bytes);
+            drop(self.push(state));
+        }
+        Ok(())
+    }
+
+    /// The most of `size` bytes that leaves in whole segments, as large as
+    /// the system takes them.
+    pub(crate) fn whole(&self, size: usize) -> usize {
+        let mss = self.lock().mss;
+        let largest = if self.stack.segments() && mss < LARGEST_SEGMENT {
+            LARGEST_SEGMENT - LARGEST_SEGMENT % mss
+        } else {
+            mss
+        };
+        match [largest, mss].into_iter().find(|segment| *segment <= size) {
+            Some(segment) => size - size % segment,
+            None => size,
+        }
+    }
+
+    /// Sends what is to be sent: what was written, as far as the window goes,
+    /// then the acknowledgments no segment of that took along, and the end
+    /// after all that was written. The lock is released while a segment is
+    /// written. What comes meanwhile is taken, and whoever finds another at it
+    /// leaves the rest to it.
     fn push<'a>(self: &'a Arc<Self>, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        while !state.sending && state.gone.is_none() && state.unsent() > 0 {
-            let left = state.unsent() as usize;
-            let space = state.space(self.window) as usize;
-            if space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt) {
-                break;
-            }
-            let most = if self.stack.segments() { LARGEST_SEGMENT } else { state.mss };
-            let mut size = left.min(space).min(most);
-            if size > state.mss && size < left {
-                // Whole segments, as long as more follows.
-                size -= size % state.mss;
-            }
-            let mut parts = [const { Bytes::new() }; PARTS];
-            let (count, size) = state.queued(state.snd_nxt, size, &mut parts);
-            let flags = if size == left { ACK | PSH } else { ACK };
-            let start = state.snd_nxt;
+        while !state.sending && state.gone.is_none() {
             let mut out = Headers::default();
-            let headers = self.headers(&mut state, &mut out, start, flags, &[], size);
-            if state.snd_una == start {
-                // Counted from the first segment that waits for one.
-                state.stalled = 0;
-            }
-            state.snd_nxt = start.wrapping_add(size as u32);
-            if state.timed.is_none() {
-                state.timed = Some((state.snd_nxt, Instant::now()));
-            }
-            self.arm(&mut state);
+            let mut parts = [const { Bytes::new() }; PARTS];
+            let start = state.snd_nxt;
+            let size = self.next(&state);
+            let (headers, count, size) = if size > 0 {
+                let (count, size) = state.queued(start, size, &mut parts);
+                let last = size == state.unsent() as usize;
+                let flags = if last { ACK | PSH } else { ACK };
+                let headers = self.headers(&mut state, &mut out, start, flags, &[], size);
+                if state.held.is_empty() {
+                    // It is an acknowledgment as well.
+                    state.acks = 0;
+                }
+                if state.snd_una == start {
+                    // Counted from the first segment that waits for one.
+                    state.stalled = 0;
+                }
+                state.snd_nxt = start.wrapping_add(size as u32);
+                if state.timed.is_none() {
+                    state.timed = Some((state.snd_nxt, Instant::now()));
+                }
+                self.arm(&mut state);
+                (headers, count, size)
+            } else if state.acks > 0 {
+                state.acks -= 1;
+                (self.acknowledgment(&mut state, &mut out), 0, 0)
+            } else if state.ending && !state.snd_fin && state.unsent() == 0 {
+                let headers = self.headers(&mut state, &mut out, start, FIN | ACK, &[], 0);
+                state.snd_fin = true;
+                state.snd_nxt = start.wrapping_add(1);
+                self.arm(&mut state);
+                (headers, 0, 0)
+            } else {
+                break;
+            };
             state.sending = true;
             let mss = state.mss;
             drop(state);
             let written = self.write(&mut out.0[..headers], &parts[..count], size, mss);
             state = self.lock();
             state.sending = false;
-            if std::mem::take(&mut state.ack_wanted) && state.gone.is_none() {
-                self.send_ack(&mut state);
-            }
-            if written.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+            if size > 0 && written.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
                 // The device had no room. It is not on its way, and goes with
                 // the next that is written or acknowledged, or at the tick.
                 state.unsend(start);
                 break;
             }
         }
-        if state.ending
-            && !state.snd_fin
-            && !state.sending
-            && state.gone.is_none()
-            && state.unsent() == 0
-        {
-            let end = state.snd_end;
-            self.send(&mut state, end, FIN | ACK, &[], &[]);
-            state.snd_fin = true;
-            state.snd_nxt = state.snd_nxt.wrapping_add(1);
-            self.arm(&mut state);
-        }
         state
+    }
+
+    /// How much of what was written the next segment takes, if there is to be
+    /// one now.
+    fn next(&self, state: &State) -> usize {
+        let left = state.unsent() as usize;
+        let space = state.space(self.window) as usize;
+        if left == 0
+            || space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt)
+        {
+            return 0;
+        }
+        let most = if self.stack.segments() { LARGEST_SEGMENT } else { state.mss };
+        let size = left.min(space).min(most);
+        if size > state.mss && size < left {
+            // Whole segments, as long as more follows.
+            size - size % state.mss
+        } else {
+            size
+        }
     }
 
     /// Ends what is sent.
@@ -1241,8 +1372,8 @@ impl Connection {
         let mut state = self.lock();
         state.armed = false;
         if state.gone.is_none() {
-            state = self.push(state);
             self.ticked(&mut state, &mut wakes);
+            state = self.push(state);
         }
         drop(state);
         wakes.wake();
@@ -1374,13 +1505,18 @@ impl Connection {
         self.send(state, state.snd_una, flags, &options[..size], &[]);
     }
 
-    /// Acknowledges what was received, and says what of `held` waits for a
-    /// lost segment.
+    /// Has what was received acknowledged by the next [`Self::push`].
     fn send_ack(&self, state: &mut State) {
-        if state.sending {
-            state.ack_wanted = true;
-            return;
+        if state.sack || state.held.is_empty() {
+            state.acks = 1;
+        } else {
+            // They count these, as they cannot be told what is missing.
+            state.acks += 1;
         }
+    }
+
+    /// An acknowledgment that says what of `held` waits for a lost segment.
+    fn acknowledgment(&self, state: &mut State, out: &mut Headers) -> usize {
         let mut options = [1; 36];
         let mut size = 0;
         if state.sack && !state.held.is_empty() {
@@ -1411,7 +1547,8 @@ impl Connection {
                 out[4..].copy_from_slice(&end.to_be_bytes());
             }
         }
-        self.send(state, state.snd_nxt, ACK, &options[..size], &[]);
+        let seq = state.snd_nxt;
+        self.headers(state, out, seq, ACK, &options[..size], 0)
     }
 
     fn send(&self, state: &mut State, seq: u32, flags: u8, options: &[u8], payload: &[Bytes]) {

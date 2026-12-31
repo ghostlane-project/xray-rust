@@ -40,6 +40,11 @@ const DATAGRAMS: usize = 512;
 pub struct Options {
     /// The largest packet of the interface.
     pub mtu: usize,
+    /// The largest packet that is written to an interface that takes no
+    /// larger segments, when that is less than the MTU: the kernel puts such
+    /// a packet into memory without a gap, and of that there is not always
+    /// as much as a large MTU asks for.
+    pub packet: usize,
     /// How many connections there can be at once.
     pub connections: usize,
     /// What a connection takes before it is read, and the most it has on its
@@ -53,8 +58,11 @@ impl Options {
     pub fn new(mtu: usize) -> Self {
         Self {
             mtu,
+            packet: mtu,
             connections: 16 * 1024,
-            window: 1 << 20,
+            // Twice as much is no faster, and slower for a few connections at
+            // once: it is more than the processor keeps near.
+            window: 512 * 1024,
         }
     }
 }

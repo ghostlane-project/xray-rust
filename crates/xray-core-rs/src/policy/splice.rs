@@ -20,26 +20,25 @@
 //! download whatever it says; here it stops every direction, so one switch
 //! takes the kernel path out of a process that must not use it.
 
-use ghostlane_atomic64::AtomicU64;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::future::{poll_fn, Future};
-use std::io::{self, IoSlice, Read};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::pin::{pin, Pin};
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::pin::pin;
+use std::sync::OnceLock;
 use std::task::{ready, Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
+use tokio::io::{AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use xray_transport::{BoxedTransportStream, BulkReads, RawRead, RawWrite};
 
+use super::shared::{Delivered, ReadSide, Rest, SharedStream, WriteSide};
 use super::{
-    copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
-    RelayTimeouts, MIN_COPY_BUFFER_SIZE,
+    copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts,
+    MIN_COPY_BUFFER_SIZE,
 };
 use crate::connection::ConnectionTraffic;
 
@@ -101,13 +100,9 @@ pub(crate) async fn copy_bidirectional_with_splice(
 ) -> io::Result<(u64, u64)> {
     let (mut inbound_read, mut inbound_write) = inbound.split();
     let upload_size = outbound.whole_write(buffer_size);
-    let outbound = SharedStream(Mutex::new(outbound));
+    let outbound = SharedStream::new(outbound);
     let activity = RelayActivity::default();
-    let delivered = |counter| Delivered {
-        total: 0,
-        counter,
-        activity: &activity,
-    };
+    let delivered = |counter| Delivered::new(counter, &activity);
     let upload = pin!(copy_upload(
         &mut inbound_read,
         &outbound,
@@ -121,110 +116,6 @@ pub(crate) async fn copy_bidirectional_with_splice(
         delivered(&traffic.downlink_bytes),
     ));
     relay_until_done_or_idle(upload, download, &activity, timeouts).await
-}
-
-/// The outbound stream, which both directions of the one relay task use.
-/// Unlike a `tokio::io::split` half it can be asked for its socket.
-struct SharedStream<'a>(Mutex<&'a mut BoxedTransportStream>);
-
-impl<'a> SharedStream<'a> {
-    fn lock(&self) -> MutexGuard<'_, &'a mut BoxedTransportStream> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Where the rest of the download comes from.
-    fn source(&self) -> Rest {
-        if !splice_enabled() {
-            return Rest::Coded;
-        }
-        match self.lock().raw_read() {
-            RawRead::Never => Rest::Coded,
-            RawRead::NotYet => Rest::Undecided,
-            RawRead::Socket(_) => Rest::Socket,
-        }
-    }
-
-    /// Where the rest of the upload goes.
-    fn sink(&self) -> Rest {
-        if !splice_enabled() {
-            return Rest::Coded;
-        }
-        match self.lock().raw_write() {
-            RawWrite::Never => Rest::Coded,
-            RawWrite::NotYet => Rest::Undecided,
-            RawWrite::Socket(_) => Rest::Socket,
-        }
-    }
-}
-
-/// What carries the rest of a direction on the outbound's side.
-enum Rest {
-    /// The stream's own reads or writes, to the end.
-    Coded,
-    /// The stream's reads or writes for now.
-    Undecided,
-    /// The socket under the stream.
-    Socket,
-}
-
-struct ReadSide<'s, 'a>(&'s SharedStream<'a>);
-
-impl AsyncRead for ReadSide<'_, '_> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut ***self.0.lock()).poll_read(cx, output)
-    }
-}
-
-struct WriteSide<'s, 'a>(&'s SharedStream<'a>);
-
-impl AsyncWrite for WriteSide<'_, '_> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        input: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut ***self.0.lock()).poll_write(cx, input)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        inputs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut ***self.0.lock()).poll_write_vectored(cx, inputs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.lock().is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut ***self.0.lock()).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut ***self.0.lock()).poll_shutdown(cx)
-    }
-}
-
-/// What a direction delivered so far, told to the connection's counter and
-/// to the idle timer as it lands.
-struct Delivered<'c> {
-    total: u64,
-    counter: &'c AtomicU64,
-    activity: &'c RelayActivity,
-}
-
-impl Delivered<'_> {
-    fn add(&mut self, bytes: usize) {
-        self.total = self.total.saturating_add(bytes as u64);
-        self.counter.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.activity.record(bytes);
-    }
 }
 
 /// The upload: copied until the stream settles on its socket, moved by the
@@ -250,7 +141,7 @@ async fn copy_upload(
             Some(delivered.counter),
             || {
                 if matches!(sink, Rest::Undecided) {
-                    sink = outbound.sink();
+                    sink = if splice_enabled() { outbound.sink() } else { Rest::Coded };
                 }
                 matches!(sink, Rest::Socket)
             },
@@ -294,7 +185,7 @@ async fn copy_download(
             Some(delivered.counter),
             || {
                 if matches!(source, Rest::Undecided) {
-                    source = outbound.source();
+                    source = if splice_enabled() { outbound.source() } else { Rest::Coded };
                 }
                 matches!(source, Rest::Socket)
             },
@@ -585,11 +476,14 @@ fn worth_splicing_through(pipe_capacity: libc::c_int) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::Arc;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use bytes::BytesMut;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ghostlane_atomic64::AtomicU64;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
     use xray_proxy::vless::{VisionCommand, VisionPadding};
 
@@ -771,7 +665,7 @@ mod tests {
                 counter: &AtomicU64::new(0),
                 activity: &RelayActivity::default(),
             };
-            let outbound = SharedStream(Mutex::new(&mut outbound));
+            let outbound = SharedStream::new(&mut outbound);
             copy_download(&outbound, &mut inbound.split().1, 128 * 1024, delivered).await
         });
 
@@ -1604,7 +1498,7 @@ mod tests {
             ended: false,
             socket: bridge,
         });
-        let outbound = SharedStream(Mutex::new(&mut stream));
+        let outbound = SharedStream::new(&mut stream);
         let result = {
             let (_read, mut write) = inbound.split();
             let counter = AtomicU64::default();

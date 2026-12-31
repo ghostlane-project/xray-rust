@@ -53,12 +53,12 @@ use crate::{
     VlessUdpFraming,
 };
 
-use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_stream;
+use crate::policy::copy_bidirectional_with_tunnel as relay_tunnel;
 // On Linux the bytes of a TCP relay stay out of user space where they can.
+#[cfg(not(target_os = "linux"))]
+use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 #[cfg(target_os = "linux")]
 use crate::policy::copy_bidirectional_with_splice as relay_tcp;
-#[cfg(not(target_os = "linux"))]
-use relay_stream as relay_tcp;
 
 use client::Client;
 
@@ -780,7 +780,7 @@ impl TcpRelay {
                     relay_tcp(inbound, outbound, timeouts, size, traffic).await
                 }
                 Client::Tunnel(inbound) => {
-                    relay_stream(inbound, outbound, timeouts, size, traffic).await
+                    relay_tunnel(inbound, outbound, timeouts, size, traffic).await
                 }
             }
         };
@@ -3210,6 +3210,7 @@ mod tests {
     #[test]
     fn socks_udp_global_flow_budget_rejects_excess_flow() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3226,6 +3227,7 @@ mod tests {
     #[test]
     fn socks_udp_pending_open_budget_rejects_excess_open() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3462,6 +3464,7 @@ mod tests {
     #[tokio::test]
     async fn socks_udp_admission_at_association_cap_evicts_to_admit() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3492,6 +3495,7 @@ mod tests {
     #[tokio::test]
     async fn socks_udp_admission_evicts_association_oldest_when_global_budget_exhausted() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(2)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3519,6 +3523,7 @@ mod tests {
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3544,6 +3549,7 @@ mod tests {
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(2)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3611,6 +3617,7 @@ mod tests {
         );
         let key = (client_addr, target);
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),

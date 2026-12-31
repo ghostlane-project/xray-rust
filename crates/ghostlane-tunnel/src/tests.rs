@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout, Instant, Sleep};
@@ -600,6 +600,250 @@ async fn the_end_follows_what_the_interface_had_no_room_for() {
         .expect("the end came")
         .unwrap();
     assert_eq!(came, [5; 5000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_taken_in_pieces_is_what_came() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let (mut client, server) = pair.open().await;
+        let data = Dice(11).bytes(3 << 20);
+        let out = data.clone();
+        let writer = tokio::spawn(async move {
+            // Small ones between large ones.
+            let mut dice = Dice(12);
+            let mut rest = &out[..];
+            while !rest.is_empty() {
+                let most = if dice.one_in(3) { 200_000 } else { 3000 };
+                let size = (1 + dice.next() as usize % most).min(rest.len());
+                client.write_all(&rest[..size]).await.unwrap();
+                rest = &rest[size..];
+            }
+            client.shutdown().await.unwrap();
+            client
+        });
+        let mut pieces = VecDeque::new();
+        let (mut came, mut largest) = (Vec::new(), 0);
+        loop {
+            let most = 100_000;
+            let size = poll_fn(|cx| server.poll_take(cx, most, &mut pieces)).await.unwrap();
+            assert_eq!(size, pieces.iter().map(Bytes::len).sum::<usize>());
+            let last = pieces.back().map_or(0, Bytes::len);
+            assert!(size < most + last, "a piece was taken after there were enough");
+            if size == 0 {
+                break;
+            }
+            for piece in pieces.drain(..) {
+                largest = largest.max(piece.len());
+                came.extend_from_slice(&piece);
+            }
+        }
+        assert!(came == data);
+        // A large segment stays in the buffer it was read into.
+        assert!(!kind.whole || largest > 60_000, "pieces of {largest} bytes at most");
+        // The end is the end for as long as it is asked for.
+        assert_eq!(poll_fn(|cx| server.poll_take(cx, 1, &mut pieces)).await.unwrap(), 0);
+        drop(writer.await.unwrap());
+    }
+}
+
+/// Bytes that say when nobody holds them any longer.
+struct Watched(Vec<u8>, Arc<Mutex<usize>>);
+
+impl AsRef<[u8]> for Watched {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        *self.1.lock().unwrap() -= self.0.len();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        pair.slow(Duration::from_millis(1), None);
+        let (mut client, server) = pair.open().await;
+        let held = Arc::new(Mutex::new(0));
+        let data = Dice(13).bytes(3 << 20);
+        let (out, holds) = (data.clone(), Arc::clone(&held));
+        let writer = tokio::spawn(async move {
+            for piece in out.chunks(100_000) {
+                poll_fn(|cx| server.poll_room(cx)).await.unwrap();
+                *holds.lock().unwrap() += piece.len();
+                let piece = Watched(piece.to_vec(), Arc::clone(&holds));
+                server.send(Bytes::from_owner(piece)).unwrap();
+            }
+            server.finish();
+            let error = server.send(Bytes::from_static(b"more")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            let error = poll_fn(|cx| server.poll_room(cx)).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            server
+        });
+        // Nobody reads: as much is held as the window takes, and the one that
+        // was sent when there was still room.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!writer.is_finished());
+        let most = 2 * kind.window as usize + 100_000;
+        assert!((1..=most).contains(&*held.lock().unwrap()), "{:?} are held", held);
+        let mut came = Vec::new();
+        client.read_to_end(&mut came).await.unwrap();
+        assert!(came == data);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*held.lock().unwrap(), 0, "the other side has all of it");
+        drop(writer.await.unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_size_that_leaves_in_whole_segments() {
+    for (kind, sizes) in [
+        (SMALL, [(1000, 1000), (1460, 1460), (4000, 2920), (131_072, 129_940)]),
+        // 44 of 1460 bytes are the most that fit one large segment.
+        (SPLIT, [(1000, 1000), (4000, 2920), (65_536, 64_240), (131_072, 128_480)]),
+        (Kind { mtu: 65535, ..SMALL }, [(1000, 1000), (65_495, 65_495), (65_536, 65_495), (131_072, 130_990)]),
+        (Kind { mtu: 65535, ..SPLIT }, [(1000, 1000), (65_494, 65_494), (65_536, 65_495), (131_072, 130_990)]),
+    ] {
+        let mut pair = Pair::new(kind);
+        let (_client, server) = pair.open().await;
+        for (size, whole) in sizes {
+            assert_eq!(server.whole(size), whole, "{size} bytes at an MTU of {}", kind.mtu);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_for_a_segment_to_be_written() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let (client, server) = pair.open().await;
+        // Asked by the interface while it is written to.
+        let connection = Arc::downgrade(&server.0);
+        let written = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&written);
+        pair.down.lock().unwrap().full = Some(Box::new(move || {
+            if let Some(connection) = connection.upgrade() {
+                assert!(connection.free(), "a segment is written under the lock");
+                *count.lock().unwrap() += 1;
+            }
+            false
+        }));
+        let data = Dice(14).bytes(2 << 20);
+        let (server, client) = carry(server, client, &data, 15).await;
+        carry(client, server, &data, 16).await;
+        assert!(*written.lock().unwrap() > 40);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_reads_has_a_turn_before_all_is_taken() {
+    // One thread, on which the packets are read and so is the connection, in
+    // tasks of their own.
+    let kind = Kind { window: 2 << 20, ..WHOLE };
+    let mut pair = Pair::new(kind);
+    let (mut client, server) = pair.open().await;
+    let writer = tokio::spawn(async move {
+        client.write_all(&vec![1; 32 << 20]).await.unwrap();
+        client
+    });
+    let reader = tokio::spawn(async move {
+        let (mut came, mut most) = (0, 0);
+        let mut pieces = VecDeque::new();
+        while came < 32 << 20 {
+            let size = poll_fn(|cx| server.poll_take(cx, usize::MAX, &mut pieces)).await.unwrap();
+            pieces.clear();
+            most = most.max(size);
+            came += size;
+        }
+        most
+    });
+    let most = reader.await.unwrap();
+    assert!(most <= crate::stack::BULK + 65_535, "{most} bytes waited");
+    drop(writer.await.unwrap());
+}
+
+/// The flags of the segments of a connection in one direction.
+fn flags(way: &Arc<Mutex<Way>>) -> Vec<u8> {
+    let way = way.lock().unwrap();
+    let packets = way.seen.iter();
+    let segments = packets.map(|packet| packet[Packet::parse(packet).unwrap().payload().start + 13]);
+    segments.collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_is_said_once_and_answered() {
+    for (first, kind) in [(true, SMALL), (false, SMALL), (true, WHOLE), (false, WHOLE)] {
+        let mut pair = Pair::new(kind);
+        pair.up.lock().unwrap().keeps = true;
+        pair.down.lock().unwrap().keeps = true;
+        let (client, server) = pair.open().await;
+        if first {
+            end(client, server).await;
+        } else {
+            end(server, client).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(pair.connections(), 0);
+        for way in [&pair.up, &pair.down] {
+            let flags = flags(way);
+            assert_eq!(flags.iter().filter(|flags| *flags & 1 != 0).count(), 1, "one end");
+            assert!(flags.iter().all(|flags| flags & 4 == 0), "no reset");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
+    // It does not say that it understands what is missing (SACK).
+    let mut pair = Pair::new(SMALL);
+    pair.down.lock().unwrap().keeps = true;
+    let header = packet::IpHeader::new(TCP, CLIENT.parse().unwrap(), "10.0.0.1".parse().unwrap());
+    let segment = |seq: u32, ack: u32, flags: u8, payload: &[u8]| {
+        let mut tcp = vec![0; 20];
+        tcp[..2].copy_from_slice(&5555_u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443_u16.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = flags;
+        tcp[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        tcp.extend_from_slice(payload);
+        let check = checksum(sum(&tcp, header.pseudo(tcp.len())));
+        tcp[16..18].copy_from_slice(&check.to_ne_bytes());
+        let mut whole = vec![0; header.size()];
+        header.write(&mut whole, tcp.len());
+        packet::finish(&mut whole, tcp.len());
+        whole.extend_from_slice(&tcp);
+        sound(&whole, 1500);
+        whole
+    };
+    give(&pair.server, &segment(1000, 0, 2, &[]));
+    let answer = pair.down.lock().unwrap().seen.pop().expect("an answer to the SYN");
+    let tcp = Packet::parse(&answer).unwrap().payload().start;
+    let ack = packet::u32_at(&answer, tcp + 4).wrapping_add(1);
+    give(&pair.server, &segment(1001, ack, 16, &[]));
+    let mut server = pair.arrivals.streams.recv().await.unwrap();
+    // The first of five is lost.
+    for lost in 1..5 {
+        give(&pair.server, &segment(1001 + 100 * lost, ack, 16, &[lost as u8; 100]));
+    }
+    let said: Vec<u32> = {
+        let mut way = pair.down.lock().unwrap();
+        let seen = std::mem::take(&mut way.seen);
+        seen.iter().map(|packet| packet::u32_at(packet, tcp + 8)).collect()
+    };
+    assert_eq!(said, [1001; 4], "the same acknowledgment for each");
+    give(&pair.server, &segment(1001, ack, 16, &[0; 100]));
+    let mut came = [9; 500];
+    server.read_exact(&mut came).await.unwrap();
+    assert!(came.chunks(100).zip(0..).all(|(part, number)| part == [number; 100]));
+    let last = pair.down.lock().unwrap().seen.pop().expect("all of it is acknowledged");
+    assert_eq!(packet::u32_at(&last, tcp + 8), 1501);
 }
 
 #[tokio::test(start_paused = true)]
