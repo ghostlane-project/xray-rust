@@ -84,8 +84,8 @@ impl Socket {
         loop {
             ready!(self.socket.poll_recv_ready(cx))?;
             let read = self.socket.try_io(Interest::READABLE, || {
-                system::receive(&self.socket, inbox)?;
-                if inbox.is_full() {
+                inbox.full = system::receive(&self.socket, inbox)?;
+                if inbox.full {
                     Ok(())
                 } else {
                     // There was no more. Said in here, no other call has to
@@ -94,6 +94,7 @@ impl Socket {
                 }
             });
             match read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if !inbox.came.is_empty() {
                         return Poll::Ready(Ok(()));
@@ -126,6 +127,7 @@ pub(crate) struct Inbox {
     slots: usize,
     memory: Option<Pages>,
     came: Vec<Came>,
+    full: bool,
 }
 
 impl Inbox {
@@ -135,12 +137,13 @@ impl Inbox {
             slots: slots.clamp(1, MOST_SLOTS),
             memory: None,
             came: Vec::new(),
+            full: false,
         }
     }
 
     /// Whether as much came as is read at once: there may be more.
     pub(crate) fn is_full(&self) -> bool {
-        self.came.len() == self.slots
+        self.full
     }
 
     /// What came, and the memory it is in.
@@ -177,6 +180,7 @@ impl Inbox {
                 Poll::Pending => return Poll::Pending,
             }
         }
+        self.full = self.came.len() == self.slots;
         Poll::Ready(Ok(()))
     }
 
@@ -295,7 +299,9 @@ mod system {
         )
     }
 
-    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<()> {
+    /// Reads into every slot there is. Whether something came to each, so
+    /// that there may be more.
+    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<bool> {
         let slots = inbox.slots;
         let memory = Inbox::memory(&mut inbox.memory, slots);
         let mut names = [const { MaybeUninit::<SockAddrStorage>::uninit() }; MOST_SLOTS];
@@ -349,7 +355,7 @@ mod system {
                 size: size.unwrap_or(len),
             });
         }
-        Ok(())
+        Ok(count == slots)
     }
 
     /// The size of the datagrams the kernel put together, if it did: it wrote
@@ -396,7 +402,9 @@ mod system {
         true
     }
 
-    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<()> {
+    /// Reads into every slot there is. Whether something came to each, so
+    /// that there may be more.
+    pub(super) fn receive(socket: &UdpSocket, inbox: &mut Inbox) -> io::Result<bool> {
         let slots = inbox.slots;
         let memory = Inbox::memory(&mut inbox.memory, slots);
         for (index, slot) in memory.chunks_exact_mut(SLOT).enumerate() {
@@ -409,10 +417,10 @@ mod system {
                 }),
                 Err(error) if inbox.came.is_empty() => return Err(error),
                 // What came counts. An error that stays is there again.
-                Err(_) => break,
+                Err(_) => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn receive_one(socket: &UdpSocket, slot: &mut [u8]) -> io::Result<(usize, SocketAddr)> {

@@ -588,6 +588,28 @@ async fn what_strangers_send_changes_nothing() {
     assert!(client.next().await == [packet(false, 90, 1)]);
 }
 
+/// A peer whose messages are real and whose packets are nonsense, of every
+/// length up to a whole one's.
+#[tokio::test]
+async fn nonsense_from_the_peer_itself_is_read_over() {
+    let (mut client, mut server) = plain().await;
+    let mut nonsense = packet(false, 1420, 0xff);
+    for length in 1..=1420 {
+        // Every version, and lengths that are not the packet's.
+        nonsense[0] = (length * 7) as u8;
+        nonsense[3] = (length * 13) as u8;
+        server.send(&nonsense[..length]).await;
+        if length % 20 == 0 {
+            let _ = timeout(Duration::from_millis(1), client.comes.wait()).await;
+            client.comes.each(|packet| assert!(packet.len() <= 1424));
+        }
+    }
+    let _ = timeout(Duration::from_millis(50), client.comes.wait()).await;
+    client.comes.each(|_| {});
+    server.send(&packet(false, 90, 1)).await;
+    assert!(client.next().await == [packet(false, 90, 1)]);
+}
+
 #[tokio::test]
 async fn a_peer_speaks_for_its_own_addresses_alone() {
     let (mut client, mut server) = plain().await;
