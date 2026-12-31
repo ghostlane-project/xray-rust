@@ -18,11 +18,13 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use ghostlane_tunnel::device::Device;
 use ghostlane_tunnel::{Arrivals, Tunnel};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::events::{Event, Level};
@@ -118,15 +120,26 @@ fn take_by_name(_name: &str) -> io::Result<Taken> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Takes the interface on a thread of its own: its maker may let the engine
+/// wait.
+fn go_for(tunnel: &session::Tunnel) -> JoinHandle<io::Result<Taken>> {
+    let tunnel = tunnel.clone();
+    tokio::task::spawn_blocking(move || take(&tunnel))
+}
+
 /// The tunnel of a running session.
 pub(crate) struct Served {
     tunnel: session::Tunnel,
+    /// The first attempt, until it is looked at.
+    first: Mutex<Option<JoinHandle<io::Result<Taken>>>>,
     tunnels: UnboundedSender<(Tunnel, Arrivals)>,
     ctx: Ctx,
 }
 
 impl Served {
     /// The interface that `tunnel` names, for the core that takes `tunnels`.
+    /// It is gone for now, while the core has yet to start: once taken it
+    /// keeps what programs send into it until that is read.
     pub(crate) fn new(
         tunnel: &session::Tunnel,
         tunnels: UnboundedSender<(Tunnel, Arrivals)>,
@@ -134,6 +147,7 @@ impl Served {
     ) -> Self {
         Self {
             tunnel: tunnel.clone(),
+            first: Mutex::new(Some(go_for(tunnel))),
             tunnels,
             ctx: ctx.clone(),
         }
@@ -170,10 +184,13 @@ impl Served {
     async fn take(&self) -> Taken {
         let mut refusing = None;
         let mut said = String::new();
+        let mut first = self
+            .first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         loop {
-            // Its maker may let the engine wait.
-            let tunnel = self.tunnel.clone();
-            let taken = tokio::task::spawn_blocking(move || take(&tunnel)).await;
+            let taken = first.take().unwrap_or_else(|| go_for(&self.tunnel)).await;
             match taken.unwrap_or_else(|error| Err(io::Error::other(error))) {
                 Ok(taken) => return taken,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => refusing = None,
