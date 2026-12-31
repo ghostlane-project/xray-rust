@@ -429,6 +429,7 @@ fn engine_config(settings: &WireguardOutboundSettings) -> Config {
                 ),
                 allowed_ips: peer.allowed_ips.clone(),
                 keepalive: peer.keepalive,
+                keepalive_max: peer.keepalive_max,
             })
             .collect(),
         addresses: settings.addresses.clone(),

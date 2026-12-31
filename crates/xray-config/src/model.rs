@@ -1770,6 +1770,9 @@ pub struct WireguardPeerSettings {
     pub port: u16,
     pub allowed_ips: Vec<xray_proxy::wireguard::AllowedIp>,
     pub keepalive: u16,
+    /// Where `keepAlive` is a range, its end; `keepalive` is its start. 0
+    /// otherwise.
+    pub keepalive_max: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

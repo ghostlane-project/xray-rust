@@ -1,11 +1,13 @@
 //! AmneziaWG's client-side parameters: junk packets (`jc`, `jmin`, `jmax`),
 //! padding before each kind of message (`s1`..`s4`), message types of one's own
-//! (`h1`..`h4`) and signature packets (`i1`..`i5`).
+//! (`h1`..`h4`), signature packets (`i1`..`i5`), and AmneziaWG 3's header
+//! protection, content padding, random trailers and timers.
 //!
 //! Behaviour and the notation of signature packets follow amneziawg-go
 //! v3.1.20261221 (MIT). The counter tag, which it no longer reads, follows
 //! its v0.2.15.
 
+use super::KeyMaterial;
 use rand::{Rng, RngCore};
 
 /// The most junk packets sent ahead of one handshake.
@@ -21,6 +23,11 @@ const MAX_SIGNATURE_TEXT: usize = 2 * MAX_DATAGRAM + 4096;
 const HEADER_FIELDS: [&str; 4] = ["h1", "h2", "h3", "h4"];
 const PADDING_FIELDS: [&str; 4] = ["s1", "s2", "s3", "s4"];
 const SIGNATURE_FIELDS: [&str; 5] = ["i1", "i2", "i3", "i4", "i5"];
+/// The least padding that holds the header protection's nonce.
+pub const HEADER_NONCE: u16 = 12;
+/// The most of a timer in seconds, of handshake attempts and of content
+/// padding in bytes.
+const MAX_SETTING: u32 = 65_535;
 
 /// The four kinds of WireGuard message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +84,10 @@ impl HeaderRange {
             from: value,
             to: value,
         }
+    }
+    /// The least and the most.
+    pub fn bounds(self) -> (u32, u32) {
+        (self.from, self.to)
     }
     /// A number, or `from-to`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -241,6 +252,30 @@ pub struct AmneziaFields<'a> {
     pub h: [Option<&'a str>; 4],
     /// `i1`..`i5`; empty is none.
     pub i: [&'a str; 5],
+    /// 32 bytes in base64; empty is none.
+    pub header_protection_key: &'a str,
+    /// Bytes, a number or `from-to`; empty, 0 and `(off)` leave it unset, as
+    /// for the five after it.
+    pub content_padding_addition: &'a str,
+    pub random_trailers: bool,
+    pub disable_cookies: bool,
+    /// Seconds.
+    pub rekey_after_time: &'a str,
+    pub rekey_timeout: &'a str,
+    pub reject_after_time: &'a str,
+    pub keepalive_timeout: &'a str,
+    pub max_handshake_attempts: &'a str,
+}
+
+/// AmneziaWG 3's timers, each in seconds but the attempts; `None` is
+/// WireGuard's own value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmneziaTimers {
+    pub rekey_after: Option<HeaderRange>,
+    pub rekey_timeout: Option<HeaderRange>,
+    pub reject_after: Option<HeaderRange>,
+    pub keepalive_timeout: Option<HeaderRange>,
+    pub handshake_attempts: Option<HeaderRange>,
 }
 
 /// Why parameters are refused, and which one.
@@ -267,6 +302,11 @@ pub struct Amnezia {
     padding: [u16; 4],
     headers: [HeaderRange; 4],
     signatures: Vec<Signature>,
+    header_key: Option<KeyMaterial>,
+    content_padding: Option<HeaderRange>,
+    random_trailers: bool,
+    disable_cookies: bool,
+    timers: AmneziaTimers,
 }
 impl Amnezia {
     /// `None` when the parameters leave WireGuard as it is.
@@ -314,6 +354,53 @@ impl Amnezia {
                 Signature::parse(fields.i[index]).map_err(|message| refuse(field, message))?,
             );
         }
+        let header_key = match fields.header_protection_key {
+            "" => None,
+            text => {
+                let key = KeyMaterial::parse(text)
+                    .map_err(|_| refuse("headerProtectionKey", "must be 32 bytes in base64"))?;
+                // The reference reads an all-zero key as none.
+                key.expose_bytes()
+                    .iter()
+                    .any(|byte| *byte != 0)
+                    .then_some(key)
+            }
+        };
+        if header_key.is_some() {
+            if let Some(index) = padding.iter().position(|size| *size < HEADER_NONCE) {
+                return Err(refuse(
+                    PADDING_FIELDS[index],
+                    "must be 12 or more with a headerProtectionKey: the padding holds its nonce",
+                ));
+            }
+        }
+        let range = |field, text: &str, least: u32| {
+            let unset = matches!(text, "" | "(off)");
+            let parsed = if unset {
+                None
+            } else {
+                Some(HeaderRange::parse(text).ok_or_else(|| {
+                    refuse(field, "must be a number or a range from-to with from <= to")
+                })?)
+            };
+            match parsed {
+                None => Ok(None),
+                Some(HeaderRange { from: 0, to: 0 }) => Ok(None),
+                Some(range) if range.from >= least && range.to <= MAX_SETTING => Ok(Some(range)),
+                Some(_) => Err(refuse(
+                    field,
+                    format!("must be from {least} to {MAX_SETTING}"),
+                )),
+            }
+        };
+        let content_padding = range("contentPaddingAddition", fields.content_padding_addition, 0)?;
+        let timers = AmneziaTimers {
+            rekey_after: range("rekeyAfterTime", fields.rekey_after_time, 1)?,
+            rekey_timeout: range("rekeyTimeout", fields.rekey_timeout, 1)?,
+            reject_after: range("rejectAfterTime", fields.reject_after_time, 1)?,
+            keepalive_timeout: range("keepaliveTimeout", fields.keepalive_timeout, 1)?,
+            handshake_attempts: range("maxHandshakeAttempts", fields.max_handshake_attempts, 1)?,
+        };
         let parameters = Self {
             junk_count,
             junk_min,
@@ -321,16 +408,28 @@ impl Amnezia {
             padding,
             headers,
             signatures,
+            header_key,
+            content_padding,
+            random_trailers: fields.random_trailers,
+            disable_cookies: fields.disable_cookies,
+            timers,
         };
-        let changes =
-            junk_count != 0 || !parameters.signatures.is_empty() || parameters.changes_messages();
+        let changes = junk_count != 0
+            || !parameters.signatures.is_empty()
+            || parameters.changes_messages()
+            || content_padding.is_some()
+            || parameters.disable_cookies
+            || timers != AmneziaTimers::default();
         Ok(changes.then_some(parameters))
     }
 
-    /// Whether WireGuard's own messages differ on the wire, by padding or
-    /// type, and not only by what is sent ahead of a handshake.
+    /// Whether WireGuard's own messages differ on the wire, by padding, type,
+    /// header protection or a trailer, and not only by what is sent ahead of
+    /// a handshake or by what is inside the encryption.
     pub fn changes_messages(&self) -> bool {
-        self.padding != [0; 4]
+        self.header_key.is_some()
+            || self.random_trailers
+            || self.padding != [0; 4]
             || MessageKind::ALL
                 .iter()
                 .any(|kind| self.header(*kind) != HeaderRange::single(kind.standard_type()))
@@ -340,6 +439,22 @@ impl Amnezia {
     }
     pub fn header(&self, kind: MessageKind) -> HeaderRange {
         self.headers[kind as usize]
+    }
+    pub fn header_protection_key(&self) -> Option<&KeyMaterial> {
+        self.header_key.as_ref()
+    }
+    /// Bytes added to a transport message inside the encryption.
+    pub fn content_padding(&self) -> Option<HeaderRange> {
+        self.content_padding
+    }
+    pub fn random_trailers(&self) -> bool {
+        self.random_trailers
+    }
+    pub fn cookies_disabled(&self) -> bool {
+        self.disable_cookies
+    }
+    pub fn timers(&self) -> AmneziaTimers {
+        self.timers
     }
     pub fn signatures(&self) -> &[Signature] {
         &self.signatures
@@ -477,6 +592,7 @@ mod tests {
                 s: [Some(0); 4],
                 h: [Some("1"), Some("2"), Some("3"), Some("4")],
                 i: ["", "  ", "not a tag", "", ""],
+                ..Default::default()
             },
         ] {
             assert_eq!(Amnezia::new(fields), Ok(None), "{fields:?}");
@@ -599,6 +715,159 @@ mod tests {
         ] {
             assert_eq!(refusal.field, field, "{refusal}");
             assert!(!refusal.message.is_empty());
+        }
+    }
+
+    const KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+    #[test]
+    fn what_amneziawg_3_adds_is_read_and_left_unset_when_off() {
+        let parameters = Amnezia::new(AmneziaFields {
+            s: [Some(12); 4],
+            header_protection_key: KEY,
+            content_padding_addition: "10-100",
+            random_trailers: true,
+            disable_cookies: true,
+            rekey_after_time: "100-120",
+            rekey_timeout: "3-7",
+            reject_after_time: "180",
+            keepalive_timeout: "(off)",
+            max_handshake_attempts: "0",
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parameters.header_protection_key().unwrap().expose_bytes()[..2],
+            [1, 2]
+        );
+        assert_eq!(parameters.content_padding().unwrap().bounds(), (10, 100));
+        assert!(parameters.random_trailers() && parameters.cookies_disabled());
+        let timers = parameters.timers();
+        assert_eq!(timers.rekey_after.unwrap().bounds(), (100, 120));
+        assert_eq!(timers.rekey_timeout.unwrap().bounds(), (3, 7));
+        assert_eq!(timers.reject_after.unwrap().bounds(), (180, 180));
+        assert_eq!(timers.keepalive_timeout, None);
+        assert_eq!(timers.handshake_attempts, None);
+        // An all-zero key and unset settings are plain WireGuard.
+        let off = AmneziaFields {
+            header_protection_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            content_padding_addition: "0",
+            rekey_timeout: "0-0",
+            ..Default::default()
+        };
+        assert_eq!(Amnezia::new(off), Ok(None));
+    }
+
+    #[test]
+    fn each_of_amneziawg_3_settings_alone_counts() {
+        let fields = AmneziaFields::default;
+        for (changed, messages) in [
+            (
+                AmneziaFields {
+                    random_trailers: true,
+                    ..fields()
+                },
+                true,
+            ),
+            (
+                AmneziaFields {
+                    s: [Some(12); 4],
+                    header_protection_key: KEY,
+                    ..fields()
+                },
+                true,
+            ),
+            (
+                AmneziaFields {
+                    disable_cookies: true,
+                    ..fields()
+                },
+                false,
+            ),
+            (
+                AmneziaFields {
+                    content_padding_addition: "1-2",
+                    ..fields()
+                },
+                false,
+            ),
+            (
+                AmneziaFields {
+                    max_handshake_attempts: "15-20",
+                    ..fields()
+                },
+                false,
+            ),
+        ] {
+            let parameters = Amnezia::new(changed).unwrap().expect("changes something");
+            assert_eq!(parameters.changes_messages(), messages, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_needs_room_for_its_nonce_and_settings_have_bounds() {
+        let fields = AmneziaFields::default;
+        for (changed, field) in [
+            (
+                AmneziaFields {
+                    header_protection_key: "c2hvcnQ=",
+                    ..fields()
+                },
+                "headerProtectionKey",
+            ),
+            (
+                AmneziaFields {
+                    s: [Some(12), Some(12), Some(11), Some(12)],
+                    header_protection_key: KEY,
+                    ..fields()
+                },
+                "s3",
+            ),
+            (
+                AmneziaFields {
+                    header_protection_key: KEY,
+                    ..fields()
+                },
+                "s1",
+            ),
+            (
+                AmneziaFields {
+                    rekey_after_time: "0-5",
+                    ..fields()
+                },
+                "rekeyAfterTime",
+            ),
+            (
+                AmneziaFields {
+                    rekey_timeout: "7-3",
+                    ..fields()
+                },
+                "rekeyTimeout",
+            ),
+            (
+                AmneziaFields {
+                    reject_after_time: "65536",
+                    ..fields()
+                },
+                "rejectAfterTime",
+            ),
+            (
+                AmneziaFields {
+                    keepalive_timeout: "x",
+                    ..fields()
+                },
+                "keepaliveTimeout",
+            ),
+            (
+                AmneziaFields {
+                    content_padding_addition: "4294967296",
+                    ..fields()
+                },
+                "contentPaddingAddition",
+            ),
+        ] {
+            assert_eq!(refused(changed).field, field);
         }
     }
 
