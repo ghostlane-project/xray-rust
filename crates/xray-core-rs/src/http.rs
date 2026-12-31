@@ -84,6 +84,7 @@ pub async fn serve_http_listener(
                     }
                 };
                 accept_backoff.reset();
+                crate::policy::accepted(&stream);
                 let accounts = Arc::clone(&accounts);
                 let inbound_tag = inbound_tag.clone();
                 let config = Arc::clone(&config);

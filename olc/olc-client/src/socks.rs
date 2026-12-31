@@ -388,6 +388,9 @@ impl Inner {
                 }
                 Ok((conn, _)) => {
                     delay = Duration::ZERO;
+                    // As every connection in Go: a small piece does not wait
+                    // for the program's system to acknowledge the one before.
+                    let _ = conn.set_nodelay(true);
                     let Some(slot) = ConnSlot::take(&self) else {
                         continue;
                     };

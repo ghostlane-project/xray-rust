@@ -1390,6 +1390,72 @@ mod tests {
         .await;
     }
 
+    /// Once a system has seen questions and answers it puts its
+    /// acknowledgments off, by 40 ms at least.
+    #[tokio::test]
+    async fn a_small_piece_does_not_wait_for_the_one_before_to_be_acknowledged() {
+        use crate::socks::cmd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        bounded(async {
+            let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = site.local_addr().unwrap().port();
+            let site = tokio::spawn(async move {
+                let (mut conn, _) = site.accept().await.unwrap();
+                conn.set_nodelay(true).unwrap();
+                while conn.read_u8().await.is_ok() {
+                    conn.write_all(b"a").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    conn.write_all(b"b").await.unwrap();
+                }
+            });
+            let (hub, url) = TestHub::start("small-pieces").await;
+            let stop = CancellationToken::new();
+            let mut cfg = testhub::config(&url);
+            cfg.direct = vec!["127.0.0.0/8".into()];
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let run = tokio::spawn(Client::run_inner(
+                cfg,
+                stop.clone(),
+                |_| {},
+                None,
+                move |inner| {
+                    let _ = tx.send(inner.clone());
+                },
+            ));
+            let _m = hub.accept().await;
+            let inner = rx.await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = listener.local_addr().unwrap();
+            let serving = tokio::spawn(inner.clone().accept_loop(listener));
+
+            let mut conn = TcpStream::connect(front).await.unwrap();
+            conn.write_all(&[5, 1, 0]).await.unwrap();
+            conn.read_exact(&mut [0; 2]).await.unwrap();
+            let [high, low] = port.to_be_bytes();
+            conn.write_all(&[5, cmd::CONNECT, 0, 1, 127, 0, 0, 1, high, low])
+                .await
+                .unwrap();
+            conn.read_exact(&mut [0; 10]).await.unwrap();
+            let mut took = Vec::new();
+            for _ in 0..40 {
+                let asked = std::time::Instant::now();
+                conn.write_all(b"?").await.unwrap();
+                conn.read_exact(&mut [0; 2]).await.unwrap();
+                took.push(asked.elapsed());
+            }
+            let quickest = took[20..].iter().min().unwrap();
+            assert!(*quickest < Duration::from_millis(30), "{took:?}");
+            drop(conn);
+            stop.cancel();
+            serving.await.unwrap();
+            let _ = run.await;
+            site.abort();
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_run_the_conference_ended_leaves_nothing_behind() {
         bounded(async {
