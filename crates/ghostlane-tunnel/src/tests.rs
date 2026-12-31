@@ -828,14 +828,26 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
     let ack = packet::u32_at(&answer, tcp + 4).wrapping_add(1);
     give(&pair.server, &segment(1001, ack, 16, &[]));
     let mut server = pair.arrivals.streams.recv().await.unwrap();
-    // The first of five is lost.
-    for lost in 1..5 {
-        give(&pair.server, &segment(1001 + 100 * lost, ack, 16, &[lost as u8; 100]));
-    }
+    // The first of five is lost. They come while a segment is being written,
+    // when nothing else can be.
+    let mut late: Vec<_> = (1..5)
+        .map(|number| segment(1001 + 100 * number, ack, 16, &[number as u8; 100]))
+        .collect();
+    let (tunnel, connection) = (pair.server.clone(), Arc::downgrade(&server.0));
+    pair.down.lock().unwrap().full = Some(Box::new(move || {
+        assert!(connection.upgrade().is_none_or(|connection| connection.free()));
+        for one in late.drain(..) {
+            give(&tunnel, &one);
+        }
+        false
+    }));
+    server.write_all(b"something").await.unwrap();
     let said: Vec<u32> = {
         let mut way = pair.down.lock().unwrap();
+        way.full = None;
         let seen = std::mem::take(&mut way.seen);
-        seen.iter().map(|packet| packet::u32_at(packet, tcp + 8)).collect()
+        assert_eq!(seen[0].len(), tcp + 20 + 9);
+        seen[1..].iter().map(|packet| packet::u32_at(packet, tcp + 8)).collect()
     };
     assert_eq!(said, [1001; 4], "the same acknowledgment for each");
     give(&pair.server, &segment(1001, ack, 16, &[0; 100]));
