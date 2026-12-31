@@ -544,7 +544,8 @@ message type. Cloudflare WARP's profiles carry the client id there.
 
 `settings.amnezia` on a `wireguard` outbound makes its peers AmneziaWG
 servers. Xray-core has no such object. It follows the client side of
-[amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) v3.1.20261221,
+[amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) v3.1.20261221
+(AmneziaWG 1.0 to 3.1),
 and one set of parameters holds for every peer of the outbound.
 
 ```json
@@ -579,8 +580,12 @@ zeros, `h1`..`h4` of 1, 2, 3 and 4, empty signatures) is plain WireGuard.
   wire, and a cookie reply is read accordingly.
 - A datagram is told by its size and type, in the reference's order:
   initiation, response and cookie reply by their exact size (the padding plus
-  148, 92 or 64 bytes), then a transport message of at least the padding plus
-  32. Anything else is dropped.
+  148, 92 or 64 bytes; with `randomTrailers`, at least that), then a transport
+  message of at least the padding plus 32. A handshake message must also carry
+  this client's MAC1 and a cookie reply an index it sent, or the datagram is
+  read as a later kind: with trailers and wide ranges of `h1`..`h4`, random
+  bytes of a transport message fit another kind's range by chance
+  (amneziawg-go issue 183). Anything else is dropped.
 - Refused: two ranges of `h1`..`h4` that overlap (an absent one is its
   standard type), `jmin` above `jmax`, `jc` above 128, a padding above 2048,
   `jmin`, `jmax` or a signature above 65507 bytes. Two kinds of padded
@@ -592,12 +597,39 @@ zeros, `h1`..`h4` of 1, 2, 3 and 4, empty signatures) is plain WireGuard.
   lower `mtu` by as much.
 - Signatures and junk go out under [UDP masks](#udp-masks-on-freedom-and-wireguard)
   like every other datagram.
-- Not supported: the settings of AmneziaWG 3 that the object has no field for
-  (header protection, random trailers, content padding, its own timers and
-  ranged keepalive). A server that requires header protection or random
-  trailers cannot be reached. Such fields are refused as unknown.
 - [Profile import](v07-profile-import.md) does not read the AmneziaWG lines of
   a wg-quick file and refuses them.
+
+### AmneziaWG 3
+
+Each field may be absent. AmneziaVPN and 3x-ui set most of them by default.
+
+```json
+"headerProtectionKey": "<base64 of 32 bytes>",
+"contentPaddingAddition": "10-100",
+"randomTrailers": true, "disableCookies": true,
+"rekeyAfterTime": "100-120", "rekeyTimeout": "3-7", "rejectAfterTime": "150-180",
+"keepaliveTimeout": "5-15", "maxHandshakeAttempts": "15-20"
+```
+
+| Field | What it does |
+| --- | --- |
+| `headerProtectionKey` | A handshake message whole, and a transport message's first 16 bytes (type, receiver index, counter), are XORed with ChaCha20 under this key; the nonce is the first 12 bytes of the message's padding, so `s1`..`s4` must be 12 or more. |
+| `contentPaddingAddition` | Zero bytes, a number of them drawn from the range, inside a transport message's encryption, in place of the padding to 16. It does not take a datagram past the longest one seen on the peer (500 bytes at first). |
+| `randomTrailers` | Random bytes after a handshake message, and zeros inside a transport message where `contentPaddingAddition` is unset, up to that same length. |
+| `disableCookies` | No cookie reply is sent. |
+| `rekeyAfterTime`, `rejectAfterTime` | The age at which a session is replaced and at which its keys are refused; drawn once for each session. |
+| `rekeyTimeout`, `keepaliveTimeout`, `maxHandshakeAttempts` | The retransmission of a handshake, the passive keepalive and the retransmissions before giving up. |
+
+- Numbers, decimal strings or `from-to`; empty, 0 and `(off)` leave
+  WireGuard's own value. At most 65535, and from 1 but for the padding.
+- `headerProtectionKey`, `s1`..`s4`, `h1`..`h4` and `disableCookies` must match
+  the server's. Content padding, trailers and timers are each side's own, but a
+  server without `randomTrailers` refuses a handshake that has one.
+- A peer's `keepAlive` may be a range (`"22-30"`): the interval is drawn anew
+  for each keepalive.
+- A transport message that starts with a zero byte once opened is a padded
+  keepalive.
 
 ## v0.8 TLS ClientHello fragmentation
 

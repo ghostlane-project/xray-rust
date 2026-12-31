@@ -13,4 +13,6 @@ AMNEZIAWG_PEER_BINARY=/tmp/awg-peer \
 ```
 
 `speed.sh` sets this core's plain WireGuard beside Xray-core's and sing-box's,
-each a SOCKS proxy in front of the same peer.
+each a SOCKS proxy in front of the same peer, and with a fifth argument's
+seconds and mihomo's path it sets this core beside mihomo with AmneziaWG 2.0
+and 3.1 parameters.
