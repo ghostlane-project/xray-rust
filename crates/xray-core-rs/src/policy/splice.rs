@@ -39,7 +39,7 @@ use xray_transport::{BoxedTransportStream, BulkReads, RawRead, RawWrite};
 
 use super::{
     copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
-    RelayTimeouts, MIN_COPY_BUFFER_SIZE,
+    RelayTimeouts, MIN_COPY_BUFFER_SIZE, TURN,
 };
 use crate::connection::ConnectionTraffic;
 
@@ -56,13 +56,6 @@ const MIN_PIPE_CAPACITY: libc::c_int = 64 * 1024;
 
 /// Empty pipes a thread keeps for the next bytes that come.
 const KEPT_PIPES: usize = 4;
-
-/// What a direction moves before the task lets the others of its thread run.
-/// A fast sender has the socket full again by the time the kernel moved this
-/// much: without a bound one download could hold the thread until the
-/// runtime's own budget is spent, tens of megabytes later, and whatever is
-/// asked for beside it would wait.
-const TURN: usize = 512 * 1024;
 
 /// Xray-core's `UseFreedomSplice` flag and the name `NormalizeEnvName` gives
 /// it; `EnvFlag.GetValue` looks the first up, then the second.

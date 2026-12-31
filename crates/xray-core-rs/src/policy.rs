@@ -55,6 +55,12 @@ const MIN_COPY_BUFFER_SIZE: usize = 1024;
 const MAX_COPY_BUFFER_SIZE: usize = 1024 * 1024;
 const COPY_FLUSH_THRESHOLD: usize = 64 * 1024;
 const COPY_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
+/// What a direction moves before its task lets the others of its thread run.
+/// A fast sender has more ready by the time this much is moved: without a
+/// bound one download would hold the thread until the runtime's own budget is
+/// spent, megabytes later, and with a few of them at once whatever is asked
+/// for beside them would wait for all of that at every step.
+const TURN: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectivePolicy {
@@ -479,8 +485,13 @@ where
     );
     let flush_deadline = tokio::time::sleep(COPY_FLUSH_INTERVAL);
     tokio::pin!(flush_deadline);
+    let mut left = TURN;
 
     loop {
+        if left == 0 {
+            tokio::task::yield_now().await;
+            left = TURN;
+        }
         if taken_over() {
             if let Some(Err(error)) = buffer.take_end() {
                 return Err(error);
@@ -497,7 +508,14 @@ where
             buffer.flushed();
         }
         tokio::select! {
-            read = std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader))) => {
+            read = std::future::poll_fn(|cx| {
+                let read = buffer.poll_read(cx, std::pin::Pin::new(&mut *reader));
+                if read.is_pending() {
+                    // While this waits the thread is the others' anyway.
+                    left = TURN;
+                }
+                read
+            }) => {
                 let len = read?;
                 if len == 0 {
                     if buffer.unflushed() > 0 {
@@ -509,6 +527,7 @@ where
                 }
 
                 writer.write_all(buffer.filled(len)).await?;
+                left = left.saturating_sub(len);
                 total = total.saturating_add(len as u64);
                 if let Some(counter) = counter {
                     counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
@@ -550,7 +569,7 @@ mod tests {
 
     use super::{
         copy_bidirectional_with_idle_timeout, copy_direction, effective_policy_for_level,
-        AcceptBackoff, RelayActivity, RelayTimeouts,
+        AcceptBackoff, RelayActivity, RelayTimeouts, TURN,
     };
 
     #[derive(Default)]
@@ -1127,6 +1146,37 @@ mod tests {
         assert_eq!(state.lock().unwrap().flushes, 2);
         assert!(activity.take());
         assert!(!activity.take(), "asking clears the mark");
+    }
+
+    /// Neither side of this copy ever waits, so nothing but the turn's end
+    /// lets another task run.
+    #[tokio::test]
+    async fn copy_direction_lets_the_other_tasks_run_after_every_turn() {
+        const TURNS: usize = 16;
+        let source = ChunkedReadIo {
+            remaining: TURNS * TURN,
+            chunk_size: usize::MAX,
+        };
+        let (mut reader, _source) = tokio::io::split(source);
+        let sink = RecordingIo {
+            state: Arc::default(),
+        };
+        let (_sink, mut writer) = tokio::io::split(sink);
+        let activity = RelayActivity::default();
+        let mut others = 0;
+        tokio::select! {
+            biased;
+            copied = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024) => {
+                assert_eq!(copied.unwrap(), (TURNS * TURN) as u64);
+            }
+            () = async {
+                loop {
+                    others += 1;
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!((TURNS - 1..=TURNS).contains(&others), "{others}");
     }
 
     #[tokio::test]

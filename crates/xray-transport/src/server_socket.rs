@@ -471,7 +471,11 @@ mod tests {
         let (client, _server) = pair().await;
         let mut reads = BulkReads::default();
         let wait = async |reads: &mut BulkReads| {
-            std::future::poll_fn(|cx| Poll::Ready(reads.waits(&client, cx))).await;
+            std::future::poll_fn(|cx| {
+                reads.waits(&client, cx);
+                Poll::Ready(())
+            })
+            .await;
         };
         for _ in 0..3 {
             reads.took(&client, PROOF);
