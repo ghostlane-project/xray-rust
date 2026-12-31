@@ -5,10 +5,10 @@ use super::*;
 use crate::size_guard::{never, size_of_returned};
 use tokio::net::TcpStream;
 
-/// Model ceiling: base 1,992 B plus 56 B.
-const IOS_RELAY_FUTURE_MAX: usize = 2_048;
-/// Model ceiling: base 72 B plus 24 B.
-const RELAY_BUFFER_MAX: usize = 96;
+/// Model ceiling: base 632 B plus 40 B.
+const IOS_RELAY_FUTURE_MAX: usize = 672;
+/// Model ceiling: base 80 B.
+const RELAY_BUFFER_MAX: usize = 80;
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "sizes are release-mode sizes")]

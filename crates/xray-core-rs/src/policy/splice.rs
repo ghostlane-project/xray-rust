@@ -91,79 +91,86 @@ fn splice_flag_enables(value: Option<&OsStr>) -> bool {
 /// with each direction spliced once the outbound carries it on a bare socket.
 ///
 /// [`copy_bidirectional_with_idle_timeout_and_traffic`]: super::copy_bidirectional_with_idle_timeout_and_traffic
-pub(crate) async fn copy_bidirectional_with_splice(
-    inbound: &mut TcpStream,
-    outbound: &mut BoxedTransportStream,
-    timeouts: RelayTimeouts,
+pub(crate) fn copy_bidirectional_with_splice<'a>(
+    inbound: &'a mut TcpStream,
+    outbound: &'a mut BoxedTransportStream,
+    timeouts: &'a RelayTimeouts,
     buffer_size: usize,
-    traffic: &ConnectionTraffic,
-) -> io::Result<(u64, u64)> {
+    traffic: &'a ConnectionTraffic,
+) -> impl Future<Output = io::Result<(u64, u64)>> + 'a {
     let (mut inbound_read, mut inbound_write) = inbound.split();
     let upload_size = outbound.whole_write(buffer_size);
     let outbound = SharedStream::new(outbound);
-    let activity = RelayActivity::default();
-    let delivered = |counter| Delivered::new(counter, &activity);
-    let upload = pin!(copy_upload(
-        &mut inbound_read,
-        &outbound,
-        upload_size,
-        delivered(&traffic.uplink_bytes),
-    ));
-    let download = pin!(copy_download(
-        &outbound,
-        &mut inbound_write,
-        buffer_size,
-        delivered(&traffic.downlink_bytes),
-    ));
-    relay_until_done_or_idle(upload, download, &activity, timeouts).await
+    async move {
+        let activity = RelayActivity::default();
+        let upload = pin!(copy_upload(
+            &mut inbound_read,
+            &outbound,
+            upload_size,
+            Delivered::new(&traffic.uplink_bytes, &activity),
+        ));
+        let download = pin!(copy_download(
+            &outbound,
+            &mut inbound_write,
+            buffer_size,
+            Delivered::new(&traffic.downlink_bytes, &activity),
+        ));
+        let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
+        relay_until_done_or_idle(upload, download, idle, &activity, timeouts).await
+    }
 }
 
 /// The upload: copied until the stream settles on its socket, moved by the
 /// kernel from there on, and copied again where the kernel would not.
-async fn copy_upload(
-    inbound: &mut ReadHalf<'_>,
-    outbound: &SharedStream<'_>,
+fn copy_upload<'a, 's>(
+    inbound: &'a mut ReadHalf<'s>,
+    outbound: &'a SharedStream<'s>,
     buffer_size: usize,
-    mut delivered: Delivered<'_>,
-) -> io::Result<u64> {
+    mut delivered: Delivered<'a>,
+) -> impl Future<Output = io::Result<u64>> + use<'a, 's> {
     let mut writer = WriteSide(outbound);
-    let mut passage = Passage::new(Way::Up);
     let mut sink = Rest::Undecided;
-    loop {
-        // What the stream took is flushed when the copying hands over, so
-        // nothing of it is behind what is spliced. The inbound is a socket:
-        // an end its last read met is there again for the kernel.
-        let copied = copy_direction_with_counter(
-            inbound,
-            &mut writer,
-            delivered.activity,
-            buffer_size,
-            Some(delivered.counter),
-            || {
-                if matches!(sink, Rest::Undecided) {
-                    sink = if splice_enabled() {
-                        outbound.sink()
-                    } else {
-                        Rest::Coded
-                    };
-                }
-                matches!(sink, Rest::Socket)
-            },
-        );
-        delivered.total += copied.await?;
-        if !matches!(sink, Rest::Socket) {
-            return Ok(delivered.total);
+    async move {
+        loop {
+            // What the stream took is flushed when the copying hands over, so
+            // nothing of it is behind what is spliced. The inbound is a
+            // socket: an end its last read met is there again for the kernel.
+            let copied = copy_direction_with_counter(
+                inbound,
+                &mut writer,
+                &mut delivered,
+                buffer_size,
+                || {
+                    if matches!(sink, Rest::Undecided) {
+                        sink = if splice_enabled() {
+                            outbound.sink()
+                        } else {
+                            Rest::Coded
+                        };
+                    }
+                    matches!(sink, Rest::Socket)
+                },
+            );
+            copied.await?;
+            if !matches!(sink, Rest::Socket) {
+                return Ok(delivered.total);
+            }
+            let passed = pass(
+                Way::Up,
+                &mut writer,
+                &mut delivered,
+                |passage, cx, outbound, delivered| match outbound.0.lock().raw_write() {
+                    RawWrite::Socket(sink) => {
+                        passage.poll_pass(cx, (*inbound).as_ref(), sink, delivered)
+                    }
+                    _ => Poll::Ready(Ok(Passed::Refused)),
+                },
+            );
+            if passed.await? {
+                return Ok(delivered.total);
+            }
+            sink = Rest::Coded;
         }
-        let passed = poll_fn(|cx| match outbound.lock().raw_write() {
-            RawWrite::Socket(sink) => passage.poll_pass(cx, inbound.as_ref(), sink, &mut delivered),
-            _ => Poll::Ready(Ok(Passed::Refused)),
-        });
-        if let Passed::End = passed.await? {
-            writer.shutdown().await?;
-            return Ok(delivered.total);
-        }
-        passage.rescue(&mut writer, &mut delivered).await?;
-        sink = Rest::Coded;
     }
 }
 
@@ -171,54 +178,86 @@ async fn copy_upload(
 /// its socket took over leaves through its reads, ahead of what is spliced.
 /// A stream that settles in the middle of a read may have met its end in the
 /// same read: the socket tells it again.
-async fn copy_download(
-    outbound: &SharedStream<'_>,
-    inbound: &mut WriteHalf<'_>,
+fn copy_download<'a, 's>(
+    outbound: &'a SharedStream<'s>,
+    inbound: &'a mut WriteHalf<'s>,
     buffer_size: usize,
-    mut delivered: Delivered<'_>,
-) -> io::Result<u64> {
+    mut delivered: Delivered<'a>,
+) -> impl Future<Output = io::Result<u64>> + use<'a, 's> {
     let mut reader = ReadSide(outbound);
-    let mut passage = Passage::new(Way::Down);
     let mut source = Rest::Undecided;
-    loop {
-        let copied = copy_direction_with_counter(
-            &mut reader,
-            inbound,
-            delivered.activity,
-            buffer_size,
-            Some(delivered.counter),
-            || {
-                if matches!(source, Rest::Undecided) {
-                    source = if splice_enabled() {
-                        outbound.source()
-                    } else {
-                        Rest::Coded
-                    };
-                }
-                matches!(source, Rest::Socket)
-            },
-        );
-        delivered.total += copied.await?;
-        if !matches!(source, Rest::Socket) {
-            return Ok(delivered.total);
-        }
-        let passed = poll_fn(|cx| match outbound.lock().raw_read() {
-            RawRead::Socket(source) => {
-                let passed = passage.poll_pass(cx, source, inbound.as_ref(), &mut delivered);
-                if let Poll::Ready(Ok(Passed::Refused)) = passed {
-                    // What is copied from here on is waited for byte by byte.
-                    passage.reads.stop(source);
-                }
-                passed
+    async move {
+        loop {
+            let copied = copy_direction_with_counter(
+                &mut reader,
+                inbound,
+                &mut delivered,
+                buffer_size,
+                || {
+                    if matches!(source, Rest::Undecided) {
+                        source = if splice_enabled() {
+                            outbound.source()
+                        } else {
+                            Rest::Coded
+                        };
+                    }
+                    matches!(source, Rest::Socket)
+                },
+            );
+            copied.await?;
+            if !matches!(source, Rest::Socket) {
+                return Ok(delivered.total);
             }
-            _ => Poll::Ready(Ok(Passed::Refused)),
-        });
-        if let Passed::End = passed.await? {
-            inbound.shutdown().await?;
-            return Ok(delivered.total);
+            let passed = pass(
+                Way::Down,
+                inbound,
+                &mut delivered,
+                |passage, cx, inbound, delivered| match outbound.lock().raw_read() {
+                    RawRead::Socket(source) => {
+                        let passed = passage.poll_pass(cx, source, inbound.as_ref(), delivered);
+                        if let Poll::Ready(Ok(Passed::Refused)) = passed {
+                            // What is copied from here on is waited for byte
+                            // by byte.
+                            passage.reads.stop(source);
+                        }
+                        passed
+                    }
+                    _ => Poll::Ready(Ok(Passed::Refused)),
+                },
+            );
+            if passed.await? {
+                return Ok(delivered.total);
+            }
+            source = Rest::Coded;
         }
-        passage.rescue(inbound, &mut delivered).await?;
-        source = Rest::Coded;
+    }
+}
+
+/// Has the kernel move the rest of a direction into `sink`, and tells whether
+/// it moved all of it. Where it would not go on, what it had taken is written
+/// when this returns.
+///
+/// The passage is this future's alone, so a direction that is copied has no
+/// room for it.
+fn pass<'f, 'c, W, P>(
+    way: Way,
+    sink: &'f mut W,
+    delivered: &'f mut Delivered<'c>,
+    mut poll: P,
+) -> impl Future<Output = io::Result<bool>> + use<'f, 'c, W, P>
+where
+    W: AsyncWrite + Unpin,
+    P: FnMut(&mut Passage, &mut Context<'_>, &W, &mut Delivered<'_>) -> Poll<io::Result<Passed>>,
+{
+    let mut passage = Passage::new(way);
+    async move {
+        let passed = poll_fn(|cx| poll(&mut passage, cx, sink, delivered)).await?;
+        if let Passed::End = passed {
+            sink.shutdown().await?;
+            return Ok(true);
+        }
+        passage.rescue(sink, delivered).await?;
+        Ok(false)
     }
 }
 
@@ -333,25 +372,32 @@ impl Passage {
 
     /// Writes what the pipe holds, after the kernel would not go on. It was
     /// taken from the source already, so it goes ahead of what is copied.
-    async fn rescue<W>(&mut self, sink: &mut W, delivered: &mut Delivered<'_>) -> io::Result<()>
+    #[allow(clippy::manual_async_fn)] // it would hold its arguments twice
+    fn rescue<'f, 'c, W>(
+        &'f mut self,
+        sink: &'f mut W,
+        delivered: &'f mut Delivered<'c>,
+    ) -> impl Future<Output = io::Result<()>> + use<'f, 'c, W>
     where
         W: AsyncWrite + Unpin,
     {
-        let Some(pipe) = self.pipe.take() else {
-            return Ok(());
-        };
-        let mut rescued = vec![0; self.holds.min(MIN_COPY_BUFFER_SIZE)];
-        while self.holds > 0 {
-            let want = rescued.len().min(self.holds);
-            let len = (&pipe.read).read(&mut rescued[..want])?;
-            if len == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        async move {
+            let Some(pipe) = self.pipe.take() else {
+                return Ok(());
+            };
+            let mut rescued = vec![0; self.holds.min(MIN_COPY_BUFFER_SIZE)];
+            while self.holds > 0 {
+                let want = rescued.len().min(self.holds);
+                let len = (&pipe.read).read(&mut rescued[..want])?;
+                if len == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                sink.write_all(&rescued[..len]).await?;
+                self.holds -= len;
+                delivered.add(len);
             }
-            sink.write_all(&rescued[..len]).await?;
-            self.holds -= len;
-            delivered.add(len);
+            Ok(())
         }
-        Ok(())
     }
 
     fn splice(&self, from: BorrowedFd<'_>, to: BorrowedFd<'_>, len: usize) -> io::Result<usize> {
@@ -597,7 +643,7 @@ mod tests {
             copy_bidirectional_with_splice(
                 &mut inbound,
                 &mut outbound,
-                timeouts,
+                &timeouts,
                 128 * 1024,
                 &traffic,
             )
@@ -1444,7 +1490,7 @@ mod tests {
                 copy_bidirectional_with_splice(
                     &mut inbound,
                     &mut stream,
-                    timeouts,
+                    &timeouts,
                     128 * 1024,
                     &traffic,
                 )
@@ -1453,7 +1499,7 @@ mod tests {
                 super::super::copy_bidirectional_with_idle_timeout_and_traffic(
                     &mut inbound,
                     &mut stream,
-                    timeouts,
+                    &timeouts,
                     128 * 1024,
                     &traffic,
                 )

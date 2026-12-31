@@ -37,7 +37,7 @@ pub(super) async fn finish_blackholed_tcp_flow(
         flow.outbound_tag.clone(),
         flow.client_target.clone(),
     );
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     if context.runtime_logger.is_enabled() {
         let outbound_label = flow.outbound_tag.as_deref().unwrap_or("blackhole");
         crate::debug_log::log_route_decision(
@@ -65,7 +65,7 @@ pub(super) async fn finish_blackholed_tcp_flow(
         let opened = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => false,
-            () = wait_for_connection_close(&mut connection_close) => false,
+            () = wait_for_connection_close(&connection_close) => false,
             result = context.stack_tx.send(StackEvent::RemoteOpened {
                 handle: flow.handle,
                 generation: flow.generation,
@@ -89,7 +89,7 @@ pub(super) async fn finish_blackholed_tcp_flow(
     let delivered = tokio::select! {
         biased;
         () = wait_for_tun_shutdown(&mut shutdown) => false,
-        () = wait_for_connection_close(&mut connection_close) => false,
+        () = wait_for_connection_close(&connection_close) => false,
         result = send_remote_data(
             &context.stack_tx,
             &serial,
@@ -109,7 +109,7 @@ pub(super) async fn finish_blackholed_tcp_flow(
             tokio::select! {
                 biased;
                 () = wait_for_tun_shutdown(&mut shutdown) => break,
-                () = wait_for_connection_close(&mut connection_close) => break,
+                () = wait_for_connection_close(&connection_close) => break,
                 upload = from_stack.recv() => if upload.is_none() {
                     break;
                 },
@@ -136,14 +136,14 @@ pub(super) async fn absorb_blackholed_udp_flow(
     mut shutdown: watch::Receiver<bool>,
     connection: ConnectionLease,
 ) {
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     connection.mark_active();
     let response = blackhole.response_bytes();
     if !response.is_empty() {
         tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => {}
-            () = wait_for_connection_close(&mut connection_close) => {}
+            () = wait_for_connection_close(&connection_close) => {}
             _ = context.stack_tx.send(StackEvent::UdpDatagram {
                 client: key.client.into_endpoint(),
                 source: key.target.into_endpoint(),
@@ -154,7 +154,7 @@ pub(super) async fn absorb_blackholed_udp_flow(
     absorb_udp_datagrams(
         &mut from_stack,
         &mut shutdown,
-        &mut connection_close,
+        &connection_close,
         UDP_IDLE_TIMEOUT,
     )
     .await;

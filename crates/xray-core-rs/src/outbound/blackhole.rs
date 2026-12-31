@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use xray_config::{BlackholeResponse, OutboundSettings};
 
 use super::{OutboundFactory, OutboundNodeId};
-use crate::connection::wait_for_connection_close;
+use crate::connection::{wait_for_connection_close, CloseSignal};
 use crate::CoreError;
 
 /// Xray-core v26.10.31's blackhole `http` reply, byte for byte: Go's
@@ -91,7 +91,7 @@ impl BlackholeOutbound {
 pub(crate) async fn absorb_udp_datagrams(
     from_client: &mut crate::udp_ingress::UdpIngress,
     shutdown: &mut watch::Receiver<bool>,
-    connection_close: &mut watch::Receiver<bool>,
+    connection_close: &CloseSignal,
     idle_timeout: Duration,
 ) {
     absorb_udp_datagrams_until(from_client, shutdown, connection_close, idle_timeout, None).await;
@@ -101,7 +101,7 @@ pub(crate) async fn absorb_udp_datagrams(
 pub(crate) async fn absorb_udp_datagrams_until(
     from_client: &mut crate::udp_ingress::UdpIngress,
     shutdown: &mut watch::Receiver<bool>,
-    connection_close: &mut watch::Receiver<bool>,
+    connection_close: &CloseSignal,
     idle_timeout: Duration,
     deadline: Option<tokio::time::Instant>,
 ) {
@@ -332,10 +332,10 @@ mod tests {
         let (sender, receiver) = mpsc::channel(4);
         let mut receiver = crate::udp_ingress::UdpIngress::from(receiver);
         let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let (_close_tx, mut close) = watch::channel(false);
+        let close = CloseSignal::default();
         let started = tokio::time::Instant::now();
         let (_, sender) = tokio::join!(
-            absorb_udp_datagrams(&mut receiver, &mut shutdown, &mut close, UDP_IDLE_TIMEOUT),
+            absorb_udp_datagrams(&mut receiver, &mut shutdown, &close, UDP_IDLE_TIMEOUT),
             async move {
                 for _ in 0..2 {
                     tokio::time::sleep(Duration::from_secs(40)).await;
@@ -355,19 +355,19 @@ mod tests {
         let (sender, receiver) = mpsc::channel::<Bytes>(1);
         let mut receiver = crate::udp_ingress::UdpIngress::from(receiver);
         let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let (_close_tx, mut close) = watch::channel(false);
+        let close = CloseSignal::default();
         drop(sender);
         let started = tokio::time::Instant::now();
-        absorb_udp_datagrams(&mut receiver, &mut shutdown, &mut close, UDP_IDLE_TIMEOUT).await;
+        absorb_udp_datagrams(&mut receiver, &mut shutdown, &close, UDP_IDLE_TIMEOUT).await;
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         let (_sender, receiver) = mpsc::channel::<Bytes>(1);
         let mut receiver = crate::udp_ingress::UdpIngress::from(receiver);
         let (shutdown_tx, mut shutdown) = watch::channel(false);
-        let (_close_tx, mut close) = watch::channel(false);
+        let close = CloseSignal::default();
         let started = tokio::time::Instant::now();
         tokio::join!(
-            absorb_udp_datagrams(&mut receiver, &mut shutdown, &mut close, UDP_IDLE_TIMEOUT),
+            absorb_udp_datagrams(&mut receiver, &mut shutdown, &close, UDP_IDLE_TIMEOUT),
             async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 shutdown_tx.send_replace(true);
@@ -378,13 +378,13 @@ mod tests {
         let (_sender, receiver) = mpsc::channel::<Bytes>(1);
         let mut receiver = crate::udp_ingress::UdpIngress::from(receiver);
         let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let (close_tx, mut close) = watch::channel(false);
+        let close = CloseSignal::default();
         let started = tokio::time::Instant::now();
         tokio::join!(
-            absorb_udp_datagrams(&mut receiver, &mut shutdown, &mut close, UDP_IDLE_TIMEOUT),
+            absorb_udp_datagrams(&mut receiver, &mut shutdown, &close, UDP_IDLE_TIMEOUT),
             async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                close_tx.send_replace(true);
+                close.ask();
             },
         );
         assert_eq!(started.elapsed(), Duration::from_secs(5));

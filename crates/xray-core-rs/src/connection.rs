@@ -1,11 +1,12 @@
 use ghostlane_atomic64::AtomicU64;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
+use std::future::Future;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 use xray_routing::{Network, Target};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,9 +93,56 @@ pub enum ConnectionCloseError {
 #[derive(Debug)]
 struct ConnectionEntry {
     info: ConnectionInfo,
-    close: watch::Sender<bool>,
+    close: CloseSender,
     host_close_requested: bool,
     traffic: Arc<ConnectionTraffic>,
+}
+
+/// Tells whoever serves a connection that the host closes it.
+///
+/// Every connection has one and few are ever closed by the host, so it is a
+/// flag and a place to wait: 64 bytes. A `watch` channel in its place takes
+/// 344, and 144 in the task that waits for it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CloseSignal(Arc<Close>);
+
+#[derive(Debug, Default)]
+struct Close {
+    /// [`ASKED`] and [`FORGOTTEN`].
+    state: AtomicU8,
+    changed: Notify,
+}
+
+/// The host asked for the connection to be closed.
+const ASKED: u8 = 1;
+/// The connection left the registry: nobody will ask.
+const FORGOTTEN: u8 = 2;
+
+impl CloseSignal {
+    /// Whether the host has asked for the connection to be closed.
+    pub(crate) fn is_asked(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) & ASKED != 0
+    }
+
+    /// Asks for it.
+    pub(crate) fn ask(&self) {
+        self.set(ASKED);
+    }
+
+    fn set(&self, state: u8) {
+        self.0.state.fetch_or(state, Ordering::AcqRel);
+        self.0.changed.notify_waiters();
+    }
+}
+
+/// The registry's end of a [`CloseSignal`].
+#[derive(Debug)]
+struct CloseSender(CloseSignal);
+
+impl Drop for CloseSender {
+    fn drop(&mut self) {
+        self.0.set(FORGOTTEN);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -211,11 +259,11 @@ impl ConnectionRegistry {
                 return Err(ConnectionCloseError::NotFound(id.get()));
             };
             entry.host_close_requested = true;
-            let close = entry.close.clone();
+            let close = entry.close.0.clone();
             state.revision = state.revision.saturating_add(1);
             (close, state.revision)
         };
-        let _ = close.0.send(true);
+        close.0.ask();
         Ok(close.1)
     }
 
@@ -237,7 +285,7 @@ impl ConnectionRegistry {
                 .filter(|entry| !entry.host_close_requested)
                 .map(|entry| {
                     entry.host_close_requested = true;
-                    entry.close.clone()
+                    entry.close.0.clone()
                 })
                 .collect::<Vec<_>>();
             if !closes.is_empty() {
@@ -246,7 +294,7 @@ impl ConnectionRegistry {
             closes
         };
         for close in &closes {
-            let _ = close.send(true);
+            close.ask();
         }
         closes.len() as u64
     }
@@ -263,7 +311,7 @@ impl ConnectionRegistry {
                 break id;
             }
         };
-        let (close, close_receiver) = watch::channel(false);
+        let close = CloseSignal::default();
         let traffic = Arc::new(ConnectionTraffic::default());
         let info = ConnectionInfo {
             id,
@@ -282,7 +330,7 @@ impl ConnectionRegistry {
             id,
             ConnectionEntry {
                 info,
-                close,
+                close: CloseSender(close.clone()),
                 host_close_requested: false,
                 traffic: Arc::clone(&traffic),
             },
@@ -306,7 +354,7 @@ impl ConnectionRegistry {
         ConnectionLease {
             id,
             registry: Arc::downgrade(self),
-            close_receiver,
+            close,
             traffic,
             finished: false,
         }
@@ -351,7 +399,7 @@ impl ConnectionRegistry {
 pub(crate) struct ConnectionLease {
     id: ConnectionId,
     registry: Weak<ConnectionRegistry>,
-    close_receiver: watch::Receiver<bool>,
+    close: CloseSignal,
     traffic: Arc<ConnectionTraffic>,
     finished: bool,
 }
@@ -365,12 +413,17 @@ impl std::fmt::Debug for ConnectionLease {
 }
 
 impl ConnectionLease {
-    pub(crate) fn close_receiver(&self) -> watch::Receiver<bool> {
-        self.close_receiver.clone()
+    pub(crate) fn close_signal(&self) -> &CloseSignal {
+        &self.close
     }
 
     pub(crate) fn traffic(&self) -> Arc<ConnectionTraffic> {
         Arc::clone(&self.traffic)
+    }
+
+    /// [`Self::traffic`] for whoever has the lease.
+    pub(crate) fn counted(&self) -> &ConnectionTraffic {
+        &self.traffic
     }
 
     pub(crate) fn mark_active(&self) {
@@ -406,13 +459,16 @@ fn unix_millis() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-pub(crate) async fn wait_for_connection_close(close: &mut watch::Receiver<bool>) {
-    if *close.borrow() {
-        return;
-    }
-    while close.changed().await.is_ok() {
-        if *close.borrow() {
-            return;
+/// Waits until the host asks for the connection to be closed, or the
+/// connection has left the registry.
+#[allow(clippy::manual_async_fn)] // it would hold `close` twice
+pub(crate) fn wait_for_connection_close(close: &CloseSignal) -> impl Future<Output = ()> + '_ {
+    async move {
+        // It is told of every change from here on, so one between the look
+        // and the wait is not missed.
+        let changed = close.0.changed.notified();
+        if close.0.state.load(Ordering::Acquire) == 0 {
+            changed.await;
         }
     }
 }
@@ -450,9 +506,10 @@ mod tests {
         assert_eq!(snapshot.connections[0].id, id);
         assert_eq!(snapshot.connections[0].state, ConnectionState::Active);
 
-        let close = lease.close_receiver();
+        let close = lease.close_signal().clone();
+        assert!(!close.is_asked());
         registry.close(id).unwrap();
-        assert!(close.has_changed().unwrap());
+        assert!(close.is_asked());
         lease.traffic.uplink_bytes.store(128, Ordering::Release);
         lease.traffic.downlink_bytes.store(256, Ordering::Release);
         lease.finish();
@@ -471,6 +528,52 @@ mod tests {
             registry.close(id),
             Err(ConnectionCloseError::NotFound(id.get()))
         );
+    }
+
+    /// The two things a connection waits for ends with: the host's request,
+    /// and the registry's end of the signal gone with its entry.
+    #[tokio::test]
+    async fn a_wait_ends_when_the_host_asks_and_when_the_connection_is_gone() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (asked, left) = (
+            registry.register(None, None, target()),
+            registry.register(None, None, target()),
+        );
+        let signals = [asked.close_signal().clone(), left.close_signal().clone()];
+        let mut waits = signals.iter().map(|signal| {
+            // Two of them wait at once for the same connection.
+            let waits = [(); 2].map(|()| Box::pin(super::wait_for_connection_close(signal)));
+            (signal, waits)
+        });
+        let (mut asked_waits, mut left_waits) = (waits.next().unwrap(), waits.next().unwrap());
+        for wait in asked_waits.1.iter_mut().chain(&mut left_waits.1) {
+            assert!(futures_util::poll!(wait).is_pending());
+        }
+
+        registry.close(asked.id).unwrap();
+        for wait in asked_waits.1 {
+            wait.await;
+        }
+        assert!(asked_waits.0.is_asked());
+        for wait in &mut left_waits.1 {
+            assert!(futures_util::poll!(wait).is_pending());
+        }
+
+        left.finish();
+        for wait in left_waits.1 {
+            wait.await;
+        }
+        assert!(!left_waits.0.is_asked(), "nobody asked for it");
+        // It is told to whoever comes later, too.
+        super::wait_for_connection_close(left_waits.0).await;
+    }
+
+    #[test]
+    fn what_closes_a_connection_takes_no_more_than_a_flag_and_a_place_to_wait() {
+        assert!(std::mem::size_of::<super::Close>() <= 48);
+        let signal = super::CloseSignal::default();
+        let wait = super::wait_for_connection_close(&signal);
+        assert!(std::mem::size_of_val(&wait) <= 96);
     }
 
     #[test]
@@ -513,8 +616,8 @@ mod tests {
         let revision = registry.snapshot().revision;
         assert_eq!(registry.close_all(), 2);
         assert!(registry.snapshot().revision > revision);
-        assert!(*opening.close_receiver().borrow());
-        assert!(*active.close_receiver().borrow());
+        assert!(opening.close_signal().is_asked());
+        assert!(active.close_signal().is_asked());
 
         // Asked already and not yet gone: neither counted nor a new revision.
         let revision = registry.snapshot().revision;
@@ -522,12 +625,12 @@ mod tests {
         assert_eq!(registry.snapshot().revision, revision);
 
         let later = registry.register(None, Some("proxy".to_owned()), target());
-        assert!(!*later.close_receiver().borrow());
+        assert!(!later.close_signal().is_asked());
         // One closed by id is not asked again either; the later one is.
         let closed_by_id = registry.register(None, Some("proxy".to_owned()), target());
         registry.close(closed_by_id.id).unwrap();
         assert_eq!(registry.close_all(), 1);
-        assert!(*later.close_receiver().borrow());
+        assert!(later.close_signal().is_asked());
         drop((opening, active, later, closed_by_id));
         let accounting = registry.accounting_snapshot();
         assert_eq!(accounting.outbounds[0].completed_connections, 4);
