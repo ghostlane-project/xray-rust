@@ -104,6 +104,17 @@ pub struct TimerParams {
     pub persistent_keepalive: Option<RangeInclusive<u16>>,
 }
 
+impl TimerParams {
+    /// The age at which an initiator that only receives replaces a session whose keys are
+    /// rejected at `reject_after`: never before a handshake could be sent again.
+    fn rekey_on_receive(&self, reject_after: Duration) -> Duration {
+        let rekey_timeout = *self.rekey_timeout.start();
+        reject_after
+            .saturating_sub(*self.keepalive_timeout.start() + rekey_timeout)
+            .max(rekey_timeout)
+    }
+}
+
 impl Default for TimerParams {
     fn default() -> Self {
         TimerParams {
@@ -190,10 +201,7 @@ impl Timers {
         self.new_handshake_timeout = *params.new_handshake_timeout.start();
         self.rekey_timeout = *params.rekey_timeout.start();
         self.rekey_after_time = *params.rekey_after_time.end();
-        self.rekey_on_receive = params
-            .reject_after_time
-            .start()
-            .saturating_sub(*params.keepalive_timeout.start() + *params.rekey_timeout.start());
+        self.rekey_on_receive = params.rekey_on_receive(*params.reject_after_time.start());
         if let Some(range) = &params.persistent_keepalive {
             self.persistent_keepalive =
                 (*range.start() > 0).then(|| Duration::from_secs((*range.start()).into()));
@@ -307,10 +315,7 @@ impl<R: rand::RngCore + Send> Tunn<R> {
         self.timers.is_initiator = is_initiator;
         self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
         let reject = self.sample_timer(|p| &p.reject_after_time);
-        self.timers.rekey_on_receive = reject.saturating_sub(
-            *self.timers.params.keepalive_timeout.start()
-                + *self.timers.params.rekey_timeout.start(),
-        );
+        self.timers.rekey_on_receive = self.timers.params.rekey_on_receive(reject);
     }
 
     /// Counts a new handshake's attempts from zero.

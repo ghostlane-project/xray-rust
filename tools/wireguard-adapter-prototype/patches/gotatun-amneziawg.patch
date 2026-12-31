@@ -246,7 +246,7 @@ diff -ruN a/gotatun/src/noise/session.rs b/gotatun/src/noise/session.rs
 diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
 --- a/gotatun/src/noise/timers.rs
 +++ b/gotatun/src/noise/timers.rs
-@@ -90,6 +90,18 @@
+@@ -90,6 +90,29 @@
      ///
      /// Sampled when a session is established.
      pub rekey_after_time: RangeInclusive<Duration>,
@@ -262,10 +262,21 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
 +    /// The persistent keepalive interval in seconds, sampled each time one is sent; in
 +    /// place of the peer's fixed interval.
 +    pub persistent_keepalive: Option<RangeInclusive<u16>>,
++}
++
++impl TimerParams {
++    /// The age at which an initiator that only receives replaces a session whose keys are
++    /// rejected at `reject_after`: never before a handshake could be sent again.
++    fn rekey_on_receive(&self, reject_after: Duration) -> Duration {
++        let rekey_timeout = *self.rekey_timeout.start();
++        reject_after
++            .saturating_sub(*self.keepalive_timeout.start() + rekey_timeout)
++            .max(rekey_timeout)
++    }
  }
  
  impl Default for TimerParams {
-@@ -100,6 +112,9 @@
+@@ -100,6 +123,9 @@
                  ..=(KEEPALIVE_TIMEOUT + REKEY_TIMEOUT + MAX_JITTER),
              rekey_timeout: REKEY_TIMEOUT..=(REKEY_TIMEOUT + MAX_JITTER),
              rekey_after_time: REKEY_AFTER_TIME..=REKEY_AFTER_TIME,
@@ -275,7 +286,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
          }
      }
  }
-@@ -133,6 +148,11 @@
+@@ -133,6 +159,11 @@
      /// Current rekey-after-time deadline.
      /// Sampled from [`TimerParams::rekey_after_time`] when a session is established.
      rekey_after_time: Duration,
@@ -287,7 +298,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
  }
  
  impl Timers {
-@@ -154,6 +174,9 @@
+@@ -154,6 +185,9 @@
              new_handshake_timeout: Duration::ZERO,
              rekey_timeout: Duration::ZERO,
              rekey_after_time: Duration::ZERO,
@@ -297,14 +308,11 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
          };
          timers.dangerously_set_params(TimerParams::default());
          timers
-@@ -167,6 +190,15 @@
+@@ -167,6 +201,12 @@
          self.new_handshake_timeout = *params.new_handshake_timeout.start();
          self.rekey_timeout = *params.rekey_timeout.start();
          self.rekey_after_time = *params.rekey_after_time.end();
-+        self.rekey_on_receive = params
-+            .reject_after_time
-+            .start()
-+            .saturating_sub(*params.keepalive_timeout.start() + *params.rekey_timeout.start());
++        self.rekey_on_receive = params.rekey_on_receive(*params.reject_after_time.start());
 +        if let Some(range) = &params.persistent_keepalive {
 +            self.persistent_keepalive =
 +                (*range.start() > 0).then(|| Duration::from_secs((*range.start()).into()));
@@ -313,15 +321,12 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
          self.params = params;
      }
  
-@@ -274,6 +306,22 @@
+@@ -274,6 +314,19 @@
              self.timers[TimeCurrent];
          self.timers.is_initiator = is_initiator;
          self.timers.rekey_after_time = self.sample_timer(|p| &p.rekey_after_time);
 +        let reject = self.sample_timer(|p| &p.reject_after_time);
-+        self.timers.rekey_on_receive = reject.saturating_sub(
-+            *self.timers.params.keepalive_timeout.start()
-+                + *self.timers.params.rekey_timeout.start(),
-+        );
++        self.timers.rekey_on_receive = self.timers.params.rekey_on_receive(reject);
 +    }
 +
 +    /// Counts a new handshake's attempts from zero.
@@ -336,7 +341,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
      }
  
      // We don't really clear the timers, but we set them to the current time to
-@@ -291,8 +339,9 @@
+@@ -291,8 +344,9 @@
      fn update_session_timers(&mut self, time_now: Duration) {
          let timers = &mut self.timers;
  
@@ -347,7 +352,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
                  // Forget about expired sesssions
                  if let Some(session) = self.sessions[i].take() {
                      tracing::trace!(
-@@ -328,6 +377,7 @@
+@@ -328,6 +382,7 @@
          let data_packet_received = self.timers[TimeLastDataPacketReceived];
          let data_packet_sent = self.timers[TimeLastDataPacketSent];
          let persistent_keepalive = self.timers.persistent_keepalive;
@@ -355,7 +360,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
  
          {
              if self.handshake.is_expired() {
-@@ -343,7 +393,7 @@
+@@ -343,7 +398,7 @@
  
              // All ephemeral private keys and symmetric session keys are zeroed out after
              // (REJECT_AFTER_TIME * 3) ms if no new keys have been exchanged.
@@ -364,7 +369,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
                  tracing::trace!("CONNECTION_EXPIRED(REJECT_AFTER_TIME * 3)");
                  self.handshake.set_expired();
                  self.clear_all();
-@@ -352,7 +402,12 @@
+@@ -352,7 +407,12 @@
  
              if let Some(time_init_sent) = self.handshake.timer() {
                  // Handshake Initiation Retransmission
@@ -378,7 +383,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
                      // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
                      // the retries give up and cease, and clear all existing packets queued
                      // up to be sent. If a packet is explicitly queued up to be sent, then
-@@ -363,7 +418,8 @@
+@@ -363,7 +423,8 @@
                      return Err(WireGuardError::ConnectionExpired);
                  }
  
@@ -388,7 +393,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
                      // We avoid using `time` here, because it can be earlier than `time_init_sent`.
                      // Once `checked_duration_since` is stable we can use that.
                      // A handshake initiation is retried after the sampled rekey timeout,
-@@ -390,8 +446,7 @@
+@@ -390,8 +451,7 @@
                      // - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT ms old, we initiate a new
                      // handshake.
                      if session_established < data_packet_received
@@ -398,7 +403,7 @@ diff -ruN a/gotatun/src/noise/timers.rs b/gotatun/src/noise/timers.rs
                      {
                          tracing::trace!(
                              "HANDSHAKE(REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - \
-@@ -435,6 +490,11 @@
+@@ -435,6 +495,11 @@
                          self.timers.persistent_keepalive_due = false;
                          self.timer_tick(TimePersistentKeepalive);
                          keepalive_required = true;
