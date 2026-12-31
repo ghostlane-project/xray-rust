@@ -561,15 +561,6 @@ const GATHER: usize = 64 * 1024;
 /// a fast one. Less is a page or a picture, whose last piece should not wait.
 const GATHER_AFTER: u8 = 4;
 
-/// How a stream ended or failed after a read already held bytes: told by the
-/// next read, once those bytes are written.
-enum Ended {
-    /// The stream is at its end.
-    Eof,
-    /// The stream failed.
-    Failed(io::Error),
-}
-
 /// Every open connection holds two of these, so the counts are as small as
 /// what they count allows: a read is at most [`super::MAX_COPY_BUFFER_SIZE`],
 /// and unflushed bytes come out of the budget.
@@ -584,14 +575,20 @@ pub(crate) struct RelayBuffer<'p> {
     limit: u32,
     /// Bytes written since the writer was last flushed, which it may hold.
     unflushed: u32,
+    /// Bytes moved since the direction last waited for its reader or gave
+    /// way to the others of its thread.
+    moved: u32,
     /// Bytes at the front of `borrowed` that a read of a fast direction has
     /// so far, less than [`GATHER`], and goes on after; 0 when no read is
     /// under way.
     gathered: u16,
     /// How many times in a row the direction moved enough to be a fast one.
     fast: u8,
-    /// An end or an error the stream gave after bytes, not yet told.
-    ended: Option<Ended>,
+    /// Whether the stream's end came after bytes and is not yet told: it is
+    /// by the next read, once those bytes are written.
+    at_end: bool,
+    /// The same of an error.
+    failed: Option<io::Error>,
 }
 
 impl<'p> RelayBuffer<'p> {
@@ -604,9 +601,11 @@ impl<'p> RelayBuffer<'p> {
             limit: cap.min(super::INITIAL_COPY_BUFFER_SIZE) as u32,
             cap: cap as u32,
             unflushed: 0,
+            moved: 0,
             gathered: 0,
             fast: 0,
-            ended: None,
+            at_end: false,
+            failed: None,
         }
     }
 
@@ -696,10 +695,8 @@ impl<'p> RelayBuffer<'p> {
         self.give_back();
         // The end or the error that followed the last read's bytes: those
         // are written now, so it is this read's answer.
-        match self.ended.take() {
-            Some(Ended::Eof) => return Poll::Ready(Ok(0)),
-            Some(Ended::Failed(error)) => return Poll::Ready(Err(error)),
-            None => {}
+        if let Some(end) = self.take_end() {
+            return Poll::Ready(end.map(|()| 0));
         }
         let size = match self.plan() {
             Some(size) => size,
@@ -737,16 +734,13 @@ impl<'p> RelayBuffer<'p> {
     ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(&mut buffer[..size]);
         read.set_filled(from);
-        let mut ended = None;
         let result = loop {
             let before = read.filled().len();
             match reader.as_mut().poll_read(cx, &mut read) {
                 Poll::Ready(Ok(())) if read.filled().len() == before => {
                     // A read that brings nothing into a buffer with room is
                     // the end.
-                    if before > 0 {
-                        ended = Some(Ended::Eof);
-                    }
+                    self.at_end = before > 0;
                     break Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(())) => {
@@ -756,13 +750,14 @@ impl<'p> RelayBuffer<'p> {
                 }
                 Poll::Ready(Err(error)) => {
                     if before > 0 {
-                        ended = Some(Ended::Failed(error));
+                        self.failed = Some(error);
                         break Poll::Ready(Ok(()));
                     }
                     break Poll::Ready(Err(error));
                 }
                 Poll::Pending => {
                     // The reader holds the waker for what comes next.
+                    self.moved = 0;
                     if before == 0 {
                         break Poll::Pending;
                     }
@@ -778,7 +773,6 @@ impl<'p> RelayBuffer<'p> {
         match result {
             Poll::Ready(Ok(())) => {
                 let len = read.filled().len();
-                self.ended = ended;
                 self.borrowed = Some(buffer);
                 self.adapt(size, len);
                 Poll::Ready(Ok(len))
@@ -813,10 +807,10 @@ impl<'p> RelayBuffer<'p> {
     /// not lose what the reader already said. Taken, it is not told by the
     /// next read; a caller that does not take it gets it from there.
     pub(crate) fn take_end(&mut self) -> Option<io::Result<()>> {
-        match self.ended.take()? {
-            Ended::Eof => Some(Ok(())),
-            Ended::Failed(error) => Some(Err(error)),
+        if std::mem::take(&mut self.at_end) {
+            return Some(Ok(()));
         }
+        self.failed.take().map(Err)
     }
 
     /// The first `len` bytes of the last read.
@@ -832,8 +826,26 @@ impl<'p> RelayBuffer<'p> {
     /// the bytes count as unflushed until [`Self::flushed`].
     pub(crate) fn written(&mut self, len: usize) {
         self.give_back();
+        self.moved = self.moved.saturating_add(len as u32);
         self.unflushed = self.unflushed.saturating_add(len as u32);
         self.hold_for_unflushed();
+    }
+
+    /// Whether the direction has moved [`super::TURN`] without a wait, and
+    /// its task has to let the others of its thread run. A new turn begins.
+    ///
+    /// One that waits for its reader now and then lets them run each time,
+    /// and gives way for nothing else: the runtime brings back a task that
+    /// does only once it looks for what the system has, which on a busy
+    /// thread is dozens of tasks later. Meanwhile the streams of a QUIC
+    /// connection, which another of those tasks fills, held up to a megabyte
+    /// that nobody read.
+    pub(super) fn turn_is_over(&mut self) -> bool {
+        let over = self.moved as usize >= super::TURN;
+        if over {
+            self.moved = 0;
+        }
+        over
     }
 
     /// The writer was flushed: it holds nothing the direction wrote.
@@ -854,6 +866,7 @@ impl<'p> RelayBuffer<'p> {
             .borrowed
             .take()
             .expect("the last read's buffer is held until its bytes are written");
+        self.moved = self.moved.saturating_add(len as u32);
         let size = Buffer::len(&buffer);
         let bytes = if len < size / 2 {
             let copy = Bytes::copy_from_slice(&buffer[..len]);

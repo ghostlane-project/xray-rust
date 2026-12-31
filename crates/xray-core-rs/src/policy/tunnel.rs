@@ -18,9 +18,7 @@ use xray_transport::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::relay_buffer::{RelayBuffer, PROCESS_POOL};
 use super::shared::{Delivered, ReadSide, SharedStream, WriteSide};
-use super::{
-    copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts, TURN,
-};
+use super::{copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts};
 use crate::connection::ConnectionTraffic;
 
 /// What a tunnel of this process is held to, for an interface of this MTU:
@@ -97,7 +95,7 @@ fn copy_download<'a, 's>(
             }
             client.send(buffer.lend(len))?;
             delivered.add(len);
-            if delivered.total % (TURN as u64) < len as u64 {
+            if buffer.turn_is_over() {
                 tokio::task::yield_now().await;
             }
         }
@@ -136,6 +134,7 @@ fn copy_upload<'a, 's>(
     use tokio::io::AsyncWriteExt;
 
     use super::shared::Rest;
+    use super::TURN;
 
     let mut writer = WriteSide(outbound);
     let mut sink = Rest::Undecided;

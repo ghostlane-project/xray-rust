@@ -75,7 +75,8 @@ pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
 }
 
-/// What a direction moves before its task lets the others of its thread run.
+/// What a direction moves without having to wait for more before its task lets
+/// the others of its thread run ([`relay_buffer::RelayBuffer::turn_is_over`]).
 /// A fast sender has more ready by the time this much is moved: without a
 /// bound one download would hold the thread until the runtime's own budget is
 /// spent, megabytes later, and with a few of them at once whatever is asked
@@ -643,9 +644,7 @@ where
                     _ => Ok(delivered.total),
                 };
             }
-            // Told from the total: a count of its own would be held by every
-            // connection for as long as it is open.
-            if delivered.total % (TURN as u64) < len as u64 {
+            if buffer.turn_is_over() {
                 tokio::task::yield_now().await;
             }
         }
@@ -683,6 +682,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::{atomic::Ordering, Arc, Mutex};
     use std::task::{Context, Poll};
@@ -1384,6 +1384,63 @@ mod tests {
                 Poll::Pending => 0,
             }
         }
+    }
+
+    /// A reader that has one piece of 16 KiB for each run of its task.
+    struct PieceARun {
+        left: usize,
+        /// Whether it has one now, and how many it handed out.
+        pieces: Arc<Mutex<(bool, usize)>>,
+    }
+
+    impl AsyncRead for PieceARun {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let len = self.left.min(16 * 1024).min(buf.remaining());
+            if len > 0 {
+                let mut pieces = self.pieces.lock().unwrap();
+                if !std::mem::take(&mut pieces.0) {
+                    return Poll::Pending;
+                }
+                pieces.1 += 1;
+            }
+            buf.initialize_unfilled_to(len).fill(0);
+            buf.advance(len);
+            self.left -= len;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A copy that waits for its reader lets the other tasks run each time.
+    /// It gives way for nothing else: the runtime would bring it back late,
+    /// and what came for it meanwhile would be held.
+    #[tokio::test]
+    async fn copy_direction_that_waits_for_its_reader_takes_no_turns() {
+        let pieces = Arc::new(Mutex::new((false, 0)));
+        let source = PieceARun {
+            left: 8 * TURN,
+            pieces: pieces.clone(),
+        };
+        let (mut reader, _source) = tokio::io::split(tokio::io::join(source, tokio::io::sink()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: Arc::default(),
+        });
+        let activity = RelayActivity::default();
+        let copy = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024);
+        let mut copy = std::pin::pin!(copy);
+        let mut runs = 0;
+        let copied = std::future::poll_fn(|cx| {
+            pieces.lock().unwrap().0 = true;
+            runs += 1;
+            let polled = copy.as_mut().poll(cx);
+            cx.waker().wake_by_ref();
+            polled
+        });
+        assert_eq!(copied.await.unwrap() as usize, 8 * TURN);
+        assert_eq!(runs, pieces.lock().unwrap().1, "each took its piece");
     }
 
     /// Neither side of this copy ever waits, so nothing but the turn's end
