@@ -30,7 +30,8 @@ use crate::dns::{
 use crate::dns_outbound_runtime::DnsDirectExecutor;
 use crate::outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_udp_stream_with_resolver_and_dialer,
-    OutboundNode, OutboundNodeId, OutboundNodeKind, TcpOutbound, UdpOutbound, VlessUdpFraming,
+    FreedomOutbound, OutboundNode, OutboundNodeId, OutboundNodeKind, TcpOutbound, UdpOutbound,
+    VlessUdpFraming,
 };
 use crate::OutboundRouter;
 
@@ -58,13 +59,7 @@ pub(crate) async fn exchange(
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
     let node = carrier_node(router, &forward.outbound_tag)?;
-    let server = SocketAddr::new(forward.address, forward.port);
-    if executor.refuses_server(server) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "dns forward server is a runtime-local address",
-        ));
-    }
+    let server = not_ours(executor, SocketAddr::new(forward.address, forward.port))?;
 
     let udp = prefer_udp
         .then(|| router.factory().cached_udp_outbound(node).ok())
@@ -129,6 +124,43 @@ fn udp_target(server: SocketAddr) -> Target {
     )
 }
 
+/// Where a direct outbound sends a query meant for `server`: its `redirect`
+/// moves it as it moves every other flow of that outbound.
+async fn moved_by(
+    freedom: &FreedomOutbound,
+    server: SocketAddr,
+    network: RoutingNetwork,
+    executor: &DnsDirectExecutor,
+) -> io::Result<SocketAddr> {
+    let target = Target::new(TargetAddr::Ip(server.ip()), server.port(), network);
+    let Some(moved) = freedom.redirect(&target) else {
+        return Ok(server);
+    };
+    let server = match &moved.addr {
+        TargetAddr::Ip(ip) => SocketAddr::new(*ip, moved.port),
+        TargetAddr::Domain(name) => {
+            let resolver = executor.bootstrap();
+            let resolved = resolver.resolve_all(name, moved.port).await;
+            let resolved = resolved.map_err(io::Error::other)?;
+            resolved.socket_addrs().first().copied().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "a redirect's name has no address")
+            })?
+        }
+    };
+    not_ours(executor, server)
+}
+
+/// `server`, unless the core itself listens there.
+fn not_ours(executor: &DnsDirectExecutor, server: SocketAddr) -> io::Result<SocketAddr> {
+    if executor.refuses_server(server) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dns forward server is a runtime-local address",
+        ));
+    }
+    Ok(server)
+}
+
 fn is_truncated(answer: &[u8]) -> bool {
     answer
         .get(2)
@@ -154,6 +186,7 @@ async fn exchange_udp(
     let dialer = chained.as_ref().unwrap_or(executor.dialer());
     match outbound {
         UdpOutbound::Freedom(freedom) => {
+            let server = moved_by(&freedom, server, RoutingNetwork::Udp, executor).await?;
             // Direct DNS and dns.servers share this budget of UDP sockets.
             let _udp_exchange_permit = executor.reserve_udp_exchange().await?;
             let dialer = freedom.dialer(dialer);
@@ -236,7 +269,13 @@ async fn exchange_tcp(
         RoutingNetwork::Tcp,
     );
     let mut stream = match &outbound {
-        TcpOutbound::Freedom(_) => {
+        TcpOutbound::Freedom(freedom) => {
+            let server = moved_by(freedom, server, RoutingNetwork::Tcp, executor).await?;
+            let target = Target::new(
+                TargetAddr::Ip(server.ip()),
+                server.port(),
+                RoutingNetwork::Tcp,
+            );
             open_routed_freedom_dns_tcp_stream(
                 &outbound.freedom_dialer(executor.dialer()),
                 &target,
