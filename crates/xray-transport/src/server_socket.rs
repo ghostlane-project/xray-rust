@@ -286,9 +286,11 @@ impl Bulk {
             static SAID: OnceLock<()> = OnceLock::new();
             SAID.get_or_init(|| eprintln!("lab: min rtt {min_rtt} us, near {near}"));
             if near {
-                let window = crate::lab_knob!("GL_WIN", 1024) * 1024;
+                let window = crate::lab_knob!("GL_WIN", 208) * 1024;
                 // The kernel's own tuning undoes a clamp; a buffer that was set it leaves alone.
-                let _ = set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, window as libc::c_int);
+                if window > 0 {
+                    let _ = set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, window as libc::c_int);
+                }
             }
             near
         })
@@ -328,7 +330,7 @@ impl Bulk {
                 if clamp > 0 {
                     let _ = set_int(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as libc::c_int);
                 }
-                if crate::lab_knob!("GL_MARK", 1) == 1 {
+                if crate::lab_knob!("GL_MARK", 0) == 1 {
                     let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
                 }
                 self.polled = self.fine.is_some();
@@ -349,6 +351,10 @@ impl Bulk {
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
         if self.near == Some(true) {
             let now = Instant::now();
+            // The runtime's turn is over, which says nothing of the socket; or no download is under way.
+            if !tokio::task::coop::has_budget_remaining() || now - self.since > Duration::from_millis(crate::lab_knob!("GL_STALE", 8) as u64) {
+                return;
+            }
             if crate::lab_knob!("GL_PAUSE", 0) == 3 {
                 return;
             }
