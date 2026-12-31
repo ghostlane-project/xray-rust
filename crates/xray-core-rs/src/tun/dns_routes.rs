@@ -510,14 +510,14 @@ async fn dispatch(
                         let (target, lease, activity) = query.take().expect("routed DNS query");
                         let activity = activity.expect("asynchronous DNS query");
                         tasks.spawn(async move {
-                            let mut close = lease.close_receiver();
+                            let close = lease.close_signal();
                             let exchange = dns_proxy::bridge_dns_outbound_udp_query(
                                 outbound, decision, target, lease.traffic(), packet, context,
                                 shutdown, global, dns,
                             );
                             tokio::select! {
                                 biased;
-                                () = wait_for_connection_close(&mut close) => activity.complete(None),
+                                () = wait_for_connection_close(close) => activity.complete(None),
                                 () = exchange => activity.complete(Some(TokioInstant::now() + idle)),
                             }
                         })

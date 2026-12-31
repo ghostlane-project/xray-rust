@@ -39,7 +39,7 @@ use crate::outbound::{
     DomainStrategyResolver, FreedomOutbound, InboundSource, TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
-    connection::{wait_for_connection_close, ConnectionLease},
+    connection::{wait_for_connection_close, CloseSignal, ConnectionLease},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
     open_vless_udp_stream_with_resolver_and_dialer,
@@ -774,7 +774,6 @@ pub(crate) struct TcpRelay {
     /// leaves the registry before its sockets close, and whoever sees them
     /// close finds the registry without it.
     connection: ConnectionLease,
-    close: watch::Receiver<bool>,
     /// The outbound's stream closes before the client's, as it did.
     outbound: xray_transport::BoxedTransportStream,
     inbound: Client,
@@ -786,7 +785,6 @@ impl TcpRelay {
     /// Relays until either side ends it, an inactivity bound runs out, or the
     /// host closes the connection.
     async fn run(&mut self) {
-        let traffic = self.connection.traffic();
         // One future around both kinds would keep what it hands to either for
         // as long as the connection is open.
         macro_rules! run {
@@ -795,11 +793,11 @@ impl TcpRelay {
                     _ = $relay(
                         $inbound,
                         &mut self.outbound,
-                        self.timeouts,
+                        &self.timeouts,
                         self.buffer_size,
-                        traffic.as_ref(),
+                        self.connection.counted(),
                     ) => {}
-                    () = wait_for_connection_close(&mut self.close) => {}
+                    () = wait_for_connection_close(self.connection.close_signal()) => {}
                 }
             };
         }
@@ -953,7 +951,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
 
     if runtime_logger.debug_enabled() {
@@ -1000,7 +998,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                         dial_target,
                         idle_timeout,
                     ) => Some(result),
-                    () = wait_for_connection_close(&mut connection_close) => None,
+                    () = wait_for_connection_close(&connection_close) => None,
                 };
                 let _ = served;
                 connection.finish();
@@ -1022,7 +1020,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             }
             tokio::select! {
                 () = blackhole.finish_stream(&mut inbound) => {}
-                () = wait_for_connection_close(&mut connection_close) => {}
+                () = wait_for_connection_close(&connection_close) => {}
             }
             connection.finish();
             return None;
@@ -1048,7 +1046,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 client.as_ref(),
             ),
         ) => Some(result),
-        () = wait_for_connection_close(&mut connection_close) => None,
+        () = wait_for_connection_close(&connection_close) => None,
     };
     let mut outbound_stream = match opened {
         None => return None,
@@ -1106,7 +1104,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 connection_traffic.record_uplink(initial_payload.len() as u64);
                 outbound_stream.flush().await
             }) => result,
-            () = wait_for_connection_close(&mut connection_close) => return None,
+            () = wait_for_connection_close(&connection_close) => return None,
         };
         if !matches!(sent, Ok(Ok(()))) {
             return None;
@@ -1128,7 +1126,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                             relay_timeouts,
                             relay_buffer_size,
                             connection_traffic,
-                            wait_for_connection_close(&mut connection_close),
+                            wait_for_connection_close(&connection_close),
                         )
                         .await;
                         connection.finish();
@@ -1144,7 +1142,6 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
 
     Some(Established::Relay(TcpRelay {
         connection,
-        close: connection_close,
         inbound,
         outbound: outbound_stream,
         timeouts: relay_timeouts,
@@ -2073,7 +2070,7 @@ async fn bridge_socks_udp_flow(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
 
     let outbound = match selected.outbound {
         UdpSessionOutbound::Transport(outbound) => outbound,
@@ -2288,20 +2285,20 @@ async fn absorb_socks_udp_blackhole_flow(
     mut shutdown: watch::Receiver<bool>,
     connection: ConnectionLease,
 ) {
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     connection.mark_active();
     let response = blackhole.response_bytes();
     if !response.is_empty() {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => {}
+            () = wait_for_connection_close(&connection_close) => {}
             _ = context.deliver(client_target, &response) => {}
         }
     }
     absorb_udp_datagrams(
         &mut from_client,
         &mut shutdown,
-        &mut connection_close,
+        &connection_close,
         SOCKS_UDP_FLOW_IDLE_TIMEOUT,
     )
     .await;
@@ -2321,7 +2318,7 @@ async fn bridge_socks_udp_dns_flow(
     mut shutdown: watch::Receiver<bool>,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let mut pending_payload = Some(first_payload);
     let traffic = connection.traffic();
@@ -2332,7 +2329,7 @@ async fn bridge_socks_udp_dns_flow(
             None => {
                 tokio::select! {
                     biased;
-                    () = wait_for_connection_close(&mut connection_close) => break,
+                    () = wait_for_connection_close(&connection_close) => break,
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
@@ -2353,7 +2350,7 @@ async fn bridge_socks_udp_dns_flow(
         let payload_len = payload.len();
         let outcome = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -2376,7 +2373,7 @@ async fn bridge_socks_udp_dns_flow(
         traffic.record_downlink(response.len() as u64);
         let sent = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => false,
+            () = wait_for_connection_close(&connection_close) => false,
             changed = shutdown.changed() => {
                 changed.is_ok() && !*shutdown.borrow()
             }
@@ -2515,14 +2512,14 @@ async fn bridge_socks_udp_freedom_flow(
     first_payload: Bytes,
     pending_open_permit: OwnedSemaphorePermit,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let resolver =
         DomainStrategyResolver::new(context.dns_resolvers.destination.as_ref(), domain_strategy);
     let rules = freedom.final_rules();
     let resolved = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = final_rules::resolve_udp_destination(&target, &resolver, rules) => result,
     };
     let Ok((target_addr, addresses)) = resolved else {
@@ -2542,7 +2539,7 @@ async fn bridge_socks_udp_freedom_flow(
         absorb_udp_datagrams_until(
             &mut from_client,
             &mut shutdown,
-            &mut connection_close,
+            &connection_close,
             SOCKS_UDP_FLOW_IDLE_TIMEOUT,
             Some(deadline),
         )
@@ -2556,7 +2553,7 @@ async fn bridge_socks_udp_freedom_flow(
     };
     let bound = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = UdpSocket::bind(bind_addr) => result,
     };
     let Ok(remote_socket) = bound else {
@@ -2571,7 +2568,7 @@ async fn bridge_socks_udp_freedom_flow(
     // and the noises included, goes through the masks.
     let masked = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.udp_socket(remote_socket, target_addr, dialer.socket_protector_arc()) => result,
     };
     let Ok(remote_socket) = masked else {
@@ -2589,7 +2586,7 @@ async fn bridge_socks_udp_freedom_flow(
         );
         let sent = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => return,
+            () = wait_for_connection_close(&connection_close) => return,
             result = remote_socket.send_to(&header, target_addr) => result,
         };
         if sent.is_err() {
@@ -2599,7 +2596,7 @@ async fn bridge_socks_udp_freedom_flow(
     // Xray-core's noise writer goes after the header, before the payload.
     let noise_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.send_udp_noises(&remote_socket, target_addr) => result,
     };
     let Ok(noise_len) = noise_sent else {
@@ -2609,7 +2606,7 @@ async fn bridge_socks_udp_freedom_flow(
     let first_payload_len = first_payload.len();
     let first_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = remote_socket.send_to(&first_payload, target_addr) => result,
     };
     if first_sent.is_err() {
@@ -2622,7 +2619,7 @@ async fn bridge_socks_udp_freedom_flow(
     loop {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -2684,13 +2681,13 @@ async fn bridge_socks_udp_vless_flow(
     first_payload: Bytes,
     pending_open_permit: OwnedSemaphorePermit,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let open_timeout =
         effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake;
     let opened = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         // Boxed so the open does not stay in the flow's task once it relays.
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
@@ -2724,7 +2721,7 @@ async fn bridge_socks_udp_vless_flow(
     let first_len = first_payload.len();
     let first_write = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = write_socks_vless_udp_payload(
             &mut remote_writer,
             framing,
@@ -2750,7 +2747,7 @@ async fn bridge_socks_udp_vless_flow(
     loop {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -3170,16 +3167,13 @@ mod tests {
 
     /// The most the future of a connection's task may take: what the task
     /// holds for as long as the connection is open, whatever made it. It is
-    /// the relay: 1,600 bytes where a download is copied (1,608 in a debug
-    /// build) and 1,936 on Linux, where it is spliced. It was 9,152 while
-    /// the task ran the handshake too. With the task's header of 192 bytes,
-    /// 1,600 is the most that fits the allocation of 1,792 bytes macOS and
-    /// iOS make for it; past that the allocation is 2,048 bytes.
-    const CONNECTION_TASK_LIMIT: usize = if cfg!(target_os = "linux") {
-        2048
-    } else {
-        1664
-    };
+    /// the relay, 1,024 bytes on Linux, where a direction may be spliced, and
+    /// 952 where both are copied. It was 9,152 while the task ran the
+    /// handshake too, and twice as much as now while the relay's futures kept
+    /// their arguments beside the variables they moved them to. The runtime
+    /// adds 104 bytes and fills the task up to a multiple of 128: past this
+    /// limit it is larger by another 128.
+    const CONNECTION_TASK_LIMIT: usize = 1152 - 104;
 
     #[test]
     fn a_connection_task_is_no_larger_than_its_relay() {

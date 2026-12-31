@@ -510,6 +510,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_stream_holds_no_room() {
+        let case = &fixtures()[0];
+        let method = method(case);
+        let mut room = vec![0; 64 * 1024];
+        for size in [1, 4096] {
+            let (inner, mut peer) = tokio::io::duplex(1 << 16);
+            let mut stream = ClientStream::new(inner, method.clone(), &target()).unwrap();
+            stream.write_all(&vec![7; size]).await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.pending.capacity(), 0);
+            let record = vec![9; size];
+            let wire = response(&method, &[&record, &record]);
+            peer.write_all(&wire).await.unwrap();
+            let mut received = 0;
+            while received < 2 * size {
+                received += stream.read(&mut room).await.unwrap();
+            }
+            let mut read = ReadBuf::new(&mut room);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut read)
+                .is_pending());
+            assert_eq!(stream.body.capacity(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn one_write_seals_a_batch_of_records_that_the_reader_decodes() {
         for case in fixtures() {
             let method = method(&case);
@@ -523,8 +550,8 @@ mod tests {
             assert!(stream.pending.capacity() <= WRITE_BATCH_RECORDS * MAX_RECORD);
             stream.write_all(&input[n..]).await.unwrap();
             stream.flush().await.unwrap();
-            // A flushed flow keeps no more room than one record's.
-            assert!(stream.pending.capacity() <= MAX_RECORD);
+            // A flushed flow keeps no room.
+            assert_eq!(stream.pending.capacity(), 0);
             stream.shutdown().await.unwrap();
             drop(stream);
             // The request is a salt and records, the shape of a response:

@@ -889,6 +889,36 @@ mod tests {
         }
     }
 
+    /// Short records are taken from the record buffer, long ones where the
+    /// reader wants them. A stream that waits behind either has room neither
+    /// to read nor to write in.
+    #[test]
+    fn vmess_a_waiting_stream_holds_no_room() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut room = vec![0; 64 * 1024];
+        for size in [1, 4096] {
+            let payload = vec![7; size];
+            let mut client = answered(Cipher::Aes128Gcm, false, |records| {
+                let mut seal = || records.seal(&payload).unwrap().to_vec();
+                [seal(), seal()].concat()
+            });
+            assert!(matches!(
+                Pin::new(&mut client).poll_write(&mut cx, &payload),
+                Poll::Ready(Ok(n)) if n == size
+            ));
+            assert!(client.write.pending.capacity() >= size);
+            assert!(Pin::new(&mut client).poll_flush(&mut cx).is_ready());
+            assert_eq!(client.write.pending.capacity(), 0);
+
+            let mut received = 0;
+            while let Poll::Ready(read) = poll_read(&mut client, &mut room) {
+                received += read.unwrap();
+            }
+            assert_eq!(received, 2 * size);
+            assert_eq!(client.read.body.capacity(), 0);
+        }
+    }
+
     /// Reads into a large room end anywhere: inside a length, inside a
     /// payload, inside the padding behind it.
     #[test]
@@ -1255,7 +1285,7 @@ mod tests {
                     Pin::new(&mut client).poll_write(&mut cx, &data[batch..]),
                     Poll::Ready(Ok(17))
                 ));
-                assert!(client.write.pending.capacity() <= crate::write_batch::MAX_KEPT);
+                assert!(client.write.pending.capacity() <= crate::write_batch::MAX_SINGLE);
                 assert!(matches!(
                     Pin::new(&mut client).poll_shutdown(&mut cx),
                     Poll::Ready(Ok(()))
@@ -1319,7 +1349,7 @@ mod tests {
                     Pin::new(&mut writer).poll_write(&mut cx, &data[batch..]),
                     Poll::Ready(Ok(17))
                 ));
-                assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_KEPT);
+                assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_SINGLE);
                 assert!(matches!(
                     Pin::new(&mut writer).poll_shutdown(&mut cx),
                     Poll::Ready(Ok(()))
@@ -1671,7 +1701,7 @@ mod tests {
                 wire.lock().unwrap().outgoing,
                 [header.as_slice(), expected.as_slice()].concat()
             );
-            assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_KEPT);
+            assert!(writer.state.pending.capacity() <= crate::write_batch::MAX_SINGLE);
         }
     }
 
