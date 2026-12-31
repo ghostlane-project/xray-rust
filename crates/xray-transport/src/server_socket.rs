@@ -76,6 +76,8 @@ struct Bulk {
     pausing: bool,
     /// Lab: whether the server is near, once asked.
     near: Option<bool>,
+    /// Lab: when the last pause ended.
+    kicked: Option<Instant>,
 }
 
 impl BulkReads {
@@ -135,6 +137,7 @@ impl Bulk {
             waiting: false,
             pausing: false,
             near: None,
+            kicked: None,
         }
     }
 
@@ -157,7 +160,8 @@ impl Bulk {
             SAID.get_or_init(|| eprintln!("lab: min rtt {min_rtt} us, near {near}"));
             if near {
                 let window = crate::lab_knob!("GL_WIN", 1024) * 1024;
-                let _ = set_int(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, window as libc::c_int);
+                // The kernel's own tuning undoes a clamp; a buffer that was set it leaves alone.
+                let _ = set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, window as libc::c_int);
             }
             near
         })
@@ -194,7 +198,16 @@ impl Bulk {
 
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
         if self.near == Some(true) {
-            if !self.waiting {
+            let now = Instant::now();
+            if !self.waiting && self.rests_until.is_none_or(|until| now >= until) {
+                if let Some(last) = self.kicked {
+                    if now - last < Duration::from_micros(crate::lab_knob!("GL_WORTH", 0) as u64) {
+                        self.kicked = None;
+                        self.rests_until = Some(now + Duration::from_millis(crate::lab_knob!("GL_REST", 100) as u64));
+                        return;
+                    }
+                }
+                self.kicked = Some(now + PATIENCE + PATIENCE);
                 let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
                 alarm.as_mut().reset(Instant::now() + PATIENCE);
                 self.pausing = alarm.as_mut().poll(cx).is_pending();
