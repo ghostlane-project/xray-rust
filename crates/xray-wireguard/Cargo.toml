@@ -9,7 +9,9 @@ publish.workspace = true
 description = "Bounded WireGuard client with a userspace TCP/UDP interface"
 
 [dependencies]
+blake2.workspace = true
 bytes.workspace = true
+chacha20poly1305.workspace = true
 ghostlane-atomic64.workspace = true
 gotatun = { package = "xray-gotatun", path = "../../vendor/gotatun", version = "=0.9.101", default-features = false, features = ["ring", "device"] }
 rand.workspace = true

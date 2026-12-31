@@ -434,6 +434,7 @@ fn engine_config(settings: &WireguardOutboundSettings) -> Config {
         addresses: settings.addresses.clone(),
         mtu: settings.mtu,
         reserved: settings.reserved,
+        amnezia: settings.amnezia.clone(),
     }
 }
 /// The address a domain endpoint dials, as Xray-core's `MakeResolveLocal`
