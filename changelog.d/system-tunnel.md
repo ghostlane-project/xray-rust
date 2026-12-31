@@ -10,3 +10,7 @@
   Windows, and on a Mac from a socket of its maker, which hands over the
   descriptor. `ghostlane-engine interface` makes the interface on Windows,
   where one goes with who made it.
+- The library serves the phones' tunnel: `xray_core_serve_tunnel` takes its
+  descriptor, before the start and while the core runs,
+  `xray_core_tunnel_traffic` reads what it carried, and the callback of
+  `xray_core_set_tun_admission` is asked about each new flow (ABI 1.22).
