@@ -17,6 +17,8 @@ path = "src/main.rs"
 # The process's one Tokio runtime and the counting allocator, shared with the
 # olcRTC client when the rooms are built. xray-transport depends on it already.
 ghostlane-runtime = { path = "../ghostlane-runtime" }
+# The system's tunnel, turned into connections and datagrams for the core.
+ghostlane-tunnel = { path = "../ghostlane-tunnel" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
