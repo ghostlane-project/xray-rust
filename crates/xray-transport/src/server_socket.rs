@@ -360,6 +360,20 @@ impl Bulk {
 
     /// Lab: a pause until the runtime's next tick.
     fn ticks(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        // By a clock finer than the runtime's, for as long as the server needs for so many bytes.
+        let quantum = crate::lab_knob!("GL_Q", 0) as u64 * 1024;
+        if quantum > 0 {
+            if self.fine.is_none() {
+                self.fine = Fine::new();
+            }
+            if let Some(fine) = &self.fine {
+                let need = quantum + self.quota.min(0).unsigned_abs();
+                let rest = (need * 1000 / self.pace.max(1)).clamp(30, 1000);
+                fine.set(Duration::from_micros(rest));
+                self.pausing = fine.poll(cx).is_pending();
+                return self.pausing;
+            }
+        }
         let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
         let alarm = self
             .alarm
@@ -381,12 +395,13 @@ impl Bulk {
             let passed = (now - self.ticked).as_micros().min(20_000) as i64;
             self.ticked = now;
             self.quota = self.quota.min(0) + self.pace as i64 * passed / 1000;
+            // All of it was there: a little faster from now on.
+            self.pace += self.pace * passed as u64
+                / (crate::lab_knob!("GL_FASTER", 64) as u64 * 1000);
         }
         if self.quota > 0 {
             return false;
         }
-        // All of it was there: a little faster from now on.
-        self.pace += self.pace / crate::lab_knob!("GL_FASTER", 64) as u64;
         self.refill = true;
         self.ticks(cx, now)
     }
@@ -414,7 +429,7 @@ impl Bulk {
                     );
                 }
             }
-            self.pace = speed;
+            self.pace = speed * crate::lab_knob!("GL_CUT", 100) as u64 / 100;
         } else if self.pace == 0 {
             return;
         }
