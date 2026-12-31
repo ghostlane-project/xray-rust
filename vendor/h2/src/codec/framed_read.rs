@@ -23,21 +23,23 @@ const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 /// xray-rust: bytes of a frame's header that carry its payload length.
 const LENGTH_FIELD_LEN: usize = 3;
 
-/// xray-rust: the first allocation for a frame, its header included:
-/// `HEADER_LEN + DEFAULT_MAX_FRAME_SIZE` = 9 + 16,384 = 16,393 B. A frame no
-/// larger than the protocol's default maximum is read into one allocation of
+/// xray-rust: the first allocation for a frame's payload, the protocol's
+/// default maximum of 16,384 B; any frame but DATA has its 9-byte header in
+/// front of it. A frame no larger than that is read into one allocation of
 /// exactly its size. A larger one starts here and doubles each time it is
 /// full of bytes that have arrived, ending at exactly its size: while it is
-/// read it holds at most max(16,393 B, 2 × the bytes arrived), and never more
-/// than `HEADER_LEN + max_frame_size`.
-const FRAME_FIRST_ALLOCATION: usize = frame::HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize;
+/// read it holds at most max(this, 2 × the bytes arrived), and never more
+/// than `max_frame_size`.
+const FRAME_FIRST_ALLOCATION: usize = DEFAULT_MAX_FRAME_SIZE as usize;
 
 /// xray-rust: reads each frame into an allocation of its own size, its
 /// header first. Upstream read through tokio-util's `FramedRead` and
 /// `LengthDelimitedCodec`: one buffer that grew to the largest frame read and
 /// was never shrunk, and whose frames, split off it, each kept a share of a
 /// larger allocation alive. Here a frame's bytes are exactly its bytes, and
-/// between frames the reader holds no heap.
+/// between frames the reader holds no heap. A DATA frame, whose payload may
+/// wait long for its stream's reader, is read without its header: 16,384 B
+/// is a size allocators have, and 9 more is a quarter of it wasted.
 ///
 /// The cost is reads: the reader never reads past the frame it is reading
 /// (at most the 9-byte header, then at most the rest of the frame), so a
@@ -66,11 +68,12 @@ pub struct FramedRead<T> {
     /// Bytes of `head` read so far.
     head_len: usize,
 
-    /// The frame being read, header included, once its header is in: sized
-    /// from the length the header gives and handed to the decoder whole.
+    /// The frame being read, once its header is in: sized from the length the
+    /// header gives and handed to the decoder whole. A DATA frame's payload
+    /// alone, any other frame with its header.
     frame: Vec<u8>,
 
-    /// The size, header included, of the frame in `frame`.
+    /// The size `frame` ends at.
     frame_len: usize,
 
     /// A read failed: the next poll ends the stream, as tokio-util's did.
@@ -164,8 +167,9 @@ impl<T> FramedRead<T> {
 }
 
 impl<T: AsyncRead + Unpin> FramedRead<T> {
-    /// xray-rust: reads one whole frame, header included; `None` at EOF
-    /// between frames.
+    /// xray-rust: reads one whole frame, a DATA frame's payload and any other
+    /// with its header; `None` at EOF between frames. `self.head` is its
+    /// header until the next one is read.
     fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<BytesMut>, Error>> {
         while self.head_len < frame::HEADER_LEN {
             let mut buf = ReadBuf::new(&mut self.head[self.head_len..]);
@@ -189,9 +193,14 @@ impl<T: AsyncRead + Unpin> FramedRead<T> {
                 return Poll::Ready(Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR)));
             }
             if self.head_len == frame::HEADER_LEN {
-                self.frame_len = frame::HEADER_LEN + payload_len;
-                self.frame = Vec::with_capacity(self.frame_len.min(FRAME_FIRST_ALLOCATION));
-                self.frame.extend_from_slice(&self.head);
+                let head: &[u8] = match frame::Head::parse(&self.head).kind() {
+                    Kind::Data => &[],
+                    _ => &self.head,
+                };
+                self.frame_len = head.len() + payload_len;
+                self.frame =
+                    Vec::with_capacity(head.len() + payload_len.min(FRAME_FIRST_ALLOCATION));
+                self.frame.extend_from_slice(head);
             }
         }
 
@@ -263,22 +272,23 @@ impl FrameDecoder {
         self.hpack.queue_size_update(val);
     }
 
-    fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
-        decode_frame(self, bytes)
+    fn decode(&mut self, head: frame::Head, bytes: BytesMut) -> Result<Option<Frame>, Error> {
+        decode_frame(self, head, bytes)
     }
 }
 
 /// Decodes a frame.
 ///
 /// This function is intentionally de-generified and outlined because it is very large.
-fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Option<Frame>, Error> {
+fn decode_frame(
+    decoder: &mut FrameDecoder,
+    head: frame::Head,
+    mut bytes: BytesMut,
+) -> Result<Option<Frame>, Error> {
     let span = tracing::trace_span!("FramedRead::decode_frame", offset = bytes.len());
     let _e = span.enter();
 
     tracing::trace!("decoding frame from {}B", bytes.len());
-
-    // Parse the head
-    let head = frame::Head::parse(&bytes);
 
     if decoder.partial.is_some() && head.kind() != Kind::Continuation {
         proto_err!(conn: "expected CONTINUATION, got {:?}", head.kind());
@@ -379,7 +389,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             .into()
         }
         Kind::Data => {
-            bytes.advance(frame::HEADER_LEN);
+            // xray-rust: it was read without its header.
             let res = frame::Data::load(head, bytes.freeze());
 
             // TODO: Should this always be connection level? Probably not...
@@ -558,7 +568,8 @@ where
             };
 
             tracing::trace!(read.bytes = bytes.len());
-            if let Some(frame) = self.decoder.decode(bytes)? {
+            let head = frame::Head::parse(&self.head);
+            if let Some(frame) = self.decoder.decode(head, bytes)? {
                 tracing::debug!(?frame, "received");
                 return Poll::Ready(Some(Ok(frame)));
             }
@@ -887,11 +898,10 @@ mod tests {
     /// The largest frame the protocol allows, 16,777,215 B of payload with
     /// SETTINGS_MAX_FRAME_SIZE at its maximum, is read whole into an
     /// allocation that ends at exactly its size and never holds more than
-    /// max(16,393 B, twice what has arrived).
+    /// max(16,384 B, twice what has arrived).
     #[test]
     fn the_largest_frame_the_protocol_allows_is_read_whole() {
         let payload = pattern(MAX_MAX_FRAME_SIZE as usize, 10);
-        let frame_len = frame::HEADER_LEN + payload.len();
         let steps = in_pieces(&data(1, &payload), 1 << 20);
         let mut reader = FramedRead::new(Script(steps.into()));
         reader.set_max_frame_size(MAX_MAX_FRAME_SIZE as usize);
@@ -900,7 +910,11 @@ mod tests {
             match poll_once(&mut reader) {
                 Poll::Pending => {
                     let (len, capacity) = (reader.frame.len(), reader.frame.capacity());
-                    assert!(capacity <= frame_len, "capacity {} past the frame", capacity);
+                    assert!(
+                        capacity <= payload.len(),
+                        "capacity {} past the frame",
+                        capacity
+                    );
                     assert!(
                         capacity <= FRAME_FIRST_ALLOCATION.max(2 * len),
                         "capacity {} for {} B arrived",
@@ -913,7 +927,7 @@ mod tests {
                 Poll::Ready(other) => panic!("expected DATA, got {:?}", other.map(|_| ())),
             }
         };
-        assert_eq!(largest, frame_len, "ends at exactly the frame's size");
+        assert_eq!(largest, payload.len(), "ends at exactly the frame's size");
         assert_eq!(delivered.len(), payload.len());
         assert!(delivered == payload[..], "the payload arrived changed");
         assert_eq!(reader.frame.capacity(), 0, "nothing kept after it");
@@ -1004,13 +1018,12 @@ mod tests {
     }
 
     /// A frame up to the default maximum is read into one allocation of
-    /// exactly its size; a larger one doubles from there to exactly its size,
-    /// never holding more than max(16,393 B, twice what has arrived).
+    /// exactly its payload; a larger one doubles from there to exactly its
+    /// size, never holding more than max(16,384 B, twice what has arrived).
     #[test]
     fn a_frame_is_read_into_an_allocation_of_its_size() {
         for (payload_len, piece) in [(8 * 1024, 1000), (16 * 1024, 4096), (1 << 20, 4096)] {
             let payload = pattern(payload_len, 8);
-            let frame_len = frame::HEADER_LEN + payload_len;
             let steps = in_pieces(&data(1, &payload), piece);
             let mut reader = FramedRead::new(Script(steps.into()));
             reader.set_max_frame_size(1 << 20);
@@ -1023,7 +1036,7 @@ mod tests {
                             allocations.push(capacity);
                         }
                         assert!(
-                            capacity <= frame_len,
+                            capacity <= payload_len,
                             "{}: capacity {} past the frame",
                             payload_len,
                             capacity
@@ -1043,12 +1056,12 @@ mod tests {
             assert_eq!(delivered, payload);
             assert_eq!(
                 allocations.last(),
-                Some(&frame_len),
+                Some(&payload_len),
                 "{}: ends at exactly the frame's size",
                 payload_len
             );
-            if frame_len <= FRAME_FIRST_ALLOCATION {
-                assert_eq!(allocations, [frame_len], "{}: one allocation", payload_len);
+            if payload_len <= FRAME_FIRST_ALLOCATION {
+                assert_eq!(allocations, [payload_len], "{}: one allocation", payload_len);
             } else {
                 assert_eq!(
                     allocations[0], FRAME_FIRST_ALLOCATION,

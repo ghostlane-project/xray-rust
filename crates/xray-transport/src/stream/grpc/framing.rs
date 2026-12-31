@@ -28,6 +28,10 @@
 //! [`HunkMode`] for what it is, and [`encode_hunk`] for why one encoder still
 //! serves both.
 
+use std::ops::Range;
+
+use bytes::{Buf, Bytes};
+
 /// Which of Xray's two tunnel messages a call carries.
 ///
 /// `multiMode` is not a different `:path` with the same payload behind it: the
@@ -69,11 +73,9 @@ const MAX_VARINT_LEN: usize = 10;
 /// default is what a real Xray peer holds itself to and what we hold it to.
 const MAX_RECEIVE_MESSAGE_SIZE: usize = 1024 * 1024 * 4;
 
-/// A single legal gRPC message may be 4 MiB, but one such response must not
-/// make every later small read on that stream carry a 4 MiB allocation. Small
-/// framing bursts keep their allocation; unusually large spent buffers are
-/// released once they no longer hold useful bytes.
-const MAX_RETAINED_DECODER_CAPACITY: usize = 64 * 1024;
+/// The largest message whose place is made before its bytes have arrived. A
+/// longer one grows with what arrives: its length is only the peer's word.
+const MAX_MESSAGE_ALLOCATED_AHEAD: usize = 64 * 1024;
 
 /// The largest payload one `Hunk` may carry.
 /// [`GrpcStream::poll_write`](super::test_only::GrpcStream) puts far less in
@@ -218,24 +220,41 @@ pub fn encode_hunk(payload: &[u8]) -> Vec<u8> {
 /// **The mode is not defaulted.** There is no `Default` impl and no setter, so
 /// a decoder cannot exist without being told which message it is reading; see
 /// [`HunkMode`] for what the wrong answer costs.
+///
+/// **A message that lies whole in what one DATA frame brought is not copied**:
+/// its payload is a part of the frame. grpc-go starts every message in a frame
+/// of its own, and Xray's server writes 8 KiB in one, so that is each of them.
+/// Only a message cut by the end of a frame is put together, by itself.
 #[derive(Debug)]
 pub struct HunkDecoder {
     mode: HunkMode,
-    buffer: Vec<u8>,
-    consumed: usize,
+    /// The start of a message whose rest has not arrived.
+    started: Vec<u8>,
+    /// What has arrived behind it and was not looked at yet.
+    arrived: Bytes,
 }
 
 impl HunkDecoder {
     pub fn new(mode: HunkMode) -> Self {
         Self {
             mode,
-            buffer: Vec::new(),
-            consumed: 0,
+            started: Vec::new(),
+            arrived: Bytes::new(),
         }
     }
 
+    /// Takes a copy of `bytes`, for a caller that has no `Bytes`.
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buffer.extend_from_slice(bytes);
+        self.push_chunk(Bytes::copy_from_slice(bytes));
+    }
+
+    /// Takes what a DATA frame brought.
+    pub fn push_chunk(&mut self, chunk: Bytes) {
+        self.arrived = if self.arrived.is_empty() {
+            chunk
+        } else {
+            [&self.arrived[..], &chunk[..]].concat().into()
+        };
     }
 
     /// The next complete message's payload, or `None` when more bytes are
@@ -248,14 +267,40 @@ impl HunkDecoder {
     /// returns `TransportError::WebSocketProtocol`
     /// (`websocket_frame.rs:next_event`) only because it was written before
     /// there was a caller to hold that concern.
-    pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let Some((payload, length)) = self.parse_message()? else {
-            self.compact();
-            return Ok(None);
-        };
-        self.consumed += length;
-        self.compact();
-        Ok(Some(payload))
+    pub fn next_payload(&mut self) -> Result<Option<Bytes>, String> {
+        while !self.started.is_empty() {
+            let total = message_len(&self.started)?;
+            let missing = total.unwrap_or(GRPC_HEADER_LEN) - self.started.len();
+            if missing == 0 {
+                let payload = parse_hunk(&self.started[GRPC_HEADER_LEN..], self.mode)?;
+                let message = std::mem::take(&mut self.started).into();
+                return Ok(Some(payload.cut_from(message)));
+            }
+            if self.arrived.is_empty() {
+                return Ok(None);
+            }
+            if total.is_some_and(|total| total <= MAX_MESSAGE_ALLOCATED_AHEAD) {
+                self.started.reserve_exact(missing);
+            }
+            let more = self.arrived.split_to(missing.min(self.arrived.len()));
+            self.started.extend_from_slice(&more);
+        }
+
+        match message_len(&self.arrived)? {
+            Some(total) if total <= self.arrived.len() => {
+                let payload = parse_hunk(&self.arrived[GRPC_HEADER_LEN..total], self.mode)?;
+                let message = self.arrived.split_to(total);
+                Ok(Some(payload.cut_from(message)))
+            }
+            total => {
+                let arrived = std::mem::take(&mut self.arrived);
+                if let Some(total) = total.filter(|total| *total <= MAX_MESSAGE_ALLOCATED_AHEAD) {
+                    self.started.reserve_exact(total);
+                }
+                self.started.extend_from_slice(&arrived);
+                Ok(None)
+            }
+        }
     }
 
     /// How many bytes of a message that has not finished arriving the decoder
@@ -272,85 +317,66 @@ impl HunkDecoder {
     /// (`rpc_util.go:787-792`). `GrpcStream` draws it the same way: a non-zero
     /// count when the h2 stream ends is truncation, not EOF.
     pub fn buffered_len(&self) -> usize {
-        self.buffer.len() - self.consumed
+        self.started.len() + self.arrived.len()
+    }
+}
+
+/// The length of the message `bytes` starts with, its prefix included, or
+/// `None` while the prefix is not whole.
+///
+/// Both checks below run off the header alone, before the body is waited for,
+/// mirroring `recvMsg`: it reads the five bytes, rejects an over-long length,
+/// and only then calls `p.r.Read(int(length))`
+/// (`grpc@v1.81.0/rpc_util.go:771-794`). Deferring either to "once the body
+/// arrives" would let a peer make us hold an arbitrary buffer by declaring a
+/// length it never sends.
+fn message_len(bytes: &[u8]) -> Result<Option<usize>, String> {
+    let Some(header) = bytes.first_chunk::<GRPC_HEADER_LEN>() else {
+        return Ok(None);
+    };
+    match header[0] {
+        0 => {}
+        // `checkRecvPayload` refuses `compressionMade` outright when the
+        // response carried no `grpc-encoding`, which ours never does:
+        // "compressed flag set with identity or empty encoding"
+        // (`grpc@v1.81.0/rpc_util.go:894-906`).
+        1 => {
+            return Err(
+                "gRPC message has the compressed flag set but no grpc-encoding was negotiated"
+                    .to_owned(),
+            )
+        }
+        format => return Err(format!("unexpected gRPC payload format {format}")),
     }
 
-    /// Drops the bytes already handed out, so a long-lived stream does not
-    /// grow its buffer without bound.
-    fn compact(&mut self) {
-        if self.consumed == 0 {
-            return;
-        }
-
-        let remaining = self.buffer.len() - self.consumed;
-        if remaining == 0 {
-            if self.buffer.capacity() > MAX_RETAINED_DECODER_CAPACITY {
-                self.buffer = Vec::new();
-            } else {
-                self.buffer.clear();
-            }
-            self.consumed = 0;
-            return;
-        }
-
-        if self.buffer.capacity() > MAX_RETAINED_DECODER_CAPACITY
-            && remaining <= self.buffer.capacity() / 2
-        {
-            let mut compact = Vec::with_capacity(remaining);
-            compact.extend_from_slice(&self.buffer[self.consumed..]);
-            self.buffer = compact;
-        } else {
-            self.buffer.copy_within(self.consumed.., 0);
-            self.buffer.truncate(remaining);
-        }
-        self.consumed = 0;
+    let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if length > MAX_RECEIVE_MESSAGE_SIZE {
+        return Err(format!(
+            "gRPC message of {length} bytes exceeds the {MAX_RECEIVE_MESSAGE_SIZE} byte \
+             receive limit"
+        ));
     }
+    Ok(Some(GRPC_HEADER_LEN + length))
+}
 
-    fn parse_message(&self) -> Result<Option<(Vec<u8>, usize)>, String> {
-        let bytes = &self.buffer[self.consumed..];
-        if bytes.len() < GRPC_HEADER_LEN {
-            return Ok(None);
-        }
+/// A message's payload.
+enum Payload {
+    /// A part of the message's body.
+    Within(Range<usize>),
+    /// Several elements of a `MultiHunk`, put together.
+    Joined(Vec<u8>),
+}
 
-        // Both checks below run off the header alone, before the body is
-        // waited for, mirroring `recvMsg`: it reads the five bytes, rejects an
-        // over-long length, and only then calls `p.r.Read(int(length))`
-        // (`grpc@v1.81.0/rpc_util.go:771-794`). Deferring either to "once the
-        // body arrives" would let a peer make us hold an arbitrary buffer by
-        // declaring a length it never sends.
-        match bytes[0] {
-            0 => {}
-            // `checkRecvPayload` refuses `compressionMade` outright when the
-            // response carried no `grpc-encoding`, which ours never does:
-            // "compressed flag set with identity or empty encoding"
-            // (`grpc@v1.81.0/rpc_util.go:894-906`).
-            1 => {
-                return Err(
-                    "gRPC message has the compressed flag set but no grpc-encoding was \
-                     negotiated"
-                        .to_owned(),
-                )
+impl Payload {
+    fn cut_from(self, mut message: Bytes) -> Bytes {
+        match self {
+            Payload::Within(range) => {
+                message.truncate(GRPC_HEADER_LEN + range.end);
+                message.advance(GRPC_HEADER_LEN + range.start);
+                message
             }
-            format => return Err(format!("unexpected gRPC payload format {format}")),
+            Payload::Joined(joined) => joined.into(),
         }
-
-        let length = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
-        if length > MAX_RECEIVE_MESSAGE_SIZE {
-            return Err(format!(
-                "gRPC message of {length} bytes exceeds the {MAX_RECEIVE_MESSAGE_SIZE} byte \
-                 receive limit"
-            ));
-        }
-
-        let total = GRPC_HEADER_LEN + length;
-        if bytes.len() < total {
-            return Ok(None);
-        }
-
-        Ok(Some((
-            parse_hunk(&bytes[GRPC_HEADER_LEN..total], self.mode)?,
-            total,
-        )))
     }
 }
 
@@ -398,7 +424,7 @@ impl HunkDecoder {
 /// which needs a recursive skipper and its own depth limit. Neither message has
 /// a group in it, so a group here means the peer is not sending one of them,
 /// and refusing is safer than recursing on its say-so.
-fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
+fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Payload, String> {
     // `MaxValidNumber` (`protobuf@v1.36.11/encoding/protowire/wire.go:24-27`),
     // enforced here because the decoder that unmarshals a `Hunk` enforces it:
     // `unmarshalPointerEager` parses every tag inline and refuses a field
@@ -415,7 +441,8 @@ fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
     // wire-format data", and one numbered 2^29 - 1 unmarshals clean.
     const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
 
-    let mut data: Vec<u8> = Vec::new();
+    let mut data = 0..0;
+    let mut joined = Vec::new();
     let mut cursor = 0;
 
     while cursor < body.len() {
@@ -440,12 +467,17 @@ fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
                 })?;
 
             if field == 1 {
-                // The one line the mode changes: `Hunk` assigns, `MultiHunk`
+                // All that the mode changes: `Hunk` assigns, `MultiHunk`
                 // appends. See this function's doc for the two coders.
-                if mode == HunkMode::Single {
-                    data.clear();
+                if mode == HunkMode::Single || data.is_empty() {
+                    data = start..end;
+                } else {
+                    if joined.is_empty() {
+                        joined.reserve_exact(body.len());
+                        joined.extend_from_slice(&body[data.clone()]);
+                    }
+                    joined.extend_from_slice(&body[start..end]);
                 }
-                data.extend_from_slice(&body[start..end]);
             }
             cursor = end;
             continue;
@@ -466,7 +498,11 @@ fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
             })?;
     }
 
-    Ok(data)
+    Ok(if joined.is_empty() {
+        Payload::Within(data)
+    } else {
+        Payload::Joined(joined)
+    })
 }
 
 /// protowire's `ConsumeVarint` (`protobuf@v1.36.11/encoding/protowire/
@@ -496,47 +532,99 @@ fn read_varint(bytes: &[u8]) -> Result<(u64, usize), String> {
 mod memory_tests {
     use super::*;
 
-    #[test]
-    fn a_large_message_does_not_pin_its_allocation_for_the_stream_lifetime() {
-        let payload = vec![0x5a; MAX_HUNK_PAYLOAD_LEN];
-        let frame = encode_hunk(&payload);
-        let mut decoder = HunkDecoder::new(HunkMode::Single);
-
-        decoder.push(&frame);
-        let decoded = decoder
+    fn next(decoder: &mut HunkDecoder) -> Bytes {
+        decoder
             .next_payload()
-            .expect("the frame must decode")
-            .expect("the frame is complete");
-
-        assert_eq!(decoded.len(), payload.len());
-        assert_eq!(decoder.buffered_len(), 0);
-        assert!(
-            decoder.buffer.capacity() <= MAX_RETAINED_DECODER_CAPACITY,
-            "spent 4 MiB frame retained {} bytes",
-            decoder.buffer.capacity()
-        );
+            .expect("a well-formed message")
+            .expect("a whole message")
     }
 
+    /// Two messages of Xray's server in one DATA frame: each payload is a
+    /// part of the frame, and once both are gone nothing holds it.
     #[test]
-    fn compaction_preserves_a_second_message_already_in_the_buffer() {
-        let first = encode_hunk(&vec![0x41; 128 * 1024]);
-        let second_payload = b"next";
-        let second = encode_hunk(second_payload);
-        let mut decoder = HunkDecoder::new(HunkMode::Single);
-        decoder.push(&first);
-        decoder.push(&second);
+    fn a_message_whole_in_a_frame_is_not_copied() {
+        for mode in [HunkMode::Single, HunkMode::Multi] {
+            let first = encode_hunk(&[0x41; 8 * 1024]);
+            let frame = Bytes::from([&first[..], &encode_hunk(b"next")].concat());
+            let within = frame.as_ptr_range();
+            let mut decoder = HunkDecoder::new(mode);
+            decoder.push_chunk(frame);
 
-        let decoded = decoder
-            .next_payload()
-            .expect("first frame")
-            .expect("first complete");
-        assert_eq!(decoded.len(), 128 * 1024);
-        assert_eq!(
-            decoder
-                .next_payload()
-                .expect("second frame")
-                .expect("second complete"),
-            second_payload
-        );
+            for expected in [&[0x41; 8 * 1024][..], b"next"] {
+                let payload = next(&mut decoder);
+                assert_eq!(payload, expected, "{mode:?}");
+                assert!(within.contains(&payload.as_ptr()), "{mode:?}: copied");
+            }
+            assert_eq!(decoder.next_payload(), Ok(None), "{mode:?}");
+            assert_eq!(decoder.buffered_len(), 0, "{mode:?}");
+            assert_eq!(decoder.started.capacity(), 0, "{mode:?}");
+        }
+    }
+
+    /// A message the end of a frame cuts is put together in a place of its
+    /// own size, and what follows it in the last frame is a part of that.
+    #[test]
+    fn a_message_cut_by_a_frame_is_put_together_by_itself() {
+        let long = encode_hunk(&[0x41; 40 * 1024]);
+        let wire = [&long[..], &encode_hunk(b"next")].concat();
+        let mut decoder = HunkDecoder::new(HunkMode::Multi);
+        let mut last = Bytes::new();
+        for frame in wire.chunks(16 * 1024) {
+            assert_eq!(decoder.next_payload(), Ok(None));
+            last = Bytes::copy_from_slice(frame);
+            decoder.push_chunk(last.clone());
+        }
+
+        let payload = next(&mut decoder);
+        assert_eq!(payload, [0x41; 40 * 1024][..]);
+        assert_eq!(decoder.started.capacity(), 0);
+        let payload = next(&mut decoder);
+        assert_eq!(payload, b"next"[..]);
+        assert!(last.as_ptr_range().contains(&payload.as_ptr()), "copied");
+        assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    /// A length is only the peer's word: a message of the largest size takes
+    /// room as it arrives.
+    #[test]
+    fn a_long_message_takes_room_as_it_arrives() {
+        let payload = vec![0x5a; MAX_HUNK_PAYLOAD_LEN];
+        let wire = Bytes::from(encode_hunk(&payload));
+        let mut decoder = HunkDecoder::new(HunkMode::Single);
+        let mut arrived = 0;
+        for frame in wire.chunks(16 * 1024) {
+            assert_eq!(decoder.next_payload(), Ok(None));
+            assert!(
+                decoder.started.capacity() <= 2 * arrived,
+                "{} B held for {arrived} B",
+                decoder.started.capacity()
+            );
+            decoder.push_chunk(wire.slice_ref(frame));
+            arrived += frame.len();
+        }
+
+        assert!(next(&mut decoder) == payload, "the payload arrived changed");
+        assert_eq!(decoder.started.capacity(), 0, "nothing kept after it");
+    }
+
+    /// A message that is none stays one: nothing behind it is read as if it
+    /// had been whole.
+    #[test]
+    fn a_broken_message_stays_broken() {
+        // A payload of 2 B that says it is 100 B long, whole and in pieces.
+        let broken = [0, 0, 0, 0, 4, 0x0a, 100, b'h', b'i'];
+        let wire = [&broken[..], &encode_hunk(b"next")].concat();
+        for piece in [wire.len(), 3] {
+            let mut decoder = HunkDecoder::new(HunkMode::Single);
+            let mut error = None;
+            for chunk in wire.chunks(piece) {
+                decoder.push(chunk);
+                match decoder.next_payload() {
+                    Ok(payload) => assert_eq!((payload, &error), (None, &None)),
+                    Err(told) => assert_eq!(*error.get_or_insert_with(|| told.clone()), told),
+                }
+            }
+            assert!(error.is_some(), "pieces of {piece} B");
+        }
     }
 }

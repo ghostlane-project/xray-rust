@@ -315,6 +315,46 @@ async fn stalled_responses_share_a_bounded_connection_and_cancel_restores_progre
     server.close().await;
 }
 
+/// A server that sends small pieces while the reader has stopped, each piece
+/// a DATA frame of its own: they wait, take little more than their bytes, and
+/// arrive once it reads again. The HTTP/2 library ends a connection on which
+/// too many small frames wait.
+#[tokio::test(start_paused = true)]
+async fn small_frames_wait_for_a_reader_that_stopped() {
+    const PIECE: usize = 40;
+    const PIECES: usize = 45_000;
+    let (client, mut server) = pair().await;
+    let client = client.with_byte_budget(budget_of(MemoryClass::Standard));
+    let (mut body, mut send) = response_pair(&client, &mut server).await;
+    let sender = async {
+        for piece in 0..PIECES {
+            send.reserve_capacity(PIECE);
+            while send.capacity() < PIECE {
+                poll_fn(|cx| send.poll_capacity(cx)).await.unwrap().unwrap();
+            }
+            send.send_data(Bytes::from(vec![piece as u8; PIECE]), false)
+                .unwrap();
+        }
+        send.send_data(Bytes::new(), true).unwrap();
+    };
+    timeout(DEADLINE, sender).await.expect("the window is open");
+    // The paused clock moves once every task has nothing left to do: each
+    // piece has arrived.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let mut received = Vec::new();
+    timeout(DEADLINE, body.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .expect("the connection outlives the wait");
+    assert_eq!(received.len(), PIECES * PIECE);
+    assert!(received
+        .iter()
+        .enumerate()
+        .all(|(at, byte)| *byte == (at / PIECE) as u8));
+    server.close().await;
+}
+
 /// A delay line, not a per-chunk sleep: chunks already in flight have their
 /// own arrival times, so a larger window can actually pipeline DATA. Queues
 /// and duplex pipes are bounded, and both directions receive half the RTT.
@@ -821,11 +861,10 @@ async fn eight_parallel_downloads_on_one_connection_all_finish_under_a_phone_bud
     server.close().await;
 }
 
-/// A body dropped in the middle of a pressed download hands the credit its
-/// reader took, and the budget held back, to the connection at once, though
-/// the request's upload half is still open and keeps the stream: another
-/// response on the connection can use it. The credit of what was still
-/// queued comes back with the stream, once the upload half ends too.
+/// A body dropped in the middle of a pressed download hands all its credit to
+/// the connection at once, though the request's upload half is still open and
+/// keeps the stream: what its reader took and the budget held back, and what
+/// was still queued. Another response on the connection can use it.
 #[tokio::test(start_paused = true)]
 async fn a_body_dropped_mid_download_hands_its_withheld_credit_to_the_connection() {
     const WINDOW: usize = 8 * 1024 * 1024;
@@ -865,15 +904,12 @@ async fn a_body_dropped_mid_download_hands_its_withheld_credit_to_the_connection
     assert_blocked(&mut victim).await;
 
     drop(body);
-    timeout(DEADLINE, send_bytes(&mut victim, 4 * MIB))
+    timeout(DEADLINE, send_bytes(&mut victim, WINDOW))
         .await
-        .expect("the dropped body's withheld credit reaches the connection");
-    assert_blocked(&mut victim).await;
-    drop(upload);
-    timeout(DEADLINE, send_bytes(&mut victim, 4 * MIB))
-        .await
-        .expect("the queue's credit comes back with the stream");
+        .expect("the dropped body's credit reaches the connection");
     assert_eq!(budget.in_use(), 0, "the dropped body holds nothing");
+    drop(upload);
+    assert_blocked(&mut victim).await;
     drop(unread);
     server.close().await;
 }

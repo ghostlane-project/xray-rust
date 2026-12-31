@@ -32,7 +32,9 @@ commit in `.cargo_vcs_info.json`.
 method, `FlowControl::grant_capacity`, which raises one stream's receive
 window, and 0.4.2002 from 0.4.2001 in another,
 `client::Builder::gather_data_frames`, which lets one write take several DATA
-frames (`vendor/h2/XRAY-PATCH.md`).
+frames, and in what it does with DATA that arrives: a payload has an
+allocation of its own size, and small frames that wait are put together
+(`vendor/h2/XRAY-PATCH.md`).
 
 `xray-quinn-proto` 0.11.1901 differs from 0.11.1900 in how a stream merges the
 chunks it holds behind a gap: into blocks of 64 KiB while those fit its chunk

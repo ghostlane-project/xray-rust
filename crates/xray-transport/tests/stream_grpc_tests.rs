@@ -255,9 +255,11 @@ mod stream_grpc_framing_write_tests {
 }
 
 mod stream_grpc_framing_read_tests {
+    use bytes::Bytes;
+
     use xray_transport::stream::grpc_test_only::{encode_hunk, HunkDecoder, HunkMode};
 
-    fn drain(decoder: &mut HunkDecoder) -> Vec<Vec<u8>> {
+    fn drain(decoder: &mut HunkDecoder) -> Vec<Bytes> {
         let mut out = Vec::new();
         while let Some(payload) = decoder.next_payload().expect("well-formed stream") {
             out.push(payload);
@@ -4178,7 +4180,7 @@ mod stream_grpc_oracle_tests {
             decoder.push(&expected);
             assert_eq!(
                 decoder.next_payload().expect("a legal Hunk"),
-                Some(payload),
+                Some(payload.into()),
                 "the payload read back out of a {} byte message",
                 vector.payload_len
             );
@@ -4232,7 +4234,7 @@ mod stream_grpc_oracle_tests {
             decoder.push(&expected);
             assert_eq!(
                 decoder.next_payload().expect("a legal MultiHunk"),
-                Some(elements.concat()),
+                Some(elements.concat().into()),
                 "every element of a MultiHunk of {lengths:?} reaches the caller, in order"
             );
             assert_eq!(decoder.buffered_len(), 0, "the message was consumed whole");
@@ -4248,7 +4250,7 @@ mod stream_grpc_oracle_tests {
                 wrong_mode.push(&expected);
                 assert_eq!(
                     wrong_mode.next_payload().expect("a legal Hunk"),
-                    elements.last().cloned(),
+                    elements.last().cloned().map(Into::into),
                     "single mode over a MultiHunk of {lengths:?} keeps only the last element"
                 );
             } else {

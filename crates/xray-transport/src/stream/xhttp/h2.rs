@@ -8,16 +8,14 @@
 //! scoped to that stream and returns reserved capacity to the connection.
 
 use ghostlane_atomic64::AtomicU64;
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{ready, Context, Poll, Waker};
+use std::task::{ready, Context, Poll};
 
 use bytes::{Buf, Bytes};
-use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{Ping, PingPong, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -946,9 +944,10 @@ impl Drop for H2PendingResponse {
 #[derive(Debug)]
 pub struct H2ResponseBody {
     headers: HeaderMap,
-    /// Absent for a response that ended with its HEADERS.
-    received: Option<Arc<Mutex<ReceivedBody>>>,
-    drain: Option<JoinHandle<()>>,
+    /// Absent once the response ended, and for one that ended with its
+    /// HEADERS.
+    recv: Option<RecvStream>,
+    /// What is left of the frame being read.
     pending: Bytes,
     trailers: Option<HeaderMap>,
     eof: bool,
@@ -958,88 +957,6 @@ pub struct H2ResponseBody {
     /// The response's queue within the client's byte budget, and the
     /// credit its reads free, with the stream's flow control.
     window: Arc<SharedGate>,
-}
-
-/// DATA received for one response and not yet read, filled by
-/// [`drain_response`].
-#[derive(Debug, Default)]
-struct ReceivedBody {
-    chunks: VecDeque<Bytes>,
-    end: Option<ReceivedEnd>,
-    reader: Option<Waker>,
-}
-
-#[derive(Debug)]
-enum ReceivedEnd {
-    Trailers(Option<HeaderMap>),
-    Failed(String),
-}
-
-fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody> {
-    received
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Moves response DATA out of h2 as it arrives.
-///
-/// A frame the reader takes at once is passed through. A frame that has to
-/// wait is copied into a buffer of exactly its payload, so a queue behind a
-/// slow or paused reader holds its payload and nothing the frame was read
-/// with. Upstream h2 hands a frame out as a slice of the connection's shared
-/// read buffer: eight stalled streams held about 60 MiB for 32 MiB of window.
-/// A reader that reads each frame into an allocation of its own holds 9 bytes
-/// of frame header with each payload, in an allocation the allocator rounds
-/// up from an odd size; the copy costs one allocation and one copy of the
-/// payload per waiting frame. Flow control is unchanged: credit returns to the
-/// peer only as the reader consumes bytes.
-async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>) {
-    let end = loop {
-        let Some(first) = recv.data().await else {
-            break match recv.trailers().await {
-                Ok(trailers) => ReceivedEnd::Trailers(trailers),
-                Err(source) => {
-                    ReceivedEnd::Failed(format!("HTTP/2 response trailers failed: {source}"))
-                }
-            };
-        };
-        let mut next = Some(first);
-        let mut failure = None;
-        let mut guard = lock_received(&received);
-        while let Some(data) = next.take() {
-            match data {
-                Ok(chunk) if chunk.is_empty() => {}
-                Ok(chunk) => {
-                    let chunk = if guard.chunks.is_empty() {
-                        chunk
-                    } else {
-                        Bytes::copy_from_slice(&chunk)
-                    };
-                    guard.chunks.push_back(chunk);
-                }
-                Err(source) => {
-                    failure = Some(format!("HTTP/2 response DATA failed: {source}"));
-                    break;
-                }
-            }
-            // Take frames that are already buffered without yielding, so the
-            // reader is woken once per burst. A Pending result here leaves a
-            // no-op waker that the next real poll replaces before it waits.
-            next = recv.data().now_or_never().flatten();
-        }
-        if let Some(reader) = guard.reader.take() {
-            reader.wake();
-        }
-        drop(guard);
-        if let Some(failure) = failure {
-            break ReceivedEnd::Failed(failure);
-        }
-    };
-    let mut guard = lock_received(&received);
-    guard.end = Some(end);
-    if let Some(reader) = guard.reader.take() {
-        reader.wake();
-    }
 }
 
 impl H2ResponseBody {
@@ -1053,8 +970,7 @@ impl H2ResponseBody {
         let Some(mut recv) = recv else {
             return Self {
                 headers,
-                received: None,
-                drain: None,
+                recv: None,
                 pending: Bytes::new(),
                 trailers: None,
                 eof: true,
@@ -1065,12 +981,9 @@ impl H2ResponseBody {
             };
         };
         let flow = recv.flow_control().clone();
-        let received = Arc::new(Mutex::new(ReceivedBody::default()));
-        let drain = tokio::spawn(drain_response(recv, Arc::clone(&received)));
         Self {
             headers,
-            received: Some(received),
-            drain: Some(drain),
+            recv: Some(recv),
             pending: Bytes::new(),
             trailers: None,
             eof: false,
@@ -1111,6 +1024,14 @@ impl H2ResponseBody {
         self.trailers.as_ref()
     }
 
+    /// Nothing is queued: credit held back goes out now.
+    fn wait(&mut self) -> Poll<io::Result<()>> {
+        match self.hand_back(0) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     fn fail(&mut self, message: String) -> io::Error {
         self.failure = Some(message.clone());
         self.shared.cancel();
@@ -1123,12 +1044,9 @@ impl Drop for H2ResponseBody {
         if !self.eof {
             self.shared.cancel();
         }
-        self.close_window();
         // Dropping the receive stream with the flow-control handle returns
         // any unread credit to the connection.
-        if let Some(drain) = self.drain.take() {
-            drain.abort();
-        }
+        self.close_window();
     }
 }
 
@@ -1150,52 +1068,40 @@ impl AsyncRead for H2ResponseBody {
         }
 
         let mut copied = 0;
-        loop {
+        while output.remaining() > 0 {
             if !this.pending.is_empty() {
                 let take = this.pending.len().min(output.remaining());
-                output.put_slice(&this.pending[..take]);
-                this.pending = this.pending.slice(take..);
+                output.put_slice(&this.pending.split_to(take));
                 copied += take;
-                if output.remaining() == 0 {
-                    break;
-                }
                 continue;
             }
-            let Some(received) = this.received.as_ref() else {
-                this.eof = true;
+            let Some(recv) = &mut this.recv else {
                 break;
             };
-            let mut guard = lock_received(received);
-            if let Some(chunk) = guard.chunks.pop_front() {
-                drop(guard);
-                this.pending = chunk;
-                continue;
-            }
-            if copied > 0 {
-                break;
-            }
-            match guard.end.take() {
-                Some(ReceivedEnd::Trailers(trailers)) => {
-                    drop(guard);
-                    this.trailers = trailers;
-                    this.received = None;
-                    this.close_window();
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
+            match recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(frame))) => this.pending = frame,
+                // An end stays where it is: with bytes in hand it is for the
+                // next read to find.
+                _ if copied > 0 => break,
+                Poll::Ready(Some(Err(source))) => {
+                    let failure = format!("HTTP/2 response DATA failed: {source}");
+                    return Poll::Ready(Err(this.fail(failure)));
                 }
-                Some(ReceivedEnd::Failed(message)) => {
-                    drop(guard);
-                    return Poll::Ready(Err(this.fail(message)));
-                }
-                None => {
-                    guard.reader = Some(cx.waker().clone());
-                    drop(guard);
-                    // Nothing is queued: credit held back goes out now.
-                    if let Err(error) = this.hand_back(0) {
-                        return Poll::Ready(Err(error));
+                Poll::Ready(None) => match recv.poll_trailers(cx) {
+                    Poll::Ready(Ok(trailers)) => {
+                        this.trailers = trailers;
+                        this.eof = true;
+                        this.close_window();
+                        this.recv = None;
+                        return Poll::Ready(Ok(()));
                     }
-                    return Poll::Pending;
-                }
+                    Poll::Ready(Err(source)) => {
+                        let failure = format!("HTTP/2 response trailers failed: {source}");
+                        return Poll::Ready(Err(this.fail(failure)));
+                    }
+                    Poll::Pending => return this.wait(),
+                },
+                Poll::Pending => return this.wait(),
             }
         }
 

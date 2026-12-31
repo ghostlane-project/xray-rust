@@ -81,19 +81,10 @@ pub struct GrpcStream {
     downlink: Downlink,
     uplink: SendStream<Bytes>,
     decoder: HunkDecoder,
-    /// A decoded `Hunk` payload part-way through being handed to the caller.
-    ///
-    /// A payload reaches the caller in three copies: h2's `Bytes` into
-    /// `HunkDecoder`'s buffer (`framing.rs`, `push`), that buffer into the
-    /// `Vec` `parse_hunk` returns, and this into the caller's `ReadBuf`. Two
-    /// of the three are avoidable — a decoder holding `Bytes` could slice a
-    /// payload that arrived inside a single DATA frame instead of copying it,
-    /// and a payload that fits the caller's buffer whole never needs to land
-    /// here at all — but both are decoder API changes, and the uplink is the
-    /// side a relay's cost sits on. Deferred until there is a benchmark number
-    /// to move.
-    pending_read: Vec<u8>,
-    pending_read_pos: usize,
+    /// What the caller has not taken yet of a decoded `Hunk` payload: a part
+    /// of the DATA frame it came in, so that the caller's own buffer is the
+    /// first place it is copied to.
+    pending_read: Bytes,
     /// The encoded `Hunk` that has not been handed to h2 in full yet, because
     /// the flow-control window ran out mid-frame.
     pending_write: Bytes,
@@ -224,8 +215,7 @@ impl GrpcStream {
             downlink: Downlink::Awaiting(response),
             uplink,
             decoder: HunkDecoder::new(mode),
-            pending_read: Vec::new(),
-            pending_read_pos: 0,
+            pending_read: Bytes::new(),
             pending_write: Bytes::new(),
             accepted: None,
             accepted_input: None,
@@ -281,18 +271,12 @@ impl GrpcStream {
     }
 
     fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
-        let remaining = &self.pending_read[self.pending_read_pos..];
-        let take = remaining.len().min(output.remaining());
+        let take = self.pending_read.len().min(output.remaining());
         if take == 0 {
             return false;
         }
 
-        output.put_slice(&remaining[..take]);
-        self.pending_read_pos += take;
-        if self.pending_read_pos == self.pending_read.len() {
-            self.pending_read = Vec::new();
-            self.pending_read_pos = 0;
-        }
+        output.put_slice(&self.pending_read.split_to(take));
         true
     }
 
@@ -776,7 +760,6 @@ impl AsyncRead for GrpcStream {
                 Some(payload) if payload.is_empty() => continue,
                 Some(payload) => {
                     this.pending_read = payload;
-                    this.pending_read_pos = 0;
                     continue;
                 }
                 None => {}
@@ -837,7 +820,7 @@ impl AsyncRead for GrpcStream {
                     this.window
                         .hand_back(chunk.len())
                         .map_err(|error| h2_io_error("could not release the window", &error))?;
-                    this.decoder.push(&chunk);
+                    this.decoder.push_chunk(chunk);
                     this.downlink_carried_data = true;
                 }
                 Some(Err(error)) => {

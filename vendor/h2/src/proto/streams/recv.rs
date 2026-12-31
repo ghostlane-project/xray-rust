@@ -741,7 +741,13 @@ impl Recv {
         stream.pending_recv.is_empty()
     }
 
-    pub fn recv_data(&mut self, frame: frame::Data, stream: &mut store::Ptr) -> Result<(), Error> {
+    /// xray-rust: `Some` when the frame went into the small one that waits at
+    /// the end of the stream's queue, with the length that one had.
+    pub fn recv_data(
+        &mut self,
+        frame: frame::Data,
+        stream: &mut store::Ptr,
+    ) -> Result<Option<usize>, Error> {
         // could include padding
         let sz = frame.flow_controlled_len();
 
@@ -775,7 +781,7 @@ impl Recv {
                 "recv_data; frame ignored on locally reset {:?} for some time",
                 stream.id,
             );
-            return self.ignore_data(sz);
+            return self.ignore_data(sz).map(|()| None);
         }
 
         // Ensure that there is enough capacity on the connection before acting
@@ -827,7 +833,7 @@ impl Recv {
                 stream.id,
             );
             self.release_connection_capacity(sz, &mut None);
-            return Ok(());
+            return Ok(None);
         }
 
         // Update stream level flow control
@@ -857,12 +863,27 @@ impl Recv {
         // message. Padding has already been accounted for and released above,
         // so there is no event to pass to the user.
         if frame.payload().is_empty() && !frame.is_end_stream() {
-            return Ok(());
+            return Ok(None);
         }
 
         let is_budgeted = !frame.is_end_stream();
+        let payload = frame.into_payload();
+
+        // xray-rust: small frames that wait are put together, so that a reader
+        // that stopped keeps little more than their bytes, and they never add
+        // up to what ends the connection.
+        if is_budgeted && payload.len() < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
+            if let Some(Event::Data(last)) = stream.pending_recv.back_mut(&mut self.buffer) {
+                let waiting = last.payload.len();
+                if last.is_budgeted && waiting < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
+                    last.payload = [&last.payload[..], &payload[..]].concat().into();
+                    return Ok(Some(waiting));
+                }
+            }
+        }
+
         let event = Event::Data(DataEvent {
-            payload: frame.into_payload(),
+            payload,
             is_budgeted,
         });
 
@@ -870,7 +891,7 @@ impl Recv {
         stream.pending_recv.push_back(&mut self.buffer, event);
         stream.notify_recv();
 
-        Ok(())
+        Ok(None)
     }
 
     pub fn ignore_data(&mut self, sz: WindowSize) -> Result<(), Error> {
@@ -1508,6 +1529,54 @@ mod tests {
 
     fn data(len: usize) -> frame::Data {
         frame::Data::new(StreamId::from(1), Bytes::from(vec![0; len]))
+    }
+
+    /// Small frames nobody has read yet are put together until they are no
+    /// longer small. A large frame and the last one of a response stay apart.
+    #[test]
+    fn small_frames_that_wait_are_put_together() {
+        let mut recv = Recv::new(peer::Dyn::Client, &config());
+        let mut store = Store::new();
+        let key = open_stream(&mut recv, &mut store);
+        let mut stream = store.resolve(key);
+
+        let mut sent = Vec::new();
+        for (byte, (len, waiting)) in [
+            (100, None),
+            (100, Some(100)),
+            (100, Some(200)),
+            (100, None),
+            (5000, None),
+            (1, None),
+            (0, None),
+            (2, Some(1)),
+            (3, None),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let payload = vec![byte as u8; *len];
+            sent.extend_from_slice(&payload);
+            let mut frame = frame::Data::new(StreamId::from(1), Bytes::from(payload));
+            frame.set_end_stream(byte == 8);
+            let joined = recv.recv_data(frame, &mut stream).unwrap();
+            assert_eq!(joined, *waiting, "frame {}", byte);
+        }
+
+        let mut arrived = Vec::new();
+        let mut lengths = Vec::new();
+        while let Some(event) = stream.pending_recv.pop_front(&mut recv.buffer) {
+            match event {
+                Event::Data(data) => {
+                    lengths.push(data.payload.len());
+                    arrived.extend_from_slice(&data.payload);
+                }
+                other => panic!("expected DATA, got {:?}", other),
+            }
+        }
+        assert_eq!(lengths, [300, 100, 5000, 3, 3]);
+        assert_eq!(arrived, sent);
+        assert_eq!(stream.in_flight_recv_data as usize, sent.len());
     }
 
     #[test]

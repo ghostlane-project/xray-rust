@@ -137,6 +137,13 @@ impl Counts {
         }
     }
 
+    /// xray-rust: a small DATA frame of `payload_len` that waits took in the
+    /// `by` bytes of the next one, whose own overhead is therefore none.
+    pub fn grow_data_frame(&mut self, payload_len: usize, by: usize) {
+        self.data_frame_budget
+            .replenish(by.min(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD.saturating_sub(payload_len)));
+    }
+
     /// Releases the framing overhead of a DATA frame that is no longer
     /// buffered internally.
     pub fn release_data_frame(&mut self, payload_len: usize) {
@@ -476,6 +483,29 @@ mod tests {
         for _ in 0..1_000_000 {
             counts.record_data_frame(1).unwrap();
             counts.release_data_frame(1);
+        }
+    }
+
+    /// Two small frames put together are charged as the one they become, and
+    /// that is what comes back once it is read.
+    #[test]
+    fn frames_put_together_are_charged_as_one() {
+        for (first, next) in [(1, 1), (100, 100), (100, 200), (255, 255)] {
+            let mut counts = counts();
+            let max = counts.data_frame_budget.available();
+            counts.record_data_frame(first).unwrap();
+            counts.grow_data_frame(first, next);
+
+            let together = first + next;
+            assert_eq!(
+                max - counts.data_frame_budget.available(),
+                DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD.saturating_sub(together),
+                "{} B and {} B",
+                first,
+                next
+            );
+            counts.release_data_frame(together);
+            assert_eq!(counts.data_frame_budget.available(), max);
         }
     }
 
