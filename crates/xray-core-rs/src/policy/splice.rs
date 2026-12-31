@@ -293,9 +293,17 @@ impl Passage {
         Self {
             pipe: None,
             holds: 0,
-            reads: BulkReads::default(),
+            reads: Self::reads(),
             way,
         }
+    }
+
+    fn reads() -> BulkReads {
+        #[cfg(test)]
+        if tests::DISTANT.get() {
+            return BulkReads::distant();
+        }
+        BulkReads::default()
     }
 
     /// Moves `source`'s bytes into `sink` until `source` ends, a turn at a
@@ -561,6 +569,9 @@ mod tests {
         pub(super) static TURN_SEEN: Cell<Option<usize>> = const { Cell::new(None) };
         /// The size a new pipe reports on this thread, in place of its own.
         pub(super) static PIPE_CAPACITY_SEEN: Cell<Option<libc::c_int>> = const { Cell::new(None) };
+        /// Whether the servers of this thread are not nearby, as those over
+        /// the loopback are.
+        pub(super) static DISTANT: Cell<bool> = const { Cell::new(false) };
         /// What the splice flag says on this thread, in place of the
         /// environment.
         pub(super) static SPLICE_FLAG: Cell<Option<bool>> = const { Cell::new(None) };
@@ -774,6 +785,7 @@ mod tests {
     /// where the kernel is late with a packet.
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_fast_download_arrives_while_the_server_stays() {
+        DISTANT.set(true);
         let (outbound, mut server) = tcp_pair().await;
         let watched = outbound.as_fd().try_clone_to_owned().unwrap();
         let (mut client, mut inbound) = tcp_pair().await;
@@ -818,6 +830,7 @@ mod tests {
     /// whole, the little at its end too, while the server stays.
     #[tokio::test]
     async fn a_fast_download_the_kernel_refuses_wakes_for_any_byte_again() {
+        DISTANT.set(true);
         let (outbound, mut server) = tcp_pair().await;
         let watched = outbound.as_fd().try_clone_to_owned().unwrap();
         let (mut client, mut inbound) = tcp_pair().await;

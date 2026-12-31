@@ -4,3 +4,7 @@
   where every few packets woke it. What a server leaves below that when it
   pauses is read a millisecond or two later, and the mark then rests. The
   relay's kernel path does the same.
+- On Linux a server on the same machine or in the same room is read at the pace
+  it writes. A faster reader found the socket empty after every record, and the
+  server's system then sent each of them by itself: a download was half as fast
+  and cost both twice the work.

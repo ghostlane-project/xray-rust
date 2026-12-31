@@ -12,6 +12,10 @@
 //! What a server leaves below the mark when it pauses is what a mark could
 //! hold up. [`BulkReads`] waits for the mark a millisecond, then takes it
 //! back, and the kernel reports what is queued.
+//!
+//! A server nearby gets no mark: each acknowledgment below it costs that
+//! server more than the wake-up costs here, and with a round trip of nothing
+//! there are many. Its socket is read at the server's own [`pace`].
 
 use std::future::Future;
 use std::io::{self, IoSlice};
@@ -29,6 +33,10 @@ use tokio::time::{Instant, Sleep};
 
 use crate::socket_options::sys::{get_int, set_int};
 use crate::{Carrier, ParallelRead, ParallelWrite, RawRead, RawWrite, TransportStream};
+
+mod pace;
+
+use pace::Pace;
 
 /// What a socket brings each time before its speed is taken.
 const PROOF: usize = 1 << 20;
@@ -72,14 +80,42 @@ struct Bulk {
     alarm: Option<Pin<Box<Sleep>>>,
     /// Whether the alarm is set for the wait under way.
     waiting: bool,
+    /// Whether the server is nearby. Then there is no mark.
+    nearby: bool,
+    /// Of a server nearby, once its reader has asked for it.
+    pace: Option<Pace>,
 }
 
 impl BulkReads {
+    /// For a server that is not nearby, whatever its socket says: over the
+    /// loopback everything is.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn distant() -> Self {
+        Self {
+            taken: 0,
+            bulk: Some(Box::new(Bulk::new(false))),
+        }
+    }
+
+    /// Whether the reader leaves the socket alone for now. It asks before
+    /// every read, and the task of `cx` is woken when it may go on. The kernel
+    /// that moves the bytes itself has no use for a pace, and does not ask.
+    fn holds(&mut self, cx: &mut Context<'_>) -> bool {
+        match &mut self.bulk {
+            Some(bulk) if bulk.nearby => bulk.pace.get_or_insert_with(Pace::new).holds(cx),
+            _ => false,
+        }
+    }
+
     /// A read of `socket` gave `bytes`.
     pub fn took(&mut self, socket: &TcpStream, bytes: usize) {
         self.taken += bytes;
         if let Some(bulk) = &mut self.bulk {
             bulk.waiting = false;
+            if let Some(pace) = &mut bulk.pace {
+                pace.took(bytes);
+            }
         }
         if self.taken < PROOF {
             return;
@@ -88,7 +124,7 @@ impl BulkReads {
         match &mut self.bulk {
             Some(bulk) => bulk.brought(socket, taken),
             // The first of them only starts the clock.
-            None => self.bulk = Some(Box::new(Bulk::new())),
+            None => self.bulk = Some(Box::new(Bulk::new(pace::is_nearby(socket)))),
         }
     }
 
@@ -110,18 +146,23 @@ impl BulkReads {
 }
 
 impl Bulk {
-    fn new() -> Self {
+    fn new(nearby: bool) -> Self {
         Self {
             mark: None,
             since: Instant::now(),
             rests_until: None,
             alarm: None,
             waiting: false,
+            nearby,
+            pace: None,
         }
     }
 
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
+        if self.nearby {
+            return;
+        }
         let now = Instant::now();
         let since = std::mem::replace(&mut self.since, now);
         if self.rests_until.is_some_and(|until| now < until) {
@@ -134,6 +175,9 @@ impl Bulk {
     }
 
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
+        if let Some(pace) = &mut self.pace {
+            pace.ran_empty(socket, cx);
+        }
         if self.mark.is_none() {
             return;
         }
@@ -151,6 +195,7 @@ impl Bulk {
 
     fn stop(&mut self, socket: &TcpStream) {
         self.waiting = false;
+        self.pace = None;
         if self.mark.is_some() {
             self.set(socket, None);
         }
@@ -231,6 +276,9 @@ impl AsyncRead for ServerSocket {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.reads.holds(cx) {
+            return Poll::Pending;
+        }
         let held = output.filled().len();
         let read = Pin::new(&mut this.socket).poll_read(cx, output);
         match read {
@@ -334,6 +382,9 @@ impl AsyncRead for ServerReadHalf {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.reads.holds(cx) {
+            return Poll::Pending;
+        }
         let held = output.filled().len();
         let read = Pin::new(&mut this.half).poll_read(cx, output);
         let socket = this.half.as_ref();
@@ -363,6 +414,14 @@ mod tests {
             .await
             .unwrap();
         (client, listener.accept().await.unwrap().0)
+    }
+
+    /// `client` as if its server were not on the same machine.
+    fn distant(client: TcpStream) -> ServerSocket {
+        ServerSocket {
+            socket: client,
+            reads: BulkReads::distant(),
+        }
     }
 
     fn mark_of(socket: &impl AsRawFd) -> usize {
@@ -426,7 +485,7 @@ mod tests {
         for in_halves in [false, true] {
             let (client, mut server) = pair().await;
             let socket = client.as_fd().try_clone_to_owned().unwrap();
-            let client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));
+            let client: Box<dyn TransportStream> = Box::new(distant(client));
             let (mut read, mut write) = if in_halves {
                 client.into_io_halves()
             } else {
@@ -446,8 +505,8 @@ mod tests {
             });
 
             let marks = download(&mut read, &socket).await;
-            // Nothing before the second MiB is in.
-            assert!(marks[..8].iter().all(|mark| *mark == 1), "{marks:?}");
+            // Nothing before the first MiB is in.
+            assert!(marks[..7].iter().all(|mark| *mark == 1), "{marks:?}");
             let most = marks.iter().copied().max().unwrap();
             assert!(MARKS.contains(&most), "{most}");
 
@@ -468,7 +527,7 @@ mod tests {
     async fn the_end_of_the_stream_does_not_wait_for_a_mark() {
         let (client, mut server) = pair().await;
         let socket = client.as_fd().try_clone_to_owned().unwrap();
-        let mut client = ServerSocket::from(client);
+        let mut client = distant(client);
         let sender = tokio::spawn(async move {
             server.write_all(&vec![7; BULK + 1000]).await.unwrap();
         });
@@ -495,8 +554,7 @@ mod tests {
     #[tokio::test]
     async fn a_socket_is_handed_over_without_a_mark() {
         let (client, _server) = pair().await;
-        let mut client = ServerSocket::from(client);
-        client.reads.took(&client.socket, PROOF);
+        let mut client = distant(client);
         client.reads.took(&client.socket, PROOF);
         assert!(mark_of(&client.socket) > 1);
 
@@ -504,7 +562,7 @@ mod tests {
             panic!("a bare socket hides itself");
         };
         assert_eq!(mark_of(socket), 1);
-        Bulk::new().set(socket, Some(16 * 1024));
+        Bulk::new(false).set(socket, Some(16 * 1024));
         let RawRead::Socket(socket) = TransportStream::raw_read(&mut client) else {
             panic!("a bare socket hides itself");
         };
@@ -516,7 +574,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_socket_rests_after_a_mark_was_waited_for_in_vain() {
         let (client, _server) = pair().await;
-        let mut reads = BulkReads::default();
+        let mut reads = BulkReads::distant();
         let wait = async |reads: &mut BulkReads| {
             std::future::poll_fn(|cx| {
                 reads.waits(&client, cx);
