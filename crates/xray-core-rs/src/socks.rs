@@ -395,6 +395,7 @@ pub async fn serve_socks_listener(
                     }
                 };
                 accept_backoff.reset();
+                crate::policy::accepted(&stream);
                 let settings = Arc::clone(&settings);
                 let inbound_tag = inbound_tag.clone();
                 let config = Arc::clone(&config);

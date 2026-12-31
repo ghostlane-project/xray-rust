@@ -59,6 +59,15 @@ const MIN_COPY_BUFFER_SIZE: usize = 1024;
 const MAX_COPY_BUFFER_SIZE: usize = 1024 * 1024;
 const COPY_FLUSH_THRESHOLD: usize = 64 * 1024;
 const COPY_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
+/// Takes a program's connection as it was accepted. What is written to it
+/// leaves at once: Nagle's algorithm would hold a small piece back until the
+/// program's system acknowledges the one before, and that waits 40 ms on Linux
+/// and up to 200 ms elsewhere for something to send along.
+pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
+    // Refused when the program has gone already, which the first read says.
+    let _ = stream.set_nodelay(true);
+}
+
 /// What a direction moves before its task lets the others of its thread run.
 /// A fast sender has more ready by the time this much is moved: without a
 /// bound one download would hold the thread until the runtime's own budget is
