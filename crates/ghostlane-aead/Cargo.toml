@@ -1,0 +1,18 @@
+[package]
+name = "ghostlane-aead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "AES-GCM and ChaCha20-Poly1305 from whichever of the process's two cipher libraries is the faster one on this processor"
+
+[dependencies]
+aws-lc-rs.workspace = true
+ring.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true

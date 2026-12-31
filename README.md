@@ -74,6 +74,7 @@ kept in [`docs/`](docs) with our additions: [status](docs/status.md),
 - [`olc/`](olc): the olcRTC client in Rust, ported from the Go engine
 - [`crates/ghostlane-core`](crates/ghostlane-core): the one library the apps link, with both engines
 - [`crates/ghostlane-runtime`](crates/ghostlane-runtime): the runtime, counting allocator and byte budget they share
+- [`crates/ghostlane-aead`](crates/ghostlane-aead): AES-GCM from whichever cipher library is the faster one on the processor
 - [`crates/xray-ffi`](crates/xray-ffi): a [network reset](docs/ffi.md#network-reset) and a [log callback](docs/ffi.md#runtime-log-abi-121) in the C ABI
 - `crates/xray-core-rs`, `xray-proxy`, `xray-config`: hev-socks5's [`FWD_UDP`](docs/xray-core-differences.md#socks-inbound-fwd_udp-hev-socks5), a [DNS forward rule](docs/config-compatibility.md#dns-outbound), a runtime log that follows the config
 - `crates/xray-transport`, [`vendor/`](vendor): one byte budget for the payload held in flight, HTTP/2 receive credit inside it

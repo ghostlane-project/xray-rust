@@ -688,7 +688,7 @@ fn reality_crypto_provider() -> CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP256R1,
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
-    crate::tls::without_ml_dsa(provider)
+    crate::tls::with_fastest_suites(crate::tls::without_ml_dsa(provider))
 }
 
 /// Exercises the ServerHello capture without exposing it in normal builds.

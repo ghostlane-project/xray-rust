@@ -1332,6 +1332,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-aead"
+version = "0.12.0"
+dependencies = [
+ "aes-gcm",
+ "aws-lc-rs",
+ "chacha20poly1305 0.11.0",
+ "ring",
+ "zeroize",
+]
+
+[[package]]
 name = "ghostlane-atomic64"
 version = "0.12.0"
 dependencies = [
@@ -2312,7 +2323,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.11.3",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "xray-h2",
@@ -4612,6 +4623,7 @@ dependencies = [
  "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "crc32fast",
+ "ghostlane-aead",
  "idna",
  "md-5 0.11.0",
  "prost",
@@ -4725,6 +4737,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghash",
+ "ghostlane-aead",
  "ghostlane-atomic64",
  "ghostlane-runtime",
  "hkdf",
@@ -4787,6 +4800,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "ctr",
+ "ghostlane-aead",
  "rand 0.8.8",
  "serde_json",
  "thiserror 2.0.21",

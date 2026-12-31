@@ -1,9 +1,9 @@
 use std::io;
 
 use aes::Aes256;
-use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use blake3::hazmat::HasherExt as _;
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use ghostlane_aead::{Cipher, Key};
 use zeroize::Zeroizing;
 
 use crate::{context_key::context_key, crypto_error, invalid_data};
@@ -45,7 +45,7 @@ pub(crate) fn derive(context: &[u8], material: &[u8]) -> Zeroizing<[u8; 32]> {
 }
 
 pub(crate) struct Aead {
-    key: LessSafeKey,
+    key: Key,
     pub(crate) nonce: [u8; 12],
     pub(crate) suite: CipherSuite,
 }
@@ -53,41 +53,37 @@ pub(crate) struct Aead {
 impl Aead {
     pub(crate) fn new(context: &[u8], material: &[u8], suite: CipherSuite) -> io::Result<Self> {
         let key = derive(context, material);
-        let algorithm = match suite {
-            CipherSuite::Aes256Gcm => &aead::AES_256_GCM,
-            CipherSuite::ChaCha20Poly1305 => &aead::CHACHA20_POLY1305,
+        let cipher = match suite {
+            CipherSuite::Aes256Gcm => Cipher::Aes256Gcm,
+            CipherSuite::ChaCha20Poly1305 => Cipher::ChaCha20Poly1305,
         };
         Ok(Self {
-            key: LessSafeKey::new(
-                UnboundKey::new(algorithm, key.as_ref()).map_err(|_| crypto_error())?,
-            ),
+            key: Key::new(cipher, key.as_ref()).map_err(|_| crypto_error())?,
             nonce: [0; 12],
             suite,
         })
     }
 
-    fn advance(&mut self) -> Nonce {
+    fn advance(&mut self) {
         for byte in self.nonce.iter_mut().rev() {
             *byte = byte.wrapping_add(1);
             if *byte != 0 {
                 break;
             }
         }
-        Nonce::assume_unique_for_key(self.nonce)
     }
 
     pub(crate) fn seal(&mut self, data: &mut Vec<u8>, aad: &[u8]) -> io::Result<()> {
-        let nonce = self.advance();
-        self.key
-            .seal_in_place_append_tag(nonce, Aad::from(aad), data)
-            .map_err(|_| crypto_error())
+        self.advance();
+        let tag = self.key.seal(&self.nonce, aad, data);
+        data.extend_from_slice(&tag.map_err(|_| crypto_error())?);
+        Ok(())
     }
 
     pub(crate) fn open(&mut self, data: &mut [u8], aad: &[u8]) -> io::Result<usize> {
-        let nonce = self.advance();
+        self.advance();
         self.key
-            .open_in_place(nonce, Aad::from(aad), data)
-            .map(|plain| plain.len())
+            .open(&self.nonce, aad, data)
             .map_err(|_| invalid_data())
     }
 
@@ -95,8 +91,7 @@ impl Aead {
     // not advance the client's NFS message counter.
     pub(crate) fn open_server_hello(&self, data: &mut [u8]) -> io::Result<usize> {
         self.key
-            .open_in_place(Nonce::assume_unique_for_key(MAX_NONCE), Aad::empty(), data)
-            .map(|plain| plain.len())
+            .open(&MAX_NONCE, &[], data)
             .map_err(|_| invalid_data())
     }
 }
