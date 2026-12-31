@@ -854,9 +854,13 @@ mod tests {
         for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
             for auth in [false, true] {
                 let payload: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+                let mut sent = 0;
                 let mut client = answered(cipher, auth, |records| {
                     let max = records.max_payload();
-                    let seal = |chunk: &[u8]| records.seal(chunk).unwrap().to_vec();
+                    let seal = |chunk: &[u8]| {
+                        sent += 1;
+                        records.seal(chunk).unwrap().to_vec()
+                    };
                     payload
                         .chunks(max)
                         .chain([&[][..]])
@@ -874,9 +878,11 @@ mod tests {
                     }
                 }
                 assert!(received == payload);
-                // Some for the header and the first record, one for each
-                // 64 KiB after it, and what records of random lengths cost.
-                assert!(client.inner.reads <= 16, "{} reads", client.inner.reads);
+                // Read one by one, each record takes two reads. Here it is one
+                // for each 64 KiB, and one or two more for the record that is
+                // cut there: how many of them are, is up to the random lengths.
+                let reads = client.inner.reads;
+                assert!(reads <= sent / 2, "{reads} reads for {sent} records");
                 // The record buffer never held more than one record of 8 KiB.
                 assert!(client.read.body.capacity() <= 8_192);
             }
