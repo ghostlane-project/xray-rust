@@ -35,7 +35,11 @@ pub trait Device: Send + Sync + 'static {
 
     /// Reads a packet to the end of `buffer`, which has [`Device::room`], and
     /// answers where in `buffer` it lies.
-    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>>;
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut BytesMut,
+    ) -> Poll<io::Result<Range<usize>>>;
 
     /// Writes the packet that is `headers` and `payload`, of at most
     /// [`PARTS`] slices.

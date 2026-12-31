@@ -141,7 +141,11 @@ async fn copy_upload(
             Some(delivered.counter),
             || {
                 if matches!(sink, Rest::Undecided) {
-                    sink = if splice_enabled() { outbound.sink() } else { Rest::Coded };
+                    sink = if splice_enabled() {
+                        outbound.sink()
+                    } else {
+                        Rest::Coded
+                    };
                 }
                 matches!(sink, Rest::Socket)
             },
@@ -185,7 +189,11 @@ async fn copy_download(
             Some(delivered.counter),
             || {
                 if matches!(source, Rest::Undecided) {
-                    source = if splice_enabled() { outbound.source() } else { Rest::Coded };
+                    source = if splice_enabled() {
+                        outbound.source()
+                    } else {
+                        Rest::Coded
+                    };
                 }
                 matches!(source, Rest::Socket)
             },

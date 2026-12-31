@@ -315,7 +315,9 @@ impl Received {
     fn copy(&mut self, bytes: &[u8]) {
         self.len += bytes.len();
         if self.gathered.capacity() - self.gathered.len() < bytes.len() {
-            let grown = (self.gathered.len() * 2).max(self.expected).clamp(2048, GATHERED);
+            let grown = (self.gathered.len() * 2)
+                .max(self.expected)
+                .clamp(2048, GATHERED);
             if !self.gathered.is_empty() {
                 let gathered = std::mem::take(&mut self.gathered).freeze();
                 self.whole.push_back(gathered);
@@ -475,7 +477,11 @@ impl State {
     /// How much more they can send by what they were told.
     fn told(&self) -> u32 {
         let end = self.rcv_acked.wrapping_add(self.rcv_window);
-        if before(self.rcv_nxt, end) { past(self.rcv_nxt, end) } else { 0 }
+        if before(self.rcv_nxt, end) {
+            past(self.rcv_nxt, end)
+        } else {
+            0
+        }
     }
 
     /// What is on its way: not what they say they have, and not what is lost
@@ -577,7 +583,9 @@ impl State {
 
     /// Puts a part they say they have into `sacked`.
     fn has(&mut self, mut start: u32, mut end: u32) {
-        let first = self.sacked.partition_point(|&(_, stop)| before(stop, start));
+        let first = self
+            .sacked
+            .partition_point(|&(_, stop)| before(stop, start));
         let mut last = first;
         while let Some(&(from, to)) = self.sacked.get(last).filter(|(from, _)| upto(*from, end)) {
             if before(from, start) {
@@ -692,7 +700,11 @@ impl Connection {
 
     fn new(stack: &Arc<Stack>, flow: Flow, start: u32) -> Self {
         let header = IpHeader::new(TCP, flow.ours.ip(), flow.theirs.ip());
-        let packet = if stack.segments() { stack.mtu() } else { stack.packet() };
+        let packet = if stack.segments() {
+            stack.mtu()
+        } else {
+            stack.packet()
+        };
         let mss = packet - header.size() - TCP_HEADER;
         Self {
             flow,
@@ -886,7 +898,11 @@ impl Connection {
                     // After a loss one segment can acknowledge all that came
                     // after it, which says nothing about how much the way
                     // takes at once.
-                    let grow = if was.is_some() { acked.min(2 * mss) } else { acked };
+                    let grow = if was.is_some() {
+                        acked.min(2 * mss)
+                    } else {
+                        acked
+                    };
                     state.cwnd = (state.cwnd + grow).min(state.threshold);
                 } else if state.recovering.is_none() {
                     // A segment more for every window that arrives.
@@ -1071,7 +1087,12 @@ impl Connection {
         } else if !at.is_empty() {
             state.received.copy(&packet[at]);
         }
-        while !fin && state.held.first().is_some_and(|&(start, _)| upto(start, state.rcv_nxt)) {
+        while !fin
+            && state
+                .held
+                .first()
+                .is_some_and(|&(start, _)| upto(start, state.rcv_nxt))
+        {
             let (start, bytes) = state.held.remove(0);
             let known = past(start, state.rcv_nxt) as usize;
             if known < bytes.len() {
@@ -1176,7 +1197,9 @@ impl Connection {
         let (mut state, room) = ready!(self.poll_window(cx, input.len()))?;
         let size = input.len().min(room);
         if size > 0 {
-            state.queue.push_back(Bytes::copy_from_slice(&input[..size]));
+            state
+                .queue
+                .push_back(Bytes::copy_from_slice(&input[..size]));
             state.snd_end = state.snd_end.wrapping_add(size as u32);
             drop(self.push(state));
         }
@@ -1311,7 +1334,11 @@ impl Connection {
         {
             return 0;
         }
-        let most = if self.stack.segments() { LARGEST_SEGMENT } else { state.mss };
+        let most = if self.stack.segments() {
+            LARGEST_SEGMENT
+        } else {
+            state.mss
+        };
         let size = left.min(space).min(most);
         if size > state.mss && size < left {
             // Whole segments, as long as more follows.
@@ -1477,7 +1504,9 @@ impl Connection {
     /// bytes, when the one at `seq` did not.
     pub(crate) fn shrink(&self, seq: u32, mtu: usize) {
         let mut state = self.lock();
-        let mss = mtu.saturating_sub(self.header.size() + TCP_HEADER).max(SMALLEST_MSS);
+        let mss = mtu
+            .saturating_sub(self.header.size() + TCP_HEADER)
+            .max(SMALLEST_MSS);
         let sent = past(state.snd_una, state.snd_nxt);
         if state.gone.is_some()
             || state.phase != Phase::Open
@@ -1525,7 +1554,11 @@ impl Connection {
             options[size..size + 4].copy_from_slice(&[1, 3, 3, state.our_shift]);
             size += 4;
         }
-        let flags = if state.phase == Phase::Opening { SYN } else { SYN | ACK };
+        let flags = if state.phase == Phase::Opening {
+            SYN
+        } else {
+            SYN | ACK
+        };
         self.send(state, state.snd_una, flags, &options[..size], &[]);
     }
 
@@ -1598,7 +1631,9 @@ impl Connection {
         let tcp = &mut out.0[ip..ip + size];
         // Never less than they were told already.
         let window = self.stack.share(state.window);
-        let window = window.saturating_sub(state.received.len as u32).max(state.told());
+        let window = window
+            .saturating_sub(state.received.len as u32)
+            .max(state.told());
         let ack = if flags & ACK == 0 { 0 } else { state.rcv_nxt };
         // The window of a SYN is not scaled.
         let shift = if flags & SYN == 0 { state.our_shift } else { 0 };
@@ -1637,7 +1672,11 @@ impl Connection {
             let mut odd = false;
             for bytes in payload {
                 let part = u64::from(!checksum(sum(bytes, 0)));
-                total += if odd { u64::from((part as u16).swap_bytes()) } else { part };
+                total += if odd {
+                    u64::from((part as u16).swap_bytes())
+                } else {
+                    part
+                };
                 odd ^= bytes.len() % 2 == 1;
             }
             checksum(total)

@@ -812,7 +812,9 @@ struct Lent {
 
 impl AsRef<[u8]> for Lent {
     fn as_ref(&self) -> &[u8] {
-        self.buffer.as_ref().map_or(&[], |buffer| &buffer[..self.len])
+        self.buffer
+            .as_ref()
+            .map_or(&[], |buffer| &buffer[..self.len])
     }
 }
 
@@ -1073,11 +1075,19 @@ mod tests {
             assert!(bytes.iter().enumerate().all(right));
         }
         assert_ne!(given[0].1.as_ptr(), given[1].1.as_ptr());
-        assert!(budget.in_use() >= 2 * (LENT_BUFFER_SIZE - SMALL), "{}", budget.in_use());
+        assert!(
+            budget.in_use() >= 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
         // The direction ends, what it gave is still there.
         drop(buffer);
         drop(given.remove(0));
-        assert!(budget.in_use() < 2 * (LENT_BUFFER_SIZE - SMALL), "{}", budget.in_use());
+        assert!(
+            budget.in_use() < 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
         let (_, second) = given.remove(0);
         let part = second.slice(SMALL..2 * SMALL);
         drop(second);

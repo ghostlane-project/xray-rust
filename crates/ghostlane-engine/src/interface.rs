@@ -40,7 +40,11 @@ pub struct Interface {
 }
 
 /// An interface that was made. It is gone when this is dropped.
-pub struct Made(#[cfg(windows)] #[allow(dead_code)] ghostlane_tunnel::device::Adapter);
+pub struct Made(
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    ghostlane_tunnel::device::Adapter,
+);
 
 impl Interface {
     /// Reads the file at `path`.
@@ -65,7 +69,9 @@ impl Interface {
             return Err(refused("the interface has no name".to_owned()));
         }
         if !(1280..=65535).contains(&interface.mtu) {
-            return Err(refused("the interface's `mtu` must be 1280 to 65535".to_owned()));
+            return Err(refused(
+                "the interface's `mtu` must be 1280 to 65535".to_owned(),
+            ));
         }
         Ok(interface)
     }
@@ -107,10 +113,14 @@ mod tests {
 
     #[test]
     fn a_description_is_read_and_a_wrong_one_refused() {
-        let text = r#"{"version":1,"interface":"T","mtu":65535,"addresses":["198.18.0.1","fd67::1"]}"#;
+        let text =
+            r#"{"version":1,"interface":"T","mtu":65535,"addresses":["198.18.0.1","fd67::1"]}"#;
         let read = Interface::parse(text).unwrap();
         assert_eq!((read.interface.as_str(), read.mtu), ("T", 65535));
-        assert_eq!(read.addresses, ["198.18.0.1", "fd67::1"].map(|text| text.parse().unwrap()));
+        assert_eq!(
+            read.addresses,
+            ["198.18.0.1", "fd67::1"].map(|text| text.parse::<IpAddr>().unwrap())
+        );
         for (from, to, why) in [
             ("65535", "1279", "`mtu`"),
             ("65535", "65536", "`mtu`"),
@@ -128,7 +138,8 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn only_windows_needs_it() {
-        let interface = Interface::parse(r#"{"version":1,"interface":"T","mtu":1500,"addresses":[]}"#);
+        let interface =
+            Interface::parse(r#"{"version":1,"interface":"T","mtu":1500,"addresses":[]}"#);
         let refused = interface.unwrap().make().err().unwrap();
         assert_eq!(refused.code, FailureCode::Unsupported);
     }

@@ -40,7 +40,11 @@ impl Device for Memory {
         usize::from(u16::MAX)
     }
 
-    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>> {
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut BytesMut,
+    ) -> Poll<io::Result<Range<usize>>> {
         let mut back = self.back.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(packet) = ready!(back.poll_recv(cx)) else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -50,12 +54,7 @@ impl Device for Memory {
         Poll::Ready(Ok(start..buffer.len()))
     }
 
-    fn write(
-        &self,
-        headers: &[u8],
-        payload: &[IoSlice<'_>],
-        _: Option<Offload>,
-    ) -> io::Result<()> {
+    fn write(&self, headers: &[u8], payload: &[IoSlice<'_>], _: Option<Offload>) -> io::Result<()> {
         let mut packet = headers.to_vec();
         for bytes in payload {
             packet.extend_from_slice(bytes);

@@ -48,7 +48,10 @@ struct Answer {
 pub(super) fn take(socket: &Path, name: &str) -> io::Result<Taken> {
     let connection = UnixStream::connect(socket).map_err(|error| {
         // Not that the interface is not there yet.
-        io::Error::other(format!("nobody hands it over at {}: {error}", socket.display()))
+        io::Error::other(format!(
+            "nobody hands it over at {}: {error}",
+            socket.display()
+        ))
     })?;
     connection.set_read_timeout(Some(PATIENCE))?;
     connection.set_write_timeout(Some(PATIENCE))?;
@@ -134,6 +137,7 @@ fn read(connection: &UnixStream) -> io::Result<(Vec<u8>, Option<OwnedFd>)> {
 /// # Safety
 /// `message` is what `recvmsg` has filled, asked for once, and its control
 /// buffer is still there.
+#[allow(clippy::unnecessary_cast)] // Not of one size on every system.
 unsafe fn descriptors(message: &libc::msghdr) -> Vec<OwnedFd> {
     let mut came = Vec::new();
     // SAFETY: the system has written whole headers with what they say they
@@ -223,7 +227,10 @@ mod tests {
             let mut asked = String::new();
             BufReader::new(&stream).read_line(&mut asked).unwrap();
             let asked: serde_json::Value = serde_json::from_str(&asked).unwrap();
-            assert_eq!(asked, serde_json::json!({"verb": "take", "interface": "utun9"}));
+            assert_eq!(
+                asked,
+                serde_json::json!({"verb": "take", "interface": "utun9"})
+            );
             let sent = format!("{line}\n");
             let given: Vec<libc::c_int> = beside.iter().map(|one| one.as_raw_fd()).collect();
             let mut control = [0_u64; 8];
@@ -270,7 +277,10 @@ mod tests {
             8, 0, 0, 0, 0, 7, 0, 1, b'p', b'i', b'n', b'g', // ICMP
         ];
         for (at, range) in [(10, 0..20), (22, 20..32)] {
-            let mut sum = packet[range].chunks(2).map(|two| u32::from(two[0]) << 8 | u32::from(two[1])).sum::<u32>();
+            let mut sum = packet[range]
+                .chunks(2)
+                .map(|two| (u32::from(two[0]) << 8) | u32::from(two[1]))
+                .sum::<u32>();
             sum = (sum & 0xffff) + (sum >> 16);
             sum = (sum & 0xffff) + (sum >> 16);
             packet[at..at + 2].copy_from_slice(&(!(sum as u16)).to_be_bytes());
@@ -299,13 +309,19 @@ mod tests {
             async move { served.follow().await }
         });
         let making = tokio::task::spawn_blocking(move || {
-            maker.answer(r#"{"ok":false,"state":"idle","error":"there is no tunnel"}"#, &[]);
+            maker.answer(
+                r#"{"ok":false,"state":"idle","error":"there is no tunnel"}"#,
+                &[],
+            );
             let (ours, theirs) = UnixDatagram::pair().unwrap();
             let kept = maker.answer(r#"{"ok":true,"mtu":1500}"#, &[&theirs]);
             (maker, ours, kept)
         });
         let (maker, ours, kept) = making.await.unwrap();
-        assert_eq!(said.until(1).await, [r#"{"event":"tunnel","interface":"utun9","taken":true}"#]);
+        assert_eq!(
+            said.until(1).await,
+            [r#"{"event":"tunnel","interface":"utun9","taken":true}"#]
+        );
 
         // It is the interface's own descriptor, and served.
         let (tunnel, _arrivals) = served.recv().await.unwrap();
@@ -319,21 +335,29 @@ mod tests {
         assert_eq!(&answer[size - 4..size], b"ping");
 
         drop(kept);
-        assert_eq!(said.until(2).await[1], r#"{"event":"tunnel","interface":"utun9","taken":false}"#);
+        assert_eq!(
+            said.until(2).await[1],
+            r#"{"event":"tunnel","interface":"utun9","taken":false}"#
+        );
         // Nobody has it any more, and the next is asked for.
         let let_go = async {
             while ours.send(&ping()).await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), let_go).await.expect("closed");
+        tokio::time::timeout(Duration::from_secs(20), let_go)
+            .await
+            .expect("closed");
         let making = tokio::task::spawn_blocking(move || {
             maker.answer(r#"{"ok":false,"error":"another program has it"}"#, &[]);
             let (_ours, theirs) = UnixDatagram::pair().unwrap();
             maker.answer(r#"{"ok":true,"mtu":1500}"#, &[&theirs])
         });
         let _kept = making.await.unwrap();
-        assert_eq!(said.until(3).await[2], r#"{"event":"tunnel","interface":"utun9","taken":true}"#);
+        assert_eq!(
+            said.until(3).await[2],
+            r#"{"event":"tunnel","interface":"utun9","taken":true}"#
+        );
         following.abort();
     }
 
@@ -353,26 +377,40 @@ mod tests {
             (r#"{"ok":true,"mtu":1500}"#, 0, "no descriptor"),
             (r#"{"ok":true,"mtu":500}"#, 1, "an MTU of 500"),
             (r#"{"ok":true}"#, 1, "an MTU of 0"),
-            (r#"{"ok":false,"error":"another program has it"}"#, 0, "another program has it"),
+            (
+                r#"{"ok":false,"error":"another program has it"}"#,
+                0,
+                "another program has it",
+            ),
             (r#"{"mtu":1500}"#, 1, "missing field `ok`"),
             ("nothing", 0, "expected"),
         ] {
             sent.send((line.to_owned(), given)).unwrap();
             let path = path.clone();
-            let taken = tokio::task::spawn_blocking(move || take(&path, "utun9")).await.unwrap();
+            let taken = tokio::task::spawn_blocking(move || take(&path, "utun9"))
+                .await
+                .unwrap();
             let refused = taken.err().expect(line).to_string();
             assert!(refused.contains(why), "{refused}");
         }
         // Of two descriptors the second is closed.
-        sent.send((r#"{"ok":true,"mtu":1500}"#.to_owned(), 2)).unwrap();
+        sent.send((r#"{"ok":true,"mtu":1500}"#.to_owned(), 2))
+            .unwrap();
         let asked = path.clone();
-        let taken = tokio::task::spawn_blocking(move || take(&asked, "utun9")).await.unwrap();
+        let taken = tokio::task::spawn_blocking(move || take(&asked, "utun9"))
+            .await
+            .unwrap();
         assert_eq!(taken.unwrap().mtu, 1500);
         drop(sent);
         answering.join().unwrap();
 
-        let nobody = tokio::task::spawn_blocking(move || take(&path, "utun9")).await.unwrap();
+        let nobody = tokio::task::spawn_blocking(move || take(&path, "utun9"))
+            .await
+            .unwrap();
         let why = nobody.err().unwrap();
-        assert!(why.kind() != io::ErrorKind::NotFound && why.to_string().contains("nobody"), "{why}");
+        assert!(
+            why.kind() != io::ErrorKind::NotFound && why.to_string().contains("nobody"),
+            "{why}"
+        );
     }
 }

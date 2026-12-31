@@ -1027,7 +1027,10 @@ mod tests {
         assert_eq!(first.try_hold(60 * KIB), 60 * KIB);
         let part = first.split(20 * KIB);
         let rest = first.split(90 * KIB);
-        assert_eq!((first.held(), part.held(), rest.held()), (0, 20 * KIB, 40 * KIB));
+        assert_eq!(
+            (first.held(), part.held(), rest.held()),
+            (0, 20 * KIB, 40 * KIB)
+        );
         assert_eq!(budget.in_use(), 60 * KIB);
         drop(first);
         assert_eq!(budget.in_use(), 60 * KIB, "it held nothing any longer");

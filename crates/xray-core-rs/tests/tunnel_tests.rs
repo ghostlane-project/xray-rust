@@ -41,7 +41,10 @@ fn interface(
 ) -> (Tunnel, Arrivals, JoinHandle<std::io::Result<()>>) {
     let (one, other) = memory::pair(segments);
     let options = Options::new(1500);
-    tunnels.send(Tunnel::new(Box::new(other), &options)).ok().unwrap();
+    tunnels
+        .send(Tunnel::new(Box::new(other), &options))
+        .ok()
+        .unwrap();
     let (tunnel, answers) = Tunnel::new(Box::new(one), &options);
     let running = tunnel.clone();
     let packets = tokio::spawn(async move { running.run().await });
@@ -49,7 +52,8 @@ fn interface(
 }
 
 async fn system(segments: bool, outbounds: &str) -> System {
-    let config = format!(r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":{outbounds}}}"#);
+    let config =
+        format!(r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":{outbounds}}}"#);
     system_of(segments, &config).await
 }
 
@@ -63,7 +67,10 @@ async fn system_asked(segments: bool, config: &str, asked: Option<TunAdmissionPo
     let tunnels = core.serve_tunnels().expect("a TUN inbound");
     let (tunnel, answers, packets) = interface(segments, &tunnels);
     core.start().await.unwrap();
-    assert!(core.serve_tunnels().is_none(), "the tunnels are served already");
+    assert!(
+        core.serve_tunnels().is_none(),
+        "the tunnels are served already"
+    );
     System {
         core,
         tunnels,
@@ -135,7 +142,10 @@ async fn datagrams_go_through_the_core_and_back() {
     for size in [1, 100, 1400, 4000] {
         let data = pattern(size);
         system.tunnel.send_datagram(from, to, &data).unwrap();
-        let answer = timeout(LIMIT, system.answers.datagrams.recv()).await.expect("in time").unwrap();
+        let answer = timeout(LIMIT, system.answers.datagrams.recv())
+            .await
+            .expect("in time")
+            .unwrap();
         // From where it was sent to, whatever the way it took.
         assert_eq!((answer.source, answer.destination), (to, from));
         assert!(answer.payload == data, "{size} bytes");
@@ -152,7 +162,9 @@ async fn a_flow_that_the_host_refuses_goes_nowhere() {
     let seen = Arc::clone(&asked);
     let policy = TunAdmissionPolicy::new(
         Arc::new(move |flow: TunFlow| {
-            seen.lock().unwrap().push((flow.protocol, flow.source, flow.destination));
+            seen.lock()
+                .unwrap()
+                .push((flow.protocol, flow.source, flow.destination));
             flow.destination.port() == 443
         }),
         Duration::from_secs(5),
@@ -167,32 +179,57 @@ async fn a_flow_that_the_host_refuses_goes_nowhere() {
 
     let mut refused = system.tunnel.connect(PROGRAM, to(80)).await.unwrap();
     let mut came = Vec::new();
-    let end = timeout(LIMIT, refused.read_to_end(&mut came)).await.expect("in time");
+    let end = timeout(LIMIT, refused.read_to_end(&mut came))
+        .await
+        .expect("in time");
     assert!(end.is_err() && came.is_empty(), "{end:?}, {came:?}");
     let mut carried = system.tunnel.connect(PROGRAM, to(443)).await.unwrap();
-    let (mut server, _) = timeout(LIMIT, tcp.accept()).await.expect("in time").unwrap();
+    let (mut server, _) = timeout(LIMIT, tcp.accept())
+        .await
+        .expect("in time")
+        .unwrap();
     server.write_all(b"carried").await.unwrap();
     let mut answer = [0; 7];
-    timeout(LIMIT, carried.read_exact(&mut answer)).await.expect("in time").unwrap();
+    timeout(LIMIT, carried.read_exact(&mut answer))
+        .await
+        .expect("in time")
+        .unwrap();
     assert_eq!(&answer, b"carried");
-    assert!(timeout(Duration::from_millis(50), tcp.accept()).await.is_err());
+    assert!(timeout(Duration::from_millis(50), tcp.accept())
+        .await
+        .is_err());
 
     let program = SocketAddr::new(PROGRAM, 5000);
     for number in 0..5_u8 {
-        system.tunnel.send_datagram(program, to(53), &[number]).unwrap();
+        system
+            .tunnel
+            .send_datagram(program, to(53), &[number])
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    system.tunnel.send_datagram(program, to(443), b"carried").unwrap();
+    system
+        .tunnel
+        .send_datagram(program, to(443), b"carried")
+        .unwrap();
     let mut buffer = [0; 64];
-    let (size, peer) = timeout(LIMIT, udp.recv_from(&mut buffer)).await.expect("in time").unwrap();
+    let (size, peer) = timeout(LIMIT, udp.recv_from(&mut buffer))
+        .await
+        .expect("in time")
+        .unwrap();
     assert_eq!(&buffer[..size], b"carried", "a refused datagram got out");
     udp.send_to(b"back", peer).await.unwrap();
-    let back = timeout(LIMIT, system.answers.datagrams.recv()).await.expect("in time").unwrap();
+    let back = timeout(LIMIT, system.answers.datagrams.recv())
+        .await
+        .expect("in time")
+        .unwrap();
     assert_eq!((back.source, &back.payload[..]), (to(443), &b"back"[..]));
 
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 4, "{asked:?}");
-    let ways: Vec<_> = asked.iter().map(|(protocol, _, to)| (*protocol, to.port())).collect();
+    let ways: Vec<_> = asked
+        .iter()
+        .map(|(protocol, _, to)| (*protocol, to.port()))
+        .collect();
     assert_eq!(ways, [(6, 80), (6, 443), (17, 53), (17, 443)]);
     assert_eq!((asked[2].1, asked[2].2), (program, to(53)));
     system.core.stop().await.unwrap();
@@ -223,23 +260,41 @@ async fn a_name_that_was_asked_for_is_known_again_by_its_address() {
     let registry = system.core.connection_registry();
     let from = SocketAddr::new(PROGRAM, 5000);
     let to: SocketAddr = "192.0.2.53:53".parse().unwrap();
-    system.tunnel.send_datagram(from, to, &question("example.com")).unwrap();
-    let answer = timeout(LIMIT, system.answers.datagrams.recv()).await.expect("in time").unwrap();
+    system
+        .tunnel
+        .send_datagram(from, to, &question("example.com"))
+        .unwrap();
+    let answer = timeout(LIMIT, system.answers.datagrams.recv())
+        .await
+        .expect("in time")
+        .unwrap();
     assert_eq!((answer.source, answer.destination), (to, from));
     // The address stands at the end of the answer.
-    let address: [u8; 4] = answer.payload[answer.payload.len() - 4..].try_into().unwrap();
+    let address: [u8; 4] = answer.payload[answer.payload.len() - 4..]
+        .try_into()
+        .unwrap();
     assert_eq!((address[0], address[1] & !1), (198, 18), "{address:?}");
 
     let to = SocketAddr::from((address, 443));
     let mut stream = system.tunnel.connect(PROGRAM, to).await.unwrap();
-    let end = timeout(LIMIT, stream.read(&mut [0; 1])).await.expect("in time");
+    let end = timeout(LIMIT, stream.read(&mut [0; 1]))
+        .await
+        .expect("in time");
     assert!(!matches!(end, Ok(1..)), "{end:?}");
     let used = registry.accounting_snapshot().outbounds;
-    assert!(used.iter().any(|one| one.outbound_tag.as_deref() == Some("named")), "{used:?}");
+    assert!(
+        used.iter()
+            .any(|one| one.outbound_tag.as_deref() == Some("named")),
+        "{used:?}"
+    );
 
     // Nobody comes back to the port of a question that is answered.
     tokio::time::sleep(Duration::from_secs(10)).await;
-    assert!(registry.snapshot().connections.is_empty(), "{:?}", registry.snapshot());
+    assert!(
+        registry.snapshot().connections.is_empty(),
+        "{:?}",
+        registry.snapshot()
+    );
 }
 
 #[tokio::test]
@@ -252,14 +307,22 @@ async fn the_next_tunnel_takes_the_place_of_the_first() {
     // One that is still there, one that is gone, and one after a while.
     for turn in 0..3 {
         let (tunnel, _answers, packets) = interface(turn != 1, &system.tunnels);
-        let mut stream = timeout(LIMIT, tunnel.connect(PROGRAM, to)).await.expect("in time").unwrap();
+        let mut stream = timeout(LIMIT, tunnel.connect(PROGRAM, to))
+            .await
+            .expect("in time")
+            .unwrap();
         stream.write_all(b"hello").await.unwrap();
-        let (mut server, _) = timeout(LIMIT, listener.accept()).await.expect("in time").unwrap();
+        let (mut server, _) = timeout(LIMIT, listener.accept())
+            .await
+            .expect("in time")
+            .unwrap();
         server.read_exact(&mut [0; 5]).await.unwrap();
         server.write_all(b"there").await.unwrap();
         stream.read_exact(&mut [0; 5]).await.unwrap();
         if let Some((mut before, _)) = old.replace((server, stream)) {
-            let end = timeout(LIMIT, before.read(&mut [0; 1])).await.expect("in time");
+            let end = timeout(LIMIT, before.read(&mut [0; 1]))
+                .await
+                .expect("in time");
             assert!(!matches!(end, Ok(1..)), "{end:?}");
         }
         if turn == 1 {
@@ -279,9 +342,14 @@ async fn a_core_that_stops_ends_the_connections() {
     stream.write_all(b"hello").await.unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
     server.read_exact(&mut [0; 5]).await.unwrap();
-    timeout(LIMIT, system.core.stop()).await.expect("in time").unwrap();
+    timeout(LIMIT, system.core.stop())
+        .await
+        .expect("in time")
+        .unwrap();
     assert!(system.tunnels.is_closed(), "no tunnel is taken any more");
-    let end = timeout(LIMIT, stream.read(&mut [0; 5])).await.expect("in time");
+    let end = timeout(LIMIT, stream.read(&mut [0; 5]))
+        .await
+        .expect("in time");
     assert!(!matches!(end, Ok(1..)), "{end:?}");
     assert_eq!(server.read(&mut [0; 5]).await.unwrap_or(0), 0);
 }

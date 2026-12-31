@@ -25,9 +25,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows_sys::Win32::Networking::WinSock::{IpDadStatePreferred, ADDRESS_FAMILY, AF_INET, AF_INET6};
+use windows_sys::Win32::Networking::WinSock::{
+    IpDadStatePreferred, ADDRESS_FAMILY, AF_INET, AF_INET6,
+};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Threading::{
     RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEINWAITTHREAD,
@@ -76,7 +79,9 @@ impl Library {
         let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), from) };
         if module.is_null() {
             let error = io::Error::last_os_error();
-            return Err(io::Error::other(format!("wintun.dll cannot be loaded: {error}")));
+            return Err(io::Error::other(format!(
+                "wintun.dll cannot be loaded: {error}"
+            )));
         }
         // SAFETY: the module is never let go of, and each field has the type
         // that Wintun's header gives the function of this name.
@@ -340,7 +345,11 @@ impl Wintun {
                 let packet = (library.receive)(self.session, &raw mut size);
                 if packet.is_null() {
                     let error = io::Error::last_os_error();
-                    return if is(&error, ERROR_NO_MORE_ITEMS) { Ok(false) } else { Err(error) };
+                    return if is(&error, ERROR_NO_MORE_ITEMS) {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    };
                 }
                 let fits = size as usize <= self.mtu;
                 if fits {
@@ -371,7 +380,11 @@ impl Device for Wintun {
         self.mtu
     }
 
-    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>> {
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut BytesMut,
+    ) -> Poll<io::Result<Range<usize>>> {
         let start = buffer.len();
         if !self.receive(buffer)? {
             *lock(&self.waiting) = Some(cx.waker().clone());
@@ -390,7 +403,9 @@ impl Device for Wintun {
         _offload: Option<Offload>,
     ) -> io::Result<()> {
         let library = self.adapter.library;
-        let size = payload.iter().fold(headers.len(), |size, part| size + part.len());
+        let size = payload
+            .iter()
+            .fold(headers.len(), |size, part| size + part.len());
         let size = u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: the session is open, and the parts are together as long as
         // the packet that is asked for.
@@ -398,7 +413,11 @@ impl Device for Wintun {
             let packet = (library.allocate)(self.session, size);
             if packet.is_null() {
                 let error = io::Error::last_os_error();
-                return Err(if is(&error, ERROR_BUFFER_OVERFLOW) { io::ErrorKind::WouldBlock.into() } else { error });
+                return Err(if is(&error, ERROR_BUFFER_OVERFLOW) {
+                    io::ErrorKind::WouldBlock.into()
+                } else {
+                    error
+                });
             }
             let mut to = packet;
             for part in std::iter::once(headers).chain(payload.iter().map(|part| &**part)) {

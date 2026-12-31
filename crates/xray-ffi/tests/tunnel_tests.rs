@@ -18,8 +18,8 @@ use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use xray_ffi::{
     xray_core_free, xray_core_load_config_json, xray_core_new, xray_core_serve_tunnel,
-    xray_core_start, xray_core_stop, xray_core_tunnel_traffic, xray_error_free,
-    xray_error_message, XrayCoreHandle, XrayError, XrayStatus, XrayTunFdPacketFormat,
+    xray_core_start, xray_core_stop, xray_core_tunnel_traffic, xray_error_free, xray_error_message,
+    XrayCoreHandle, XrayError, XrayStatus, XrayTunFdPacketFormat,
 };
 
 const PROGRAM: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
@@ -88,7 +88,9 @@ fn words(error: *mut XrayError) -> String {
         return String::new();
     }
     unsafe {
-        let words = CStr::from_ptr(xray_error_message(error)).to_string_lossy().into_owned();
+        let words = CStr::from_ptr(xray_error_message(error))
+            .to_string_lossy()
+            .into_owned();
         xray_error_free(error);
         words
     }
@@ -129,7 +131,10 @@ impl System {
     fn connect(&self, listener: &TcpListener) -> (Stream, TcpStream) {
         let to = "203.0.113.7:443".parse().unwrap();
         let stream = self.runtime.block_on(async {
-            timeout(LIMIT, self.tunnel.connect(PROGRAM, to)).await.expect("in time").unwrap()
+            timeout(LIMIT, self.tunnel.connect(PROGRAM, to))
+                .await
+                .expect("in time")
+                .unwrap()
         });
         let (server, _) = listener.accept().unwrap();
         server.set_read_timeout(Some(LIMIT)).unwrap();
@@ -140,14 +145,20 @@ impl System {
         let data: Vec<u8> = (0..20_000).map(|index| (index % 251) as u8).collect();
         let mut came = vec![0; data.len()];
         self.runtime.block_on(async {
-            timeout(LIMIT, stream.write_all(&data)).await.expect("in time").unwrap();
+            timeout(LIMIT, stream.write_all(&data))
+                .await
+                .expect("in time")
+                .unwrap();
         });
         server.read_exact(&mut came).unwrap();
         assert!(came == data);
         server.write_all(&came).unwrap();
         came.fill(0);
         self.runtime.block_on(async {
-            timeout(LIMIT, stream.read_exact(&mut came)).await.expect("in time").unwrap();
+            timeout(LIMIT, stream.read_exact(&mut came))
+                .await
+                .expect("in time")
+                .unwrap();
         });
         assert!(came == data);
     }
@@ -188,7 +199,9 @@ fn the_descriptor_stays_the_callers() {
     system.talk(&mut stream, &mut server);
     core.stop();
     let mut last = [0; 1];
-    let end = system.runtime.block_on(async { timeout(LIMIT, stream.read(&mut last)).await });
+    let end = system
+        .runtime
+        .block_on(async { timeout(LIMIT, stream.read(&mut last)).await });
     assert!(!matches!(end.expect("in time"), Ok(1..)));
     let given = UnixDatagram::from(system.given);
     // Still open, and with nobody else: once it is closed here, the system's
@@ -208,7 +221,10 @@ fn the_descriptor_stays_the_callers() {
     drop(given);
     let began = Instant::now();
     while !matches!(system.kept.send(b"last"), Err(why) if why.kind() != ErrorKind::WouldBlock) {
-        assert!(began.elapsed() < LIMIT, "a copy of the descriptor is left open");
+        assert!(
+            began.elapsed() < LIMIT,
+            "a copy of the descriptor is left open"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -234,12 +250,18 @@ fn what_cannot_be_served_is_refused() {
     core.serve(fd, RAW, 1500).unwrap();
     core.stop();
     let (status, said) = core.serve(fd, RAW, 1500).unwrap_err();
-    assert_eq!((status, said.as_str()), (XrayStatus::RuntimeError, "the core has stopped"));
+    assert_eq!(
+        (status, said.as_str()),
+        (XrayStatus::RuntimeError, "the core has stopped")
+    );
 
     // Nothing was said before the start.
     let late = Core::new("tun", 9);
     late.start();
-    assert_eq!(late.serve(fd, RAW, 1500).unwrap_err().0, XrayStatus::RuntimeError);
+    assert_eq!(
+        late.serve(fd, RAW, 1500).unwrap_err().0,
+        XrayStatus::RuntimeError
+    );
     // Nobody would serve it.
     let other = Core::new("socks", 9);
     let (_, said) = other.serve(-1, RAW, 1500).unwrap_err();
@@ -249,16 +271,25 @@ fn what_cannot_be_served_is_refused() {
     unsafe {
         let null = std::ptr::null_mut();
         let status = xray_core_serve_tunnel(null, fd, RAW, 1500, &mut error);
-        assert_eq!((status, words(error).is_empty()), (XrayStatus::NullArgument, false));
+        assert_eq!(
+            (status, words(error).is_empty()),
+            (XrayStatus::NullArgument, false)
+        );
         error = std::ptr::null_mut();
         let mut sent = 1;
         let (none, out) = (std::ptr::null_mut(), &mut sent);
         let status = xray_core_tunnel_traffic(null, none, out, none, &mut error);
-        assert_eq!((status, words(error).is_empty()), (XrayStatus::NullArgument, false));
+        assert_eq!(
+            (status, words(error).is_empty()),
+            (XrayStatus::NullArgument, false)
+        );
         assert_eq!(sent, 0);
         error = std::ptr::null_mut();
         let empty = Core(xray_core_new(&mut error));
-        assert_eq!(empty.serve(fd, RAW, 1500).unwrap_err().0, XrayStatus::CoreNotLoaded);
+        assert_eq!(
+            empty.serve(fd, RAW, 1500).unwrap_err().0,
+            XrayStatus::CoreNotLoaded
+        );
     }
 }
 
@@ -277,7 +308,11 @@ mod system {
     #[cfg(target_os = "linux")]
     fn interface() -> (OwnedFd, String, i32) {
         use std::os::fd::IntoRawFd;
-        let file = std::fs::File::options().read(true).write(true).open("/dev/net/tun").unwrap();
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/net/tun")
+            .unwrap();
         // SAFETY: the kernel's structure is one of plain numbers; the call
         // reads and writes it and nothing else.
         let request = unsafe {
@@ -290,7 +325,10 @@ mod system {
         // SAFETY: the kernel ends the name with a zero, and the descriptor is
         // the file's, which lets go of it.
         unsafe {
-            let name = CStr::from_ptr(request.ifr_name.as_ptr()).to_str().unwrap().to_owned();
+            let name = CStr::from_ptr(request.ifr_name.as_ptr())
+                .to_str()
+                .unwrap()
+                .to_owned();
             (OwnedFd::from_raw_fd(file.into_raw_fd()), name, RAW)
         }
     }
@@ -308,7 +346,10 @@ mod system {
             for (to, from) in info.ctl_name.iter_mut().zip(CONTROL) {
                 *to = *from as libc::c_char;
             }
-            assert_eq!(libc::ioctl(file.as_raw_fd(), libc::CTLIOCGINFO, &mut info), 0);
+            assert_eq!(
+                libc::ioctl(file.as_raw_fd(), libc::CTLIOCGINFO, &mut info),
+                0
+            );
             let mut address: libc::sockaddr_ctl = std::mem::zeroed();
             let size = std::mem::size_of::<libc::sockaddr_ctl>();
             address.sc_len = size as libc::c_uchar;
@@ -320,8 +361,13 @@ mod system {
             let mut name = [0; libc::IFNAMSIZ];
             let mut size = name.len() as libc::socklen_t;
             let (level, option) = (libc::SYSPROTO_CONTROL, libc::UTUN_OPT_IFNAME);
-            let read =
-                libc::getsockopt(file.as_raw_fd(), level, option, name.as_mut_ptr().cast(), &mut size);
+            let read = libc::getsockopt(
+                file.as_raw_fd(),
+                level,
+                option,
+                name.as_mut_ptr().cast(),
+                &mut size,
+            );
             assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
             let name = CStr::from_ptr(name.as_ptr()).to_str().unwrap().to_owned();
             (file, name, UTUN)
@@ -336,7 +382,10 @@ mod system {
 
     fn run(line: String) {
         let mut words = line.split(' ');
-        let done = Command::new(words.next().unwrap()).args(words).status().unwrap();
+        let done = Command::new(words.next().unwrap())
+            .args(words)
+            .status()
+            .unwrap();
         assert!(done.success(), "{line}");
     }
 
@@ -344,10 +393,16 @@ mod system {
         if cfg!(target_os = "linux") {
             run(format!("ip link set {name} mtu {mtu} up"));
             run(format!("ip addr add {PROGRAMS}/32 dev {name}"));
-            run(format!("ip route add 203.0.113.0/24 dev {name} src {PROGRAMS}"));
+            run(format!(
+                "ip route add 203.0.113.0/24 dev {name} src {PROGRAMS}"
+            ));
         } else {
-            run(format!("ifconfig {name} inet {PROGRAMS} 10.99.0.2 mtu {mtu} up"));
-            run(format!("route -q -n add -inet 203.0.113.0/24 -interface {name}"));
+            run(format!(
+                "ifconfig {name} inet {PROGRAMS} 10.99.0.2 mtu {mtu} up"
+            ));
+            run(format!(
+                "route -q -n add -inet 203.0.113.0/24 -interface {name}"
+            ));
         }
     }
 
@@ -490,11 +545,17 @@ mod system {
                 program.send_to(&datagram, (OUTSIDE, 53)).unwrap();
                 let mut came = [0; 65536];
                 let (read, from) = program.recv_from(&mut came).unwrap();
-                assert_eq!((from.ip().to_string(), from.port()), (OUTSIDE.to_owned(), 53));
+                assert_eq!(
+                    (from.ip().to_string(), from.port()),
+                    (OUTSIDE.to_owned(), 53)
+                );
                 assert!(came[..read] == datagram, "{read} of {size} bytes");
             }
             let [_, sent, received] = core.traffic();
-            assert!(sent > size && received > size, "{sent} and {received} of {size}");
+            assert!(
+                sent > size && received > size,
+                "{sent} and {received} of {size}"
+            );
         }
     }
 }

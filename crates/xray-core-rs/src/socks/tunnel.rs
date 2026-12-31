@@ -29,7 +29,12 @@ struct Asked {
 
 impl Asked {
     /// The question about the next flow.
-    fn about(&mut self, network: Network, source: SocketAddr, destination: SocketAddr) -> Admission {
+    fn about(
+        &mut self,
+        network: Network,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Admission {
         self.flows += 1;
         let flow = TunFlow {
             id: self.flows,
@@ -241,7 +246,9 @@ mod tests {
         let running = system.clone();
         tokio::spawn(async move { running.run().await });
         let (tunnels, sent) = mpsc::unbounded_channel();
-        assert!(tunnels.send(Tunnel::new(Box::new(below), &Options::new(1500))).is_ok());
+        assert!(tunnels
+            .send(Tunnel::new(Box::new(below), &Options::new(1500)))
+            .is_ok());
         let (_stop, shutdown) = watch::channel(false);
         tokio::spawn(serve(sent, context, None, shutdown));
 
@@ -262,7 +269,9 @@ mod tests {
         }
         let used = registry.accounting_snapshot().outbounds;
         let of = |tag: &str| {
-            let mut used = used.iter().filter(|one| one.outbound_tag.as_deref() == Some(tag));
+            let mut used = used
+                .iter()
+                .filter(|one| one.outbound_tag.as_deref() == Some(tag));
             used.next().map_or(0, |one| one.opened_connections)
         };
         assert_eq!((of("line"), of("direct")), (1, 2), "{used:?}");

@@ -239,8 +239,10 @@ mod tests {
         assert!(message(r#"{"version":1,"core":{},"bind":{}}"#).contains("interface"));
         assert!(message(r#"{"version":1,"core":{},"tunnel":{"interface":""}}"#).contains("empty"));
         assert!(message(r#"{"version":1,"core":{},"tunnel":{"mtu":1500}}"#).contains("mtu"));
-        assert!(message(r#"{"version":1,"room":{},"tunnel":{"interface":"tun0"}}"#)
-            .contains("no `core`"));
+        assert!(
+            message(r#"{"version":1,"room":{},"tunnel":{"interface":"tun0"}}"#)
+                .contains("no `core`")
+        );
         assert!(message(r#"{"version":1,"core":{},"sesion":1}"#).contains("sesion"));
     }
 

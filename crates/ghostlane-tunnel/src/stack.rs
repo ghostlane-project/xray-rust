@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use crate::device::{Device, Offload};
 use crate::fragments::{self, Reassembly};
 use crate::packet::{
-    checksum, finish, sum, u16_at, u32_at, IpHeader, Packet, ICMPV4, ICMPV6,
-    IPV4_HEADER, IPV6_HEADER, TCP, TCP_HEADER, UDP, UDP_HEADER,
+    checksum, finish, sum, u16_at, u32_at, IpHeader, Packet, ICMPV4, ICMPV6, IPV4_HEADER,
+    IPV6_HEADER, TCP, TCP_HEADER, UDP, UDP_HEADER,
 };
 use crate::stream::Stream;
 use crate::tcp::{Connection, Flow, Segment, ACK, FIN, RST, SYN, TICK};
@@ -117,8 +117,12 @@ impl Stack {
         offload: Option<Offload>,
     ) -> io::Result<()> {
         self.device.write(headers, payload, offload)?;
-        let size = payload.iter().fold(headers.len(), |size, part| size + part.len());
-        self.traffic.received.fetch_add(size as u64, Ordering::Relaxed);
+        let size = payload
+            .iter()
+            .fold(headers.len(), |size, part| size + part.len());
+        self.traffic
+            .received
+            .fetch_add(size as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -142,7 +146,9 @@ impl Stack {
     /// What of `window` a connection is given: all of it while there is room,
     /// and less for each the fewer of them are read.
     pub(crate) fn share(&self, window: u32) -> u32 {
-        let free = self.unread.saturating_sub(self.held.load(Ordering::Relaxed));
+        let free = self
+            .unread
+            .saturating_sub(self.held.load(Ordering::Relaxed));
         // Two segments, so that it goes on.
         let share = (free / 2).max(2 * self.mtu);
         u32::try_from(share).map_or(window, |share| share.min(window))
@@ -336,7 +342,12 @@ impl Stack {
         if self.opening.load(Ordering::Relaxed) >= OPENING {
             return;
         }
-        let connection = Arc::new(Connection::answering(self, flow, &segment, self.start(&flow)));
+        let connection = Arc::new(Connection::answering(
+            self,
+            flow,
+            &segment,
+            self.start(&flow),
+        ));
         connection.heard.store(now, Ordering::Relaxed);
         self.make_room();
         {
@@ -375,7 +386,11 @@ impl Stack {
     }
 
     /// Opens a connection to `to` from the address `from`.
-    pub(crate) async fn connect(self: &Arc<Self>, from: IpAddr, to: SocketAddr) -> io::Result<Stream> {
+    pub(crate) async fn connect(
+        self: &Arc<Self>,
+        from: IpAddr,
+        to: SocketAddr,
+    ) -> io::Result<Stream> {
         let first = self.secret.hash_one((self.clock.elapsed(), to)) as u16;
         let connection = {
             self.make_room();
@@ -383,7 +398,8 @@ impl Stack {
             if self.is_closed() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            let mut ports = (0..1_u16 << 15).map(|next| (1 << 15) | (first.wrapping_add(next) & 0x7fff));
+            let mut ports =
+                (0..1_u16 << 15).map(|next| (1 << 15) | (first.wrapping_add(next) & 0x7fff));
             let Some(flow) = ports.find_map(|port| {
                 let flow = Flow {
                     theirs: to,
@@ -510,9 +526,14 @@ impl Stack {
         if size <= self.mtu {
             return self.write(headers, &[IoSlice::new(payload)], None);
         }
-        fragments::split(&headers[..ip], &headers[ip..], payload, id, self.mtu, |head, part| {
-            self.write(head, &[IoSlice::new(part)], None)
-        })
+        fragments::split(
+            &headers[..ip],
+            &headers[ip..],
+            payload,
+            id,
+            self.mtu,
+            |head, part| self.write(head, &[IoSlice::new(part)], None),
+        )
     }
 
     /// Answers a question whether the destination is there as that would, and
@@ -559,7 +580,8 @@ impl Stack {
                 (bytes[9], ours, theirs, usize::from(first & 0xf) * 4)
             }
             Some(first) if first >> 4 == 6 && bytes.len() >= IPV6_HEADER => {
-                let address = |at: usize| <[u8; 16]>::try_from(&bytes[at..at + 16]).map(IpAddr::from);
+                let address =
+                    |at: usize| <[u8; 16]>::try_from(&bytes[at..at + 16]).map(IpAddr::from);
                 let (Ok(ours), Ok(theirs)) = (address(8), address(24)) else {
                     return;
                 };

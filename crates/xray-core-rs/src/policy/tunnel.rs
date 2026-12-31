@@ -287,19 +287,39 @@ mod tests {
         let dialed = TcpStream::connect(listener.local_addr().unwrap());
         let (outbound, server) = tokio::join!(dialed, listener.accept());
         let (outbound, (server, _)) = (outbound.unwrap(), server.unwrap());
-        exchange(segments, Box::new(outbound), server, pattern(up), pattern(down)).await;
+        exchange(
+            segments,
+            Box::new(outbound),
+            server,
+            pattern(up),
+            pattern(down),
+        )
+        .await;
     }
 
     async fn over_a_codec(segments: bool, up: usize, down: usize) {
         // It is never a socket, as a stream with records of its own.
         let (outbound, server) = tokio::io::duplex(64 * 1024);
-        exchange(segments, Box::new(outbound), server, pattern(up), pattern(down)).await;
+        exchange(
+            segments,
+            Box::new(outbound),
+            server,
+            pattern(up),
+            pattern(down),
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn both_directions_and_their_ends_get_through() {
         for segments in [false, true] {
-            for (up, down) in [(0, 0), (7, 9), (5 << 20, 6), (6, 5 << 20), (3_000_001, 4_000_003)] {
+            for (up, down) in [
+                (0, 0),
+                (7, 9),
+                (5 << 20, 6),
+                (6, 5 << 20),
+                (3_000_001, 4_000_003),
+            ] {
                 over_a_socket(segments, up, down).await;
                 over_a_codec(segments, up, down).await;
             }
@@ -325,7 +345,10 @@ mod tests {
             sent += more.unwrap();
         }
         // Two windows, what the stream itself holds, and one read.
-        assert!(sent <= 2 * 512 * 1024 + 64 * 1024 + 128 * 1024, "{sent} bytes were taken");
+        assert!(
+            sent <= 2 * 512 * 1024 + 64 * 1024 + 128 * 1024,
+            "{sent} bytes were taken"
+        );
         let mut came = vec![0; sent];
         program.read_exact(&mut came).await.unwrap();
         assert!(came == data[..sent]);

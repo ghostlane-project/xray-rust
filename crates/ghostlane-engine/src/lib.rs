@@ -32,11 +32,11 @@ mod escape_macos;
 mod escape_windows;
 pub mod events;
 pub mod front;
+pub mod interface;
 mod moves;
 pub mod probe;
 pub mod room;
 pub mod session;
-pub mod interface;
 pub mod tunnel;
 
 use events::{Events, FailureCode};

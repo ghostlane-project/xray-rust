@@ -63,11 +63,7 @@ impl Descriptor {
         // SAFETY: the descriptor is the file's own, which stays in the
         // `AsyncFd` until both are dropped.
         let file = unsafe { AsyncFd::register(file)? };
-        Ok(Self {
-            file,
-            framing,
-            mtu,
-        })
+        Ok(Self { file, framing, mtu })
     }
 
     /// The largest packet of the interface.
@@ -81,11 +77,7 @@ impl Descriptor {
         // SAFETY: the kernel writes to `room` and no further, and says how
         // much of it is written, which is all that is taken as such.
         unsafe {
-            let read = libc::read(
-                self.file.as_raw_fd(),
-                room.as_mut_ptr().cast(),
-                room.len(),
-            );
+            let read = libc::read(self.file.as_raw_fd(), room.as_mut_ptr().cast(), room.len());
             let read = usize::try_from(read).map_err(|_| io::Error::last_os_error())?;
             buffer.advance_mut(read);
             Ok(read)
@@ -97,7 +89,11 @@ impl Descriptor {
         match self.framing {
             Framing::None => {}
             Framing::Family => {
-                let family = if headers[0] >> 4 == 4 { libc::AF_INET } else { libc::AF_INET6 };
+                let family = if headers[0] >> 4 == 4 {
+                    libc::AF_INET
+                } else {
+                    libc::AF_INET6
+                };
                 out[..4].copy_from_slice(&(family as u32).to_be_bytes());
             }
             // Zeros leave nothing to the system.
@@ -124,11 +120,19 @@ impl Device for Descriptor {
     }
 
     fn room(&self) -> usize {
-        let packet = if self.segments() { LARGEST_PACKET } else { self.mtu };
+        let packet = if self.segments() {
+            LARGEST_PACKET
+        } else {
+            self.mtu
+        };
         self.framing.size() + packet
     }
 
-    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>> {
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut BytesMut,
+    ) -> Poll<io::Result<Range<usize>>> {
         loop {
             let mut ready = ready!(self.file.poll_read_ready(cx))?;
             let start = buffer.len();

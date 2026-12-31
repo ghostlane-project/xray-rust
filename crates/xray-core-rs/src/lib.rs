@@ -5,8 +5,8 @@ use std::{
 };
 
 use async_trait::async_trait;
-use thiserror::Error;
 use ghostlane_tunnel::{Arrivals, Tunnel};
+use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;

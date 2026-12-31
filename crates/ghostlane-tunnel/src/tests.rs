@@ -68,7 +68,10 @@ struct Link {
 impl Way {
     fn send(&mut self, packet: Vec<u8>) {
         let now = Instant::now();
-        let fate = self.rule.as_mut().map_or(Fate::Passes, |rule| rule(&packet));
+        let fate = self
+            .rule
+            .as_mut()
+            .map_or(Fate::Passes, |rule| rule(&packet));
         if self.keeps {
             self.seen.push(packet.clone());
         }
@@ -106,12 +109,23 @@ impl Way {
 fn sound(packet: &[u8], mtu: usize) {
     assert!(packet.len() <= mtu, "a packet of {} bytes", packet.len());
     let parsed = Packet::parse(packet).expect("a packet");
-    assert_eq!(parsed.payload().end, packet.len(), "the length in the header");
+    assert_eq!(
+        parsed.payload().end,
+        packet.len(),
+        "the length in the header"
+    );
     if packet[0] >> 4 == 4 {
-        assert_eq!(checksum(sum(&packet[..20], 0)), 0, "the checksum of the header");
+        assert_eq!(
+            checksum(sum(&packet[..20], 0)),
+            0,
+            "the checksum of the header"
+        );
     }
     if parsed.fragment.is_none() {
-        assert!(parsed.verified(&packet[parsed.payload()]), "the checksum of the payload");
+        assert!(
+            parsed.verified(&packet[parsed.payload()]),
+            "the checksum of the payload"
+        );
     }
 }
 
@@ -124,7 +138,11 @@ impl Device for Link {
         10 + 65535
     }
 
-    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>> {
+    fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buffer: &mut BytesMut,
+    ) -> Poll<io::Result<Range<usize>>> {
         let mut way = self.back.lock().unwrap();
         if way.broken {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -293,7 +311,11 @@ impl Pair {
         }
     }
 
-    fn rule(&self, up: impl FnMut(&[u8]) -> Fate + Send + 'static, down: impl FnMut(&[u8]) -> Fate + Send + 'static) {
+    fn rule(
+        &self,
+        up: impl FnMut(&[u8]) -> Fate + Send + 'static,
+        down: impl FnMut(&[u8]) -> Fate + Send + 'static,
+    ) {
         self.up.lock().unwrap().rule = Some(Box::new(up));
         self.down.lock().unwrap().rule = Some(Box::new(down));
     }
@@ -500,13 +522,20 @@ async fn a_reader_that_waits_holds_the_writer_and_goes_on() {
             let held = pair.server.0.held();
             assert!(held <= window, "{held} bytes wait to be read");
             assert!(held > window * 9 / 10, "only {held} bytes were taken");
-            server.read_exact(&mut came[read..read + size / 2]).await.unwrap();
+            server
+                .read_exact(&mut came[read..read + size / 2])
+                .await
+                .unwrap();
             read += size / 2;
         }
         let started = Instant::now();
         server.read_exact(&mut came[read..]).await.unwrap();
         assert!(came == data);
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         drop(writer.await.unwrap());
     }
 }
@@ -566,19 +595,28 @@ async fn what_is_carried_is_counted() {
         let (client, server) = pair.open().await;
         let (server, client) = carry(server, client, &Dice(17).bytes(1 << 20), 18).await;
         drop((server, client));
-        let (one, other) = ("10.0.0.2:5353".parse().unwrap(), "10.0.0.1:53".parse().unwrap());
+        let (one, other) = (
+            "10.0.0.2:5353".parse().unwrap(),
+            "10.0.0.1:53".parse().unwrap(),
+        );
         pair.client.send_datagram(one, other, &[1; 5000]).unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         let seen = |way: &Arc<Mutex<Way>>| {
             let way = way.lock().unwrap();
-            (way.seen.len() as u64, way.seen.iter().map(Vec::len).sum::<usize>() as u64)
+            (
+                way.seen.len() as u64,
+                way.seen.iter().map(Vec::len).sum::<usize>() as u64,
+            )
         };
         assert_eq!((traffic.packets(), traffic.sent()), seen(&pair.up));
         let (received, (_, bytes)) = (traffic.received(), seen(&pair.down));
         if kind.segments {
             // A large segment is written with one header, and the system makes
             // one for each packet of it.
-            assert!((1 << 20) < received && received <= bytes, "{received} of {bytes}");
+            assert!(
+                (1 << 20) < received && received <= bytes,
+                "{received} of {bytes}"
+            );
         } else {
             assert_eq!(received, bytes);
         }
@@ -616,8 +654,13 @@ async fn a_tunnel_that_nobody_has_lets_go_of_its_interface() {
 async fn a_closed_tunnel_opens_nothing() {
     let pair = Pair::new(SMALL);
     pair.client.close();
-    let connecting = pair.client.connect(CLIENT.parse().unwrap(), SERVER.parse().unwrap());
-    assert_eq!(connecting.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    let connecting = pair
+        .client
+        .connect(CLIENT.parse().unwrap(), SERVER.parse().unwrap());
+    assert_eq!(
+        connecting.await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
     assert_eq!(pair.client.0.count(), 0);
 }
 
@@ -636,7 +679,13 @@ async fn an_acknowledgment_that_opens_the_window_may_be_lost() {
     let until = Instant::now() + Duration::from_millis(500);
     pair.rule(
         |_| Fate::Passes,
-        move |_| if Instant::now() < until { Fate::Lost } else { Fate::Passes },
+        move |_| {
+            if Instant::now() < until {
+                Fate::Lost
+            } else {
+                Fate::Passes
+            }
+        },
     );
     let mut came = vec![0; data.len()];
     timeout(Duration::from_secs(10), server.read_exact(&mut came))
@@ -746,10 +795,15 @@ async fn what_is_taken_in_pieces_is_what_came() {
         let (mut came, mut largest) = (Vec::new(), 0);
         loop {
             let most = 100_000;
-            let size = poll_fn(|cx| server.poll_take(cx, most, &mut pieces)).await.unwrap();
+            let size = poll_fn(|cx| server.poll_take(cx, most, &mut pieces))
+                .await
+                .unwrap();
             assert_eq!(size, pieces.iter().map(Bytes::len).sum::<usize>());
             let last = pieces.back().map_or(0, Bytes::len);
-            assert!(size < most + last, "a piece was taken after there were enough");
+            assert!(
+                size < most + last,
+                "a piece was taken after there were enough"
+            );
             if size == 0 {
                 break;
             }
@@ -760,9 +814,17 @@ async fn what_is_taken_in_pieces_is_what_came() {
         }
         assert!(came == data);
         // A large segment stays in the buffer it was read into.
-        assert!(!kind.whole || largest > 60_000, "pieces of {largest} bytes at most");
+        assert!(
+            !kind.whole || largest > 60_000,
+            "pieces of {largest} bytes at most"
+        );
         // The end is the end for as long as it is asked for.
-        assert_eq!(poll_fn(|cx| server.poll_take(cx, 1, &mut pieces)).await.unwrap(), 0);
+        assert_eq!(
+            poll_fn(|cx| server.poll_take(cx, 1, &mut pieces))
+                .await
+                .unwrap(),
+            0
+        );
         drop(writer.await.unwrap());
     }
 }
@@ -810,7 +872,11 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!writer.is_finished());
         let most = 2 * kind.window as usize + 100_000;
-        assert!((1..=most).contains(&*held.lock().unwrap()), "{:?} are held", held);
+        assert!(
+            (1..=most).contains(&*held.lock().unwrap()),
+            "{:?} are held",
+            held
+        );
         let mut came = Vec::new();
         client.read_to_end(&mut came).await.unwrap();
         assert!(came == data);
@@ -823,16 +889,54 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
 #[tokio::test(start_paused = true)]
 async fn a_size_that_leaves_in_whole_segments() {
     for (kind, sizes) in [
-        (SMALL, [(1000, 1000), (1460, 1460), (4000, 2920), (131_072, 129_940)]),
+        (
+            SMALL,
+            [(1000, 1000), (1460, 1460), (4000, 2920), (131_072, 129_940)],
+        ),
         // 44 of 1460 bytes are the most that fit one large segment.
-        (SPLIT, [(1000, 1000), (4000, 2920), (65_536, 64_240), (131_072, 128_480)]),
-        (Kind { mtu: 65535, ..SMALL }, [(1000, 1000), (65_495, 65_495), (65_536, 65_495), (131_072, 130_990)]),
-        (Kind { mtu: 65535, ..SPLIT }, [(1000, 1000), (65_494, 65_494), (65_536, 65_495), (131_072, 130_990)]),
+        (
+            SPLIT,
+            [
+                (1000, 1000),
+                (4000, 2920),
+                (65_536, 64_240),
+                (131_072, 128_480),
+            ],
+        ),
+        (
+            Kind {
+                mtu: 65535,
+                ..SMALL
+            },
+            [
+                (1000, 1000),
+                (65_495, 65_495),
+                (65_536, 65_495),
+                (131_072, 130_990),
+            ],
+        ),
+        (
+            Kind {
+                mtu: 65535,
+                ..SPLIT
+            },
+            [
+                (1000, 1000),
+                (65_494, 65_494),
+                (65_536, 65_495),
+                (131_072, 130_990),
+            ],
+        ),
     ] {
         let mut pair = Pair::new(kind);
         let (_client, server) = pair.open().await;
         for (size, whole) in sizes {
-            assert_eq!(server.whole(size), whole, "{size} bytes at an MTU of {}", kind.mtu);
+            assert_eq!(
+                server.whole(size),
+                whole,
+                "{size} bytes at an MTU of {}",
+                kind.mtu
+            );
         }
     }
 }
@@ -864,7 +968,10 @@ async fn nobody_waits_for_a_segment_to_be_written() {
 async fn who_reads_has_a_turn_before_all_is_taken() {
     // One thread, on which the packets are read and so is the connection, in
     // tasks of their own.
-    let kind = Kind { window: 2 << 20, ..WHOLE };
+    let kind = Kind {
+        window: 2 << 20,
+        ..WHOLE
+    };
     let mut pair = Pair::new(kind);
     let (mut client, server) = pair.open().await;
     let writer = tokio::spawn(async move {
@@ -875,7 +982,9 @@ async fn who_reads_has_a_turn_before_all_is_taken() {
         let (mut came, mut most) = (0, 0);
         let mut pieces = VecDeque::new();
         while came < 32 << 20 {
-            let size = poll_fn(|cx| server.poll_take(cx, usize::MAX, &mut pieces)).await.unwrap();
+            let size = poll_fn(|cx| server.poll_take(cx, usize::MAX, &mut pieces))
+                .await
+                .unwrap();
             pieces.clear();
             most = most.max(size);
             came += size;
@@ -891,7 +1000,8 @@ async fn who_reads_has_a_turn_before_all_is_taken() {
 fn flags(way: &Arc<Mutex<Way>>) -> Vec<u8> {
     let way = way.lock().unwrap();
     let packets = way.seen.iter();
-    let segments = packets.map(|packet| packet[Packet::parse(packet).unwrap().payload().start + 13]);
+    let segments =
+        packets.map(|packet| packet[Packet::parse(packet).unwrap().payload().start + 13]);
     segments.collect()
 }
 
@@ -911,7 +1021,11 @@ async fn an_end_is_said_once_and_answered() {
         assert_eq!(pair.connections(), 0);
         for way in [&pair.up, &pair.down] {
             let flags = flags(way);
-            assert_eq!(flags.iter().filter(|flags| *flags & 1 != 0).count(), 1, "one end");
+            assert_eq!(
+                flags.iter().filter(|flags| *flags & 1 != 0).count(),
+                1,
+                "one end"
+            );
             assert!(flags.iter().all(|flags| flags & 4 == 0), "no reset");
         }
     }
@@ -943,7 +1057,13 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
         whole
     };
     give(&pair.server, &segment(1000, 0, 2, &[]));
-    let answer = pair.down.lock().unwrap().seen.pop().expect("an answer to the SYN");
+    let answer = pair
+        .down
+        .lock()
+        .unwrap()
+        .seen
+        .pop()
+        .expect("an answer to the SYN");
     let tcp = Packet::parse(&answer).unwrap().payload().start;
     let ack = packet::u32_at(&answer, tcp + 4).wrapping_add(1);
     give(&pair.server, &segment(1001, ack, 16, &[]));
@@ -955,7 +1075,9 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
         .collect();
     let (tunnel, connection) = (pair.server.clone(), Arc::downgrade(&server.0));
     pair.down.lock().unwrap().full = Some(Box::new(move || {
-        assert!(connection.upgrade().is_none_or(|connection| connection.free()));
+        assert!(connection
+            .upgrade()
+            .is_none_or(|connection| connection.free()));
         for one in late.drain(..) {
             give(&tunnel, &one);
         }
@@ -967,14 +1089,26 @@ async fn a_side_that_counts_acknowledgments_has_one_for_every_segment() {
         way.full = None;
         let seen = std::mem::take(&mut way.seen);
         assert_eq!(seen[0].len(), tcp + 20 + 9);
-        seen[1..].iter().map(|packet| packet::u32_at(packet, tcp + 8)).collect()
+        seen[1..]
+            .iter()
+            .map(|packet| packet::u32_at(packet, tcp + 8))
+            .collect()
     };
     assert_eq!(said, [1001; 4], "the same acknowledgment for each");
     give(&pair.server, &segment(1001, ack, 16, &[0; 100]));
     let mut came = [9; 500];
     server.read_exact(&mut came).await.unwrap();
-    assert!(came.chunks(100).zip(0..).all(|(part, number)| part == [number; 100]));
-    let last = pair.down.lock().unwrap().seen.pop().expect("all of it is acknowledged");
+    assert!(came
+        .chunks(100)
+        .zip(0..)
+        .all(|(part, number)| part == [number; 100]));
+    let last = pair
+        .down
+        .lock()
+        .unwrap()
+        .seen
+        .pop()
+        .expect("all of it is acknowledged");
     assert_eq!(packet::u32_at(&last, tcp + 8), 1501);
 }
 
@@ -1087,7 +1221,10 @@ async fn datagrams_of_all_sizes() {
         assert!(pair.client.send_datagram(one, other, &[0; 65535]).is_err());
     }
     let pair = Pair::new(SMALL);
-    let (v4, v6) = ("10.0.0.2:1".parse().unwrap(), "[fd00::2]:1".parse().unwrap());
+    let (v4, v6) = (
+        "10.0.0.2:1".parse().unwrap(),
+        "[fd00::2]:1".parse().unwrap(),
+    );
     assert!(pair.client.send_datagram(v4, v6, b"").is_err());
 }
 
@@ -1110,7 +1247,11 @@ async fn a_ping_is_answered() {
         let mut message = vec![asks, 0, 0, 0, 1, 2, 3, 4];
         message.extend_from_slice(&[9; 56]);
         let header = packet::IpHeader::new(protocol, one, other);
-        let pseudo = if one.is_ipv4() { 0 } else { header.pseudo(message.len()) };
+        let pseudo = if one.is_ipv4() {
+            0
+        } else {
+            header.pseudo(message.len())
+        };
         let check = checksum(sum(&message, pseudo));
         message[2..4].copy_from_slice(&check.to_ne_bytes());
         let mut whole = vec![0; header.size()];
@@ -1194,7 +1335,11 @@ async fn nothing_that_comes_breaks_it() {
         let mut packet = seen[dice.next() as usize % seen.len()].clone();
         for _ in 0..1 + dice.next() % 6 {
             // Mostly in the headers.
-            let size = if dice.one_in(4) { packet.len() } else { packet.len().min(60) };
+            let size = if dice.one_in(4) {
+                packet.len()
+            } else {
+                packet.len().min(60)
+            };
             let at = dice.next() as usize % size;
             packet[at] = dice.next() as u8;
         }
@@ -1230,7 +1375,10 @@ async fn a_port_is_opened_again_soon_after() {
     let answer = pair.down.lock().unwrap().seen.pop().unwrap();
     let ip = Packet::parse(&answer).unwrap().payload().start;
     assert_eq!(answer[ip + 13], 0x12, "a SYN is answered");
-    assert_eq!(packet::u32_at(&answer, ip + 8), packet::u32_at(&syn, tcp + 4).wrapping_add(1));
+    assert_eq!(
+        packet::u32_at(&answer, ip + 8),
+        packet::u32_at(&syn, tcp + 4).wrapping_add(1)
+    );
     drop(client);
 }
 
@@ -1246,7 +1394,11 @@ fn a_sum_is_that_of_the_words() {
         while total >> 16 != 0 {
             total = (total >> 16) + (total & 0xffff);
         }
-        assert_eq!(checksum(sum(&bytes, 0)).to_ne_bytes(), (!(total as u16)).to_be_bytes(), "{size}");
+        assert_eq!(
+            checksum(sum(&bytes, 0)).to_ne_bytes(),
+            (!(total as u16)).to_be_bytes(),
+            "{size}"
+        );
     }
 }
 
@@ -1259,10 +1411,16 @@ fn what_is_not_a_packet() {
         &[0x65; 39],
         &[0x05; 60],
         // Its header is shorter than one can be, or longer than it is.
-        &[0x44, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
-        &[0x46, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+        &[
+            0x44, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        ],
+        &[
+            0x46, 0, 0, 20, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        ],
         // It says that it is longer than what came.
-        &[0x45, 0, 0, 21, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2],
+        &[
+            0x45, 0, 0, 21, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        ],
     ] {
         assert_eq!(Packet::parse(bytes), None, "{bytes:?}");
     }

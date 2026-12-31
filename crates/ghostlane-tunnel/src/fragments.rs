@@ -46,13 +46,24 @@ impl Reassembly {
         now: Duration,
     ) -> Option<BytesMut> {
         let (mut start, mut end) = (fragment.offset, fragment.offset + bytes.len());
-        let most = usize::from(u16::MAX) - if packet.source.is_ipv4() { IPV4_HEADER } else { 0 };
+        let most = usize::from(u16::MAX)
+            - if packet.source.is_ipv4() {
+                IPV4_HEADER
+            } else {
+                0
+            };
         if bytes.is_empty() || end > most || fragment.more && !bytes.len().is_multiple_of(8) {
             return None;
         }
-        let key = (packet.source, packet.destination, packet.protocol, fragment.id);
+        let key = (
+            packet.source,
+            packet.destination,
+            packet.protocol,
+            fragment.id,
+        );
         // What is left of a packet whose other fragments were lost.
-        self.packets.retain(|_, parts| now.saturating_sub(parts.since) <= WAIT);
+        self.packets
+            .retain(|_, parts| now.saturating_sub(parts.since) <= WAIT);
         if !self.packets.contains_key(&key) && self.packets.len() >= MOST {
             // The one that is waited for the longest makes room.
             let longest = self.packets.iter().min_by_key(|(_, parts)| parts.since);
@@ -66,11 +77,18 @@ impl Reassembly {
             size: None,
             since: now,
         });
-        if parts.have.iter().any(|&(from, to)| start >= from && end <= to) {
+        if parts
+            .have
+            .iter()
+            .any(|&(from, to)| start >= from && end <= to)
+        {
             return None; // Came already.
         }
         // Fragments of one packet do not overlap, nor lie past its end.
-        let odd = parts.have.iter().any(|&(from, to)| start < to && from < end)
+        let odd = parts
+            .have
+            .iter()
+            .any(|&(from, to)| start < to && from < end)
             || parts.size.is_some_and(|size| end > size)
             || !fragment.more && parts.data.len() > end;
         if odd {

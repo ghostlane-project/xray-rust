@@ -248,16 +248,14 @@ async fn keep(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
             Failure::new(FailureCode::Internal, why)
         })
         .and_then(|stop| Ok((stop, Interface::load(path)?.make()?)));
-    let (mut stop, made) = match started {
+    let (mut stop, _made) = match started {
         Ok(started) => started,
         Err(failure) => return (EndReason::Failed, Some(failure)),
     };
     events.emit(&Event::Ready {
         inbounds: Vec::new(),
     });
-    let reason = stop.asked().await;
-    drop(made);
-    (reason, None)
+    (stop.asked().await, None)
 }
 
 /// One session, from its file to its end: why it ended, and the failure when
