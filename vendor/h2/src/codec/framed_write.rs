@@ -178,7 +178,16 @@ where
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         let due = self.encoder.buf.get_ref().len();
         let flushed = self.flush_buffered(cx);
-        self.encoder.gathered(due, flushed.is_pending());
+        match flushed {
+            Poll::Pending => {
+                if let Some(gather) = &mut self.encoder.gather {
+                    gather.waited = true;
+                }
+            }
+            Poll::Ready(Ok(())) => self.encoder.gathered(due),
+            // What was not written is still in the buffer.
+            Poll::Ready(Err(_)) => {}
+        }
         flushed
     }
 
@@ -382,14 +391,10 @@ impl<B> Encoder<B> {
 
     /// xray-rust: settles what the next write may take, from how the last one
     /// went: `due` bytes were buffered for it.
-    fn gathered(&mut self, due: usize, waits: bool) {
+    fn gathered(&mut self, due: usize) {
         let Some(gather) = &mut self.gather else {
             return;
         };
-        if waits {
-            gather.waited = true;
-            return;
-        }
         match due {
             0 => {}
             1..=FULL_FRAME => gather.small += 1,
@@ -448,7 +453,7 @@ impl<T, B> FramedWrite<T, B> {
             small: 0,
         });
         self.encoder.min_buffer_capacity = FULL_FRAME;
-        self.encoder.gathered(0, false);
+        self.encoder.gathered(0);
     }
 
     /// xray-rust: caps the HPACK encoder's dynamic table at `val` bytes.
@@ -516,11 +521,12 @@ mod tests {
 
     const FRAME: usize = frame::DEFAULT_MAX_FRAME_SIZE as usize;
 
-    /// Takes every write whole and keeps it, or makes it wait.
+    /// Takes every write whole and keeps it, or makes it wait, or is gone.
     #[derive(Debug, Default)]
     struct Carrier {
         writes: Vec<Vec<u8>>,
         waits: bool,
+        gone: bool,
     }
 
     impl AsyncWrite for Carrier {
@@ -537,6 +543,9 @@ mod tests {
             _: &mut Context<'_>,
             inputs: &[IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
+            if self.gone {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
             if self.waits {
                 return Poll::Pending;
             }
@@ -654,6 +663,21 @@ mod tests {
             writer.encoder.buf.get_ref().capacity(),
             FULL_FRAME + OTHER_FRAMES
         );
+    }
+
+    #[test]
+    fn a_carrier_that_is_gone_is_an_error_and_what_it_did_not_take_stays() {
+        let mut writer = writer(8);
+        let cx = &mut Context::from_waker(Waker::noop());
+        writer.buffer(data(FRAME, 1).remove(0)).unwrap();
+        writer.inner.gone = true;
+        for _ in 0..2 {
+            let Poll::Ready(Err(error)) = writer.poll_ready(cx) else {
+                panic!("the carrier is gone");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.encoder.buf.get_ref().len(), FULL_FRAME);
+        }
     }
 
     #[test]

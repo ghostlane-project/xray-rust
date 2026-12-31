@@ -1051,13 +1051,22 @@
              // Try flushing
              ready!(self.flush(cx))?;
  
-@@ -136,6 +176,13 @@
+@@ -136,6 +176,22 @@
  
      /// Flush buffered data to the wire
      pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
 +        let due = self.encoder.buf.get_ref().len();
 +        let flushed = self.flush_buffered(cx);
-+        self.encoder.gathered(due, flushed.is_pending());
++        match flushed {
++            Poll::Pending => {
++                if let Some(gather) = &mut self.encoder.gather {
++                    gather.waited = true;
++                }
++            }
++            Poll::Ready(Ok(())) => self.encoder.gathered(due),
++            // What was not written is still in the buffer.
++            Poll::Ready(Err(_)) => {}
++        }
 +        flushed
 +    }
 +
@@ -1065,7 +1074,7 @@
          let span = tracing::trace_span!("FramedWrite::flush");
          let _e = span.enter();
  
-@@ -237,7 +284,11 @@
+@@ -237,7 +293,11 @@
                      return Err(PayloadTooBig);
                  }
  
@@ -1078,7 +1087,7 @@
                      let head = v.head();
  
                      // Encode the frame head to the buffer
-@@ -307,9 +358,13 @@
+@@ -307,9 +367,13 @@
      }
  
      fn has_capacity(&self) -> bool {
@@ -1094,21 +1103,17 @@
      }
  
      fn is_empty(&self) -> bool {
-@@ -324,6 +379,40 @@
+@@ -324,6 +388,36 @@
      fn max_frame_size(&self) -> usize {
          self.max_frame_size as usize
      }
 +
 +    /// xray-rust: settles what the next write may take, from how the last one
 +    /// went: `due` bytes were buffered for it.
-+    fn gathered(&mut self, due: usize, waits: bool) {
++    fn gathered(&mut self, due: usize) {
 +        let Some(gather) = &mut self.gather else {
 +            return;
 +        };
-+        if waits {
-+            gather.waited = true;
-+            return;
-+        }
 +        match due {
 +            0 => {}
 +            1..=FULL_FRAME => gather.small += 1,
@@ -1135,7 +1140,7 @@
  }
  
  impl<T, B> FramedWrite<T, B> {
-@@ -343,6 +432,45 @@
+@@ -343,6 +437,45 @@
          self.encoder.hpack.update_max_size(val);
      }
  
@@ -1155,7 +1160,7 @@
 +            small: 0,
 +        });
 +        self.encoder.min_buffer_capacity = FULL_FRAME;
-+        self.encoder.gathered(0, false);
++        self.encoder.gathered(0);
 +    }
 +
 +    /// xray-rust: caps the HPACK encoder's dynamic table at `val` bytes.
@@ -1181,7 +1186,7 @@
      /// Retrieve the last data frame that has been sent
      pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
          self.encoder.last_data_frame.take()
-@@ -376,3 +504,185 @@
+@@ -376,3 +509,204 @@
          }
      }
  }
@@ -1197,11 +1202,12 @@
 +
 +    const FRAME: usize = frame::DEFAULT_MAX_FRAME_SIZE as usize;
 +
-+    /// Takes every write whole and keeps it, or makes it wait.
++    /// Takes every write whole and keeps it, or makes it wait, or is gone.
 +    #[derive(Debug, Default)]
 +    struct Carrier {
 +        writes: Vec<Vec<u8>>,
 +        waits: bool,
++        gone: bool,
 +    }
 +
 +    impl AsyncWrite for Carrier {
@@ -1218,6 +1224,9 @@
 +            _: &mut Context<'_>,
 +            inputs: &[IoSlice<'_>],
 +        ) -> Poll<io::Result<usize>> {
++            if self.gone {
++                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++            }
 +            if self.waits {
 +                return Poll::Pending;
 +            }
@@ -1335,6 +1344,21 @@
 +            writer.encoder.buf.get_ref().capacity(),
 +            FULL_FRAME + OTHER_FRAMES
 +        );
++    }
++
++    #[test]
++    fn a_carrier_that_is_gone_is_an_error_and_what_it_did_not_take_stays() {
++        let mut writer = writer(8);
++        let cx = &mut Context::from_waker(Waker::noop());
++        writer.buffer(data(FRAME, 1).remove(0)).unwrap();
++        writer.inner.gone = true;
++        for _ in 0..2 {
++            let Poll::Ready(Err(error)) = writer.poll_ready(cx) else {
++                panic!("the carrier is gone");
++            };
++            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++            assert_eq!(writer.encoder.buf.get_ref().len(), FULL_FRAME);
++        }
 +    }
 +
 +    #[test]
