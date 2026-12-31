@@ -151,9 +151,7 @@ fn open(
     mtu: usize,
 ) -> std::io::Result<(Tunnel, Arrivals)> {
     use ghostlane_tunnel::device::{Descriptor, Framing};
-    use ghostlane_tunnel::Options;
     use std::os::fd::{FromRawFd, OwnedFd};
-    use xray_transport::{memory_class, MemoryClass};
 
     // SAFETY: a call on plain numbers, which refuses one that is no open
     // descriptor.
@@ -167,12 +165,9 @@ fn open(
         XrayTunFdPacketFormat::RawIp => Framing::None,
         XrayTunFdPacketFormat::DarwinUtun => Framing::Family,
     };
-    let options = match memory_class() {
-        MemoryClass::Constrained => Options::phone(mtu),
-        MemoryClass::Standard => Options::new(mtu),
-    };
     let _context = runtime.enter();
     let device = Descriptor::new(own, framing, mtu)?;
+    let options = xray_core_rs::tunnel_options(mtu);
     Ok(Tunnel::new(Box::new(device), &options))
 }
 

@@ -12,9 +12,9 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::{pin, Pin};
 
-use ghostlane_tunnel::Stream;
+use ghostlane_tunnel::{Options, Stream};
 use xray_transport::memory_budget::ByteBudget;
-use xray_transport::BoxedTransportStream;
+use xray_transport::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::relay_buffer::{RelayBuffer, PROCESS_POOL};
 use super::shared::{Delivered, ReadSide, SharedStream, WriteSide};
@@ -22,6 +22,21 @@ use super::{
     copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts, TURN,
 };
 use crate::connection::ConnectionTraffic;
+
+/// What a tunnel of this process is held to, for an interface of this MTU:
+/// to less where the system ends a program that holds much memory
+/// ([`MemoryClass`]).
+#[must_use]
+pub fn tunnel_options(mtu: usize) -> Options {
+    options_of(memory_class(), mtu)
+}
+
+fn options_of(class: MemoryClass, mtu: usize) -> Options {
+    match class {
+        MemoryClass::Constrained => Options::phone(mtu),
+        MemoryClass::Standard => Options::new(mtu),
+    }
+}
 
 /// [`copy_bidirectional_with_idle_timeout_and_traffic`] for a client behind
 /// the tunnel.
@@ -207,12 +222,22 @@ mod tests {
     use std::time::Duration;
 
     use ghostlane_tunnel::device::memory;
-    use ghostlane_tunnel::{Options, Tunnel};
+    use ghostlane_tunnel::Tunnel;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinSet;
 
     use super::*;
+
+    #[test]
+    fn a_tunnel_is_held_to_less_where_memory_is_short() {
+        let host = options_of(MemoryClass::Standard, 9000);
+        let phone = options_of(MemoryClass::Constrained, 9000);
+        assert_eq!((host.mtu, phone.mtu), (9000, 9000));
+        assert!(phone.unread * 4 <= host.unread, "{phone:?}");
+        assert!(phone.window < host.window, "{phone:?}");
+        assert!(phone.connections < host.connections, "{phone:?}");
+    }
 
     /// A connection of a program, from its end to the one here.
     async fn connection(segments: bool) -> (Stream, Stream, JoinSet<io::Result<()>>) {

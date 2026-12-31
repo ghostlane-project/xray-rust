@@ -21,6 +21,7 @@ mod tunnel;
 pub(crate) use splice::copy_bidirectional_with_splice;
 pub(crate) use split_relay::copy_split_with_idle_timeout;
 pub(crate) use tunnel::copy_bidirectional_with_tunnel;
+pub use tunnel::tunnel_options;
 
 pub(crate) fn release_kept_buffers() -> usize {
     relay_buffer::relieve()
