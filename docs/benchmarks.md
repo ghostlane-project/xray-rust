@@ -219,95 +219,52 @@ Do not commit to the repository while a `compare` runs: each run records the
 workspace revision and state, and a summary refuses runs whose provenance
 differs ("cannot summarize mixed benchmark provenance").
 
-## WireGuard, AmneziaWG and MASQUE beside other clients, 2026-12-31
+## WireGuard, AmneziaWG and MASQUE, 2026-12-31
 
-Each client is a SOCKS proxy with one outbound, alone on one hardware thread
-of an x86-64 Linux host with eight that did other work (load 1 to 4). The
-servers stand in a network namespace behind a veth pair: Linux's own WireGuard,
-which sends one datagram after another, amneziawg-go v3.1.20261221 with what
-3x-ui gives a new server, which sends many in one call, and Xray-core 26.12.22
-for MASQUE. What goes through is TLS 1.3. Two tries of two seconds for each
-load, one client after the other; the figures are the means. CPU is the
-client's, user plus kernel, in seconds for each gigabyte. The page, of which
-both tries are given, is 64 KiB over a connection of its own, beside the eight
-downloads. Memory is the anonymous memory of the process, with 500 open
-connections and at most under the eight downloads.
+The core is a SOCKS proxy with one outbound, alone on one hardware thread of
+an x86-64 Linux host with eight that did other work (load 1 to 4). The servers
+stand in a network namespace behind a veth pair: Linux's own WireGuard, which
+sends one datagram after another, amneziawg-go v3.1.20261221 with what 3x-ui
+gives a new server, which sends many in one call, and Xray-core 26.12.22 for
+MASQUE. What goes through is TLS 1.3. Two tries of two seconds for each load;
+the figures are the means. CPU is the core's, user plus kernel, in seconds for
+each gigabyte. The page, of which both tries are given, is 64 KiB over a
+connection of its own, beside the eight downloads. Memory is the anonymous
+memory of the process, with 500 open connections and at most under the eight
+downloads.
 
-| | | Download, Gbit/s | CPU s/GB | Upload, Gbit/s | CPU s/GB | Eight downloads, Gbit/s | CPU s/GB | Page, ms | 500 open, MiB | At most, MiB |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| WireGuard | This core | 1.96 | 1.7 | 3.67 | 1.3 | 1.75 | 2.2 | 51 and 55 | 5.0 | 4.7 |
-|  | sing-box 1.14.12 | 1.10 | 4.9 | 0.48 | 14.3 | 1.04 | 5.4 | 204 and 268 | 36 | 102 |
-|  | Xray-core 26.12.22 | 0.81 | 6.7 | 1.07 | 5.5 | 0.79 | 6.8 | 1085 and 4519 | 23 | 50 |
-|  | mihomo 1.19.36 | 1.13 | 5.0 | 1.19 | 4.9 | 1.14 | 5.0 | 325 and 338 | 28 | 194 |
-| AmneziaWG 3.1 | This core | 5.74 | 1.4 | 5.28 | 1.5 | 5.22 | 1.5 | 41 and 41 | 5.0 | 7.2 |
-|  | mihomo 1.19.36 | 1.35 | 5.9 | 0.99 | 8.0 | 1.28 | 6.2 | 236 and 333 | 31 | 237 |
-| MASQUE | This core | 1.08 | 6.3 | 1.04 | 4.1 | 0.93 | 7.6 | 25 and 25 | 5.1 | 5.7 |
-|  | Xray-core 26.12.22 | 0.14 | 11.1 | 0.52 | 10.1 | 0.58 | 10.7 | 10 and 2413 | 24 | 25 |
+| | Download, Gbit/s | CPU s/GB | Upload, Gbit/s | CPU s/GB | Eight downloads, Gbit/s | CPU s/GB | Page, ms | 500 open, MiB | At most, MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| WireGuard | 1.96 | 1.7 | 3.67 | 1.3 | 1.75 | 2.2 | 51 and 55 | 5.0 | 4.7 |
+| AmneziaWG 3.1 | 5.74 | 1.4 | 5.28 | 1.5 | 5.22 | 1.5 | 41 and 41 | 5.0 | 7.2 |
+| MASQUE | 1.08 | 6.3 | 1.04 | 4.1 | 0.93 | 7.6 | 25 and 25 | 5.1 | 5.7 |
 
-The host's other work moves all of them together: half an hour earlier the
-same programs gave 2.63 Gbit/s at 2.6 s/GB for this core's WireGuard download
-and 1.34 at 5.7 for the next one's.
+The host's other work moves the figures: half an hour earlier the same program
+gave 2.63 Gbit/s at 2.6 s/GB for the WireGuard download.
 
-Of this core's processor time in one WireGuard download a third is the
-kernel's work for the datagrams that arrive, before anybody reads them, and
-29 % the calls that read them. Both shrink when datagrams come many together,
-as a network card with receive offload hands them over and as amneziawg-go's
-arrive here. The cipher takes a quarter, writing to the application 13 % and
-the core's TCP/IP stack about 5 %.
+Of the core's processor time in one WireGuard download a third is the kernel's
+work for the datagrams that arrive, before anybody reads them, and 29 % the
+calls that read them. Both shrink when datagrams come many together, as a
+network card with receive offload hands them over and as amneziawg-go's arrive
+here. The cipher takes a quarter, writing to the application 13 % and the
+core's TCP/IP stack about 5 %.
 
-## WireGuard on loopback against amneziawg-go, 2026-12-31
+Before it had that stack and handed the system many messages at a time, at
+commit `8d3ae442`, the core moved 0.92 and 0.99 Gbit/s down and 1.20 up, twice,
+through a plain WireGuard outbound at 13.2 and 11.5 s/GB
+(`scripts/interop/awg-peer/speed.sh`: amneziawg-go over its userspace netstack
+on loopback, MTU 1420, one TCP flow, two runs of 5 s on the same host, load 4
+to 7).
 
-Commit `8d3ae442`, before the core had a TCP stack of its own and handed the
-system many messages at a time.
-
-`scripts/interop/awg-peer/speed.sh`: this core, Xray-core 26.12.22 and
-sing-box 1.14.12, each a SOCKS proxy with a plain WireGuard outbound, against
-amneziawg-go v3.1.20261221 over its userspace netstack, MTU 1420, one TCP
-flow, two runs of 5 s. One x86-64 Linux host with 8 cores that was doing other
-work (load 4 to 7), so the figures compare the engines and are not what a
-device reaches. CPU is seconds per gigabyte moved, user plus kernel.
-
-| | Download, Gbit/s | CPU s/GB | Upload, Gbit/s | CPU s/GB |
-| --- | --- | --- | --- | --- |
-| This core | 0.92, 0.99 | 5.5 + 7.7 | 1.20, 1.20 | 3.4 + 8.1 |
-| Xray-core | 0.71, 0.80 | 5.9 + 10.2 | 1.18, 1.18 | 5.7 + 9.9 |
-| sing-box | 0.92, 0.98 | 10.3 + 8.7 | 0.96, 0.94 | 12.6 + 9.9 |
-
-The peer spent 20 to 24 s/GB sending and 17 to 20 receiving: it is what
-limits all three here.
-
-AmneziaWG's parameters cost nothing that these runs can tell apart. The
-outbound driven directly (`cargo test --release -p xray-wireguard --test
-amnezia_interop speed -- --ignored --nocapture`) with padding on all four
-messages, ranges of types, junk and signatures moved 0.97 and 0.89 Gbit/s down
-and 1.07 and 1.06 up; plain WireGuard 0.95 and 0.97 down, 1.07 and 1.11 up.
-
-## AmneziaWG against mihomo, 2026-12-31
-
-The same commit, script, host and peer, with mihomo 1.19.36 as the other client, one
-TCP flow, 5 s a run, load 3 to 8. 2.0 is padding on the first three messages,
-ranges of types and junk (s4 is 0: with 16 mihomo read nothing from this peer).
-3.1 is what AmneziaVPN gives a new server: 72 bytes of padding on every
-message, a header protection key, random trailers, cookies off and ranged
-timers. Gbit/s is the mean of the runs, CPU the mean proxy seconds per
-gigabyte, user plus kernel. Figures of one line are from alternating runs and
-compare the two; the load differed between lines.
-
-| | Runs | This core, Gbit/s | CPU s/GB | mihomo, Gbit/s | CPU s/GB |
-| --- | --- | --- | --- | --- | --- |
-| Plain, download | 2 | 1.04 | 12.6 | 0.81 | 17.4 |
-| Plain, upload | 2 | 1.26 | 11.0 | 1.04 | 16.6 |
-| 2.0, download | 2 | 0.91 | 12.0 | 0.70 | 15.9 |
-| 2.0, upload | 4 | 0.96 | 11.6 | 0.76 | 15.3 |
-| 3.1, download | 2 | 0.95 | 13.5 | 0.71 | 18.2 |
-| 3.1, upload | 6 | 1.04 | 12.4 | 0.92 | 15.6 |
-
-mihomo's 3.1 upload varied most, 0.77 to 1.12 Gbit/s.
-
-The header protection of one transport message, a ChaCha20 cipher keyed and
-16 bytes of it applied, took 203 ns on this host (`cargo test --release -p
-xray-wireguard --lib cost_of -- --ignored --nocapture`), about 0.15 CPU seconds
-for each gigabyte.
+AmneziaWG's parameters cost nothing that such runs can tell apart. The outbound
+driven directly (`cargo test --release -p xray-wireguard --test amnezia_interop
+speed -- --ignored --nocapture`) with padding on all four messages, ranges of
+types, junk and signatures moved 0.97 and 0.89 Gbit/s down and 1.07 and 1.06
+up; plain WireGuard 0.95 and 0.97 down, 1.07 and 1.11 up. The header protection
+of 3.1 for one transport message, a ChaCha20 cipher keyed and 16 bytes of it
+applied, took 203 ns on this host (`cargo test --release -p xray-wireguard
+--lib cost_of -- --ignored --nocapture`), about 0.15 CPU seconds for each
+gigabyte.
 
 ## Android device protocol comparison, 2026-11-01
 

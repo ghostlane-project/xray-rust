@@ -5,7 +5,7 @@
   Linux host with one processor thread for the client, a download went from
   0.95 to 2 Gbit/s and more and an upload from 1.2 to 3.7, for a fifth of the
   processor time a gigabyte or less
-  ([figures](docs/benchmarks.md#wireguard-amneziawg-and-masque-beside-other-clients-2026-12-31)).
+  ([figures](docs/benchmarks.md#wireguard-amneziawg-and-masque-2026-12-31)).
   The messages themselves, their order and their timers are as before.
 - [`xray-gotatun` 0.9.102](docs/vendored-forks.md) seals and opens messages in
   a buffer of the caller's.
