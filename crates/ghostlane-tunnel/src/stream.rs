@@ -48,6 +48,15 @@ impl Stream {
         self.0.poll_take(cx, most, pieces)
     }
 
+    /// Waits until something has come, and says how much that is: none is the
+    /// end.
+    ///
+    /// # Errors
+    /// When the connection is gone and all that had come is taken.
+    pub fn poll_come(&self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.0.poll_come(cx)
+    }
+
     /// Waits until the other side takes more than what was sent.
     ///
     /// # Errors

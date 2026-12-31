@@ -1212,6 +1212,18 @@ impl Connection {
         })
     }
 
+    pub(crate) fn poll_come(&self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        let mut state = self.lock();
+        if state.received.len > 0 || state.rcv_fin {
+            return Poll::Ready(Ok(state.received.len));
+        }
+        if let Some(gone) = state.gone {
+            return Poll::Ready(Err(gone.into()));
+        }
+        keep(&mut state.reader, cx);
+        Poll::Pending
+    }
+
     /// Has `take` take of what has come. Answers how much it took: nothing is
     /// the end.
     fn poll_received(
@@ -1231,6 +1243,15 @@ impl Connection {
                 state.read = 0;
             }
             // They may also have stopped at the window they were told.
+            let little = crate::lab_knob!("GL_UPACK", 0) as u32 * 1024;
+            if little > 0
+                && state.window == self.window
+                && past(state.rcv_acked, state.rcv_nxt) < little
+                && state.told() >= self.stack.share(state.window) / 2
+            {
+                self.arm(&mut state);
+                return Poll::Ready(Ok(taken));
+            }
             if state.gone.is_none()
                 && (state.rcv_acked != state.rcv_nxt
                     || state.told() < self.stack.share(state.window) / 2)

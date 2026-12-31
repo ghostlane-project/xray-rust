@@ -307,6 +307,24 @@ pub(crate) struct ServerSocket {
 
 impl From<TcpStream> for ServerSocket {
     fn from(socket: TcpStream) -> Self {
+        let most = crate::lab_knob!("GL_SNDBUF", 0);
+        if most > 0 {
+            let _ = socket2::SockRef::from(&socket).set_send_buffer_size(most * 1024);
+        }
+        let unsent = crate::lab_knob!("GL_NOTSENT", 0);
+        if unsent > 0 {
+            let value = (unsent * 1024) as libc::c_int;
+            // SAFETY: the descriptor is open, and the option is an int.
+            unsafe {
+                libc::setsockopt(
+                    std::os::fd::AsRawFd::as_raw_fd(&socket),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    (&raw const value).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
         Self {
             socket,
             reads: BulkReads::default(),

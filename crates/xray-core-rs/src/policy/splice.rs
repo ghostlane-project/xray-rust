@@ -99,7 +99,10 @@ pub(crate) fn copy_bidirectional_with_splice<'a>(
     traffic: &'a ConnectionTraffic,
 ) -> impl Future<Output = io::Result<(u64, u64)>> + 'a {
     let (mut inbound_read, mut inbound_write) = inbound.split();
-    let upload_size = outbound.whole_write(buffer_size);
+    let upload_size = match xray_transport::lab_knob!("GL_UPLOAD", 0) {
+        0 => outbound.whole_write(buffer_size),
+        size => size,
+    };
     let outbound = SharedStream::new(outbound);
     async move {
         let activity = RelayActivity::default();

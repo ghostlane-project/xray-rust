@@ -152,8 +152,32 @@ fn copy_upload<'a, 's>(
             return Ok(delivered.total);
         }
         let mut pieces = std::collections::VecDeque::new();
+        let size = size.max(xray_transport::lab_knob!("GL_UPSIZE", 0) as usize * 1024);
         loop {
-            let len = poll_fn(|cx| client.poll_take(cx, size, &mut pieces)).await?;
+            let waits = xray_transport::lab_knob!("GL_UPWAIT", 0);
+            for _ in 0..waits {
+                let come = poll_fn(|cx| client.poll_come(cx)).await?;
+                if !(16 * 1024..xray_transport::lab_knob!("GL_UPLEAST", 128) as usize * 1024).contains(&come) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let mut len = poll_fn(|cx| client.poll_take(cx, size, &mut pieces)).await?;
+            let mut turns = xray_transport::lab_knob!("GL_UPTURNS", 0);
+            let least = xray_transport::lab_knob!("GL_UPLEAST", 128) as usize * 1024;
+            // Little after much: more is on its way.
+            while turns > 0 && len > 16 * 1024 && len < least {
+                turns -= 1;
+                tokio::task::yield_now().await;
+                let more = poll_fn(|cx| {
+                    std::task::Poll::Ready(match client.poll_take(cx, size - len, &mut pieces) {
+                        std::task::Poll::Ready(more) => more,
+                        std::task::Poll::Pending => Ok(0),
+                    })
+                })
+                .await?;
+                len += more;
+            }
             if len == 0 {
                 writer.shutdown().await?;
                 return Ok(delivered.total);
