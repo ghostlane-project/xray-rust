@@ -86,6 +86,9 @@ struct Bulk {
     graced: bool,
     /// Lab: whether the mark is the whole window.
     shut: bool,
+    /// Lab: the socket is read by the clock, and what it gave since it was last found empty.
+    polled: bool,
+    since_empty: usize,
 }
 
 /// Lab: a wait of some microseconds.
@@ -173,7 +176,66 @@ impl BulkReads {
     }
 }
 
+/// Lab: reads what the socket holds, whatever the runtime knows of it.
+fn read_now(socket: &TcpStream, output: &mut ReadBuf<'_>) -> io::Result<usize> {
+    // SAFETY: lab only; the kernel writes what it says it wrote.
+    unsafe {
+        let room = output.unfilled_mut();
+        let read = libc::recv(socket.as_raw_fd(), room.as_mut_ptr().cast(), room.len(), libc::MSG_DONTWAIT);
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        output.assume_init(read as usize);
+        output.advance(read as usize);
+        Ok(read as usize)
+    }
+}
+
 impl BulkReads {
+    /// Lab: a read by the clock. `None` is for the caller to read as ever.
+    fn polled(&mut self, socket: &TcpStream, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Option<Poll<io::Result<()>>> {
+        let bulk = self.bulk.as_mut()?;
+        if !bulk.polled || output.remaining() == 0 {
+            return None;
+        }
+        if bulk.pausing {
+            if bulk.fine.as_ref()?.poll(cx).is_pending() {
+                return Some(Poll::Pending);
+            }
+            bulk.pausing = false;
+        }
+        if !tokio::task::coop::has_budget_remaining() {
+            return None;
+        }
+        match read_now(socket, output) {
+            Ok(read) => {
+                bulk.since_empty += read;
+                Some(Poll::Ready(Ok(())))
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let gave = std::mem::take(&mut bulk.since_empty);
+                if gave == 0 {
+                    bulk.polled = false;
+                    let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, 1);
+                    return None;
+                }
+                let wait = if gave >= crate::lab_knob!("GL_BIG", 96) * 1024 {
+                    crate::lab_knob!("GL_SHORT", 40)
+                } else {
+                    crate::lab_knob!("GL_P", 400)
+                };
+                let fine = bulk.fine.as_ref()?;
+                fine.set(Duration::from_micros(wait as u64));
+                bulk.pausing = fine.poll(cx).is_pending();
+                if bulk.pausing {
+                    return Some(Poll::Pending);
+                }
+                None
+            }
+            Err(error) => Some(Poll::Ready(Err(error))),
+        }
+    }
+
     /// Lab: whether the reader has to wait whatever the socket holds.
     fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
         self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(socket, cx))
@@ -195,6 +257,8 @@ impl Bulk {
             speed: 0,
             graced: false,
             shut: false,
+            polled: false,
+            since_empty: 0,
         }
     }
 
@@ -247,6 +311,15 @@ impl Bulk {
             // Only what comes at a gigabit and more is worth a pause.
             self.near = Some(true);
             self.speed = (taken as u128 * 1_000_000 / (now - since).as_micros().max(1)) as u64;
+            if crate::lab_knob!("GL_PAUSE", 0) == 3 && !self.polled && self.speed >= 125_000_000 {
+                if self.fine.is_none() {
+                    self.fine = Fine::new();
+                }
+                let window = crate::lab_knob!("GL_WIN", 208) * 1024;
+                let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+                self.polled = self.fine.is_some();
+                self.since_empty = 1;
+            }
             self.waiting = taken as u128 * 1000 / (now - since).as_micros().max(1) < 125;
             return;
         }
@@ -262,6 +335,9 @@ impl Bulk {
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
         if self.near == Some(true) {
             let now = Instant::now();
+            if crate::lab_knob!("GL_PAUSE", 0) == 3 {
+                return;
+            }
             if crate::lab_knob!("GL_PAUSE", 0) == 2 {
                 self.shuts(socket, cx, now);
                 return;
@@ -405,6 +481,12 @@ impl AsyncRead for ServerSocket {
             return Poll::Pending;
         }
         let held = output.filled().len();
+        if let Some(read) = this.reads.polled(&this.socket, cx, output) {
+            if read.is_ready() {
+                this.reads.took(&this.socket, output.filled().len() - held);
+            }
+            return read;
+        }
         let read = Pin::new(&mut this.socket).poll_read(cx, output);
         match read {
             Poll::Pending => this.reads.waits(&this.socket, cx),
@@ -511,6 +593,12 @@ impl AsyncRead for ServerReadHalf {
             return Poll::Pending;
         }
         let held = output.filled().len();
+        if let Some(read) = this.reads.polled(this.half.as_ref(), cx, output) {
+            if read.is_ready() {
+                this.reads.took(this.half.as_ref(), output.filled().len() - held);
+            }
+            return read;
+        }
         let read = Pin::new(&mut this.half).poll_read(cx, output);
         let socket = this.half.as_ref();
         match read {
