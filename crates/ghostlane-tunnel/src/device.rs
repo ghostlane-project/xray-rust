@@ -1,0 +1,46 @@
+//! What a tunnel's packets are read from and written to.
+
+use std::io;
+use std::ops::Range;
+use std::task::{Context, Poll};
+
+use bytes::{Bytes, BytesMut};
+
+#[cfg(unix)]
+mod descriptor;
+#[cfg(unix)]
+pub use descriptor::{Descriptor, Framing};
+
+/// The interface of a tunnel.
+pub trait Device: Send + Sync + 'static {
+    /// Whether it gives segments of TCP that are larger than its MTU, and
+    /// takes such segments and splits them by itself.
+    fn segments(&self) -> bool {
+        false
+    }
+
+    /// How much room a read has to have: the largest packet, and what the
+    /// device puts in front of it.
+    fn room(&self) -> usize;
+
+    /// Reads a packet to the end of `buffer`, which has [`Device::room`], and
+    /// answers where in `buffer` it lies.
+    fn poll_read(&self, cx: &mut Context<'_>, buffer: &mut BytesMut) -> Poll<io::Result<Range<usize>>>;
+
+    /// Writes the packet that is `headers` and `payload`.
+    ///
+    /// # Errors
+    /// `WouldBlock` when there is no room for it now.
+    fn write(&self, headers: &[u8], payload: &[Bytes], offload: Option<Offload>) -> io::Result<()>;
+}
+
+/// What of a segment of TCP is left to a device that takes large ones.
+#[derive(Debug, Clone, Copy)]
+pub struct Offload {
+    /// How long the header of the network layer is: the segment starts there,
+    /// and its checksum field holds the sum of the pseudo header.
+    pub network: usize,
+    pub v4: bool,
+    /// Into payloads of which size the segment is to be split, if at all.
+    pub segment: Option<u16>,
+}
