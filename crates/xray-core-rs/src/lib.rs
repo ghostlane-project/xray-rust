@@ -305,10 +305,10 @@ impl TunRuntimeProfile {
         }
     }
 
-    /// The TCP flows each WireGuard device and MASQUE tunnel carries at
-    /// once, the queue for more, and each flow's buffers: phones keep the
-    /// 32 MiB that 16 flows of 1 MiB took before, in 64 smaller flows; a
-    /// desktop sizes them for throughput. `Default` follows the target.
+    /// The flows each WireGuard device and MASQUE tunnel carries at once,
+    /// the queue for more TCP flows, and the memory for all of them: small on
+    /// a phone, sized for throughput on a desktop. `Default` follows the
+    /// target.
     fn tunnel_flow_limits(self) -> xray_wireguard::FlowLimits {
         use xray_wireguard::FlowLimits;
         let limits = match self {
@@ -321,7 +321,7 @@ impl TunRuntimeProfile {
         // permits, which flows to every outbound share: one tunnel's queue
         // takes at most half of them.
         let waiting = (tun::tcp_pending_open_limit(self) / 2).min(FlowLimits::MAX_TCP_WAITING);
-        FlowLimits::new(limits.tcp(), waiting, limits.tcp_buffer()).unwrap_or(limits)
+        limits.with_tcp(limits.tcp(), waiting).unwrap_or(limits)
     }
 }
 
@@ -2879,32 +2879,36 @@ mod tests {
             (
                 TunRuntimeProfile::LowMemory,
                 FlowLimits::LOW_MEMORY,
-                Some((32, 16)),
+                Some((1024, 16)),
             ),
             (
                 TunRuntimeProfile::Mobile,
                 FlowLimits::MOBILE,
-                Some((64, 32)),
+                Some((2048, 32)),
             ),
             (
                 TunRuntimeProfile::MobilePlus,
                 FlowLimits::MOBILE,
-                Some((64, 48)),
+                Some((2048, 48)),
             ),
             (
                 TunRuntimeProfile::Desktop,
                 FlowLimits::DESKTOP,
-                Some((128, 256)),
+                Some((16_384, 256)),
             ),
             (
                 TunRuntimeProfile::Throughput,
                 FlowLimits::DESKTOP,
-                Some((128, 512)),
+                Some((16_384, 512)),
             ),
         ] {
             let limits = profile.tunnel_flow_limits();
             assert_eq!(limits.tcp(), preset.tcp(), "{profile:?}");
-            assert_eq!(limits.tcp_buffer(), preset.tcp_buffer(), "{profile:?}");
+            assert_eq!(
+                (limits.udp(), limits.window(), limits.memory()),
+                (preset.udp(), preset.window(), preset.memory()),
+                "{profile:?}"
+            );
             // Waiting flows leave half of the TUN's pending opens to other
             // outbounds.
             let pending_opens = crate::tun::tcp_pending_open_limit(profile);

@@ -77,7 +77,10 @@ async fn shutdown(client: &Client, protector: &Protector) {
         client.available_tcp_slots(),
         xray_wireguard::FlowLimits::default().tcp()
     );
-    assert_eq!(client.available_udp_slots(), 512);
+    assert_eq!(
+        client.available_udp_slots(),
+        xray_wireguard::FlowLimits::default().udp()
+    );
 }
 
 #[tokio::test]

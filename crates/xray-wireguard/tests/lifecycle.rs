@@ -69,7 +69,10 @@ async fn short_udp_requests_do_not_exhaust_capacity_while_tun_retains_idle_flows
 async fn pending_tcp_cancellation_udp_pressure_and_shutdown_release_all_slots() {
     timeout(Duration::from_secs(10), async {
         let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let limits = FlowLimits::new(16, 4, FlowLimits::MIN_TCP_BUFFER).unwrap();
+        let limits = FlowLimits::default()
+            .with_tcp(16, 4)
+            .and_then(|limits| limits.with_udp(512))
+            .unwrap();
         let client =
             Client::start_with_limits(config(blackhole.local_addr().unwrap()), None, limits, None)
                 .await

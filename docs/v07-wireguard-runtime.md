@@ -123,6 +123,10 @@ configured endpoint set; network-transition acceptance remains release work.
 
 ## Resource limits and packet behavior
 
+These are the limits of 0.7. Today's are the
+[flow limits](config-compatibility.md#wireguard-flow-limits) and those of the
+[adapter](v07-wireguard-adapter.md#implemented-bounded-memory-increment).
+
 | Per configured WireGuard outbound | Bound |
 | --- | --- |
 | Peers / total configured prefixes | 8 / 256 |

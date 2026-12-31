@@ -838,13 +838,11 @@ keepalive. Deliberate differences:
   it, and the dial that resumes one would not show a fresh certificate.
 - Unknown fields in `warp` fail the configuration, as everywhere; Go's
   JSON ignores them.
-- The stack is the WireGuard outbound's smoltcp stack, not Xray-core's own
-  `proxy/tun` stack (which replaced gVisor in v26.10.21): its
-  [flow limits](config-compatibility.md#wireguard-flow-limits) (512 UDP
-  flows a tunnel and 32 to 128 TCP flows by runtime profile, a TCP flow past
-  them waiting for a place), its buffers and its TCP. smoltcp does not act
-  on ICMP Packet Too Big; the QUIC connection never goes below its 1350-byte
-  first packets, so the stack's 1280-byte packets always fit.
+- The stack is the WireGuard outbound's, not Xray-core's own `proxy/tun`
+  stack (which replaced gVisor in v26.10.21): its
+  [flow limits](config-compatibility.md#wireguard-flow-limits), bounded by
+  the memory of all flows, and its TCP, which sends by BBR whatever system it
+  runs on.
 - A name tries up to eight addresses, three seconds each and ten for the
   last, as the WireGuard outbound does; Xray's stack divides the handshake
   timeout between them. A flow's open deadline is the handshake timeout plus
@@ -1799,11 +1797,12 @@ differences:
   the bytes as its client does, carries TCP and UDP from a client with
   `reserved`, plain and under Salamander. Not tested against Cloudflare's
   WARP servers.
-- A WireGuard device carries 512 UDP flows and 32 to 128 TCP flows at once,
-  by runtime profile, with fixed buffers; a TCP flow past them waits up to
-  three seconds for a place and is then refused, and an idle flow is never
-  closed to make room ([flow limits](config-compatibility.md#wireguard-flow-limits)).
-  Xray-core's own `proxy/tun` stack sets no such bound.
+- A WireGuard device's flows share a bounded memory, and there may be 1,024
+  to 16,384 of each kind at once by runtime profile; a TCP flow past that
+  waits up to three seconds for a place and is then refused, and an idle flow
+  is never closed to make room
+  ([flow limits](config-compatibility.md#wireguard-flow-limits)). Xray-core's
+  own `proxy/tun` stack sets no such bounds.
 - A WireGuard device that has had no flow for five minutes is closed, and
   the next flow starts a new one with a new handshake. A started device runs
   its timers every 250 ms, which on a phone is four wake-ups a second for a
