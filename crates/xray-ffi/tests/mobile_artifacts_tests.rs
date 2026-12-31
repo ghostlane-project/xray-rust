@@ -51,6 +51,8 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_rebind_hysteria",
         "xray_core_reset_network",
         "xray_core_network_changed",
+        "xray_core_serve_tunnel",
+        "xray_core_tunnel_traffic",
         "xray_core_probe_outbound_url",
         "xray_core_cancel_outbound_probes",
         "xray_core_cancel_inflight_outbound_probes",
@@ -114,6 +116,7 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
     assert!(header.contains("XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT = 1 << 30"));
     assert!(header.contains("#define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL"));
     assert!(header.contains("#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL"));
+    assert!(header.contains("#define XRAY_FFI_CAPABILITY_TUNNEL 0x200000000ULL"));
     assert!(header.contains("uint64_t udp_oversize_datagrams;"));
     // The Rust enum, the JNI result carrier and the Swift mapping all rely on
     // these discriminants staying stable within ABI major 1.

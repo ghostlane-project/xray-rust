@@ -4529,6 +4529,7 @@ version = "0.12.0"
 dependencies = [
  "bytes",
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "serde_json",

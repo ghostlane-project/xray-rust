@@ -26,6 +26,7 @@ zeroize.workspace = true
 # runtime, and with `shared-runtime` the runtime itself. xray-transport
 # depends on it already (the byte budget), so it adds no crate.
 ghostlane-runtime = { path = "../ghostlane-runtime" }
+ghostlane-tunnel = { path = "../ghostlane-tunnel" }
 olc-dion = { path = "../../olc/olc-dion", optional = true }
 
 [features]
