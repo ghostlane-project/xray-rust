@@ -732,6 +732,19 @@ pub(crate) struct ServerSocket {
 
 impl From<TcpStream> for ServerSocket {
     fn from(socket: TcpStream) -> Self {
+        // Lab: a nearby server has a small window from the first byte on, and so a small queue of its own.
+        #[cfg(target_os = "linux")]
+        {
+            let first = crate::lab_knob!("GL_WINFIRST", 0) * 1024;
+            if first > 0 && BulkReads::default().near(&socket) {
+                let _ = set_int(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    first as libc::c_int,
+                );
+            }
+        }
         Self {
             socket,
             reads: BulkReads::default(),
