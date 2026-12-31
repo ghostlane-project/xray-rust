@@ -31,6 +31,7 @@ members = [
     "olc/olc-vkcalls",
     "olc/olc-myteam",
     "olc/olc-dion",
+    "olc/olc-telemost",
     "olc/olc-client",
     "olc/olc-ffi",
     "olc/interop/oracle-client",

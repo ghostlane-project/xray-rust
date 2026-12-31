@@ -141,6 +141,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     rows.extend(vkcalls_rows());
     rows.extend(myteam_rows());
     rows.extend(dion_rows());
+    rows.extend(telemost_rows());
     rows.extend(jitsi_rows());
     rows.extend(ktalk_rows());
     rows.extend(bitrix24_rows());
@@ -399,6 +400,39 @@ fn mtslink_rows() -> [Row; 6] {
             burst: REFRESH_HELD,
             formula: "MAX_ROOM_LINK (2 KiB) + MAX_NAME (256) + 64, kept for the session; \
                       the supervisor itself holds a flag and two counters",
+        },
+    ]
+}
+
+/// Telemost's rows: what a session of `olc-telemost` holds beside its two
+/// peer connections ([`olc_telemost::session`]). The caps are the crate's
+/// bounds.
+fn telemost_rows() -> [Row; 3] {
+    use olc_telemost::auth::CREDENTIALS_HELD;
+    use olc_telemost::session::{GENERATION_HELD, PENDING_ICE_HELD, RESEND_HELD};
+    use olc_vp8channel::rtp_reader::{ALONE_HELD, MAX_ASSEMBLED_FRAME, REORDER_IDLE};
+    [
+        Row {
+            layer: "Telemost signalling message",
+            cap: olc_telemost::WS_READ_LIMIT + PENDING_ICE_HELD,
+            // An offer of eight slots, some tens of KiB.
+            burst: 64 << 10,
+            formula: "WS_READ_LIMIT (1 MiB, one message at a time) + PENDING_ICE_HELD (2 x 32 \
+                      candidates of 2 KiB)",
+        },
+        Row {
+            layer: "Telemost generation (resend cache, one reader per video slot)",
+            cap: GENERATION_HELD,
+            // The one publisher of a tunnel's room: its reader at rest and
+            // the resend cache.
+            burst: RESEND_HELD + REORDER_IDLE + MAX_ASSEMBLED_FRAME + ALONE_HELD,
+            formula: "RESEND_HELD (257 x 1200) + 8 x READER_HELD",
+        },
+        Row {
+            layer: "Telemost guest credentials (kept for the rejoin)",
+            cap: CREDENTIALS_HELD,
+            burst: 4 << 10,
+            formula: "CREDENTIALS_HELD: 4 x MAX_FIELD (16 KiB) + the room link",
         },
     ]
 }
@@ -884,6 +918,38 @@ mod tests {
         }
     }
 
+    /// Telemost's rows are the crate's constants, and each burst is under
+    /// its cap.
+    #[test]
+    fn telemost_rows_fit_the_budget() {
+        use olc_telemost::session::{GENERATION_HELD, PENDING_ICE_HELD, RESEND_HELD};
+        let rows = budget();
+        let got: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("Telemost"))
+            .collect();
+        assert_eq!(got.len(), 3);
+        let row = |name: &str| *got.iter().find(|r| r.layer.starts_with(name)).unwrap();
+        assert_eq!(
+            row("Telemost signalling").cap,
+            olc_telemost::WS_READ_LIMIT + PENDING_ICE_HELD
+        );
+        assert_eq!(row("Telemost generation").cap, GENERATION_HELD);
+        assert_eq!(RESEND_HELD, 257 * 1200);
+        assert_eq!(
+            row("Telemost guest").cap,
+            olc_telemost::auth::CREDENTIALS_HELD
+        );
+        for r in &got {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
+        let burst: usize = got.iter().map(|r| r.burst).sum();
+        assert!(burst <= 9 << 18, "{burst}");
+        let cap: usize = got.iter().map(|r| r.cap).sum();
+        assert!(cap <= 20 << 20, "{cap}");
+    }
+
     /// DION's rows are the crate's constants, and each burst is under its cap.
     #[test]
     fn dion_rows_fit_the_budget() {
@@ -1101,10 +1167,23 @@ mod tests {
     #[test]
     fn the_burst_fits_the_engine_budget() {
         let rows = budget_with(phone());
-        let burst: usize = rows.iter().map(|r| r.burst).sum();
+        let sum = |of: &str| -> usize {
+            rows.iter()
+                .filter(|r| r.layer.starts_with(of))
+                .map(|r| r.burst)
+                .sum()
+        };
         // Plan §9: the engine at or below 12 MiB, the SOCKS front 3 MiB,
         // UDP 0.5 MiB, the smux receive 4 MiB, the muxconn queue 1 MiB.
+        // A client runs one carrier at a time: Telemost's rows are counted
+        // in the place of DION's, not on top of them.
+        let burst = sum("") - sum("Telemost");
         assert!(burst <= 12 << 20, "the client's rows at the burst: {burst}");
+        let instead = burst - sum("DION") + sum("Telemost");
+        assert!(
+            instead <= 12 << 20,
+            "with Telemost as the carrier: {instead}"
+        );
         let row = |name: &str| rows.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert!(row("SOCKS front").burst <= 3 << 20);
         assert!(row("UDP flow table").cap <= 1 << 20);

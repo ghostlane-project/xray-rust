@@ -874,8 +874,8 @@ fn a_start_refuses_what_go_refuses() {
         "invalid mobile runtime configuration: provider \"\""
     );
     assert_eq!(
-        rt.set_provider("telemost".into()).unwrap_err().to_string(),
-        "unsupported provider: \"telemost\""
+        rt.set_provider("wbstream".into()).unwrap_err().to_string(),
+        "unsupported provider: \"wbstream\""
     );
     // VK Teams by the name a line gives it (the 1.0.531 apps refused it here).
     assert_eq!(rt.set_provider("vkteams".into()), Ok(()));

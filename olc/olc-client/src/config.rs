@@ -37,6 +37,9 @@ pub const ENGINE_MYTEAM: &str = "myteam";
 /// The DION carrier's engine (dion.vc): a video track carrying the transport
 /// over the call's screen-share line.
 pub const ENGINE_DION: &str = "dion";
+/// The Telemost carrier's engine: a video track its SFU forwards by what a
+/// VP8 frame says it is.
+pub const ENGINE_TELEMOST: &str = "telemost";
 /// The Jitsi engine: XMPP signalling, the bridge's data channel; datachannel
 /// transport alone (no video track, no vp8channel).
 pub const ENGINE_JITSI: &str = "jitsi";
@@ -72,6 +75,9 @@ pub const PROVIDER_VKTEAMS: &str = "vkteams";
 /// `https://dion.vc/event/<slug>` (also a bare slug or `dion://<slug>`), and a
 /// guest's join comes from the service's guest registration.
 pub const PROVIDER_DION: &str = "dion";
+/// Telemost's auth provider: `url` is the room's link,
+/// `https://telemost.yandex.ru/j/<id>`, or the bare id.
+pub const PROVIDER_TELEMOST: &str = "telemost";
 /// Jitsi's auth provider: `url` is the room link (`https://host/room`).
 pub const PROVIDER_JITSI: &str = "jitsi";
 /// Kontur Talk's auth provider: `url` is the room's link,
@@ -106,14 +112,14 @@ pub struct Config {
     pub url: String,
     /// The engine (`engine.name`): [`ENGINE_INTEROP_PIPE`] when empty, or
     /// [`ENGINE_SALUTEJAZZ`], [`ENGINE_INTEROP_P2P`], [`ENGINE_MTSLINK`],
-    /// [`ENGINE_VKCALLS`], [`ENGINE_MYTEAM`], [`ENGINE_DION`], [`ENGINE_JITSI`],
-    /// [`ENGINE_BITRIX24`]; a provider's own engine when it names one.
+    /// [`ENGINE_VKCALLS`], [`ENGINE_MYTEAM`], [`ENGINE_DION`], [`ENGINE_TELEMOST`],
+    /// [`ENGINE_JITSI`], [`ENGINE_BITRIX24`]; a provider's own engine when it names one.
     #[serde(default)]
     pub engine: String,
     /// The auth provider (`auth.provider`): [`PROVIDER_NONE`] when empty, or
     /// [`PROVIDER_SALUTEJAZZ`], [`PROVIDER_MTSLINK`], [`PROVIDER_VKCALLS`],
-    /// [`PROVIDER_MYTEAM`], [`PROVIDER_DION`], [`PROVIDER_JITSI`], [`PROVIDER_KTALK`],
-    /// [`PROVIDER_BITRIX24`].
+    /// [`PROVIDER_MYTEAM`], [`PROVIDER_DION`], [`PROVIDER_TELEMOST`], [`PROVIDER_JITSI`],
+    /// [`PROVIDER_KTALK`], [`PROVIDER_BITRIX24`].
     #[serde(default)]
     pub provider: String,
     /// `engine.Credentials.Extra` for a carrier's engine joined without its
@@ -309,13 +315,13 @@ pub enum ConfigError {
     Rule(String),
     /// An engine the port does not carry.
     #[error(
-        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi, ktalk and bitrix24 (datachannel) and interop-p2p, mtslink, vkcalls, myteam (also under the vkteams name) and dion (vp8channel)"
+        "unsupported engine {0:?} for the transport: the Rust client carries interop-pipe, salutejazz, jitsi, ktalk and bitrix24 (datachannel) and interop-p2p, mtslink, vkcalls, myteam (also under the vkteams name), dion and telemost (vp8channel)"
     )]
     Engine(String),
     /// A provider the port does not carry, or one whose engine is not the
     /// one named.
     #[error(
-        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, myteam (also under the vkteams name), dion, jitsi, ktalk and bitrix24"
+        "unsupported auth provider {0:?}: the Rust client carries none, salutejazz, mtslink, vkcalls, myteam (also under the vkteams name), dion, telemost, jitsi, ktalk and bitrix24"
     )]
     Provider(String),
     /// `ice_local_ip` is not an address.
@@ -512,8 +518,8 @@ impl Config {
         }
     }
 
-    /// Whether the settings name MTS Link, VK Calls, VK Teams, DION, Jitsi
-    /// or Kontur Talk, by provider or by engine (it reads both, so settings
+    /// Whether the settings name MTS Link, VK Calls, VK Teams, DION,
+    /// Telemost, Jitsi or Kontur Talk, by provider or by engine (it reads both, so settings
     /// that would be refused still hide their room). A Jitsi room's name is
     /// its whole secret, and so is a DION link's slug, a Talk room's link
     /// and a VK Teams join link.
@@ -528,6 +534,7 @@ impl Config {
                         | ENGINE_MYTEAM
                         | PROVIDER_VKTEAMS
                         | ENGINE_DION
+                        | ENGINE_TELEMOST
                         | ENGINE_JITSI
                         | PROVIDER_KTALK
                 )
@@ -571,6 +578,9 @@ impl Config {
             PROVIDER_DION if self.engine.is_empty() || self.engine == ENGINE_DION => {
                 Ok(ENGINE_DION)
             }
+            PROVIDER_TELEMOST if self.engine.is_empty() || self.engine == ENGINE_TELEMOST => {
+                Ok(ENGINE_TELEMOST)
+            }
             PROVIDER_JITSI | PROVIDER_KTALK
                 if self.engine.is_empty() || self.engine == ENGINE_JITSI =>
             {
@@ -592,7 +602,12 @@ impl Config {
     pub fn engine_carries_video(engine: &str) -> bool {
         matches!(
             engine,
-            ENGINE_INTEROP_P2P | ENGINE_MTSLINK | ENGINE_VKCALLS | ENGINE_MYTEAM | ENGINE_DION
+            ENGINE_INTEROP_P2P
+                | ENGINE_MTSLINK
+                | ENGINE_VKCALLS
+                | ENGINE_MYTEAM
+                | ENGINE_DION
+                | ENGINE_TELEMOST
         )
     }
 
@@ -829,7 +844,7 @@ mod tests {
             Err(ConfigError::Provider(_))
         ));
         assert!(matches!(
-            cfg(br#"{"url":"u","key":"k","provider":"telemost"}"#).engine_name(),
+            cfg(br#"{"url":"u","key":"k","provider":"wbstream"}"#).engine_name(),
             Err(ConfigError::Provider(_))
         ));
     }
@@ -878,6 +893,35 @@ mod tests {
         }
         // The client side's default (`TestTheClientSideAsksForTCPWhereTheLinkSaysNothing`).
         assert_eq!(DEFAULT_ICE, "tcp");
+    }
+
+    /// Telemost's provider and engine are known, run vp8channel alone, and
+    /// its room, a link or a bare id, is hidden in every form.
+    #[test]
+    fn the_telemost_provider_and_engine_are_known() {
+        let cfg = |raw: &str| Config::from_json(raw.as_bytes()).unwrap();
+        assert_eq!(
+            (PROVIDER_TELEMOST, ENGINE_TELEMOST),
+            ("telemost", "telemost")
+        );
+        for who in [r#""provider":"telemost""#, r#""engine":"telemost""#] {
+            for room in [
+                "12345678901234",
+                "https://telemost.yandex.ru/j/12345678901234",
+            ] {
+                let c = cfg(&format!(
+                    r#"{{"url":"{room}","rooms":["{room}"],"key":"k",{who}}}"#
+                ));
+                assert_eq!(c.engine_name(), Ok(ENGINE_TELEMOST));
+                let shown = format!("{c:?} {}", c.room_label(room));
+                assert!(!shown.contains("12345678901234"), "{shown}");
+            }
+        }
+        assert!(Config::engine_carries_video(ENGINE_TELEMOST));
+        assert_eq!(
+            cfg(r#"{"url":"u","key":"k","provider":"telemost","engine":"dion"}"#).engine_name(),
+            Err(ConfigError::Provider(PROVIDER_TELEMOST.to_owned()))
+        );
     }
 
     /// DION's provider and engine are known by either name (the carriers'

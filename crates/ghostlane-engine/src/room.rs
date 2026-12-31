@@ -303,7 +303,7 @@ mod carried {
 
     fn carrier_transport(provider: &str) -> &'static str {
         match provider {
-            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" => "vp8channel",
+            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" | "telemost" => "vp8channel",
             _ => "datachannel",
         }
     }
@@ -311,7 +311,9 @@ mod carried {
     /// The interop engines that carry a video track, and so vp8channel.
     fn engine_transport(engine: &str) -> &'static str {
         match engine {
-            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" | "interop-p2p" => "vp8channel",
+            "mtslink" | "vkcalls" | "myteam" | "vkteams" | "dion" | "telemost" | "interop-p2p" => {
+                "vp8channel"
+            }
             _ => "datachannel",
         }
     }
@@ -1085,6 +1087,12 @@ mod carried {
                 .iter()
                 .any(|found| found.severity == Severity::Error
                     && found.path.as_deref() == Some("$.transport")));
+        }
+
+        #[test]
+        fn telemost_runs_vp8channel() {
+            assert_eq!(carrier_transport("telemost"), "vp8channel");
+            assert_eq!(engine_transport("telemost"), "vp8channel");
         }
 
         #[test]

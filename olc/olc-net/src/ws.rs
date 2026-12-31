@@ -133,6 +133,11 @@ impl<S: AsyncRead + AsyncWrite> Writer<S> {
         Ok(())
     }
 
+    /// Sends a ping with no payload, as a Go client keeping its socket does.
+    pub async fn ping(&self) -> Result<(), WsError> {
+        send_frame(&self.inner, 0x9, &[]).await
+    }
+
     /// Sends a close frame with status 1000; errors are ignored.
     pub async fn close(&self) {
         let _ = send_frame(&self.inner, 0x8, &1000u16.to_be_bytes()).await;

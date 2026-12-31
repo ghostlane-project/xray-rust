@@ -210,7 +210,9 @@ mod tests {
     fn send(carrier: Carrier, seq: u16, frame: &[u8], keyframe: bool) -> Vec<RtpPacket> {
         let mut sample = frame.to_vec();
         let payloader = match carrier {
-            Carrier::Vp8 => Payloader::Vp8(Vp8Payloader::with_picture_id(0x1234)),
+            Carrier::Vp8 | Carrier::Vp8Sparing => {
+                Payloader::Vp8(Vp8Payloader::with_picture_id(0x1234))
+            }
             Carrier::Vp9 => {
                 vp9::dress(&mut sample, frame, keyframe);
                 Payloader::Vp9(vp9::Payloader::new())
@@ -229,7 +231,7 @@ mod tests {
 
     fn reader(carrier: Carrier) -> TrackReader {
         let mime = match carrier {
-            Carrier::Vp8 => MIME_VP8,
+            Carrier::Vp8 | Carrier::Vp8Sparing => MIME_VP8,
             Carrier::Vp9 => MIME_VP9,
         };
         TrackReader::new(carrier, mime).unwrap()
@@ -269,7 +271,7 @@ mod tests {
     /// What a packet carries of its frame.
     fn share(carrier: Carrier, p: &RtpPacket) -> &[u8] {
         let descriptor = match carrier {
-            Carrier::Vp8 => vp8_descriptor(&p.payload).unwrap().1,
+            Carrier::Vp8 | Carrier::Vp8Sparing => vp8_descriptor(&p.payload).unwrap().1,
             Carrier::Vp9 if p.payload[0] & 0x02 != 0 => vp9::DESCRIPTOR_LEN + vp9::STRUCTURE_LEN,
             Carrier::Vp9 => vp9::DESCRIPTOR_LEN,
         };
@@ -470,7 +472,7 @@ mod tests {
             assert!(received(&mut r, std::slice::from_ref(last)) == entries);
 
             let around = match carrier {
-                Carrier::Vp8 => 4 + EPOCH_HDR_LEN,
+                Carrier::Vp8 | Carrier::Vp8Sparing => 4 + EPOCH_HDR_LEN,
                 Carrier::Vp9 => {
                     vp9::DESCRIPTOR_LEN + vp9::STRUCTURE_LEN + vp9::VP9_HEAD.len() + ADDRESS_LEN
                 }
@@ -493,11 +495,11 @@ mod tests {
         shares
             .map(|(i, share)| {
                 let mut payload = match carrier {
-                    Carrier::Vp8 => vec![0x80, 0x80, 0x85, 0xcd],
+                    Carrier::Vp8 | Carrier::Vp8Sparing => vec![0x80, 0x80, 0x85, 0xcd],
                     Carrier::Vp9 => vec![0x91, 0x85, 0xcd],
                 };
                 payload[0] |= match carrier {
-                    Carrier::Vp8 => u8::from(i == 0) << 4,
+                    Carrier::Vp8 | Carrier::Vp8Sparing => u8::from(i == 0) << 4,
                     Carrier::Vp9 => u8::from(i == 0) << 3 | u8::from(i == last) << 2,
                 };
                 payload.extend_from_slice(share);

@@ -292,7 +292,11 @@ impl Transport {
     /// The provider reconnected (its reconnect callback): the planes
     /// restart, then the owner hears [`Event::Reconnected`].
     pub fn provider_reconnected(&self) {
-        self.core().restart_planes(now());
+        {
+            let mut core = self.core();
+            core.restart_planes(now());
+            core.start_with_keyframe();
+        }
         self.wake_all();
         if self.inner.events.try_send(Event::Reconnected).is_err() {
             info!("vp8channel: reconnect event dropped: the owner is not reading");
@@ -346,5 +350,54 @@ fn sleep_until(at: Option<Instant>) -> impl Future<Output = ()> {
             Some(d) => tokio::time::sleep_until(d).await,
             None => std::future::pending().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::channel::{Carrier, Options};
+    use crate::wire::VP8_INTERFRAME;
+
+    /// Keeps when each sample that says it is a keyframe was written.
+    #[derive(Default)]
+    struct Keyframes(Mutex<Vec<Instant>>);
+
+    impl Stream for Keyframes {
+        fn write_sample(&self, sample: &[u8]) -> bool {
+            if sample[0] & VP8_INTERFRAME == 0 {
+                self.0.lock().unwrap().push(Instant::now());
+            }
+            true
+        }
+    }
+
+    /// The track of a new connection begins with a keyframe at once, not at
+    /// the next beat.
+    #[tokio::test]
+    async fn a_reconnect_begins_with_a_keyframe() {
+        let cfg = Config {
+            channel_id: String::new(),
+            room_url: "room".into(),
+            options: Options::with_defaults(60, 64),
+            constrained: true,
+            carrier: Carrier::Vp8Sparing,
+        };
+        let stream = Arc::new(Keyframes::default());
+        let (transport, _events, task) = Transport::start(&cfg, stream.clone(), None);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(stream.0.lock().unwrap().len(), 1, "the track's first frame");
+        let at = Instant::now();
+        transport.provider_reconnected();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let next = stream.0.lock().unwrap().get(1).copied();
+        assert!(
+            next.is_some_and(|n| n.duration_since(at) < Duration::from_millis(500)),
+            "a keyframe after the reconnect"
+        );
+        transport.close();
+        task.abort();
     }
 }

@@ -14,6 +14,7 @@ ghostlane-runtime = { path = "../../crates/ghostlane-runtime" }
 libc.workspace = true
 olc-bitrix24 = { path = "../olc-bitrix24" }
 olc-dion = { path = "../olc-dion" }
+olc-telemost = { path = "../olc-telemost" }
 olc-jitsi = { path = "../olc-jitsi" }
 olc-ktalk = { path = "../olc-ktalk" }
 olc-mtslink = { path = "../olc-mtslink" }
