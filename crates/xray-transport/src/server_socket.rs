@@ -72,6 +72,10 @@ struct Bulk {
     alarm: Option<Pin<Box<Sleep>>>,
     /// Whether the alarm is set for the wait under way.
     waiting: bool,
+    /// Lab: no read until the alarm.
+    pausing: bool,
+    /// Lab: whether the server is near, once asked.
+    near: Option<bool>,
 }
 
 impl BulkReads {
@@ -82,7 +86,9 @@ impl BulkReads {
         }
         self.taken += bytes;
         if let Some(bulk) = &mut self.bulk {
-            bulk.waiting = false;
+            if bulk.near != Some(true) {
+                bulk.waiting = false;
+            }
         }
         if self.taken < PROOF {
             return;
@@ -112,6 +118,13 @@ impl BulkReads {
     }
 }
 
+impl BulkReads {
+    /// Lab: whether the reader has to wait whatever the socket holds.
+    fn pauses(&mut self, cx: &mut Context<'_>) -> bool {
+        self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(cx))
+    }
+}
+
 impl Bulk {
     fn new() -> Self {
         Self {
@@ -120,13 +133,56 @@ impl Bulk {
             rests_until: None,
             alarm: None,
             waiting: false,
+            pausing: false,
+            near: None,
         }
+    }
+
+    /// Lab: holds a near server's window, and tells whether it is near.
+    fn near(&mut self, socket: &TcpStream) -> bool {
+        if crate::lab_knob!("GL_PAUSE", 0) == 0 {
+            return false;
+        }
+        *self.near.get_or_insert_with(|| {
+            let fd = socket.as_raw_fd();
+            let mut info = [0u8; 152];
+            let mut length = info.len() as libc::socklen_t;
+            // SAFETY: lab only; a local buffer and its length.
+            let result = unsafe {
+                libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut length)
+            };
+            let min_rtt = u32::from_ne_bytes([info[148], info[149], info[150], info[151]]) as usize;
+            let near = result == 0 && length >= 152 && min_rtt < crate::lab_knob!("GL_NEAR", 300);
+            static SAID: OnceLock<()> = OnceLock::new();
+            SAID.get_or_init(|| eprintln!("lab: min rtt {min_rtt} us, near {near}"));
+            if near {
+                let window = crate::lab_knob!("GL_WIN", 1024) * 1024;
+                let _ = set_int(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, window as libc::c_int);
+            }
+            near
+        })
+    }
+
+    /// Lab: whether a pause is on, which ends with the alarm.
+    fn pauses(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.pausing {
+            if let Some(alarm) = &mut self.alarm {
+                self.pausing = alarm.as_mut().poll(cx).is_pending();
+            }
+        }
+        self.pausing
     }
 
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
         let now = Instant::now();
         let since = std::mem::replace(&mut self.since, now);
+        if self.near(socket) {
+            // Only what comes at a gigabit and more is worth a pause.
+            self.near = Some(true);
+            self.waiting = taken as u128 * 1000 / (now - since).as_micros().max(1) < 125;
+            return;
+        }
         if self.rests_until.is_some_and(|until| now < until) {
             return;
         }
@@ -137,6 +193,14 @@ impl Bulk {
     }
 
     fn waits(&mut self, socket: &TcpStream, cx: &mut Context<'_>) {
+        if self.near == Some(true) {
+            if !self.waiting {
+                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
+                alarm.as_mut().reset(Instant::now() + PATIENCE);
+                self.pausing = alarm.as_mut().poll(cx).is_pending();
+            }
+            return;
+        }
         if self.mark.is_none() {
             return;
         }
@@ -234,6 +298,9 @@ impl AsyncRead for ServerSocket {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.reads.pauses(cx) {
+            return Poll::Pending;
+        }
         let held = output.filled().len();
         let read = Pin::new(&mut this.socket).poll_read(cx, output);
         match read {
@@ -337,6 +404,9 @@ impl AsyncRead for ServerReadHalf {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.reads.pauses(cx) {
+            return Poll::Pending;
+        }
         let held = output.filled().len();
         let read = Pin::new(&mut this.half).poll_read(cx, output);
         let socket = this.half.as_ref();
