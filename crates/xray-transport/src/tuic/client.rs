@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,11 @@ const DATAGRAM_BUFFER: usize = 256 * 1024;
 /// mode every packet towards the client is one, and each takes its turn only
 /// while it arrives.
 const MAX_SERVER_STREAMS: u32 = 1024;
+/// What the server's unfinished streams may hold between them. Reading a
+/// stream gives its flow control back, so the windows do not bound this.
+const UNFINISHED_COMMAND_BYTES: usize = 1024 * 1024;
+/// The most `Dissociate` commands waiting for a stream of their own.
+const MAX_WAITING_DISSOCIATIONS: usize = 256;
 /// What early data may hold of packets to send again if the server refuses it.
 const EARLY_PACKET_BYTES: usize = 64 * 1024;
 const AUTHENTICATION_FAILED: u32 = 0x101;
@@ -546,12 +551,42 @@ pub(super) async fn send_command(connection: &Connection, command: Bytes) -> Res
     send.finish().map_err(|_| TuicError::DatagramSend)
 }
 
-/// A server's stream, which holds one command.
-async fn read_command(mut stream: RecvStream, limit: Duration) -> Option<Vec<u8>> {
-    timeout(limit, stream.read_to_end(MAX_COMMAND_LENGTH))
-        .await
-        .ok()?
-        .ok()
+/// One stream's part of [`UNFINISHED_COMMAND_BYTES`].
+struct Held {
+    total: Arc<AtomicUsize>,
+    own: usize,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.own, Ordering::Relaxed);
+    }
+}
+
+/// A server's stream, which holds one command. It is dropped, and so stopped,
+/// when it takes too long or the unfinished ones hold too much.
+async fn read_command(
+    mut stream: RecvStream,
+    total: Arc<AtomicUsize>,
+    limit: Duration,
+) -> Option<Vec<u8>> {
+    let mut held = Held { total, own: 0 };
+    let mut command = Vec::new();
+    timeout(limit, async {
+        while let Some(chunk) = stream.read_chunk(MAX_COMMAND_LENGTH, true).await.ok()? {
+            let length = chunk.bytes.len();
+            held.own += length;
+            let all = held.total.fetch_add(length, Ordering::Relaxed) + length;
+            if held.own > MAX_COMMAND_LENGTH || all > UNFINISHED_COMMAND_BYTES {
+                return None;
+            }
+            command.extend_from_slice(&chunk.bytes);
+        }
+        Some(())
+    })
+    .await
+    .ok()??;
+    Some(command)
 }
 
 async fn send_token(
@@ -637,6 +672,7 @@ impl Driver {
         let mut greeted = false;
         let mut streams = FuturesUnordered::new();
         let mut commands = FuturesUnordered::new();
+        let unfinished = Arc::new(AtomicUsize::new(0));
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + self.heartbeat, self.heartbeat);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -650,7 +686,11 @@ impl Driver {
                     Err(_) => break,
                 },
                 stream = connection.accept_uni() => match stream {
-                    Ok(stream) => streams.push(read_command(stream, self.packet_timeout)),
+                    Ok(stream) => streams.push(read_command(
+                        stream,
+                        Arc::clone(&unfinished),
+                        self.packet_timeout,
+                    )),
                     Err(_) => break,
                 },
                 Some(command) = streams.next() => {
@@ -659,8 +699,11 @@ impl Driver {
                     }
                 }
                 Some(association) = self.dissociations.recv() => {
-                    let command = Bytes::copy_from_slice(&dissociate(association));
-                    commands.push(send_command(&connection, command));
+                    // A server that gives no streams is not told.
+                    if commands.len() < MAX_WAITING_DISSOCIATIONS {
+                        let command = Bytes::copy_from_slice(&dissociate(association));
+                        commands.push(send_command(&connection, command));
+                    }
                 }
                 Some(_) = commands.next() => {}
                 _ = heartbeat.tick() => {

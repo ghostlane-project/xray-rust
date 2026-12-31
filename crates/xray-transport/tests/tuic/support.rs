@@ -1,6 +1,7 @@
 //! A small TUIC server and echo destinations for the client tests.
 #![allow(dead_code)]
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,7 +88,7 @@ impl Server {
                 let seen = accept_seen.clone();
                 tokio::spawn(async move {
                     // A server reads early data before the handshake ends.
-                    let (connection, _) = connecting.into_0rtt().ok().expect("server side");
+                    let (connection, _) = connecting.into_0rtt().expect("server side");
                     seen.connections.fetch_add(1, Ordering::SeqCst);
                     seen.live.lock().unwrap().push(connection.clone());
                     serve(connection, seen).await;
@@ -206,23 +207,23 @@ impl Connection {
                 .unwrap(),
         };
         let mut associations = self.associations.lock().await;
-        if !associations.contains_key(&whole.association) {
-            let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-            let replies = Task(tokio::spawn(replies(
-                socket.clone(),
-                self.quic.clone(),
-                whole.association,
-                mode,
-            )));
-            associations.insert(
-                whole.association,
-                Association {
+        let association = match associations.entry(whole.association) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+                let replies = Task(tokio::spawn(replies(
+                    socket.clone(),
+                    self.quic.clone(),
+                    whole.association,
+                    mode,
+                )));
+                entry.insert(Association {
                     socket,
                     _replies: replies,
-                },
-            );
-        }
-        let _ = associations[&whole.association]
+                })
+            }
+        };
+        let _ = association
             .socket
             .send_to(&whole.payload, destination)
             .await;

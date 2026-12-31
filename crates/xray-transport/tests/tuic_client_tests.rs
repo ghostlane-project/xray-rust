@@ -234,6 +234,43 @@ async fn udp_associations_in_both_relay_modes_with_fragments() {
 }
 
 #[tokio::test]
+async fn a_server_cannot_make_the_client_hold_unfinished_streams() {
+    let server = Server::start().await;
+    let (target, _echo) = udp_echo().await;
+    let mut config = server.config();
+    config.udp_relay = TuicUdpRelayMode::Quic;
+    let client = TuicClient::connect(config, &server.connector)
+        .await
+        .unwrap();
+    let session = client.open_udp().unwrap();
+    session.send(&target, b"before").await.unwrap();
+    timeout(DEADLINE, session.recv()).await.unwrap().unwrap();
+    let quic = server.seen.live.lock().unwrap()[0].clone();
+    let mut streams = Vec::new();
+    for _ in 0..40 {
+        let mut stream = quic.open_uni().await.unwrap();
+        // Stopped before it is all written, or not.
+        let _ = stream.write_all(&[0; 60 * 1024]).await;
+        streams.push(stream);
+    }
+    // 2.4 MiB of them, and 1 MiB is held: the others are stopped at once.
+    let mut stopped = 0;
+    for stream in &mut streams {
+        if matches!(
+            timeout(Duration::from_millis(200), stream.stopped()).await,
+            Ok(Ok(Some(_)))
+        ) {
+            stopped += 1;
+        }
+    }
+    assert!(stopped >= 20, "{stopped} of 40 stopped");
+    drop(streams);
+    session.send(&target, b"after").await.unwrap();
+    let reply = timeout(DEADLINE, session.recv()).await.unwrap().unwrap();
+    assert_eq!(reply.payload, b"after");
+}
+
+#[tokio::test]
 async fn the_session_limit_closes_the_least_recently_used_association() {
     let server = Server::start().await;
     let (target, _echo) = udp_echo().await;

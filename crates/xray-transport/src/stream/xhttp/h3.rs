@@ -1330,6 +1330,7 @@ pub(crate) enum CarrierSocket {
 /// at every `udphop` interval, and whenever `network_changes`, a
 /// [`crate::NetworkChanges::follow`], reports that the OS network changed. `None` when the connection does neither. The
 /// task holds the connection, so its owner aborts it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn move_udp_carrier(
     endpoint: &Endpoint,
     connection: &quinn::Connection,
@@ -1377,6 +1378,7 @@ pub(crate) fn move_udp_carrier(
 /// Where the old network is still there, as cellular is under Wi-Fi, the
 /// peer's datagrams already on their way arrive on the old socket, which
 /// Quinn goes on reading for those few seconds.
+#[allow(clippy::too_many_arguments)]
 async fn follow_udp_carrier(
     endpoint: Endpoint,
     connection: quinn::Connection,
