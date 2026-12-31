@@ -91,6 +91,14 @@ struct Bulk {
     since_empty: usize,
     /// Lab: the most the socket held.
     most: usize,
+    /// Lab: bytes a millisecond that are read, what is left of them, and since when they count.
+    pace: u64,
+    quota: i64,
+    ticked: Instant,
+    refill: bool,
+    /// Lab: what came since the server had nothing ready.
+    since_short: u64,
+    short_since: Instant,
 }
 
 /// Lab: a wait of some microseconds.
@@ -100,14 +108,23 @@ impl Fine {
     fn new() -> Option<Self> {
         use std::os::fd::FromRawFd;
         // SAFETY: lab only; a new descriptor, owned at once.
-        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_MONOTONIC,
+                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+            )
+        };
         if fd < 0 {
             return None;
         }
         // SAFETY: as above.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         // SAFETY: the clock owns the descriptor, and nobody replaces or closes it.
-        unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }.ok().map(Self)
+        unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)
+        }
+        .ok()
+        .map(Self)
     }
 
     fn set(&self, wait: Duration) {
@@ -115,7 +132,12 @@ impl Fine {
         unsafe {
             let mut value: libc::itimerspec = std::mem::zeroed();
             value.it_value.tv_nsec = wait.as_nanos().clamp(1, 999_999_999) as libc::c_long;
-            libc::timerfd_settime(self.0.get_ref().as_raw_fd(), 0, &value, std::ptr::null_mut());
+            libc::timerfd_settime(
+                self.0.get_ref().as_raw_fd(),
+                0,
+                &value,
+                std::ptr::null_mut(),
+            );
         }
     }
 
@@ -127,7 +149,9 @@ impl Fine {
                 Poll::Ready(Ok(mut guard)) => {
                     let mut ticks = [0u8; 8];
                     // SAFETY: lab only; a local buffer and its length.
-                    let read = unsafe { libc::read(self.0.get_ref().as_raw_fd(), ticks.as_mut_ptr().cast(), 8) };
+                    let read = unsafe {
+                        libc::read(self.0.get_ref().as_raw_fd(), ticks.as_mut_ptr().cast(), 8)
+                    };
                     guard.clear_ready();
                     if read == 8 {
                         return Poll::Ready(());
@@ -150,6 +174,8 @@ impl BulkReads {
                 bulk.waiting = false;
             }
             bulk.since_empty += bytes;
+            bulk.since_short += bytes as u64;
+            bulk.quota -= bytes as i64;
         }
         if self.taken < PROOF {
             return;
@@ -184,7 +210,12 @@ fn read_now(socket: &TcpStream, output: &mut ReadBuf<'_>) -> io::Result<usize> {
     // SAFETY: lab only; the kernel writes what it says it wrote.
     unsafe {
         let room = output.unfilled_mut();
-        let read = libc::recv(socket.as_raw_fd(), room.as_mut_ptr().cast(), room.len(), libc::MSG_DONTWAIT);
+        let read = libc::recv(
+            socket.as_raw_fd(),
+            room.as_mut_ptr().cast(),
+            room.len(),
+            libc::MSG_DONTWAIT,
+        );
         if read < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -196,7 +227,12 @@ fn read_now(socket: &TcpStream, output: &mut ReadBuf<'_>) -> io::Result<usize> {
 
 impl BulkReads {
     /// Lab: a read by the clock. `None` is for the caller to read as ever.
-    fn polled(&mut self, socket: &TcpStream, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Option<Poll<io::Result<()>>> {
+    fn polled(
+        &mut self,
+        socket: &TcpStream,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Option<Poll<io::Result<()>>> {
         let bulk = self.bulk.as_mut()?;
         if !bulk.polled || output.remaining() == 0 {
             return None;
@@ -248,12 +284,16 @@ impl BulkReads {
     /// Lab: whether what the socket holds is left there for now, so that the window stays closed
     /// while the server gathers.
     fn leaves(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
-        self.bulk.as_mut().is_some_and(|bulk| bulk.leaves(socket, cx))
+        self.bulk
+            .as_mut()
+            .is_some_and(|bulk| bulk.leaves(socket, cx))
     }
 
     /// Lab: whether the reader has to wait whatever the socket holds.
     fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
-        self.bulk.as_mut().is_some_and(|bulk| bulk.pauses(socket, cx))
+        self.bulk
+            .as_mut()
+            .is_some_and(|bulk| bulk.pauses(socket, cx))
     }
 }
 
@@ -275,6 +315,12 @@ impl Bulk {
             polled: false,
             since_empty: 0,
             most: 0,
+            pace: 0,
+            quota: 0,
+            ticked: Instant::now(),
+            refill: false,
+            since_short: 0,
+            short_since: Instant::now(),
         }
     }
 
@@ -289,7 +335,13 @@ impl Bulk {
             let mut length = info.len() as libc::socklen_t;
             // SAFETY: lab only; a local buffer and its length.
             let result = unsafe {
-                libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, info.as_mut_ptr().cast(), &mut length)
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_INFO,
+                    info.as_mut_ptr().cast(),
+                    &mut length,
+                )
             };
             let min_rtt = u32::from_ne_bytes([info[148], info[149], info[150], info[151]]) as usize;
             let near = result == 0 && length >= 152 && min_rtt < crate::lab_knob!("GL_NEAR", 300);
@@ -298,7 +350,7 @@ impl Bulk {
             if near {
                 let window = crate::lab_knob!("GL_WIN", 208) * 1024;
                 // The kernel's own tuning undoes a clamp; a buffer that was set it leaves alone.
-                if window > 0 {
+                if window > 0 && crate::lab_knob!("GL_PAUSE", 0) != 6 {
                     let _ = set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, window as libc::c_int);
                 }
             }
@@ -306,8 +358,83 @@ impl Bulk {
         })
     }
 
+    /// Lab: a pause until the runtime's next tick.
+    fn ticks(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+        alarm.as_mut().reset(now + rest);
+        self.pausing = alarm.as_mut().poll(cx).is_pending();
+        self.pausing
+    }
+
+    /// Lab: no more is read in a tick than the server makes in one, so that it always has some ready.
+    fn paces(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.near != Some(true) || self.pace == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        if self.refill {
+            // The pause is over: what may be read until the next one.
+            self.refill = false;
+            let passed = (now - self.ticked).as_micros().min(20_000) as i64;
+            self.ticked = now;
+            self.quota = self.quota.min(0) + self.pace as i64 * passed / 1000;
+        }
+        if self.quota > 0 {
+            return false;
+        }
+        // All of it was there: a little faster from now on.
+        self.pace += self.pace / crate::lab_knob!("GL_FASTER", 64) as u64;
+        self.refill = true;
+        self.ticks(cx, now)
+    }
+
+    /// Lab: the socket ran empty. Whether the server has no more ready, and how fast it is then.
+    fn ran_empty(&mut self, socket: &TcpStream, cx: &mut Context<'_>, now: Instant) {
+        let gave = std::mem::take(&mut self.since_empty);
+        if gave == 0 || gave >= crate::lab_knob!("GL_BIG", 48) * 1024 {
+            return;
+        }
+        let passed = (now - self.short_since).as_micros().max(1) as u64;
+        let speed = self.since_short * 1000 / passed;
+        // Slower than a gigabit a second is not worth it, and a rest that is over says nothing.
+        if speed < 125_000 || passed > 1_000_000 {
+            self.pace = 0;
+        } else if self.since_short >= PROOF as u64 {
+            if self.pace == 0 {
+                let window = crate::lab_knob!("GL_WIN", 208) * 1024;
+                if window > 0 {
+                    let _ = set_int(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVBUF,
+                        window as libc::c_int,
+                    );
+                }
+            }
+            self.pace = speed;
+        } else if self.pace == 0 {
+            return;
+        }
+        self.since_short = 0;
+        self.short_since = now;
+        if self.pace == 0 {
+            return;
+        }
+        // The server gathers a reserve, beside what it makes in every pause.
+        self.quota = -(crate::lab_knob!("GL_RESERVE", 384) as i64 * 1024);
+        self.ticked = now;
+        self.refill = true;
+        self.ticks(cx, now);
+    }
+
     /// Lab: see [`BulkReads::leaves`].
     fn leaves(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
+        if crate::lab_knob!("GL_PAUSE", 0) == 6 {
+            return self.paces(cx);
+        }
         if crate::lab_knob!("GL_PAUSE", 0) != 5 || self.near != Some(true) || self.waiting {
             return false;
         }
@@ -334,7 +461,9 @@ impl Bulk {
             return false;
         }
         let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
-        let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
         alarm.as_mut().reset(now + rest);
         self.pausing = alarm.as_mut().poll(cx).is_pending();
         self.graced = self.pausing;
@@ -344,7 +473,10 @@ impl Bulk {
     /// Lab: whether a pause is on, which ends with the alarm.
     fn pauses(&mut self, socket: &TcpStream, cx: &mut Context<'_>) -> bool {
         if self.pausing && self.fine.is_some() {
-            self.pausing = self.fine.as_ref().is_some_and(|fine| fine.poll(cx).is_pending());
+            self.pausing = self
+                .fine
+                .as_ref()
+                .is_some_and(|fine| fine.poll(cx).is_pending());
             if !self.pausing && std::mem::take(&mut self.shut) {
                 let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, 1);
             }
@@ -364,7 +496,10 @@ impl Bulk {
             // Only what comes at a gigabit and more is worth a pause.
             self.near = Some(true);
             self.speed = (taken as u128 * 1_000_000 / (now - since).as_micros().max(1)) as u64;
-            if crate::lab_knob!("GL_PAUSE", 0) == 3 && !self.polled && self.speed >= crate::lab_knob!("GL_FAST", 1000) as u64 * 125_000 {
+            if crate::lab_knob!("GL_PAUSE", 0) == 3
+                && !self.polled
+                && self.speed >= crate::lab_knob!("GL_FAST", 1000) as u64 * 125_000
+            {
                 if self.fine.is_none() {
                     self.fine = Fine::new();
                 }
@@ -373,10 +508,20 @@ impl Bulk {
                 // window is a part of it.
                 let clamp = crate::lab_knob!("GL_CLAMP", 0) * 1024;
                 if clamp > 0 {
-                    let _ = set_int(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as libc::c_int);
+                    let _ = set_int(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_WINDOW_CLAMP,
+                        clamp as libc::c_int,
+                    );
                 }
                 if crate::lab_knob!("GL_MARK", 0) == 1 {
-                    let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+                    let _ = set_int(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVLOWAT,
+                        window as libc::c_int,
+                    );
                 }
                 self.polled = self.fine.is_some();
                 self.since_empty = 1;
@@ -397,7 +542,13 @@ impl Bulk {
         if self.near == Some(true) {
             let now = Instant::now();
             // The runtime's turn is over, which says nothing of the socket; or no download is under way.
-            if !tokio::task::coop::has_budget_remaining() || now - self.since > Duration::from_millis(crate::lab_knob!("GL_STALE", 8) as u64) {
+            if !tokio::task::coop::has_budget_remaining()
+                || now - self.since > Duration::from_millis(crate::lab_knob!("GL_STALE", 8) as u64)
+            {
+                return;
+            }
+            if crate::lab_knob!("GL_PAUSE", 0) == 6 {
+                self.ran_empty(socket, cx, now);
                 return;
             }
             if matches!(crate::lab_knob!("GL_PAUSE", 0), 3 | 5) {
@@ -411,7 +562,9 @@ impl Bulk {
                     return;
                 }
                 let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 10) as u64);
-                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+                let alarm = self
+                    .alarm
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
                 alarm.as_mut().reset(now + rest);
                 self.pausing = alarm.as_mut().poll(cx).is_pending();
                 return;
@@ -424,14 +577,18 @@ impl Bulk {
                 if let Some(last) = self.kicked {
                     if now - last < Duration::from_micros(crate::lab_knob!("GL_WORTH", 0) as u64) {
                         self.kicked = None;
-                        self.rests_until = Some(now + Duration::from_millis(crate::lab_knob!("GL_REST", 100) as u64));
+                        self.rests_until = Some(
+                            now + Duration::from_millis(crate::lab_knob!("GL_REST", 100) as u64),
+                        );
                         return;
                     }
                 }
                 self.kicked = Some(now + PATIENCE + PATIENCE);
                 // The runtime's clock ticks a millisecond: less than one is the next tick.
                 let rest = Duration::from_micros(crate::lab_knob!("GL_REST_US", 1000) as u64);
-                let alarm = self.alarm.get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
+                let alarm = self
+                    .alarm
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(rest)));
                 alarm.as_mut().reset(Instant::now() + rest);
                 self.pausing = alarm.as_mut().poll(cx).is_pending();
             }
@@ -468,8 +625,16 @@ impl Bulk {
         let Some(fine) = &self.fine else { return };
         let window = (crate::lab_knob!("GL_WIN", 208) * 1024) as u64;
         let gathers = window * crate::lab_knob!("GL_FILL", 20) as u64 * 100_000 / self.speed.max(1);
-        let wait = gathers.clamp(crate::lab_knob!("GL_LEAST", 100) as u64, crate::lab_knob!("GL_MOST", 1000) as u64);
-        let _ = set_int(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVLOWAT, window as libc::c_int);
+        let wait = gathers.clamp(
+            crate::lab_knob!("GL_LEAST", 100) as u64,
+            crate::lab_knob!("GL_MOST", 1000) as u64,
+        );
+        let _ = set_int(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVLOWAT,
+            window as libc::c_int,
+        );
         self.shut = true;
         fine.set(Duration::from_micros(wait));
         self.pausing = fine.poll(cx).is_pending();
@@ -675,7 +840,8 @@ impl AsyncRead for ServerReadHalf {
         let held = output.filled().len();
         if let Some(read) = this.reads.polled(this.half.as_ref(), cx, output) {
             if read.is_ready() {
-                this.reads.took(this.half.as_ref(), output.filled().len() - held);
+                this.reads
+                    .took(this.half.as_ref(), output.filled().len() - held);
             }
             return read;
         }
