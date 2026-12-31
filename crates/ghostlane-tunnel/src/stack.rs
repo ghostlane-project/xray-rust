@@ -51,6 +51,7 @@ pub(crate) struct Stack {
     packet: usize,
     segments: bool,
     window: u32,
+    flight: u32,
     /// What the connections together take before it is read, about, and how
     /// much of it there is.
     unread: usize,
@@ -99,6 +100,7 @@ impl Stack {
             mtu: options.mtu,
             packet: options.packet.min(options.mtu),
             window: options.window,
+            flight: options.flight,
             unread: options.unread,
             held: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(0),
@@ -158,6 +160,10 @@ impl Stack {
 
     pub(crate) fn window(&self) -> u32 {
         self.window
+    }
+
+    pub(crate) fn flight(&self) -> u32 {
+        self.flight
     }
 
     /// What of `window` a connection is given: all of it while there is room,

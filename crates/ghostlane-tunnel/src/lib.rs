@@ -56,9 +56,11 @@ pub struct Options {
     /// for later opens it again, and one that is refused shows an error.
     pub connections: usize,
     /// What a connection takes before it is read, once it is read as fast as
-    /// it is sent to, and the most it has on its way to the program. Up to
-    /// 2 MiB.
+    /// it is sent to. Up to 2 MiB.
     pub window: u32,
+    /// The most a connection has on its way to the program. It is held here
+    /// until it is acknowledged. Up to 2 MiB.
+    pub flight: u32,
     /// About how much all connections together take before it is read: the
     /// more of it there is, the less each is given. When there is twice as
     /// much, nothing more is taken but a packet of each that waits for none.
@@ -79,6 +81,7 @@ impl Options {
             // One upload is a twentieth slower with half as much, and eight
             // at once are no faster with less.
             window: 1024 * 1024,
+            flight: 512 * 1024,
             unread: 16 << 20,
             datagrams: 16 << 20,
         }
@@ -92,6 +95,7 @@ impl Options {
             packet: mtu.min(32_000),
             connections: 768,
             window: 256 * 1024,
+            flight: 256 * 1024,
             unread: 4 << 20,
             datagrams: 4 << 20,
             ..Self::new(mtu)

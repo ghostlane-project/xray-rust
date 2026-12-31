@@ -188,9 +188,10 @@ pub(crate) struct Connection {
     pub(crate) flow: Flow,
     stack: Arc<Stack>,
     header: IpHeader,
-    /// The most it takes before its reader has taken it, and has on its way to
-    /// the other side.
+    /// The most it takes before its reader has taken it.
     window: u32,
+    /// The most it has on its way to the other side.
+    most: u32,
     /// Which of the tunnel's segments was the last of this connection.
     pub(crate) heard: AtomicU64,
     state: Mutex<State>,
@@ -418,7 +419,7 @@ impl Wakes {
 }
 
 impl State {
-    fn new(window: u32, mss: usize, start: u32) -> Self {
+    fn new(window: u32, flight: u32, mss: usize, start: u32) -> Self {
         Self {
             phase: Phase::Answered,
             closed: false,
@@ -452,7 +453,7 @@ impl State {
             blocked: false,
             duplicates: 0,
             cwnd: START * mss as u32,
-            threshold: window,
+            threshold: flight,
             sacked: Vec::new(),
             recovering: None,
             lost: 0,
@@ -732,8 +733,9 @@ impl Connection {
             flow,
             header,
             window: stack.window(),
+            most: stack.flight(),
             heard: AtomicU64::new(0),
-            state: Mutex::new(State::new(stack.window(), mss, start)),
+            state: Mutex::new(State::new(stack.window(), stack.flight(), mss, start)),
             stack: Arc::clone(stack),
         }
     }
@@ -934,7 +936,7 @@ impl Connection {
                 } else if state.recovering.is_none() {
                     // A segment more for every window that arrives.
                     let grow = u64::from(mss) * u64::from(acked) / u64::from(state.cwnd);
-                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.window);
+                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.most);
                 }
             }
         } else if sent != 0
@@ -992,9 +994,9 @@ impl Connection {
         // for every segment that is acknowledged. Unless the way is what holds
         // it back: what is sent as the acknowledgments come does not come to
         // it all at once.
-        let limit = state.snd_window.min(self.window);
+        let limit = state.snd_window.min(self.most);
         let enough = if state.cwnd < limit { mss } else { limit / 2 };
-        if state.blocked && (state.snd_una == state.snd_nxt || state.space(self.window) >= enough) {
+        if state.blocked && (state.snd_una == state.snd_nxt || state.space(self.most) >= enough) {
             state.blocked = false;
             wakes.writer(state);
         }
@@ -1279,7 +1281,7 @@ impl Connection {
         self.writable(&state)?;
         // Not a part of a segment when all of it can go later, with what is
         // acknowledged by then.
-        let room = state.space(self.window).saturating_sub(state.unsent()) as usize;
+        let room = state.space(self.most).saturating_sub(state.unsent()) as usize;
         let idle = state.snd_una == state.snd_end;
         if state.phase != Phase::Open || room < size.min(state.mss) && !(idle && room > 0) {
             state.blocked = true;
@@ -1387,7 +1389,7 @@ impl Connection {
     /// one now.
     fn next(&self, state: &State) -> usize {
         let left = state.unsent() as usize;
-        let space = state.space(self.window) as usize;
+        let space = state.space(self.most) as usize;
         if left == 0
             || space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt)
         {
