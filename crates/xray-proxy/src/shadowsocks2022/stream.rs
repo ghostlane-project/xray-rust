@@ -2,6 +2,7 @@ use super::{
     crypto::{self, Records},
     *,
 };
+use crate::record_batch::{Next, OpenRecords, RecordBatch};
 use rand::RngCore;
 use std::{
     pin::Pin,
@@ -10,12 +11,34 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// A sealed length.
+const LENGTH_LEN: usize = 2 + TAG_LENGTH;
 /// What a record adds to its payload: the sealed length and the payload's tag.
-const OVERHEAD: usize = 2 + 2 * TAG_LENGTH;
+const OVERHEAD: usize = LENGTH_LEN + TAG_LENGTH;
 /// The most plaintext one write seals, as one record: the protocol allows
 /// 0xFFFF bytes in one.
 const MAX_WRITE_PAYLOAD: usize = crate::write_batch::MAX_BATCH - OVERHEAD;
 const _: () = assert!(MAX_WRITE_PAYLOAD <= MAX_RECORD_LENGTH);
+
+impl OpenRecords for Records {
+    fn length_len(&self) -> usize {
+        LENGTH_LEN
+    }
+
+    fn open_length(&mut self, sealed: &mut [u8]) -> io::Result<Option<usize>> {
+        self.open(sealed)?;
+        match usize::from(u16::from_be_bytes([sealed[0], sealed[1]])) {
+            // Ordinary lengths are nonzero. Zero is not a clean close and
+            // not an empty payload: the peer rejects it before any tag.
+            0 => Err(invalid("Shadowsocks 2022 empty record")),
+            length => Ok(Some(length + TAG_LENGTH)),
+        }
+    }
+
+    fn open_payload(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
+        self.open(sealed)
+    }
+}
 
 /// One bounded stream, with no background tasks. A successful write owns its
 /// complete plaintext; cancellation cannot duplicate a nonce or a partial record.
@@ -28,12 +51,16 @@ pub struct ClientStream<S> {
     pending: Zeroizing<Vec<u8>>,
     pending_pos: usize,
     body: crate::record_buffer::RecordBuffer,
+    batch: RecordBatch,
     plain_len: usize,
     plain_pos: usize,
     phase: Phase,
     failed: bool,
     eof: bool,
     write_closed: bool,
+    /// A read failure held back while the bytes before it were returned;
+    /// the next read reports it as it was.
+    deferred: Option<io::Error>,
 }
 #[derive(Clone, Copy)]
 enum Phase {
@@ -99,13 +126,15 @@ impl<S> ClientStream<S> {
             reader: None,
             pending,
             pending_pos: 0,
-            body: crate::record_buffer::RecordBuffer::new(header_len, 2 + TAG_LENGTH),
+            body: crate::record_buffer::RecordBuffer::new(header_len, LENGTH_LEN),
+            batch: RecordBatch::default(),
             plain_len: 0,
             plain_pos: 0,
             phase: Phase::Header,
             failed: false,
             eof: false,
             write_closed: false,
+            deferred: None,
         })
     }
     fn require_body(&mut self, length: usize, phase: Phase) {
@@ -141,24 +170,24 @@ impl<S> ClientStream<S> {
                 // A zero initial length is the header alone. The peer reads no
                 // payload and does not spend a nonce; the next frame is a length.
                 if initial_len == 0 {
-                    self.require_body(2 + TAG_LENGTH, Phase::Length);
+                    self.require_body(LENGTH_LEN, Phase::Length);
                 } else {
                     self.require_body(initial_len + TAG_LENGTH, Phase::Payload);
                 }
             }
             Phase::Length => {
-                self.reader.as_mut().unwrap().open(self.body.frame())?;
-                let length =
-                    u16::from_be_bytes(self.body.frame()[..2].try_into().unwrap()) as usize;
-                // Ordinary lengths are nonzero. Zero is not a clean close and
-                // not an empty payload: the peer rejects it before any tag.
-                if length == 0 {
-                    return Err(invalid("Shadowsocks 2022 empty record"));
+                let reader = self.reader.as_mut().unwrap();
+                match reader.open_length(self.body.frame())? {
+                    Some(sealed) => {
+                        self.batch.count(LENGTH_LEN + sealed);
+                        self.require_body(sealed, Phase::Payload);
+                    }
+                    None => self.eof = true,
                 }
-                self.require_body(length + TAG_LENGTH, Phase::Payload);
             }
             Phase::Payload => {
-                self.plain_len = self.reader.as_mut().unwrap().open(self.body.frame())?;
+                let reader = self.reader.as_mut().unwrap();
+                self.plain_len = reader.open_payload(self.body.frame())?;
                 self.plain_pos = 0;
                 self.phase = Phase::Plain;
             }
@@ -199,7 +228,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.failed {
-            return Poll::Ready(Err(invalid("Shadowsocks 2022 stream failed")));
+            let error = this.deferred.take();
+            return Poll::Ready(Err(
+                error.unwrap_or_else(|| invalid("Shadowsocks 2022 stream failed"))
+            ));
         }
         if out.remaining() == 0 || this.eof {
             return Poll::Ready(Ok(()));
@@ -219,7 +251,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
                     this.plain_pos += n;
                     return Poll::Ready(Ok(()));
                 }
-                this.require_body(2 + TAG_LENGTH, Phase::Length);
+                this.require_body(LENGTH_LEN, Phase::Length);
+            }
+            let share = match this.phase {
+                Phase::Length => this.batch.share(out.remaining(), this.body.unread_len()),
+                _ => None,
+            };
+            if let Some(share) = share {
+                let before = out.filled().len();
+                let (next, polled) = this.batch.poll_read(
+                    share,
+                    &mut this.inner,
+                    cx,
+                    out,
+                    &mut this.body,
+                    this.reader.as_mut().unwrap(),
+                );
+                match next {
+                    Next::Length => {}
+                    Next::Payload => this.phase = Phase::Payload,
+                    Next::End => this.eof = true,
+                }
+                let result = ready!(polled);
+                this.failed = result.is_err();
+                if out.filled().len() > before {
+                    this.deferred = result.err();
+                    return Poll::Ready(Ok(()));
+                }
+                if this.eof || this.failed {
+                    return Poll::Ready(result);
+                }
+                continue;
             }
             match ready!(this.body.poll_frame(&mut this.inner, cx)) {
                 Ok(true) => {}
@@ -237,6 +299,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
             if let Err(e) = this.process_body() {
                 this.failed = true;
                 return Poll::Ready(Err(e));
+            }
+            if this.eof {
+                return Poll::Ready(Ok(()));
             }
         }
         cx.waker().wake_by_ref();
@@ -554,6 +619,168 @@ mod tests {
             assert_eq!(out, input);
         }
     }
+    /// A carrier that has `wire` to give, at most `piece` bytes a read.
+    struct Given {
+        wire: Vec<u8>,
+        given: usize,
+        piece: usize,
+        reads: usize,
+    }
+
+    impl AsyncRead for Given {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            out: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = &mut *self;
+            this.reads += 1;
+            let rest = &this.wire[this.given..];
+            let n = rest.len().min(out.remaining()).min(this.piece);
+            out.put_slice(&rest[..n]);
+            this.given += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Given {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A client that is given a response of `payloads`, changed on the wire
+    /// by `change`, with the offsets where a record ends.
+    fn answered(
+        case: &serde_json::Value,
+        payloads: &[Vec<u8>],
+        piece: usize,
+        change: impl FnOnce(&mut Vec<u8>, &[usize]),
+    ) -> ClientStream<Given> {
+        let method = Arc::new(
+            Method::new(
+                case["method"].as_str().unwrap(),
+                case["password"].as_str().unwrap(),
+            )
+            .unwrap(),
+        );
+        let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
+        let salt = vec![0x55; method.cipher.key_len()];
+        let time = now().unwrap();
+        let (mut wire, mut records) = response_header(&method, &salt, 0, time);
+        let mut ends = vec![wire.len()];
+        for payload in payloads {
+            let mut length = (payload.len() as u16).to_be_bytes().to_vec();
+            records.seal(&mut length).unwrap();
+            wire.extend(length);
+            let mut payload = payload.clone();
+            records.seal(&mut payload).unwrap();
+            wire.extend(payload);
+            ends.push(wire.len());
+        }
+        change(&mut wire, &ends);
+        let carrier = Given {
+            wire,
+            given: 0,
+            piece,
+            reads: 0,
+        };
+        ClientStream::with_entropy(carrier, method, &target, &salt, time, 1, &[]).unwrap()
+    }
+
+    /// Everything a stream gives a large room, and how it ends.
+    async fn read_all(stream: &mut ClientStream<Given>) -> (Vec<u8>, io::Result<()>) {
+        let mut room = vec![0; 128 * 1024];
+        let mut received = Vec::new();
+        loop {
+            match stream.read(&mut room).await {
+                Ok(0) => return (received, Ok(())),
+                Ok(n) => received.extend_from_slice(&room[..n]),
+                Err(error) => return (received, Err(error)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ss2022_long_records_are_opened_in_the_readers_room_by_few_reads() {
+        let payload: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+        for case in fixtures() {
+            // What a server sends that reads 8, 32 or almost 64 KiB at once.
+            for (record, reads) in [(8_192, 12), (32_768, 12), (65_535, 20)] {
+                let payloads: Vec<_> = payload.chunks(record).map(<[u8]>::to_vec).collect();
+                let mut stream = answered(&case, &payloads, usize::MAX, |_, _| {});
+                let (received, end) = read_all(&mut stream).await;
+                end.unwrap();
+                assert!(received == payload);
+                assert!(
+                    stream.inner.reads <= reads,
+                    "{} reads for records of {record}",
+                    stream.inner.reads
+                );
+            }
+        }
+    }
+
+    /// Whatever the carrier's reads bring, and wherever it ends.
+    #[tokio::test]
+    async fn ss2022_a_record_cut_by_a_read_is_taken_up_again() {
+        let case = &fixtures()[0];
+        let payloads = [vec![7; 1_500], vec![8; 1], vec![9; 2], vec![10; 1_300]];
+        for piece in 1..3_000 {
+            let mut stream = answered(case, &payloads, piece, |_, _| {});
+            let (received, end) = read_all(&mut stream).await;
+            end.unwrap();
+            assert!(received == payloads.concat(), "{piece} bytes a read");
+        }
+        for cut in 0..2_900 {
+            let mut whole = None;
+            let mut stream = answered(case, &payloads, usize::MAX, |wire, ends| {
+                let cut = ends[0] + cut.min(ends[4] - ends[0]);
+                wire.truncate(cut);
+                whole = ends.iter().position(|&end| end == cut);
+            });
+            let (received, end) = read_all(&mut stream).await;
+            match whole {
+                Some(records) => {
+                    end.unwrap();
+                    assert!(received == payloads[..records].concat(), "ended at {cut}");
+                }
+                None => {
+                    assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                    assert!(payloads.concat().starts_with(&received));
+                }
+            }
+        }
+    }
+
+    /// A forged record behind good ones fails the read after them, and
+    /// neither it nor the stream after it passes for the end.
+    #[tokio::test]
+    async fn ss2022_a_forged_record_in_a_large_room_is_a_failure() {
+        for case in fixtures() {
+            let payloads: Vec<_> = (0..4).map(|index| vec![index; 2_000]).collect();
+            for forged in 0..4 {
+                let mut stream = answered(&case, &payloads, usize::MAX, |wire, ends| {
+                    wire[ends[forged + 1] - 1] ^= 1;
+                });
+                let (received, end) = read_all(&mut stream).await;
+                assert!(received == payloads[..forged].concat());
+                assert_eq!(end.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert!(stream.read(&mut [0; 8]).await.is_err());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ss2022_partial_flush_resumes_without_record_reencryption() {
         let method =

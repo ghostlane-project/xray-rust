@@ -60,6 +60,11 @@ impl RecordBuffer {
         self.needed = needed;
     }
 
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// How many bytes [`Self::take_unread`] would hand back.
     pub(crate) fn unread_len(&self) -> usize {
         self.filled - self.start

@@ -1,4 +1,5 @@
 use super::{records::Records, *};
+use crate::record_batch::{Next, OpenRecords, RecordBatch};
 use std::{
     pin::Pin,
     task::{ready, Context, Poll},
@@ -8,6 +9,31 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const MAX_READ_RECORDS: usize = 4;
 const BULK_READ_THRESHOLD: usize = 64 * 1024;
 const BULK_READ_AHEAD: usize = 16 * 1024;
+
+/// The records of a response, with the padding of the one whose length was
+/// opened last.
+struct Response<'a> {
+    records: &'a mut Records,
+    padding: &'a mut usize,
+}
+
+impl OpenRecords for Response<'_> {
+    fn length_len(&self) -> usize {
+        self.records.size_bytes()
+    }
+
+    fn open_length(&mut self, sealed: &mut [u8]) -> io::Result<Option<usize>> {
+        let (size, padding) = self.records.decode_length(sealed)?;
+        *self.padding = padding;
+        Ok(Some(size))
+    }
+
+    /// Authenticates even an empty termination record: unauthenticated length
+    /// and padding alone must not cause a successful end.
+    fn open_payload(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
+        self.records.open_slice(sealed, *self.padding)
+    }
+}
 
 /// Bounded client records with owned pending writes and resumable reads.
 /// For a UDP target, each nonempty write and read is exactly one datagram;
@@ -31,6 +57,7 @@ pub(super) struct ReadState {
     options: Options,
     packet: bool,
     body: crate::record_buffer::RecordBuffer,
+    batch: RecordBatch,
     plain_len: usize,
     plain_pos: usize,
     bulk_read_remaining: usize,
@@ -109,6 +136,7 @@ impl<S> ClientStream<S> {
                         2
                     },
                 ),
+                batch: RecordBatch::default(),
                 plain_len: 0,
                 plain_pos: 0,
                 bulk_read_remaining: BULK_READ_THRESHOLD,
@@ -219,14 +247,24 @@ impl ReadState {
                 self.expect(self.reader.size_bytes(), Phase::Length);
             }
             Phase::Length => {
-                let (size, padding) = self.reader.decode_length(self.body.frame())?;
-                self.padding = padding;
-                self.expect(size, Phase::Payload);
+                let mut records = Response {
+                    records: &mut self.reader,
+                    padding: &mut self.padding,
+                };
+                match records.open_length(self.body.frame())? {
+                    Some(size) => {
+                        self.batch.count(records.length_len() + size);
+                        self.expect(size, Phase::Payload);
+                    }
+                    None => self.eof = true,
+                }
             }
             Phase::Payload => {
-                // Authenticate even an empty termination record; unauthenticated
-                // length/padding alone must not cause successful EOF.
-                self.plain_len = self.reader.open_slice(self.body.frame(), self.padding)?;
+                let mut records = Response {
+                    records: &mut self.reader,
+                    padding: &mut self.padding,
+                };
+                self.plain_len = records.open_payload(self.body.frame())?;
                 if self.plain_len == 0 {
                     self.eof = true;
                 } else {
@@ -247,19 +285,22 @@ impl ReadState {
     }
 }
 impl ReadState {
+    /// Reads one record, or as many whole ones at once as there is room for.
+    /// Whether another may follow in the same read is told: not behind the
+    /// end, and not behind whole ones, where only a piece would fit.
     fn poll_read_one<S: AsyncRead + Unpin>(
         &mut self,
         inner: &mut S,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
         byte_budget: usize,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<bool>> {
         let this = self;
         if this.failed {
             return Poll::Ready(Err(invalid("VMess stream failed")));
         }
         if out.remaining() == 0 || this.eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(false));
         }
         loop {
             if matches!(this.phase, Phase::Plain) {
@@ -275,15 +316,47 @@ impl ReadState {
                     out.put_slice(&this.body.frame()[this.plain_pos..this.plain_pos + n]);
                     crate::erase::erase(&mut this.body.frame()[this.plain_pos..this.plain_pos + n]);
                     this.plain_pos += n;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(true));
                 }
                 this.expect(this.reader.size_bytes(), Phase::Length);
+            }
+            // A datagram is read whole or not at all, so one at a time.
+            let share = match this.phase {
+                Phase::Length if !this.packet => {
+                    this.batch.share(out.remaining(), this.body.unread_len())
+                }
+                _ => None,
+            };
+            if let Some(share) = share {
+                let before = out.filled().len();
+                let (next, polled) = this.batch.poll_read(
+                    share,
+                    &mut *inner,
+                    cx,
+                    out,
+                    &mut this.body,
+                    &mut Response {
+                        records: &mut this.reader,
+                        padding: &mut this.padding,
+                    },
+                );
+                match next {
+                    Next::Length => {}
+                    Next::Payload => this.phase = Phase::Payload,
+                    Next::End => this.eof = true,
+                }
+                let result = ready!(polled);
+                this.failed = result.is_err();
+                if this.failed || this.eof || out.filled().len() > before {
+                    return Poll::Ready(result.map(|()| false));
+                }
+                continue;
             }
             match ready!(this.body.poll_frame(&mut *inner, cx)) {
                 Ok(true) => {}
                 Ok(false) if matches!(this.phase, Phase::Length) => {
                     this.eof = true;
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(false));
                 }
                 result => {
                     this.failed = true;
@@ -297,7 +370,7 @@ impl ReadState {
                 return Poll::Ready(Err(e));
             }
             if this.eof {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(false));
             }
         }
     }
@@ -343,11 +416,11 @@ impl ReadState {
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {
-                    if self.packet
+                Poll::Ready(Ok(another)) => {
+                    if !another
+                        || self.packet
                         || out.remaining() == 0
-                        || out.filled().len() == before
-                        || out.filled().len() - started == byte_budget
+                        || out.filled().len() - started >= byte_budget
                     {
                         return Poll::Ready(Ok(()));
                     }
@@ -526,6 +599,7 @@ mod tests {
         outgoing: Vec<u8>,
         write_quota: usize,
         closed: bool,
+        reads: usize,
     }
     impl AsyncRead for Wire {
         fn poll_read(
@@ -533,6 +607,7 @@ mod tests {
             _: &mut Context<'_>,
             out: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            self.reads += 1;
             if self.incoming.is_empty() && !self.closed {
                 return Poll::Pending;
             }
@@ -755,6 +830,151 @@ mod tests {
                 ));
                 assert_eq!(&out[..64], &[MAX_READ_RECORDS as u8; 64]);
                 assert!(poll_read(&mut client, &mut out).is_pending());
+            }
+        }
+    }
+
+    /// A client whose response is on its way in, and what seals its records.
+    fn answered(
+        cipher: Cipher,
+        auth: bool,
+        wire: impl FnOnce(&mut Records) -> Vec<u8>,
+    ) -> ClientStream<Wire> {
+        let mut client = client(cipher, auth, Network::Tcp);
+        let mut records = response_records(&client, cipher);
+        let marker = client.read.keys.as_ref().unwrap().response_marker;
+        let header = response_header(&client, 4, marker);
+        client.inner.incoming.extend(header);
+        client.inner.incoming.extend(wire(&mut records));
+        client
+    }
+
+    #[test]
+    fn vmess_long_records_are_opened_in_the_readers_room_by_few_reads() {
+        for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
+            for auth in [false, true] {
+                let payload: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+                let mut client = answered(cipher, auth, |records| {
+                    let max = records.max_payload();
+                    let seal = |chunk: &[u8]| records.seal(chunk).unwrap().to_vec();
+                    payload
+                        .chunks(max)
+                        .chain([&[][..]])
+                        .flat_map(seal)
+                        .collect()
+                });
+                let mut room = vec![0; 128 * 1024];
+                let mut received = Vec::new();
+                client.inner.reads = 0;
+                loop {
+                    match poll_read(&mut client, &mut room) {
+                        Poll::Ready(Ok(0)) => break,
+                        Poll::Ready(Ok(n)) => received.extend_from_slice(&room[..n]),
+                        _ => panic!("the whole response is there"),
+                    }
+                }
+                assert!(received == payload);
+                // Some for the header and the first record, one for each
+                // 64 KiB after it, and what records of random lengths cost.
+                assert!(client.inner.reads <= 16, "{} reads", client.inner.reads);
+                // The record buffer never held more than one record of 8 KiB.
+                assert!(client.read.body.capacity() <= 8_192);
+            }
+        }
+    }
+
+    /// Reads into a large room end anywhere: inside a length, inside a
+    /// payload, inside the padding behind it.
+    #[test]
+    fn vmess_a_record_cut_by_a_read_is_taken_up_again() {
+        let payloads = [vec![7; 1_100], vec![8; 1], vec![9; 1_200]];
+        for auth in [false, true] {
+            for cut in (60..2_700).step_by(3) {
+                let mut ends = Vec::new();
+                let mut wire = Vec::new();
+                let mut client = answered(Cipher::Aes128Gcm, auth, |records| {
+                    for payload in &payloads {
+                        wire.extend_from_slice(&records.seal(payload).unwrap());
+                        ends.push(wire.len());
+                    }
+                    Vec::new()
+                });
+                let cut = cut.min(wire.len());
+                client.inner.incoming.extend(&wire[..cut]);
+                let mut room = vec![0; 32 * 1024];
+                let mut received = Vec::new();
+                let mut take = |client: &mut ClientStream<Wire>| loop {
+                    match poll_read(client, &mut room) {
+                        Poll::Ready(Ok(0)) => break Ok(()),
+                        Poll::Ready(Ok(n)) => received.extend_from_slice(&room[..n]),
+                        Poll::Ready(Err(error)) => break Err(error.kind()),
+                        Poll::Pending => break Err(io::ErrorKind::WouldBlock),
+                    }
+                };
+                assert_eq!(take(&mut client), Err(io::ErrorKind::WouldBlock));
+                // Half of them end there; an end inside a record is no clean one.
+                let ended = cut % 2 == 0;
+                if !ended {
+                    client.inner.incoming.extend(&wire[cut..]);
+                }
+                client.inner.closed = true;
+                let end = take(&mut client);
+                if ended && !ends.contains(&cut) {
+                    assert_eq!(end, Err(io::ErrorKind::UnexpectedEof), "ended at {cut}");
+                } else {
+                    assert_eq!(end, Ok(()), "cut at {cut}");
+                }
+                let whole = if ended {
+                    ends.iter().filter(|&&end| end <= cut).count()
+                } else {
+                    payloads.len()
+                };
+                assert!(received == payloads[..whole].concat(), "cut at {cut}");
+            }
+        }
+    }
+
+    /// A forged record behind good ones fails the read after them, and one
+    /// that comes first fails its own: neither passes for the end.
+    #[test]
+    fn vmess_a_forged_record_in_a_large_room_is_a_failure() {
+        for auth in [false, true] {
+            for forged in 1..4 {
+                let mut client = answered(Cipher::Aes128Gcm, auth, |records| {
+                    let size = records.size_bytes();
+                    let seal = |index| {
+                        let payload = if index == 3 {
+                            vec![]
+                        } else {
+                            vec![index; 2_000]
+                        };
+                        let mut record = records.seal(&payload).unwrap().to_vec();
+                        if index == forged {
+                            record[size + 1] ^= 1;
+                        }
+                        record
+                    };
+                    (0..4).flat_map(seal).collect()
+                });
+                let mut room = vec![0; 32 * 1024];
+                let expected: Vec<u8> = (0..forged).flat_map(|index| [index; 2_000]).collect();
+                let mut received = Vec::new();
+                let error = loop {
+                    match poll_read(&mut client, &mut room) {
+                        Poll::Ready(Ok(0)) => panic!("a forged record passed for the end"),
+                        Poll::Ready(Ok(n)) => received.extend_from_slice(&room[..n]),
+                        Poll::Ready(Err(error)) => break error,
+                        Poll::Pending => panic!("everything is there"),
+                    }
+                };
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(received == expected[..received.len()]);
+                assert_eq!(received.len(), expected.len().min(6_000));
+                assert!(client.failed());
+                assert!(matches!(
+                    poll_read(&mut client, &mut room),
+                    Poll::Ready(Err(_))
+                ));
             }
         }
     }
