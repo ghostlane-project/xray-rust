@@ -349,7 +349,8 @@ impl Stack {
             addresses: addresses.to_vec(),
             common: Common {
                 mtu: usize::from(mtu),
-                window: (limits.window() as u64).min(xray_transport::lab_knob!("GL_WGWIN", 1 << 20) as u64 * 1024),
+                window: (limits.window() as u64)
+                    .min(xray_transport::lab_knob!("GL_WGWIN", 1 << 20) as u64 * 1024),
                 memory: Memory::new(limits.memory()),
                 behind: AtomicBool::new(false),
             },

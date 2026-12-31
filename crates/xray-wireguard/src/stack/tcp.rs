@@ -175,6 +175,10 @@ pub(super) struct Connection {
     read_before: u64,
     read_most: u64,
     read_since: Time,
+    /// Lab: what they had been told, and when, as the bytes before that are waited for.
+    loop_edge: u64,
+    loop_since: Time,
+    loop_window: u64,
     /// A round trip as the reader sees it.
     trip: Time,
     trip_at: Time,
@@ -254,6 +258,9 @@ impl Connection {
             read_before: 0,
             read_most: 0,
             read_since: 0,
+            loop_edge: 0,
+            loop_since: 0,
+            loop_window: 0,
             trip: NEVER,
             trip_at: 0,
             largest_in: 0,
@@ -894,7 +901,9 @@ impl Connection {
             return;
         };
         let trip = trip.max(MILLISECOND);
-        if trip <= self.trip || now - self.trip_at > SECOND * xray_transport::lab_knob!("GL_WGSECS", 1) as u64 {
+        if trip <= self.trip
+            || now - self.trip_at > SECOND * xray_transport::lab_knob!("GL_WGSECS", 1) as u64
+        {
             self.trip = trip;
             self.trip_at = now;
         }
@@ -1365,6 +1374,25 @@ impl Connection {
     /// reads in a round trip, so that the other side can go on sending while
     /// the acknowledgments travel, and faster than before.
     fn was_read(&mut self, now: Time, common: &Common) {
+        if xray_transport::lab_knob!("GL_WGLAW", 0) != 0
+            && self.shift != 0
+            && self.bbr.shortest() < xray_transport::lab_knob!("GL_WGNEARUS", 500) as Time
+        {
+            if self.expected >= self.loop_edge {
+                let took = (now - self.loop_since).max(1);
+                let came = self.expected - self.loop_edge + self.loop_window;
+                if self.loop_window != 0 {
+                    let target = xray_transport::lab_knob!("GL_WGTARGET", 1000) as u64;
+                    let fits = (came * target / took).clamp(self.window / 2, self.window * 2);
+                    self.window = fits.clamp(4 * self.largest_in as u64, common.window);
+                }
+                self.loop_edge = self.told;
+                self.loop_window = self.told - self.expected.min(self.told);
+                self.loop_since = now;
+            }
+            self.tells(common);
+            return;
+        }
         let trip = if self.trip == NEVER {
             self.smoothed.max(MILLISECOND)
         } else {
@@ -1386,6 +1414,10 @@ impl Connection {
             self.read_before = self.unread.start();
             self.read_since = now;
         }
+        self.tells(common);
+    }
+
+    fn tells(&mut self, common: &Common) {
         // They are told at once when they may send twice what they knew of.
         let known = self.told.saturating_sub(self.expected);
         let offered = self.offer(common).saturating_sub(self.expected);
