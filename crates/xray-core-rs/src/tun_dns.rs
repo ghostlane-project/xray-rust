@@ -3625,6 +3625,7 @@ async fn proxy_udp_payload(
                     | UdpOutbound::Shadowsocks2022(_)
                     | UdpOutbound::Vless(_)
                     | UdpOutbound::Hysteria(_)
+                    | UdpOutbound::Tuic(_)
                     | UdpOutbound::Wireguard(_)
                     | UdpOutbound::Masque(_)
                     | UdpOutbound::Chained { .. } => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,

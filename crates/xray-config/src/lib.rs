@@ -68,6 +68,7 @@ pub use model::{
     MIN_BURST_OBSERVATORY_INTERVAL,
 };
 pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQUE_DEFAULT_XMUX};
+pub use model::{TuicCongestion, TuicOutboundSettings, TuicUdpRelayMode};
 pub use parser::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
     parse_xray_json_with_geodata_dirs, ConfigParseError, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,

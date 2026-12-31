@@ -3962,6 +3962,7 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
+            | TcpOutbound::Tuic(_)
             | TcpOutbound::Wireguard(_)
                 if upstream
                     .socket_addr()
@@ -3980,6 +3981,7 @@ async fn open_tcp_bridge_stream(
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
+            | TcpOutbound::Tuic(_)
             | TcpOutbound::Wireguard(_)
             | TcpOutbound::Masque(_) => {}
             TcpOutbound::Chained { .. } => {
@@ -4013,6 +4015,7 @@ async fn open_tcp_bridge_stream(
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Vless(_)
         | TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
         // MASQUE resolves destinations through its tunnel.
         | TcpOutbound::Masque(_) => context.bootstrap_dns_resolver(),
         TcpOutbound::Wireguard(_) => context.dns_resolver.as_ref(),
@@ -4884,7 +4887,7 @@ async fn open_tcp_bridge(
     connection.mark_active();
     let packet_transport = matches!(
         outbound.primary(),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_)
+        TcpOutbound::Hysteria(_) | TcpOutbound::Tuic(_) | TcpOutbound::Wireguard(_)
     );
     // QUIC and the WireGuard TCP stack already have send windows. A short
     // bridge queue feeds them without keeping another 8 MiB per flow in TUN.

@@ -4,8 +4,8 @@ mod first_payload;
 mod protocol_stream;
 use first_payload::{
     flush_header_alone, FirstPayloadDeadline, HeldHeader, SHADOWSOCKS_2022_FIRST_PAYLOAD_WAIT,
-    SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT, VLESS_FIRST_PAYLOAD_WAIT,
-    VMESS_FIRST_PAYLOAD_WAIT,
+    SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT, TUIC_FIRST_PAYLOAD_WAIT,
+    VLESS_FIRST_PAYLOAD_WAIT, VMESS_FIRST_PAYLOAD_WAIT,
 };
 mod shadowsocks;
 pub use shadowsocks::Shadowsocks2022Outbound;
@@ -22,6 +22,8 @@ mod http;
 pub use http::HttpOutbound;
 pub(crate) mod hysteria;
 pub use hysteria::HysteriaOutbound;
+mod tuic;
+pub use tuic::TuicOutbound;
 pub(crate) mod wireguard;
 pub use wireguard::WireguardOutbound;
 pub(crate) mod masque;
@@ -466,6 +468,7 @@ pub enum TcpOutbound {
     Vmess(VmessOutbound),
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    Tuic(TuicOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
     Chained {
@@ -491,6 +494,7 @@ pub enum UdpOutbound {
     Vmess(VmessOutbound),
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    Tuic(TuicOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
     /// An outbound under `dialerProxy`; `UdpOutbound::into_flow` opens it.
@@ -593,7 +597,7 @@ impl UdpOutbound {
             Self::Trojan(trojan) => trojan.udp_full_cone(target),
             Self::Vmess(vmess) => vmess.udp_full_cone(target),
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.udp_full_cone(target),
-            Self::Socks(_) | Self::Hysteria(_) => true,
+            Self::Socks(_) | Self::Hysteria(_) | Self::Tuic(_) => true,
             // A connected socket in the stack, to one peer.
             Self::Wireguard(_) | Self::Masque(_) => false,
             Self::Chained { outbound, .. } => outbound.full_cone(target),
@@ -1666,6 +1670,7 @@ impl TcpOutbound {
             | Self::Http(_)
             | Self::Shadowsocks2022(_)
             | Self::Hysteria(_)
+            | Self::Tuic(_)
             | Self::Wireguard(_)
             | Self::Masque(_) => None,
             Self::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
@@ -1764,6 +1769,9 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
             )),
             TcpOutbound::Hysteria(_) => Err(TransportError::ChainedOutbound(
                 "Hysteria chaining is unsupported".into(),
+            )),
+            TcpOutbound::Tuic(_) => Err(TransportError::ChainedOutbound(
+                "TUIC chaining is unsupported".into(),
             )),
             TcpOutbound::Trojan(outbound) => outbound
                 .open_resolved(
@@ -1893,6 +1901,7 @@ fn prepare_outbound_proxy_dialer<'a>(
             TcpOutbound::Hysteria(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("Hysteria"))
             }
+            TcpOutbound::Tuic(_) => return Err(CoreError::UnsupportedOutboundProxyNetwork("TUIC")),
             // Ports are filled in per connection, from the next hop's server
             // unless the redirect names one.
             TcpOutbound::Freedom(freedom) => match freedom.redirect_address() {
@@ -1940,6 +1949,7 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
         | TcpOutbound::Vmess(_)
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
         | TcpOutbound::Wireguard(_)
         | TcpOutbound::Masque(_) => false,
         TcpOutbound::Freedom(freedom) => match proxy {
@@ -2036,6 +2046,7 @@ struct CachedOutboundEntry {
     vmess: OnceLock<Result<VmessOutbound, CachedOutboundError>>,
     shadowsocks: OnceLock<Result<Shadowsocks2022Outbound, CachedOutboundError>>,
     hysteria: OnceLock<Result<HysteriaOutbound, CachedOutboundError>>,
+    tuic: OnceLock<Result<TuicOutbound, CachedOutboundError>>,
     wireguard: OnceLock<Result<WireguardOutbound, CachedOutboundError>>,
     masque: OnceLock<Result<MasqueOutbound, CachedOutboundError>>,
 }
@@ -2053,6 +2064,7 @@ pub struct OutboundNodeId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundNodeKind {
     Hysteria,
+    Tuic,
     Wireguard,
     Masque,
     Freedom,
@@ -2276,6 +2288,7 @@ impl OutboundGraph {
                     OutboundSettings::Vmess(_) => OutboundNodeKind::Vmess,
                     OutboundSettings::Shadowsocks2022(_) => OutboundNodeKind::Shadowsocks2022,
                     OutboundSettings::Hysteria(_) => OutboundNodeKind::Hysteria,
+                    OutboundSettings::Tuic(_) => OutboundNodeKind::Tuic,
                     OutboundSettings::Wireguard(_) => OutboundNodeKind::Wireguard,
                     OutboundSettings::Masque(_) => OutboundNodeKind::Masque,
                     OutboundSettings::Dns(_) => OutboundNodeKind::Dns,
@@ -2571,6 +2584,7 @@ fn link_outbound_proxies(
             (OutboundSettings::Blackhole(_), _) => Some("blackhole outbounds are not TCP carriers"),
             (OutboundSettings::Loopback(_), _) => Some("loopback outbounds are not TCP carriers"),
             (OutboundSettings::Hysteria(_), _) => Some("Hysteria chaining is unsupported"),
+            (OutboundSettings::Tuic(_), _) => Some("TUIC chaining is unsupported"),
             (OutboundSettings::Wireguard(_), _) => Some("WireGuard chaining is unsupported"),
             (
                 _,
@@ -4860,6 +4874,34 @@ impl OutboundFactory {
         result
     }
 
+    fn cached_tuic_outbound(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<TuicOutbound, CachedOutboundError> {
+        if self.sessions_closed.load(Ordering::Acquire) {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        let configured = self
+            .graph
+            .configured_outbound(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        let result = self
+            .entry(node)?
+            .tuic
+            .get_or_init(|| {
+                TuicOutbound::with_stream_limits(configured, self.hysteria_stream_limits)
+                    .map_err(CachedOutboundError::from_core_error)
+            })
+            .clone();
+        if self.sessions_closed.load(Ordering::Acquire) {
+            if let Ok(outbound) = &result {
+                outbound.close();
+            }
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        result
+    }
+
     fn cached_wireguard_outbound(
         &self,
         node: OutboundNodeId,
@@ -4943,6 +4985,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.hysteria.get() {
                 outbound.close();
             }
+            if let Some(Ok(outbound)) = entry.tuic.get() {
+                outbound.close();
+            }
         }
     }
 
@@ -5001,6 +5046,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.masque.get() {
                 outbound.network_changed();
             }
+            if let Some(Ok(outbound)) = entry.tuic.get() {
+                outbound.network_changed();
+            }
         }
     }
 
@@ -5047,7 +5095,10 @@ impl OutboundFactory {
         }
 
         if outbound.stream.network != Network::Tcp
-            && !matches!(outbound.settings, OutboundSettings::Hysteria(_))
+            && !matches!(
+                outbound.settings,
+                OutboundSettings::Hysteria(_) | OutboundSettings::Tuic(_)
+            )
         {
             return Err(CachedOutboundError::UnsupportedOutboundNetwork);
         }
@@ -5056,6 +5107,7 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(TcpOutbound::Hysteria),
+            OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(TcpOutbound::Tuic),
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(TcpOutbound::Wireguard),
@@ -5161,6 +5213,7 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(UdpOutbound::Hysteria),
+            OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(UdpOutbound::Tuic),
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(UdpOutbound::Wireguard),
@@ -5288,6 +5341,7 @@ impl OutboundFactory {
             OutboundSettings::Freedom(_)
             | OutboundSettings::Vless(_)
             | OutboundSettings::Hysteria(_)
+            | OutboundSettings::Tuic(_)
             | OutboundSettings::Trojan(_)
             | OutboundSettings::Vmess(_)
             | OutboundSettings::Shadowsocks2022(_)
@@ -5322,13 +5376,17 @@ fn stream_transport_is_dialable(stream: &StreamSettings) -> bool {
 #[cfg(test)]
 fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreError> {
     if outbound.stream.network != Network::Tcp
-        && !matches!(outbound.settings, OutboundSettings::Hysteria(_))
+        && !matches!(
+            outbound.settings,
+            OutboundSettings::Hysteria(_) | OutboundSettings::Tuic(_)
+        )
     {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
 
     match &outbound.settings {
         OutboundSettings::Hysteria(_) => HysteriaOutbound::new(outbound).map(TcpOutbound::Hysteria),
+        OutboundSettings::Tuic(_) => TuicOutbound::new(outbound).map(TcpOutbound::Tuic),
         OutboundSettings::Wireguard(_) => {
             WireguardOutbound::new(outbound).map(TcpOutbound::Wireguard)
         }
@@ -5361,6 +5419,7 @@ fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreErro
 fn build_udp_outbound(outbound: &OutboundConfig) -> Result<UdpOutbound, CoreError> {
     match &outbound.settings {
         OutboundSettings::Hysteria(_) => HysteriaOutbound::new(outbound).map(UdpOutbound::Hysteria),
+        OutboundSettings::Tuic(_) => TuicOutbound::new(outbound).map(UdpOutbound::Tuic),
         OutboundSettings::Wireguard(_) => {
             WireguardOutbound::new(outbound).map(UdpOutbound::Wireguard)
         }
@@ -5875,6 +5934,9 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
         TcpOutbound::Hysteria(outbound) => {
+            Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
+        }
+        TcpOutbound::Tuic(outbound) => {
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
         TcpOutbound::Freedom(freedom) => {
@@ -6532,8 +6594,8 @@ pub async fn open_vless_tcp_stream(
 }
 
 /// UDP masks, noise, `header-custom`, `sudoku`, `xdns`, `realm` and
-/// `xicmp`, need a UDP carrier: Hysteria, mKCP or XHTTP with exact `h3`
-/// ALPN.
+/// `xicmp`, need a UDP carrier: Hysteria, TUIC, mKCP or XHTTP with exact
+/// `h3` ALPN.
 /// The fragment mask the stream sets, as its carriers apply it.
 pub(crate) fn tcp_fragment_config(
     stream: &StreamSettings,
@@ -6544,7 +6606,7 @@ pub(crate) fn tcp_fragment_config(
 pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreError> {
     let udp_carrier = matches!(
         stream.transport,
-        StreamTransport::Hysteria(_) | StreamTransport::Kcp(_)
+        StreamTransport::Hysteria(_) | StreamTransport::Tuic | StreamTransport::Kcp(_)
     ) || matches!(stream.transport, StreamTransport::Xhttp(_))
         && matches!(&stream.security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"])
         || matches!(stream.transport, StreamTransport::Masque(_))
@@ -6559,7 +6621,11 @@ pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreErro
         || stream.udp_relay.is_some()
         || stream.udp_salamander.is_some())
         && !udp_carrier
-        || stream.udp_relay.is_some() && !matches!(stream.transport, StreamTransport::Hysteria(_))
+        || stream.udp_relay.is_some()
+            && !matches!(
+                stream.transport,
+                StreamTransport::Hysteria(_) | StreamTransport::Tuic
+            )
     {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
@@ -14937,6 +15003,19 @@ mod chain_udp_tests {
             );
         }
 
+        let tuic = |tag: &str| {
+            json!({"tag": tag, "protocol": "tuic",
+                "settings": {"address": "server.example", "port": 443,
+                    "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f", "password": "p"},
+                "streamSettings": {"network": "tuic", "security": "tls",
+                    "tlsSettings": {"serverName": "server.example"}}})
+        };
+        let error = parse(vec![through(tuic("entry"), "hop"), hop.clone()]).unwrap_err();
+        assert!(error
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "TUIC outbound chaining is unsupported"));
+
         // The graph.
         let mut h3 = vless("entry", "127.0.0.1");
         h3["streamSettings"] = json!({"network": "xhttp", "security": "tls",
@@ -14952,6 +15031,10 @@ mod chain_udp_tests {
             (
                 vec![entry.clone(), hysteria("target")],
                 "Hysteria chaining is unsupported",
+            ),
+            (
+                vec![entry.clone(), tuic("target")],
+                "TUIC chaining is unsupported",
             ),
             (
                 vec![through(h3, "hop"), hop.clone()],

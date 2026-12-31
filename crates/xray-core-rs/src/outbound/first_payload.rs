@@ -24,6 +24,9 @@ const HELD_GATHER: usize = 31;
 pub(super) const VLESS_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(500);
 /// Xray-core's Trojan wait (`buf.CopyOnceTimeout(..., time.Millisecond*100)`).
 pub(super) const TROJAN_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(100);
+/// The wait for a TUIC stream's first payload, Trojan's: Xray-core has no
+/// TUIC outbound to take it from.
+pub(super) const TUIC_FIRST_PAYLOAD_WAIT: Duration = TROJAN_FIRST_PAYLOAD_WAIT;
 /// Xray-core's VMess wait, the same for every command
 /// (`buf.CopyOnceTimeout(input, bodyWriter, time.Millisecond*100)`).
 pub(super) const VMESS_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(100);

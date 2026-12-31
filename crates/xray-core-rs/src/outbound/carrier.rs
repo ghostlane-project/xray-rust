@@ -464,7 +464,7 @@ fn build_transport_layer(
                 },
             )),
         },
-        StreamTransport::Hysteria(_) | StreamTransport::Masque(_) => {
+        StreamTransport::Hysteria(_) | StreamTransport::Tuic | StreamTransport::Masque(_) => {
             return Err(CoreError::UnsupportedOutboundNetwork)
         }
         StreamTransport::Xdrive(xdrive) => {
@@ -1059,6 +1059,69 @@ pub(super) fn quic_salamander(
         password: Arc::new(mask.password.clone()),
         gecko,
     })
+}
+
+/// The UDP masks and port hopping of a Hysteria or TUIC connection, but for
+/// Salamander, which each of them reads from a place of its own.
+pub(super) fn quic_udp_masks(
+    stream: &StreamSettings,
+) -> Result<xray_transport::hysteria::HysteriaCarrierConfig, CoreError> {
+    let mut carrier = xray_transport::hysteria::HysteriaCarrierConfig {
+        noise: stream
+            .udp_noise
+            .as_ref()
+            .map(super::xhttp::udp_noise_config)
+            .transpose()?,
+        header_custom: stream.udp_header_custom.as_ref().map(quic_header_custom),
+        sudoku: stream.udp_sudoku.as_ref().map(quic_sudoku),
+        xdns: stream.udp_xdns.as_ref().map(xdns_config),
+        realm: stream.udp_realm.as_ref().map(realm_config),
+        xicmp: stream.udp_xicmp.as_ref().map(xicmp_config),
+        relay: stream.udp_relay.as_ref().map(relay_config),
+        ..Default::default()
+    };
+    if let Some(quic) = &stream.quic_params {
+        let hop = &quic.udp_hop;
+        let interval = |value: i32| -> Result<Duration, CoreError> {
+            if value == 0 {
+                Ok(Duration::from_secs(30))
+            } else if value >= 5 {
+                Ok(Duration::from_secs(value as u64))
+            } else {
+                Err(CoreError::UnsupportedOutboundNetwork)
+            }
+        };
+        carrier.udp_hop = super::xhttp::udp_hop_config(
+            hop,
+            interval(hop.interval.from)?,
+            interval(hop.interval.to)?,
+        );
+        if carrier.udp_hop.ports.len() > 65_535
+            || carrier.udp_hop.ports.contains(&0)
+            || carrier.udp_hop.interval_max < carrier.udp_hop.interval_min
+        {
+            return Err(CoreError::UnsupportedOutboundNetwork);
+        }
+    }
+    Ok(carrier)
+}
+
+/// A relay sends elsewhere than these masks do, or grows a datagram past
+/// what one relayed packet carries.
+pub(super) fn check_relay_masks(
+    carrier: &xray_transport::hysteria::HysteriaCarrierConfig,
+) -> Result<(), CoreError> {
+    if carrier.relay.is_some()
+        && (carrier.udp_hop.is_active()
+            || carrier.xdns.is_some()
+            || carrier.xicmp.is_some()
+            || carrier.header_custom.is_some()
+            || carrier.sudoku.is_some()
+            || carrier.realm.is_some())
+    {
+        return Err(CoreError::UnsupportedOutboundNetwork);
+    }
+    Ok(())
 }
 
 /// The UDP masks of a socket that carries plain datagrams, freedom's flows

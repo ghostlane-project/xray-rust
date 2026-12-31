@@ -1,6 +1,7 @@
 //! Shared bounded datagram relay for connection-oriented UDP outbounds.
 use super::*;
 use xray_transport::hysteria::{HysteriaError, HysteriaUdpSession};
+use xray_transport::tuic::{TuicError, TuicUdpSession};
 use xray_wireguard::UdpSendOutcome;
 
 pub(crate) enum Session {
@@ -15,6 +16,7 @@ pub(crate) enum Session {
     Vmess(vmess::UdpSession),
     Shadowsocks2022(Box<shadowsocks::UdpSession>),
     Hysteria(HysteriaUdpSession),
+    Tuic(TuicUdpSession),
     Wireguard {
         session: xray_wireguard::UdpSession,
         requested: Target,
@@ -62,6 +64,9 @@ pub(crate) async fn open(
         UdpOutbound::Hysteria(outbound) => Ok(Session::Hysteria(
             Box::pin(outbound.open_udp(bootstrap, dialer)).await?,
         )),
+        UdpOutbound::Tuic(outbound) => Ok(Session::Tuic(
+            Box::pin(outbound.open_udp(bootstrap, dialer)).await?,
+        )),
         UdpOutbound::Wireguard(outbound) => Ok(Session::Wireguard {
             session: Box::pin(outbound.open_udp(target, destination, bootstrap, dialer)).await?,
             requested: target.clone(),
@@ -92,7 +97,10 @@ pub(crate) async fn open_within_handshake(
         UdpOutbound::Socks(outbound) => outbound.level(),
         UdpOutbound::Vmess(outbound) => outbound.level(),
         UdpOutbound::Shadowsocks2022(outbound) => outbound.level(),
-        UdpOutbound::Hysteria(_) | UdpOutbound::Wireguard(_) | UdpOutbound::Masque(_) => 0,
+        UdpOutbound::Hysteria(_)
+        | UdpOutbound::Tuic(_)
+        | UdpOutbound::Wireguard(_)
+        | UdpOutbound::Masque(_) => 0,
         // A chain opens through `UdpOutbound::into_flow` first.
         UdpOutbound::Freedom(_) | UdpOutbound::Chained { .. } => {
             return Err(CoreError::UnsupportedOutboundNetwork)
@@ -151,9 +159,10 @@ impl Session {
             // Shadowsocks of either family: what fits Xray's 8192-byte UDP
             // buffer after this method's framing for `target`, or one Mux frame.
             Self::Shadowsocks2022(session) => session.max_payload(target),
-            // SOCKS has a relay frame limit. Hysteria fragments across QUIC datagrams.
+            // SOCKS has a relay frame limit. Hysteria and TUIC fragment
+            // across QUIC datagrams.
             Self::Socks(session) => session.max_payload(target),
-            Self::Hysteria(_) => usize::MAX,
+            Self::Hysteria(_) | Self::Tuic(_) => usize::MAX,
         }
     }
     /// Whether a datagram of this session can be lost on its way with
@@ -167,9 +176,11 @@ impl Session {
             | Self::Trojan(_)
             | Self::Vmess(_) => false,
             Self::Shadowsocks2022(session) => session.loses_datagrams(),
-            Self::Socks(_) | Self::Hysteria(_) | Self::Wireguard { .. } | Self::Masque { .. } => {
-                true
-            }
+            Self::Socks(_)
+            | Self::Hysteria(_)
+            | Self::Tuic(_)
+            | Self::Wireguard { .. }
+            | Self::Masque { .. } => true,
         }
     }
     pub(crate) async fn send(
@@ -186,6 +197,7 @@ impl Session {
             Self::Vmess(session) => session.send(target, payload).await,
             Self::Shadowsocks2022(session) => return session.send(target, payload).await,
             Self::Hysteria(session) => Ok(session.send(target, payload).await?),
+            Self::Tuic(session) => Ok(session.send(target, payload).await?),
             Self::Wireguard { session, requested } => {
                 if target != requested {
                     return Err(xray_wireguard::Error::NoRoute.into());
@@ -212,6 +224,13 @@ impl Session {
             Self::Vmess(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria(session) => {
+                let packet = session.recv().await?;
+                Ok(Datagram {
+                    source: packet.source,
+                    payload: packet.payload,
+                })
+            }
+            Self::Tuic(session) => {
                 let packet = session.recv().await?;
                 Ok(Datagram {
                     source: packet.source,
@@ -411,7 +430,7 @@ where
             }
             packet = session.recv() => {
                 let packet = packet.inspect_err(|error| { if let Some(tun) = tun {
-                    if matches!(error, CoreError::Hysteria(HysteriaError::Closed) | CoreError::Wireguard(xray_wireguard::Error::Closed)) { tun.record_udp_remote_closed(); } else { tun.record_udp_remote_read_error(); }
+                    if matches!(error, CoreError::Hysteria(HysteriaError::Closed) | CoreError::Tuic(TuicError::Closed) | CoreError::Wireguard(xray_wireguard::Error::Closed)) { tun.record_udp_remote_closed(); } else { tun.record_udp_remote_read_error(); }
                 } })?;
                 if let Some(tun) = tun { tun.record_udp_remote_read(packet.payload.len()); }
                 traffic.record_downlink(packet.payload.len() as u64);

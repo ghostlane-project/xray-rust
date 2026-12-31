@@ -112,7 +112,8 @@ pub struct TunRuntimeOptions {
     pub collect_tcp_timings: bool,
     pub profile: TunRuntimeProfile,
     pub dns_bootstrap: DnsBootstrapMode,
-    /// Host resource limits for each Hysteria outbound, shared by all inbounds.
+    /// Host resource limits for each Hysteria or TUIC outbound, shared by all
+    /// inbounds.
     /// Independent of the TUN profile and never interpreted as Xray JSON fields.
     pub hysteria_stream_limits: HysteriaStreamLimits,
     /// MTU of the host's TUN interface. The host must give the interface the
@@ -398,6 +399,8 @@ pub enum CoreError {
     Http(#[from] xray_proxy::outbound::HttpClientError),
     #[error(transparent)]
     Hysteria(#[from] xray_transport::hysteria::HysteriaError),
+    #[error(transparent)]
+    Tuic(#[from] xray_transport::tuic::TuicError),
     #[error(transparent)]
     Wireguard(#[from] xray_wireguard::Error),
     #[error(transparent)]
@@ -919,6 +922,7 @@ impl Core {
                         outbound.settings,
                         xray_config::OutboundSettings::Dns(_)
                             | xray_config::OutboundSettings::Hysteria(_)
+                            | xray_config::OutboundSettings::Tuic(_)
                             | xray_config::OutboundSettings::Wireguard(_)
                             | xray_config::OutboundSettings::Blackhole(_)
                             | xray_config::OutboundSettings::Loopback(_)
@@ -964,6 +968,14 @@ impl Core {
                 xray_config::StreamTransport::Hysteria(_)
             ) {
                 outbound::HysteriaOutbound::new(outbound)?;
+            }
+            if matches!(outbound.settings, xray_config::OutboundSettings::Tuic(_))
+                || matches!(
+                    outbound.stream.transport,
+                    xray_config::StreamTransport::Tuic
+                )
+            {
+                outbound::TuicOutbound::new(outbound)?;
             }
             // Built for each flow's first use; its refusals belong to the
             // start, as Hysteria's and WireGuard's.
@@ -1170,7 +1182,7 @@ impl Core {
     }
 
     /// Asks the live QUIC connections that are not Hysteria's for a fresh
-    /// protected socket after an OS network change: XHTTP, MASQUE and
+    /// protected socket after an OS network change: XHTTP, TUIC, MASQUE and
     /// XDRIVE's storages over HTTP/3. Streams and tunnels are kept; a
     /// connection behind a `realm`, `xdns` or `xicmp` mask stays as it is.
     /// An mKCP connection on its own UDP socket, plain or behind `realm`,
