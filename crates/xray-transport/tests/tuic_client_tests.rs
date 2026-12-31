@@ -377,6 +377,203 @@ async fn refused_early_data_is_sent_again_and_nothing_is_lost() {
     }
 }
 
+/// Quinn forgets the wakers under a stream's id when that stream is dropped,
+/// and a refusal gives the ids of the early streams out again.
+#[tokio::test]
+async fn a_flow_reopened_after_a_refusal_is_woken_whatever_the_others_do() {
+    let server = Server::start().await;
+    let (target, _echo) = tcp_echo().await;
+    let client = resuming_client(&server, TuicUdpRelayMode::Native).await;
+    server.forget_sessions();
+    let mut flows = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, request) = client.open_tcp(&target).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        flows.push(stream);
+    }
+    // The last flow takes the first id, and waits for its answer alone.
+    let mut last = flows.pop().unwrap();
+    let mut byte = [0; 1];
+    assert!(timeout(Duration::from_millis(500), last.read(&mut byte))
+        .await
+        .is_err());
+    last.write_all(b"x").await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut byte = [0; 1];
+        last.read_exact(&mut byte).await.unwrap();
+        // Its answer to the next byte comes long after the reader sleeps.
+        let (mut read, mut write) = tokio::io::split(last);
+        let waiting = tokio::spawn(async move {
+            let mut byte = [0; 1];
+            read.read_exact(&mut byte).await.map(|_| byte[0])
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write.write_all(b"y").await.unwrap();
+        waiting.await.unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The others hear of the refusal only now.
+    drop(flows);
+    let answer = timeout(Duration::from_secs(3), reader)
+        .await
+        .expect("the reader is woken");
+    assert_eq!(answer.unwrap().unwrap(), b'y');
+}
+
+/// The server's remembered limit bounds the streams of the early data; the
+/// one past it opens as the refusal arrives, and has nothing to repeat.
+#[tokio::test]
+async fn a_stream_opened_after_the_refusal_is_written_once() {
+    for limit in [2, 1] {
+        let server = Server::start_with(|transport| {
+            transport.max_concurrent_bidi_streams((limit as u32).into());
+        })
+        .await;
+        let (target, _echo) = tcp_echo().await;
+        let client = resuming_client(&server, TuicUdpRelayMode::Native).await;
+        server.forget_sessions();
+        let before = server.seen.tcp_streams.load(Ordering::SeqCst);
+        let mut early = Vec::new();
+        for _ in 0..limit {
+            early.push(client.open_tcp(&target).await.unwrap());
+        }
+        // As soon as the handshake is over, not when the open gives up.
+        let opening = timeout(Duration::from_secs(3), client.open_tcp(&target));
+        let (opened, ()) = tokio::join!(opening, async {
+            tokio::task::yield_now().await;
+            drop(early);
+        });
+        let (mut late, request) = opened.expect("woken by the handshake").unwrap();
+        request_echo(&mut late, &request, b"once").await;
+        echo(&mut late, b"and more").await;
+        assert_eq!(
+            server.seen.tcp_streams.load(Ordering::SeqCst),
+            before + 1,
+            "{limit}"
+        );
+    }
+}
+
+/// A flow that goes while its early data is sent again is reset: finished, it
+/// would pass for a whole request.
+#[tokio::test]
+async fn a_flow_dropped_while_it_is_sent_again_is_reset() {
+    let server = Server::start().await;
+    let (target, _echo) = tcp_echo().await;
+    let client = resuming_client(&server, TuicUdpRelayMode::Native).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(4096u32.into());
+    server.forget_sessions_for(transport.into());
+    let before = server.seen.tcp_streams.load(Ordering::SeqCst);
+    let (mut stream, request) = client.open_tcp(&target).await.unwrap();
+    stream.write_all(&request).await.unwrap();
+    stream.write_all(&pattern(60_000)).await.unwrap();
+    let mut byte = [0; 1];
+    timeout(DEADLINE, async {
+        while server.seen.tcp_streams.load(Ordering::SeqCst) == before {
+            tokio::select! {
+                biased;
+                read = stream.read(&mut byte) => panic!("an answer already: {read:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .expect("the server hears of the flow");
+    drop(stream);
+    eventually("the reset", || {
+        server.seen.reset_streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn early_data_nobody_answers_ends_with_the_dials_time() {
+    let server = Server::start().await;
+    let (target, _echo) = tcp_echo().await;
+    drop(resuming_client(&server, TuicUdpRelayMode::Native).await);
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut config = server.config();
+    config.zero_rtt = true;
+    config.remote_addr = silent.local_addr().unwrap();
+    config.limits.operation_timeout = Duration::from_millis(300);
+    let client = TuicClient::connect(config, &server.connector)
+        .await
+        .expect("the ticket of the connection before");
+    let (mut stream, request) = client.open_tcp(&target).await.unwrap();
+    stream.write_all(&request).await.unwrap();
+    let mut byte = [0; 1];
+    assert!(timeout(Duration::from_secs(3), stream.read(&mut byte))
+        .await
+        .expect("the flow ends")
+        .is_err());
+    assert!(!client.is_live());
+}
+
+/// A server may close the whole connection over a command that is cut short.
+#[tokio::test]
+async fn a_packet_whose_sender_gives_up_still_goes_out_whole() {
+    let server = Server::start_with(|transport| {
+        transport.stream_receive_window(4096u32.into());
+    })
+    .await;
+    let (target, _echo) = udp_echo().await;
+    let mut config = server.config();
+    config.udp_relay = TuicUdpRelayMode::Quic;
+    let client = TuicClient::connect(config, &server.connector)
+        .await
+        .unwrap();
+    let session = client.open_udp().unwrap();
+    let packet = pattern(9000);
+    tokio::select! {
+        biased;
+        sent = session.send(&target, &packet) => panic!("no room for it yet: {sent:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(session);
+    eventually("the packet", || {
+        server.seen.stream_packets.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(server.seen.cut_commands.load(Ordering::SeqCst), 0);
+    assert!(client.is_live());
+}
+
+/// A server's own heartbeats would hold the connection for ever.
+#[tokio::test]
+async fn a_connection_without_flows_ends_though_the_server_keeps_talking() {
+    let server = Server::start().await;
+    let (target, _echo) = tcp_echo().await;
+    let mut config = server.config();
+    config.heartbeat = Duration::from_millis(50);
+    config.quic.max_idle_timeout = Duration::from_millis(500);
+    let client = TuicClient::connect(config, &server.connector)
+        .await
+        .unwrap();
+    let held = client.open_tcp(&target).await.unwrap();
+    eventually("the connection", || {
+        !server.seen.live.lock().unwrap().is_empty()
+    })
+    .await;
+    let quic = server.seen.live.lock().unwrap()[0].clone();
+    let talking = support::Task(tokio::spawn(async move {
+        while quic.send_datagram(vec![5, 4].into()).is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(client.is_live(), "a flow is open");
+    drop(held);
+    timeout(Duration::from_secs(3), async {
+        while client.is_live() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nothing uses the connection");
+    drop(talking);
+}
+
 #[tokio::test]
 async fn a_server_that_never_answers_times_out() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
