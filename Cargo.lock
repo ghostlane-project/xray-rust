@@ -1365,6 +1365,7 @@ name = "ghostlane-engine"
 version = "0.12.0"
 dependencies = [
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "olc-ffi",
@@ -1394,6 +1395,7 @@ dependencies = [
  "bytes",
  "libc",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4450,7 +4452,6 @@ dependencies = [
 name = "xray-cli"
 version = "0.12.0"
 dependencies = [
- "ghostlane-tunnel",
  "libc",
  "serde_json",
  "thiserror 2.0.21",
@@ -4528,6 +4529,7 @@ version = "0.12.0"
 dependencies = [
  "bytes",
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "serde_json",

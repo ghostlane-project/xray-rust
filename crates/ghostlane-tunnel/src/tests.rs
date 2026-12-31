@@ -252,10 +252,14 @@ const KINDS: [Kind; 3] = [SMALL, SPLIT, WHOLE];
 
 impl Pair {
     fn new(kind: Kind) -> Self {
-        let up = Arc::new(Mutex::new(Way::default()));
-        let down = Arc::new(Mutex::new(Way::default()));
         let mut options = Options::new(kind.mtu);
         options.window = kind.window;
+        Self::held_to(kind, &options)
+    }
+
+    fn held_to(kind: Kind, options: &Options) -> Self {
+        let up = Arc::new(Mutex::new(Way::default()));
+        let down = Arc::new(Mutex::new(Way::default()));
         let link = |out: &Arc<Mutex<Way>>, back: &Arc<Mutex<Way>>| Link {
             out: Arc::clone(out),
             back: Arc::clone(back),
@@ -263,8 +267,8 @@ impl Pair {
             whole: kind.whole,
             mtu: kind.mtu,
         };
-        let (client, answers) = Tunnel::new(Box::new(link(&up, &down)), &options);
-        let (server, arrivals) = Tunnel::new(Box::new(link(&down, &up)), &options);
+        let (client, answers) = Tunnel::new(Box::new(link(&up, &down)), options);
+        let (server, arrivals) = Tunnel::new(Box::new(link(&down, &up)), options);
         let tasks = [&client, &server]
             .map(|tunnel| {
                 let tunnel = tunnel.clone();
@@ -481,24 +485,140 @@ async fn a_reader_that_waits_holds_the_writer_and_goes_on() {
     for kind in KINDS {
         let mut pair = Pair::new(kind);
         let (mut client, mut server) = pair.open().await;
-        let data = Dice(2).bytes(4 << 20);
-        let (out, size) = (data.clone(), data.len());
+        let data = Dice(2).bytes(7 << 20);
+        let (out, size) = (data.clone(), 4 << 20);
         let writer = tokio::spawn(async move {
             client.write_all(&out).await.unwrap();
             client
         });
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        assert!(!writer.is_finished());
-        let held = pair.server.0.held();
-        assert!(held <= kind.window as usize, "{held} bytes wait to be read");
-        assert!(held > kind.window as usize * 9 / 10, "only {held} bytes were taken");
-        let mut came = vec![0; size];
+        let mut came = vec![0; data.len()];
+        let mut read = 0;
+        // Little is taken before it was read at all, as much as may be after.
+        for window in [64 * 1024, kind.window as usize] {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert!(!writer.is_finished());
+            let held = pair.server.0.held();
+            assert!(held <= window, "{held} bytes wait to be read");
+            assert!(held > window * 9 / 10, "only {held} bytes were taken");
+            server.read_exact(&mut came[read..read + size / 2]).await.unwrap();
+            read += size / 2;
+        }
         let started = Instant::now();
-        server.read_exact(&mut came).await.unwrap();
+        server.read_exact(&mut came[read..]).await.unwrap();
         assert!(came == data);
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         drop(writer.await.unwrap());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_that_nobody_reads_hold_little_together() {
+    for kind in KINDS {
+        let mut options = Options::new(kind.mtu);
+        (options.window, options.unread) = (256 * 1024, 2 << 20);
+        let mut pair = Pair::held_to(kind, &options);
+        let (first, size) = (1 << 20, 2 << 20);
+        let mut open = Vec::new();
+        for seed in 1..=40 {
+            let (mut client, server) = pair.open().await;
+            let data = Dice(seed).bytes(size);
+            let out = data.clone();
+            let writer = tokio::spawn(async move {
+                client.write_all(&out).await.unwrap();
+                client
+            });
+            open.push((server, data, writer));
+        }
+        // Each was read for a while and then no more.
+        for (server, data, _) in &mut open {
+            let mut came = vec![0; first];
+            server.read_exact(&mut came).await.unwrap();
+            assert!(came == data[..first]);
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let held = pair.server.0.held();
+        assert!(held > options.unread / 2, "only {held} bytes were taken");
+        assert!(held < options.unread * 2, "{held} bytes wait to be read");
+        for (server, data, _) in &mut open {
+            let mut came = vec![0; size - first];
+            server.read_exact(&mut came).await.unwrap();
+            assert!(came == data[first..]);
+        }
+        assert_eq!(pair.server.0.held(), 0);
+        // What is not read when its connection ends is not held either.
+        let (mut client, server) = pair.open().await;
+        client.write_all(&[1; 1000]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(pair.server.0.held(), 1000);
+        drop(server);
+        assert_eq!(pair.server.0.held(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_carried_is_counted() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        for way in [&pair.up, &pair.down] {
+            way.lock().unwrap().keeps = true;
+        }
+        let traffic = pair.server.traffic();
+        let (client, server) = pair.open().await;
+        let (server, client) = carry(server, client, &Dice(17).bytes(1 << 20), 18).await;
+        drop((server, client));
+        let (one, other) = ("10.0.0.2:5353".parse().unwrap(), "10.0.0.1:53".parse().unwrap());
+        pair.client.send_datagram(one, other, &[1; 5000]).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let seen = |way: &Arc<Mutex<Way>>| {
+            let way = way.lock().unwrap();
+            (way.seen.len() as u64, way.seen.iter().map(Vec::len).sum::<usize>() as u64)
+        };
+        assert_eq!((traffic.packets(), traffic.sent()), seen(&pair.up));
+        let (received, (_, bytes)) = (traffic.received(), seen(&pair.down));
+        if kind.segments {
+            // A large segment is written with one header, and the system makes
+            // one for each packet of it.
+            assert!((1 << 20) < received && received <= bytes, "{received} of {bytes}");
+        } else {
+            assert_eq!(received, bytes);
+        }
+    }
+}
+
+/// A connection knows its tunnel and the tunnel its connections.
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_that_nobody_has_lets_go_of_its_interface() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        pair.slow(Duration::from_millis(3), None);
+        let (mut client, server) = pair.open().await;
+        // One whose end is not answered yet, and one in the middle of a write.
+        let (closing, other) = pair.open().await;
+        drop(closing);
+        let writer = tokio::spawn(async move { client.write_all(&[1; 4 << 20]).await });
+        let both_wait = async {
+            while pair.client.0.waiting() == 0 || pair.server.0.waiting() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(1), both_wait).await.unwrap();
+        let ways = [Arc::clone(&pair.up), Arc::clone(&pair.down)];
+        drop((pair, server, other));
+        assert!(writer.await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for way in ways {
+            assert_eq!(Arc::strong_count(&way), 1, "the interface is still there");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_tunnel_opens_nothing() {
+    let pair = Pair::new(SMALL);
+    pair.client.close();
+    let connecting = pair.client.connect(CLIENT.parse().unwrap(), SERVER.parse().unwrap());
+    assert_eq!(connecting.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(pair.client.0.count(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -896,6 +1016,7 @@ async fn a_tunnel_that_ends_ends_its_connections() {
     let error = client.read(&mut [0; 10]).await.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     assert!(server.read(&mut [0; 10]).await.is_err());
+    pair.server.closed().await;
     // As it does when its interface is gone.
     let pair = Pair::new(SMALL);
     pair.up.lock().unwrap().broken = true;
@@ -903,32 +1024,46 @@ async fn a_tunnel_that_ends_ends_its_connections() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn no_more_connections_than_allowed() {
+async fn a_tunnel_that_is_closed_ends_who_runs_it() {
     let mut pair = Pair::new(SMALL);
+    let (mut client, mut server) = pair.open().await;
+    let tunnel = pair.client.clone();
+    let waiting = tokio::spawn(async move { tunnel.closed().await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiting.is_finished() && !pair.tasks[0].is_finished());
+    pair.client.close();
+    (&mut pair.tasks[0]).await.unwrap().unwrap();
+    waiting.await.unwrap();
+    let error = client.read(&mut [0; 10]).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    let error = server.read(&mut [0; 10]).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    // It is closed for who runs it later, too.
+    pair.client.run().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_quietest_connection_makes_room_for_a_new_one() {
     let mut options = Options::new(1500);
     options.connections = 3;
-    let link = Link {
-        out: Arc::clone(&pair.down),
-        back: Arc::clone(&pair.up),
-        segments: false,
-        whole: false,
-        mtu: 1500,
-    };
-    pair.tasks[1].abort();
-    let (server, arrivals) = Tunnel::new(Box::new(link), &options);
-    let running = server.clone();
-    pair.tasks[1] = tokio::spawn(async move { running.run().await });
-    (pair.server, pair.arrivals) = (server, arrivals);
+    let mut pair = Pair::held_to(SMALL, &options);
+    async fn talk((client, server): &mut (Stream, Stream)) -> io::Result<()> {
+        client.write_all(b"here").await?;
+        server.read_exact(&mut [0; 4]).await?;
+        server.write_all(b"there").await?;
+        client.read_exact(&mut [0; 5]).await.map(drop)
+    }
     let mut open = Vec::new();
     for _ in 0..3 {
         open.push(pair.open().await);
     }
-    let to: SocketAddr = SERVER.parse().unwrap();
-    let error = pair.client.connect(CLIENT.parse().unwrap(), to).await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
-    drop(open.pop());
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The first is heard from again: the second is the quietest then.
+    talk(&mut open[0]).await.unwrap();
     open.push(pair.open().await);
+    assert_eq!(pair.server.0.count(), 3);
+    for (at, one) in open.iter_mut().enumerate() {
+        assert_eq!(talk(one).await.is_ok(), at != 1, "connection {at}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

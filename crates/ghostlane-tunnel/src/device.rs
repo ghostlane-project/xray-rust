@@ -8,10 +8,18 @@ use bytes::BytesMut;
 
 #[cfg(unix)]
 mod descriptor;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(feature = "memory")]
 pub mod memory;
+#[cfg(windows)]
+mod wintun;
 #[cfg(unix)]
 pub use descriptor::{Descriptor, Framing};
+#[cfg(target_os = "linux")]
+pub use linux::index;
+#[cfg(windows)]
+pub use wintun::{Adapter, Wintun};
 
 /// The interface of a tunnel.
 pub trait Device: Send + Sync + 'static {

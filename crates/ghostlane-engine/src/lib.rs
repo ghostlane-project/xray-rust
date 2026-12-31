@@ -10,6 +10,8 @@
 //!   one writer of them.
 //! - [`core_run`]: the core half, a line run by `xray-core-rs`, and told when
 //!   the computer moves to another network (`moves.rs`).
+//! - [`tunnel`]: the system's tunnel, served by the core half; [`interface`]:
+//!   the interface of it, made and kept for a session's engine.
 //! - [`room`], [`front`], [`probe`], [`escape`]: the room half, the core in
 //!   front of a room, the one-shot questions and the ways out past a tunnel.
 //!   Each is a file of its own with the signatures the program calls.
@@ -34,6 +36,8 @@ mod moves;
 pub mod probe;
 pub mod room;
 pub mod session;
+pub mod interface;
+pub mod tunnel;
 
 use events::{Events, FailureCode};
 

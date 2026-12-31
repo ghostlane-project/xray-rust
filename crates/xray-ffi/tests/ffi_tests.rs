@@ -806,6 +806,7 @@ fn ffi_reports_exact_current_capabilities() {
         | xray_ffi::XRAY_FFI_CAPABILITY_TUN_MTU
         | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
         | xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE
+        | xray_ffi::XRAY_FFI_CAPABILITY_TUNNEL
         // On the process's one runtime no handle has a count to set.
         | if cfg!(feature = "shared-runtime") {
             0
@@ -814,6 +815,7 @@ fn ffi_reports_exact_current_capabilities() {
         };
 
     assert_eq!(xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE, 1 << 32);
+    assert_eq!(xray_ffi::XRAY_FFI_CAPABILITY_TUNNEL, 1 << 33);
     assert_eq!(XRAY_FFI_CAPABILITIES, expected);
     assert_eq!(xray_ffi_capabilities(), expected);
     assert_eq!(xray_ffi_capabilities() & (1 << 63), 0);

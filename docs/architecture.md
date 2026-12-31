@@ -28,6 +28,7 @@ flowchart LR
 | `xray-utls` | uTLS fingerprint names and normalization, shared by plain TLS and REALITY |
 | `xray-transport` | DNS, socket protection, TCP, TLS, REALITY handshake, and shaped ClientHello support |
 | `xray-tun` | Bounded packet queues, counters, and diagnostic events |
+| `ghostlane-tunnel` | The packets of a system's tunnel turned into connections and datagrams: a small TCP, fragments, ICMP |
 | `xray-runtime` | Cooperative shutdown primitive |
 | `xray-core-rs` | Lifecycle, listeners, routing, outbound selection, policy, TUN TCP/UDP/ICMP runtime |
 | `xray-ffi` | Stable C ABI and embedded Tokio runtime |
@@ -135,6 +136,14 @@ platform TUN file descriptor. `xray-core-rs` drives the userspace TCP/UDP path,
 applies sniffing and routing, and emits response packets through bounded
 `xray-tun` queues. Android uses raw-IP fd framing; Darwin's optional direct path
 uses the four-byte utun address-family header.
+
+A host may serve its tunnels through `ghostlane-tunnel` instead: it makes a
+`Tunnel` over the interface and sends it to the channel that
+`Core::serve_tunnels` gave it before the start. What comes through is relayed
+like what comes to a proxy's port (`socks/tunnel.rs`), without `TunEndpoint`,
+its queues and its admission. The bytes of a download are written into the
+interface out of the buffer they were read into (`policy/tunnel.rs`).
+`ghostlane-engine` serves an interface of Linux so.
 
 The packet-pump and fd-backed modes are alternatives for the same `TunEndpoint`.
 Android defaults to fd-backed operation. The Apple provider uses a discovered

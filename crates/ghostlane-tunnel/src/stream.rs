@@ -22,6 +22,11 @@ impl Stream {
         self.0.flow.theirs
     }
 
+    /// Ends the connection at once, which its program sees as a refusal.
+    pub fn refuse(self) {
+        self.0.cut();
+    }
+
     /// The end here: what the program behind the tunnel wants to reach.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {

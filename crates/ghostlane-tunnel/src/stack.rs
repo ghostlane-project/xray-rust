@@ -9,14 +9,14 @@ use std::hash::BuildHasher;
 use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
 use bytes::{Bytes, BytesMut};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
-use crate::device::Device;
+use crate::device::{Device, Offload};
 use crate::fragments::{self, Reassembly};
 use crate::packet::{
     checksum, finish, sum, u16_at, u32_at, IpHeader, Packet, ICMPV4, ICMPV6,
@@ -24,7 +24,7 @@ use crate::packet::{
 };
 use crate::stream::Stream;
 use crate::tcp::{Connection, Flow, Segment, ACK, FIN, RST, SYN, TICK};
-use crate::Datagram;
+use crate::{Datagram, Traffic};
 
 /// How many connections can wait for the answer to their SYN's answer.
 const OPENING: usize = 4096;
@@ -45,13 +45,22 @@ pub(crate) struct Stack {
     packet: usize,
     segments: bool,
     window: u32,
+    /// What the connections together take before it is read, about, and how
+    /// much of it there is.
+    unread: usize,
+    held: AtomicUsize,
     /// How many connections there can be at once.
     most: usize,
     connections: Mutex<HashMap<Flow, Arc<Connection>>>,
     opening: AtomicUsize,
+    /// How many segments have come: which of the connections was heard from
+    /// last is told by it.
+    segments_heard: AtomicU64,
     /// The connections that wait for something, looked at every tick.
     armed: Mutex<Vec<Arc<Connection>>>,
     ticking: Notify,
+    /// Whether nobody reads the packets any more.
+    closed: watch::Sender<bool>,
     streams: mpsc::UnboundedSender<Stream>,
     datagrams: mpsc::Sender<Datagram>,
     fragments: Mutex<Reassembly>,
@@ -60,6 +69,7 @@ pub(crate) struct Stack {
     identification: AtomicU32,
     secret: RandomState,
     clock: tokio::time::Instant,
+    traffic: Arc<Traffic>,
 }
 
 impl Stack {
@@ -76,22 +86,40 @@ impl Stack {
             mtu: options.mtu,
             packet: options.packet.min(options.mtu),
             window: options.window,
+            unread: options.unread,
+            held: AtomicUsize::new(0),
             most: options.connections,
             connections: Mutex::default(),
             opening: AtomicUsize::new(0),
+            segments_heard: AtomicU64::new(0),
             armed: Mutex::default(),
             ticking: Notify::new(),
+            closed: watch::Sender::new(false),
             streams,
             datagrams,
             fragments: Mutex::default(),
             identification: AtomicU32::new(secret.hash_one(0_u8) as u32),
             secret,
             clock: tokio::time::Instant::now(),
+            traffic: Arc::default(),
         }
     }
 
-    pub(crate) fn device(&self) -> &dyn Device {
-        &*self.device
+    pub(crate) fn traffic(&self) -> Arc<Traffic> {
+        Arc::clone(&self.traffic)
+    }
+
+    /// Writes a packet to the device, as [`Device::write`] does.
+    pub(crate) fn write(
+        &self,
+        headers: &[u8],
+        payload: &[IoSlice<'_>],
+        offload: Option<Offload>,
+    ) -> io::Result<()> {
+        self.device.write(headers, payload, offload)?;
+        let size = payload.iter().fold(headers.len(), |size, part| size + part.len());
+        self.traffic.received.fetch_add(size as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn mtu(&self) -> usize {
@@ -109,6 +137,25 @@ impl Stack {
 
     pub(crate) fn window(&self) -> u32 {
         self.window
+    }
+
+    /// What of `window` a connection is given: all of it while there is room,
+    /// and less for each the fewer of them are read.
+    pub(crate) fn share(&self, window: u32) -> u32 {
+        let free = self.unread.saturating_sub(self.held.load(Ordering::Relaxed));
+        // Two segments, so that it goes on.
+        let share = (free / 2).max(2 * self.mtu);
+        u32::try_from(share).map_or(window, |share| share.min(window))
+    }
+
+    /// So many bytes more wait to be read.
+    pub(crate) fn hold(&self, bytes: usize) {
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// So many bytes wait no longer.
+    pub(crate) fn let_go(&self, bytes: usize) {
+        self.held.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     fn connections(&self) -> MutexGuard<'_, HashMap<Flow, Arc<Connection>>> {
@@ -129,7 +176,7 @@ impl Stack {
 
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.connections().values().map(|one| one.unread()).sum()
+        self.held.load(Ordering::Relaxed)
     }
 
     /// Takes the packets of the device until it is closed.
@@ -149,6 +196,11 @@ impl Stack {
                 }
                 let at = poll_fn(|cx| self.device.poll_read(cx, &mut buffer)).await?;
                 left = left.saturating_sub(at.len());
+                // Nobody else counts these.
+                for (count, more) in [(&self.traffic.packets, 1), (&self.traffic.sent, at.len())] {
+                    let so_far = count.load(Ordering::Relaxed);
+                    count.store(so_far + more as u64, Ordering::Relaxed);
+                }
                 self.input(&mut buffer, at);
                 // What was kept is no longer in it.
                 buffer.clear();
@@ -191,18 +243,36 @@ impl Stack {
 
     pub(crate) fn arm(&self, connection: Arc<Connection>) {
         let mut armed = self.armed();
+        if self.is_closed() {
+            return;
+        }
         armed.push(connection);
         if armed.len() == 1 {
             self.ticking.notify_one();
         }
     }
 
-    /// Ends every connection.
+    /// Ends every connection, and the reading of packets.
     pub(crate) fn cut(&self) {
+        self.closed.send_replace(true);
         let all: Vec<_> = self.connections().values().cloned().collect();
         for connection in all {
             connection.cut();
         }
+        // Nobody looks at these any more. A connection has its stack, so one
+        // that stayed here would keep both, and the interface.
+        let waiting = std::mem::take(&mut *self.armed());
+        drop(waiting);
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// Waits until no packet is read any more.
+    pub(crate) async fn closed(&self) {
+        // The sender is this stack's own and outlives the wait.
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
     }
 
     /// Takes the packet at `at` of `buffer`, out of which a connection may
@@ -250,8 +320,12 @@ impl Stack {
             ours: SocketAddr::new(packet.destination, u16_at(buffer, at.start + 2)),
         };
         let known = self.connections().get(&flow).cloned();
-        if known.is_some_and(|connection| connection.input(&segment, buffer)) {
-            return;
+        let now = self.segments_heard.fetch_add(1, Ordering::Relaxed);
+        if let Some(connection) = known {
+            connection.heard.store(now, Ordering::Relaxed);
+            if connection.input(&segment, buffer) {
+                return;
+            }
         }
         if segment.flags & (SYN | ACK | RST) != SYN || self.streams.is_closed() {
             if segment.flags & RST == 0 {
@@ -263,17 +337,33 @@ impl Stack {
             return;
         }
         let connection = Arc::new(Connection::answering(self, flow, &segment, self.start(&flow)));
+        connection.heard.store(now, Ordering::Relaxed);
+        self.make_room();
         {
             let mut connections = self.connections();
-            if connections.len() >= self.most {
-                drop(connections);
-                self.refuse(flow, &segment);
+            if self.is_closed() {
                 return;
             }
             connections.insert(flow, Arc::clone(&connection));
         }
         self.opening.fetch_add(1, Ordering::Relaxed);
         connection.begin();
+    }
+
+    /// Where there are as many connections as there may be, ends the one that
+    /// was not heard from for the longest time.
+    fn make_room(&self) {
+        let quiet = {
+            let connections = self.connections();
+            if connections.len() < self.most {
+                return;
+            }
+            let heard = |one: &&Arc<Connection>| one.heard.load(Ordering::Relaxed);
+            connections.values().min_by_key(heard).cloned()
+        };
+        if let Some(connection) = quiet {
+            connection.cut();
+        }
     }
 
     /// Where the sequence numbers of a connection start: no two connections
@@ -288,9 +378,10 @@ impl Stack {
     pub(crate) async fn connect(self: &Arc<Self>, from: IpAddr, to: SocketAddr) -> io::Result<Stream> {
         let first = self.secret.hash_one((self.clock.elapsed(), to)) as u16;
         let connection = {
+            self.make_room();
             let mut connections = self.connections();
-            if connections.len() >= self.most {
-                return Err(io::Error::other("too many connections"));
+            if self.is_closed() {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             let mut ports = (0..1_u16 << 15).map(|next| (1 << 15) | (first.wrapping_add(next) & 0x7fff));
             let Some(flow) = ports.find_map(|port| {
@@ -357,7 +448,7 @@ impl Stack {
         }
         let check = checksum(sum(tcp, header.pseudo(TCP_HEADER)));
         tcp[16..18].copy_from_slice(&check.to_ne_bytes());
-        let _ = self.device.write(&out[..ip + TCP_HEADER], &[], None);
+        let _ = self.write(&out[..ip + TCP_HEADER], &[], None);
     }
 
     fn datagram(&self, packet: &Packet, bytes: &[u8]) {
@@ -417,10 +508,10 @@ impl Stack {
             finish(&mut headers[..ip], size - ip);
         }
         if size <= self.mtu {
-            return self.device.write(headers, &[IoSlice::new(payload)], None);
+            return self.write(headers, &[IoSlice::new(payload)], None);
         }
         fragments::split(&headers[..ip], &headers[ip..], payload, id, self.mtu, |head, part| {
-            self.device.write(head, &[IoSlice::new(part)], None)
+            self.write(head, &[IoSlice::new(part)], None)
         })
     }
 

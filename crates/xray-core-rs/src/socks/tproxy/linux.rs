@@ -285,6 +285,7 @@ fn udp_flow_context(
     reply: Arc<UdpSocket>,
 ) -> SocksUdpFlowContext {
     SocksUdpFlowContext {
+        admission: None,
         reply: UdpReply::Transparent(reply),
         client_addr,
         local_addr: Some(listener_addr),

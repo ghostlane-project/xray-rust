@@ -337,40 +337,6 @@ fn darwin_max_files_per_proc() -> Option<u64> {
     (rc == 0 && value > 0).then_some(value as u64)
 }
 
-/// Lab: `XRAY_TUN_STACK=ghostlane/<MTU>/<size of the virtio_net_hdr>`.
-#[cfg(unix)]
-fn attach_tunnel(
-    core: &mut Core,
-    config: Option<TunFdConfig>,
-) -> Result<Option<TunFdConfig>, CliError> {
-    use ghostlane_tunnel::device::{Descriptor, Framing};
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let fd = env::var("XRAY_TUN_FD").ok().and_then(|fd| fd.parse().ok());
-    let (Some(fd), Ok(stack)) = (fd, env::var("XRAY_TUN_STACK")) else {
-        return Ok(config);
-    };
-    let told: Vec<usize> = stack.split('/').skip(1).filter_map(|part| part.parse().ok()).collect();
-    let [mtu, header] = told[..] else {
-        return Err(CliError::InvalidArguments("XRAY_TUN_STACK".to_owned()));
-    };
-    let framing = if header == 0 { Framing::None } else { Framing::Virtio(header as u8) };
-    // SAFETY: the variable hands the descriptor over.
-    let file = unsafe { OwnedFd::from_raw_fd(fd) };
-    let device = Descriptor::new(file, framing, mtu)
-        .map_err(|error| CliError::InvalidArguments(error.to_string()))?;
-    let knob = |name| env::var(name).ok().and_then(|value| value.parse::<usize>().ok());
-    let mut options = ghostlane_tunnel::Options::new(mtu);
-    if let Some(kib) = knob("GL_WINDOW") {
-        options.window = (kib << 10) as u32;
-    }
-    if let Some(size) = knob("GL_SEGMENT") {
-        options.packet = size;
-    }
-    let (tunnel, arrivals) = ghostlane_tunnel::Tunnel::new(Box::new(device), &options);
-    core.set_tunnel(tunnel, arrivals);
-    Ok(None)
-}
-
 pub async fn run_with_shutdown<F>(config: CoreConfig, shutdown: F) -> Result<(), CliError>
 where
     F: Future<Output = ()>,
@@ -381,7 +347,6 @@ where
     let tun_fd_config = parse_tun_fd_env()?;
     let tun_runtime_options = parse_tun_runtime_options_env()?;
     let mut core = Core::with_tun_runtime_options(config, tun_runtime_options)?;
-    let tun_fd_config = attach_tunnel(&mut core, tun_fd_config)?;
     core.start().await?;
     let mut tun_fd_runtime = None;
     if let Some(config) = tun_fd_config {

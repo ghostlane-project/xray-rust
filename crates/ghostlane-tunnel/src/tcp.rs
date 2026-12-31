@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::ops::Range;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::Duration;
@@ -40,6 +41,9 @@ const HELD: usize = 1024;
 const SMALLEST_MSS: usize = 48;
 /// How many segments are sent before any of them is acknowledged.
 const START: u32 = 10;
+/// The window a connection has at first. It has twice as much every time a
+/// whole one was read: what nobody reads is not worth the memory.
+const FIRST_WINDOW: u32 = 64 * 1024;
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
 /// How large a payload is at least to stay in the buffer it was read into,
@@ -182,9 +186,11 @@ pub(crate) struct Connection {
     pub(crate) flow: Flow,
     stack: Arc<Stack>,
     header: IpHeader,
-    /// What it takes before its reader has taken it, and the most it has on
-    /// its way to the other side.
+    /// The most it takes before its reader has taken it, and has on its way to
+    /// the other side.
     window: u32,
+    /// Which of the tunnel's segments was the last of this connection.
+    pub(crate) heard: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -211,6 +217,10 @@ struct State {
     sack: bool,
 
     received: Received,
+    /// What it takes now before its reader has taken it, and how much was read
+    /// since it takes so much.
+    window: u32,
+    read: usize,
     rcv_nxt: u32,
     /// The last acknowledgment sent, and the window that went with it.
     rcv_acked: u32,
@@ -404,6 +414,8 @@ impl State {
             our_shift: 0,
             sack: false,
             received: Received::default(),
+            window: window.min(FIRST_WINDOW),
+            read: 0,
             rcv_nxt: 0,
             rcv_acked: 0,
             rcv_window: 0,
@@ -458,6 +470,12 @@ impl State {
             None => (0, 0),
         };
         self.cwnd = START * self.mss as u32;
+    }
+
+    /// How much more they can send by what they were told.
+    fn told(&self) -> u32 {
+        let end = self.rcv_acked.wrapping_add(self.rcv_window);
+        if before(self.rcv_nxt, end) { past(self.rcv_nxt, end) } else { 0 }
     }
 
     /// What is on its way: not what they say they have, and not what is lost
@@ -680,6 +698,7 @@ impl Connection {
             flow,
             header,
             window: stack.window(),
+            heard: AtomicU64::new(0),
             state: Mutex::new(State::new(stack.window(), mss, start)),
             stack: Arc::clone(stack),
         }
@@ -687,11 +706,6 @@ impl Connection {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unread(&self) -> usize {
-        self.lock().received.len
     }
 
     /// Whether nobody holds the lock.
@@ -1033,7 +1047,8 @@ impl Connection {
         // the same.
         let mut now = !state.held.is_empty();
         let ahead = past(state.rcv_nxt, seq) as usize;
-        let room = (self.window as usize).saturating_sub(state.received.len + ahead);
+        let had = state.received.len;
+        let room = (self.window as usize).saturating_sub(had + ahead);
         if at.len() > room {
             at.end = at.start + room;
             fin = false;
@@ -1064,6 +1079,7 @@ impl Connection {
                 state.rcv_nxt = start.wrapping_add(bytes.len() as u32);
             }
         }
+        self.stack.hold(state.received.len - had);
         fin |= state.rcv_end == Some(state.rcv_nxt);
         if fin {
             state.rcv_fin = true;
@@ -1073,7 +1089,7 @@ impl Connection {
         // The reader acknowledges what it takes, with one segment for all
         // that came by then. It is not waited for when it does not read for
         // long.
-        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= self.window / 4 {
+        if fin || now || past(state.rcv_acked, state.rcv_nxt) >= state.window / 4 {
             self.send_ack(state);
         } else {
             self.arm(state);
@@ -1126,9 +1142,16 @@ impl Connection {
         if had > 0 {
             take(&mut state.received);
             let taken = had - state.received.len;
+            self.stack.let_go(taken);
+            state.read += taken;
+            if state.read >= state.window as usize {
+                state.window = self.window.min(state.window * 2);
+                state.read = 0;
+            }
             // They may also have stopped at the window they were told.
             if state.gone.is_none()
-                && (state.rcv_acked != state.rcv_nxt || state.rcv_window < self.window / 2)
+                && (state.rcv_acked != state.rcv_nxt
+                    || state.told() < self.stack.share(state.window) / 2)
             {
                 self.send_ack(&mut state);
                 drop(self.push(state));
@@ -1312,6 +1335,7 @@ impl Connection {
         if !state.closed {
             state.closed = true;
             let unread = state.received.len > 0;
+            self.stack.let_go(state.received.len);
             state.received.clear();
             if state.gone.is_none() {
                 if state.phase != Phase::Open || unread {
@@ -1572,7 +1596,9 @@ impl Connection {
         let size = TCP_HEADER + options.len();
         let ip = self.header.write(&mut out.0, size + payload);
         let tcp = &mut out.0[ip..ip + size];
-        let window = (self.window as usize).saturating_sub(state.received.len) as u32;
+        // Never less than they were told already.
+        let window = self.stack.share(state.window);
+        let window = window.saturating_sub(state.received.len as u32).max(state.told());
         let ack = if flags & ACK == 0 { 0 } else { state.rcv_nxt };
         // The window of a SYN is not scaled.
         let shift = if flags & SYN == 0 { state.our_shift } else { 0 };
@@ -1586,7 +1612,7 @@ impl Connection {
         tcp[14..16].copy_from_slice(&told.to_be_bytes());
         tcp[TCP_HEADER..].copy_from_slice(options);
         state.rcv_acked = state.rcv_nxt;
-        state.rcv_window = window;
+        state.rcv_window = u32::from(told) << shift;
         ip + size
     }
 
@@ -1626,9 +1652,7 @@ impl Connection {
         for (part, bytes) in parts.iter_mut().zip(payload) {
             *part = IoSlice::new(bytes);
         }
-        self.stack
-            .device()
-            .write(headers, &parts[..payload.len()], offload)
+        self.stack.write(headers, &parts[..payload.len()], offload)
     }
 }
 

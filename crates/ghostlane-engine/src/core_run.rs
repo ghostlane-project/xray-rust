@@ -10,18 +10,20 @@ use std::sync::Arc;
 use serde_json::Value;
 use xray_config::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, ConfigParseError,
-    DiagnosticSeverity, ParsedConfig,
+    DiagnosticSeverity, InboundProtocol, ParsedConfig,
 };
 use xray_core_rs::{Core, RuntimeLogKind, RuntimeLogger, TunRuntimeOptions};
 use xray_transport::TransportDialer;
 
 use crate::events::{Diagnostic, Event, FailureCode, Inbound, Level, Severity, Source};
-use crate::{moves, Ctx, Failure};
+use crate::tunnel::{self, Served};
+use crate::{moves, session, Ctx, Failure};
 
 /// A running core line.
 pub struct CoreLine {
     core: Core,
     inbounds: Vec<Inbound>,
+    tunnel: Option<Served>,
     ctx: Ctx,
 }
 
@@ -58,14 +60,33 @@ fn sentence(findings: &[Diagnostic]) -> String {
 }
 
 /// What the parser says of a core half, starting nothing: its remarks when
-/// it accepts the config, its errors when it does not.
+/// it accepts the config, its errors when it does not, and an error when the
+/// session's `tunnel` cannot be served.
 #[must_use]
-pub fn check(config: &Value, geodata_dir: Option<&Path>) -> Vec<Diagnostic> {
+pub fn check(
+    config: &Value,
+    geodata_dir: Option<&Path>,
+    tunnel: Option<&session::Tunnel>,
+) -> Vec<Diagnostic> {
+    let mut unserved = tunnel.and_then(|_| tunnel::supported().err().map(|refusal| refusal.message));
     let found = match parse(config, geodata_dir) {
-        Ok(parsed) => parsed.diagnostics,
+        Ok(parsed) => {
+            let mut inbounds = parsed.config.inbounds.iter();
+            let serves = inbounds.any(|inbound| inbound.protocol == InboundProtocol::Tun);
+            if tunnel.is_some() && !serves {
+                unserved.get_or_insert_with(|| tunnel::NO_INBOUND.to_owned());
+            }
+            parsed.diagnostics
+        }
         Err(refusal) => refusal.diagnostics,
     };
-    found.into_iter().map(diagnostic).collect()
+    let unserved = unserved.map(|message| Diagnostic {
+        severity: Severity::Error,
+        source: Source::Engine,
+        path: None,
+        message,
+    });
+    found.into_iter().map(diagnostic).chain(unserved).collect()
 }
 
 fn level(kind: RuntimeLogKind) -> Level {
@@ -92,6 +113,24 @@ impl CoreLine {
         geodata_dir: Option<&Path>,
         ctx: &Ctx,
     ) -> Result<Self, Failure> {
+        Self::start_behind(None, config, geodata_dir, ctx).await
+    }
+
+    /// [`CoreLine::start`], with the system's `tunnel` in front of the core's
+    /// `tun` inbound once [`CoreLine::follow_tunnel`] is polled.
+    ///
+    /// # Errors
+    /// As [`CoreLine::start`], and [`FailureCode::Unsupported`] or
+    /// [`FailureCode::Config`] when the tunnel cannot be served.
+    pub async fn start_behind(
+        tunnel: Option<&session::Tunnel>,
+        config: &Value,
+        geodata_dir: Option<&Path>,
+        ctx: &Ctx,
+    ) -> Result<Self, Failure> {
+        if tunnel.is_some() {
+            tunnel::supported()?;
+        }
         let parsed = parse(config, geodata_dir).map_err(|refusal| {
             let findings: Vec<_> = refusal.diagnostics.into_iter().map(diagnostic).collect();
             Failure::new(FailureCode::Config, sentence(&findings))
@@ -125,6 +164,15 @@ impl CoreLine {
         if let Some(escape) = &ctx.escape {
             escape.carries(core.connection_registry());
         }
+        let tunnel = match tunnel {
+            Some(tunnel) => {
+                let tunnels = core
+                    .serve_tunnels()
+                    .ok_or_else(|| Failure::new(FailureCode::Config, tunnel::NO_INBOUND))?;
+                Some(Served::new(tunnel, tunnels, ctx))
+            }
+            None => None,
+        };
 
         let events = ctx.events.clone();
         let logger = RuntimeLogger::with_callback(parsed.log, move |kind, line| {
@@ -158,6 +206,7 @@ impl CoreLine {
         Ok(Self {
             core,
             inbounds,
+            tunnel,
             ctx: ctx.clone(),
         })
     }
@@ -178,6 +227,14 @@ impl CoreLine {
     /// (`moves.rs`), for as long as this is polled.
     pub async fn follow_network(&self) -> Infallible {
         moves::follow(&self.core, &self.ctx).await
+    }
+
+    /// Serves the session's tunnel, for as long as this is polled.
+    pub async fn follow_tunnel(&self) -> Infallible {
+        match &self.tunnel {
+            Some(tunnel) => tunnel.follow().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Stops the core: its listeners close and its flows end.

@@ -15,6 +15,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -45,11 +46,16 @@ pub struct Options {
     /// a packet into memory without a gap, and of that there is not always
     /// as much as a large MTU asks for.
     pub packet: usize,
-    /// How many connections there can be at once.
+    /// How many connections there can be at once. A new one more ends the one
+    /// that was not heard from for the longest time.
     pub connections: usize,
-    /// What a connection takes before it is read, and the most it has on its
-    /// way to the program, up to 2 MiB.
+    /// What a connection takes before it is read, once it is read as fast as
+    /// it is sent to, and the most it has on its way to the program. Up to
+    /// 2 MiB.
     pub window: u32,
+    /// About how much all connections together take before it is read: the
+    /// more of it there is, the less each is given.
+    pub unread: usize,
 }
 
 impl Options {
@@ -63,7 +69,49 @@ impl Options {
             // Twice as much is no faster, and slower for a few connections at
             // once: it is more than the processor keeps near.
             window: 512 * 1024,
+            unread: 16 << 20,
         }
+    }
+
+    /// For an interface of this MTU on a phone, which ends a program that
+    /// holds much memory.
+    #[must_use]
+    pub fn phone(mtu: usize) -> Self {
+        Self {
+            packet: mtu.min(32_000),
+            connections: 768,
+            window: 256 * 1024,
+            unread: 4 << 20,
+            ..Self::new(mtu)
+        }
+    }
+}
+
+/// What a tunnel has carried: whole packets, with their headers.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    packets: AtomicU64,
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Traffic {
+    /// How many packets the programs have sent.
+    #[must_use]
+    pub fn packets(&self) -> u64 {
+        self.packets.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes these were.
+    #[must_use]
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// How many bytes the programs were sent.
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 }
 
@@ -105,8 +153,8 @@ impl Tunnel {
         (Self(Arc::new(stack)), arrivals)
     }
 
-    /// Reads the packets of the interface until it is closed. Dropped, it
-    /// ends every connection.
+    /// Reads the packets of the interface until it or the tunnel is closed.
+    /// Dropped, it ends every connection.
     ///
     /// # Errors
     /// Why no more can be read.
@@ -119,9 +167,28 @@ impl Tunnel {
         }
         let _cut = Cut(&self.0);
         tokio::select! {
+            biased;
             read = self.0.read() => read,
             () = self.0.tick() => Ok(()),
+            () = self.0.closed() => Ok(()),
         }
+    }
+
+    /// Ends every connection, and [`Tunnel::run`], whoever runs it.
+    pub fn close(&self) {
+        self.0.cut();
+    }
+
+    /// Waits until the tunnel is closed or [`Tunnel::run`] has ended.
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
+
+    /// What it has carried so far. It counts on for whoever keeps this, and
+    /// does not keep the interface.
+    #[must_use]
+    pub fn traffic(&self) -> Arc<Traffic> {
+        self.0.traffic()
     }
 
     /// Sends a datagram to a program behind the tunnel.

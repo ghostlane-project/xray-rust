@@ -258,6 +258,7 @@ async fn serve_udp(
                     continue;
                 }
                 let flow_context = SocksUdpFlowContext {
+                    admission: None,
                     reply: UdpReply::Listener(Arc::clone(&socket)),
                     client_addr: client,
                     local_addr: Some(local),

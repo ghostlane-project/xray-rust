@@ -70,6 +70,12 @@ impl Descriptor {
         })
     }
 
+    /// The largest packet of the interface.
+    #[must_use]
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
     fn read(&self, buffer: &mut BytesMut) -> io::Result<usize> {
         let room = buffer.chunk_mut();
         // SAFETY: the kernel writes to `room` and no further, and says how

@@ -68,6 +68,10 @@ const SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION: usize = 128;
 const SOCKS_UDP_MAX_FLOWS_GLOBAL: usize = 1024;
 const SOCKS_UDP_MAX_PENDING_OPENS_GLOBAL: usize = 64;
 const SOCKS_UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for questions to a DNS outbound. A system asks each from a port of
+/// its own and does not come back to it, so that hundreds of them would wait
+/// for nothing.
+const SOCKS_UDP_DNS_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKS_UDP_BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKS_VLESS_UDP_FLUSH_BATCH: usize = 16;
 const SOCKS_VLESS_UDP_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
@@ -130,6 +134,8 @@ impl SocksUdpBudgetExhaustionLog {
 #[derive(Clone)]
 struct SocksUdpFlowContext {
     reply: UdpReply,
+    /// Asked before anything of the flow is carried.
+    admission: Option<Admission>,
     /// Where a SOCKS or transparent reply goes. A reverse session's client
     /// is read through [`SocksUdpFlowContext::source`] instead.
     client_addr: SocketAddr,
@@ -148,6 +154,13 @@ struct SocksUdpFlowContext {
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
 }
+
+/// The host's say over a flow of the system's tunnel, and the flow.
+type Admission = Box<(crate::TunAdmissionPolicy, crate::TunFlow)>;
+
+/// How long a refused flow is remembered after its last datagram, for which
+/// the host is not asked again.
+const REFUSED_FLOW_IDLE: Duration = Duration::from_secs(60);
 
 /// The shared relay keeps routing, DNS/FakeDNS and protocol framing identical.
 #[derive(Clone)]
@@ -772,21 +785,25 @@ impl TcpRelay {
     /// host closes the connection.
     async fn run(&mut self) {
         let traffic = self.connection.traffic();
-        let (outbound, traffic) = (&mut self.outbound, traffic.as_ref());
-        let (timeouts, size) = (self.timeouts, self.buffer_size);
-        let relay = async {
-            match &mut self.inbound {
-                Client::Tcp(inbound) => {
-                    relay_tcp(inbound, outbound, timeouts, size, traffic).await
+        // One future around both kinds would keep what it hands to either for
+        // as long as the connection is open.
+        macro_rules! run {
+            ($relay:ident, $inbound:ident) => {
+                tokio::select! {
+                    _ = $relay(
+                        $inbound,
+                        &mut self.outbound,
+                        self.timeouts,
+                        self.buffer_size,
+                        traffic.as_ref(),
+                    ) => {}
+                    () = wait_for_connection_close(&mut self.close) => {}
                 }
-                Client::Tunnel(inbound) => {
-                    relay_tunnel(inbound, outbound, timeouts, size, traffic).await
-                }
-            }
-        };
-        tokio::select! {
-            _ = relay => {}
-            () = wait_for_connection_close(&mut self.close) => {}
+            };
+        }
+        match &mut self.inbound {
+            Client::Tcp(inbound) => run!(relay_tcp, inbound),
+            Client::Tunnel(inbound) => run!(relay_tunnel, inbound),
         }
     }
 }
@@ -1334,6 +1351,7 @@ async fn handle_socks_udp_associate(
                     (client_addr, datagram.target),
                     datagram.payload,
                     || SocksUdpFlowContext {
+                        admission: None,
                         reply: UdpReply::Socks(Arc::clone(&socket)),
                         client_addr,
                         local_addr: Some(bind),
@@ -1456,6 +1474,7 @@ async fn handle_socks_udp_in_tcp(
                         (client_addr, datagram.target),
                         datagram.payload,
                         || SocksUdpFlowContext {
+                            admission: None,
                             reply: UdpReply::Stream {
                                 frames: frames.clone(),
                                 client_target,
@@ -1679,6 +1698,7 @@ pub(crate) async fn relay_reverse_udp_session(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let context = SocksUdpFlowContext {
+        admission: None,
         reply: UdpReply::Reverse {
             session: session.clone(),
             source,
@@ -1944,6 +1964,15 @@ async fn bridge_socks_udp_flow(
     else {
         return;
     };
+    if let Some(admission) = context.admission.take() {
+        if !admission.0.admit(admission.1, shutdown.clone()).await {
+            drop(pending_open_permit);
+            while let Ok(Some(_)) =
+                tokio::time::timeout(REFUSED_FLOW_IDLE, from_client.recv()).await
+            {}
+            return;
+        }
+    }
     let restored_target = context
         .dns_resolvers
         .outbound
@@ -2302,7 +2331,7 @@ async fn bridge_socks_udp_dns_flow(
                         }
                         continue;
                     }
-                    _ = tokio::time::sleep(SOCKS_UDP_FLOW_IDLE_TIMEOUT) => break,
+                    _ = tokio::time::sleep(SOCKS_UDP_DNS_FLOW_IDLE_TIMEOUT) => break,
                     payload = from_client.recv() => {
                         let Some(payload) = payload else {
                             break;

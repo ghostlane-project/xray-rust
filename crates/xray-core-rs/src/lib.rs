@@ -6,8 +6,9 @@ use std::{
 
 use async_trait::async_trait;
 use thiserror::Error;
+use ghostlane_tunnel::{Arrivals, Tunnel};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use xray_config::{
     CoreConfig, DnsHostTarget, DnsIpFilter, DnsQueryStrategy as ConfigDnsQueryStrategy,
@@ -590,9 +591,8 @@ pub struct Core {
     connection_registry: Arc<ConnectionRegistry>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<TunAdmissionPolicy>,
-    /// The tunnel whose connections the TUN inbound serves in place of the
-    /// packets of `tun`.
-    tunnel: Option<(ghostlane_tunnel::Tunnel, ghostlane_tunnel::Arrivals)>,
+    /// The tunnels the TUN inbound serves in place of the packets of `tun`.
+    tunnels: Option<mpsc::UnboundedReceiver<(Tunnel, Arrivals)>>,
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
     fake_ip_store: FakeIpStore,
@@ -1029,7 +1029,7 @@ impl Core {
             connection_registry: Arc::new(ConnectionRegistry::new()),
             tun_runtime_options,
             tun_admission: None,
-            tunnel: None,
+            tunnels: None,
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
             fake_ip_store: FakeIpStore::process(),
@@ -1052,14 +1052,20 @@ impl Core {
         self
     }
 
-    /// Has the TUN inbound serve what comes through `tunnel`, from its start
-    /// on, in place of the packets given to [`Core::tun`].
-    pub fn set_tunnel(
-        &mut self,
-        tunnel: ghostlane_tunnel::Tunnel,
-        arrivals: ghostlane_tunnel::Arrivals,
-    ) {
-        self.tunnel = Some((tunnel, arrivals));
+    /// Has the TUN inbound serve the tunnels that are sent here, from its
+    /// start on, in place of the packets given to [`Core::tun`]. A tunnel is
+    /// served until its interface is gone or the next one is sent. `None` when
+    /// the config has no such inbound, and once the core was started.
+    pub fn serve_tunnels(&mut self) -> Option<mpsc::UnboundedSender<(Tunnel, Arrivals)>> {
+        let mut inbounds = self.config.inbounds.iter();
+        if self.state != CoreState::Created
+            || !inbounds.any(|inbound| inbound.protocol == InboundProtocol::Tun)
+        {
+            return None;
+        }
+        let (tunnels, sent) = mpsc::unbounded_channel();
+        self.tunnels = Some(sent);
+        Some(tunnels)
     }
 
     /// Configure admission before start; existing flows cannot be reclassified.
@@ -1796,7 +1802,7 @@ impl Core {
                 )));
             }
         }
-        if let Some((tunnel, arrivals)) = self.tunnel.take().filter(|_| has_tun_inbound) {
+        if let Some(tunnels) = self.tunnels.take().filter(|_| has_tun_inbound) {
             let (inbound_tag, sniffing, policy) = tun_inbounds.swap_remove(0);
             let context = socks::ListenerContext {
                 inbound_tag,
@@ -1810,9 +1816,9 @@ impl Core {
                 registry: Arc::clone(&self.connection_registry),
             };
             tasks.push(tokio::spawn(socks::tunnel::serve(
-                tunnel,
-                arrivals,
+                tunnels,
                 context,
+                self.tun_admission.clone(),
                 self.shutdown.subscribe(),
             )));
         } else if has_tun_inbound {

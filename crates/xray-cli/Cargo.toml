@@ -13,7 +13,6 @@ name = "xray-rust"
 path = "src/main.rs"
 
 [dependencies]
-ghostlane-tunnel = { path = "../ghostlane-tunnel" }
 libc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
