@@ -710,7 +710,8 @@ impl<'p> RelayBuffer<'p> {
             len
         };
         if len + self.unflushed() > 0 {
-            self.kept_pace(came >= GATHER.min(self.cap as usize) / 2);
+            let enough = xray_transport::lab_knob!("GL_FAST", GATHER / 2048) * 1024;
+            self.kept_pace(came >= enough.min(self.cap as usize / 2));
         }
         len
     }
