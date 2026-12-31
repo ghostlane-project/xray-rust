@@ -100,8 +100,9 @@ impl BulkReads {
     }
 
     /// `socket` wakes its reader for any byte again, one that is queued
-    /// already included.
-    fn stop(&mut self, socket: &TcpStream) {
+    /// already included. Whoever hands the socket on to a reader that does
+    /// not tell of its reads and waits calls this first.
+    pub fn stop(&mut self, socket: &TcpStream) {
         if let Some(bulk) = &mut self.bulk {
             bulk.stop(socket);
         }
