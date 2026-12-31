@@ -915,6 +915,7 @@ impl<S: Source> Runner<S> {
         tokio::pin!(sleep);
         let mut wakes_at = NEVER;
         let mut room = None;
+        let mut drained = 0;
         loop {
             // What was set before this is seen here, what is set after it
             // sees when the task wakes.
@@ -959,6 +960,12 @@ impl<S: Source> Runner<S> {
                     stack.review_later();
                     stack.pump();
                     // The applications read before the next batch comes.
+                    // Lab: or once all that came is with its flow, so many batches at most.
+                    drained += 1;
+                    if self.source.is_full() && drained < xray_transport::lab_knob!("GL_WGDRAIN", 1) {
+                        continue;
+                    }
+                    drained = 0;
                     tokio::task::yield_now().await;
                 }
                 () = &mut sleep, if wakes_at != NEVER => wakes_at = NEVER,
