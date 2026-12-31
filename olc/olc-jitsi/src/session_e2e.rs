@@ -301,6 +301,14 @@ struct Seen2 {
 }
 
 async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen2) {
+    connect_from(f, times, Some(IpAddr::V4(Ipv4Addr::LOCALHOST))).await
+}
+
+async fn connect_from(
+    f: &Fake,
+    times: crate::session::RejoinTimes,
+    host_ip: Option<IpAddr>,
+) -> (Session, Seen2) {
     let mut join = JoinConfig::new(
         "web.example",
         "secret-room",
@@ -322,7 +330,7 @@ async fn connect(f: &Fake, times: crate::session::RejoinTimes) -> (Session, Seen
     );
     let session = Session::connect(SessionConfig {
         join,
-        host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        host_ip,
         relay_only: false,
         require_targeted_peer: false,
         on_data: Arc::new(move |b| d.lock().unwrap().push(b.to_vec())),
@@ -376,6 +384,29 @@ pub(crate) fn take_jvb(pool: &Pool, index: usize) -> Jvb {
     pool.lock().unwrap()[index]
         .take()
         .expect("the connection's bridge peer")
+}
+
+/// The address of a network that is gone cannot be bound to: a rejoin goes
+/// by the one there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_join_takes_the_address_there_is() {
+    let Ok(now) = olc_rtc::ice::default_ipv4() else {
+        return; // A machine without a network.
+    };
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    for (named, want) in [(None, now), (Some(loopback), loopback)] {
+        let pool: Pool = Arc::default();
+        let f = fake_jicofo(&pool, true).await;
+        let (session, _seen) =
+            connect_from(&f, crate::session::RejoinTimes::default(), named).await;
+        until("the peer connection", || {
+            session.last_peer_for_test().is_some()
+        })
+        .await;
+        let peer = session.last_peer_for_test().unwrap();
+        assert_eq!(peer.local_addr().ip(), want);
+        session.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -350,13 +350,10 @@ impl Session {
             }));
             (c.url.clone(), hello)
         };
-        let host_ip = match self.host_ip {
-            Some(ip) => ip,
-            None => olc_rtc::ice::default_ipv4().map_err(|e| Error::Peer {
-                step: "new peer connection",
-                cause: e.to_string(),
-            })?,
-        };
+        let host_ip = olc_rtc::ice::host_ipv4(self.host_ip).map_err(|e| Error::Peer {
+            step: "new peer connection",
+            cause: e.to_string(),
+        })?;
         let (reader, writer) = tokio::select! {
             dialed = dial(&url, self.waits.handshake) => dialed?,
             () = self.stop.cancelled() => return Err(Error::Closed),

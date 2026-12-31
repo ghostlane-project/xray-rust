@@ -71,16 +71,11 @@ impl Link {
     /// then on and reports to `events`.
     ///
     /// # Errors
-    /// The join's, or the host's address.
+    /// The join's.
     pub async fn connect(
         cfg: LinkConfig,
         events: mpsc::Sender<LinkEvent>,
     ) -> Result<Arc<Self>, JoinError> {
-        let host_ip = match cfg.host_ip {
-            Some(ip) => ip,
-            None => olc_rtc::ice::default_ipv4()
-                .map_err(|e| JoinError(format!("jitsi local address: {e}")))?,
-        };
         let data: Arc<RwLock<Option<Arc<dyn DataSink>>>> = Arc::default();
         let sink = data.clone();
         let on_data_async: OnDataAsync = Arc::new(move |mut record: Vec<u8>, queue: bool| {
@@ -96,7 +91,7 @@ impl Link {
         let (ended, reconnected) = (events.clone(), events);
         let session = Session::connect(SessionConfig {
             join: cfg.join,
-            host_ip,
+            host_ip: cfg.host_ip,
             relay_only: cfg.relay_only,
             require_targeted_peer: true,
             on_data: Arc::new(|_| {}),
