@@ -10,14 +10,17 @@ use crate::connection::ConnectionTraffic;
 use crate::outbound::TcpOutbound;
 
 mod relay_buffer;
+mod shared;
 #[cfg(test)]
 mod size_tests;
 #[cfg(target_os = "linux")]
 mod splice;
 mod split_relay;
+mod tunnel;
 #[cfg(target_os = "linux")]
 pub(crate) use splice::copy_bidirectional_with_splice;
 pub(crate) use split_relay::copy_split_with_idle_timeout;
+pub(crate) use tunnel::copy_bidirectional_with_tunnel;
 
 pub(crate) fn release_kept_buffers() -> usize {
     relay_buffer::relieve()
