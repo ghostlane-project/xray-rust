@@ -1440,7 +1440,7 @@ impl Connection {
     /// the acknowledgments travel, and faster than before.
     fn was_read(&mut self, now: Time, common: &Common) {
         if let Some(way) = self.short_way(common) {
-            self.fit(way + WAITS, now, common);
+            self.fit(way + xray_transport::lab_knob!("GL_WGWAITS", 1000) as Time, now, common);
         } else {
             self.grow(now, common);
         }
@@ -1464,7 +1464,7 @@ impl Connection {
     /// Something came: the others leave the way to a small connection.
     pub(super) fn asks_for_the_way(&self, now: Time, common: &Common) {
         if self.expected < SMALL && self.shortest < LONG_WAY {
-            let until = now + SMALL_STAYS;
+            let until = now + xray_transport::lab_knob!("GL_WGSTAYS", 3000) as Time;
             common.small_until.store(until, Ordering::Relaxed);
         }
     }

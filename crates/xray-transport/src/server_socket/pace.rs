@@ -94,7 +94,7 @@ impl Pace {
     /// Whether the reader leaves the socket alone for now, whose window is a
     /// `large` one or not. The task of `cx` is woken when it may go on.
     pub(super) fn holds(&mut self, large: bool, cx: &mut Context<'_>) -> bool {
-        self.count.little = LITTLE[usize::from(!large)];
+        self.count.little = if large { crate::lab_knob!("GL_BIG", 48) } else { crate::lab_knob!("GL_SMALL", 16) } * 1024;
         if self.resting {
             if self.clock.as_ref().is_some_and(|clock| !clock.has_rung(cx)) {
                 return true;
@@ -177,8 +177,8 @@ impl Count {
         }
         let passed = now.saturating_duration_since(self.since).min(LONGEST * 2);
         self.since = now;
-        self.allowed = BURST.min(self.allowed + self.made_in(passed));
-        (self.allowed <= 0).then(|| self.time_for(SHARE - self.allowed))
+        self.allowed = (crate::lab_knob!("GL_BURST", 512) as i64 * 1024).min(self.allowed + self.made_in(passed));
+        (self.allowed <= 0).then(|| self.time_for(crate::lab_knob!("GL_SHARE", 256) as i64 * 1024 - self.allowed))
     }
 
     /// What the server makes in `time`.
@@ -238,7 +238,7 @@ impl Count {
         self.brought = 0;
         self.ran_out = now;
         self.since = now;
-        self.allowed = -RESERVE;
+        self.allowed = -(crate::lab_knob!("GL_RESERVE", 384) as i64 * 1024);
         self.next_rest(now)
     }
 }

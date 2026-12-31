@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use async_trait::async_trait;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
@@ -16,6 +17,19 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsRawSocket;
 
 mod chrome_parrot;
+/// Lab: a number told by the environment.
+#[macro_export]
+macro_rules! lab_knob {
+    ($name:literal, $default:expr) => {{
+        static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *KNOB.get_or_init(|| {
+            std::env::var($name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or($default)
+        })
+    }};
+}
 #[cfg(target_os = "macos")]
 mod connected_quic;
 

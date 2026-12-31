@@ -53,7 +53,7 @@ pub(super) fn is_nearby(socket: &TcpStream) -> bool {
 pub(super) fn open(socket: &TcpStream) {
     if is_nearby(socket) {
         // Refused, the window stays as large as the system makes it.
-        set(socket, FIRST);
+        if crate::lab_knob!("GL_FIRST", 64) != 0 { set(socket, crate::lab_knob!("GL_FIRST", 64) * 1024); }
     }
 }
 
@@ -131,7 +131,7 @@ impl Window {
     /// `socket` has brought `bytes` more.
     pub(super) fn brought(&mut self, socket: &TcpStream, bytes: usize) {
         if self.is_due(&DOWNLOADS, clock(), bytes) {
-            self.large = set(socket, LARGE);
+            self.large = set(socket, crate::lab_knob!("GL_LARGE", 208) * 1024);
         }
     }
 
@@ -139,11 +139,11 @@ impl Window {
     fn is_due(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
         downloads.places[self.place].store(now, Ordering::Relaxed);
         self.since_look += bytes;
-        if self.large || self.since_look < LOOK {
+        if self.large || self.since_look < crate::lab_knob!("GL_LOOK", 16) << 20 {
             return false;
         }
         self.since_look = 0;
-        downloads.count(now) < MANY
+        downloads.count(now) < crate::lab_knob!("GL_MANY", 4)
     }
 }
 
