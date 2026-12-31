@@ -16,7 +16,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use xray_routing::{Target, TargetAddr};
 
 use crate::{
-    connect_tcp_happy_eyeballs, connect_tcp_stream,
+    connect_tcp_happy_eyeballs, connect_tcp_stream, server_socket,
     utls_profiles::UtlsClientHelloProfile,
     utls_shaping::profile_offers_tls13,
     utls_tls::{unshaped_alpn_protocols, TlsAlpnPolicy},
@@ -471,7 +471,7 @@ impl TlsConnector {
 
         let stream = connect_tcp_stream(addr, self.socket_protector.as_deref()).await?;
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,
@@ -488,7 +488,7 @@ impl TlsConnector {
         let server_name = tls_server_name(config)?;
         let stream = connect_tcp_stream(addr, self.socket_protector.as_deref()).await?;
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,
@@ -514,7 +514,7 @@ impl TlsConnector {
         .await?;
 
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,

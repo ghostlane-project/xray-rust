@@ -35,7 +35,7 @@ use std::task::{ready, Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use xray_transport::{BoxedTransportStream, RawRead, RawWrite};
+use xray_transport::{BoxedTransportStream, BulkReads, RawRead, RawWrite};
 
 use super::{
     copy_direction_with_counter, relay_until_done_or_idle, CopyActivity, RelayActivity,
@@ -320,7 +320,7 @@ async fn copy_download(
     }
 }
 
-/// Which direction a passage carries. Only the tests tell them apart.
+/// Which direction a passage carries.
 #[derive(Clone, Copy)]
 enum Way {
     Up,
@@ -342,7 +342,8 @@ struct Passage {
     pipe: Option<Pipe>,
     /// Bytes in the pipe.
     holds: usize,
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// How much a server's socket wakes the relay for, on the way down.
+    reads: BulkReads,
     way: Way,
 }
 
@@ -351,6 +352,7 @@ impl Passage {
         Self {
             pipe: None,
             holds: 0,
+            reads: BulkReads::default(),
             way,
         }
     }
@@ -375,6 +377,9 @@ impl Passage {
                 match source.poll_read_ready(cx) {
                     Poll::Ready(ready) => ready?,
                     Poll::Pending => {
+                        if let Way::Down = self.way {
+                            self.reads.waits(source, cx);
+                        }
                         self.rest();
                         return Poll::Pending;
                     }
@@ -393,6 +398,9 @@ impl Passage {
                         return Poll::Ready(Ok(Passed::End));
                     }
                     Ok(filled) => {
+                        if let Way::Down = self.way {
+                            self.reads.took(source, filled);
+                        }
                         self.holds = filled;
                         left = left.saturating_sub(filled);
                     }
@@ -746,6 +754,62 @@ mod tests {
             response.len() as u64
         );
         assert_eq!(spliced(), response.len() as u64);
+    }
+
+    /// A fast download's socket wakes the relay for tens of kilobytes at a
+    /// time, and its end, smaller than that, is not left in the socket. The
+    /// clock moves only while everything waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_fast_download_arrives_while_the_server_stays() {
+        let (outbound, mut server) = tcp_pair().await;
+        let watched = outbound.as_fd().try_clone_to_owned().unwrap();
+        let (mut client, inbound) = tcp_pair().await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let idle = timeouts(Duration::from_secs(20));
+        let relay = spawn_relay(inbound, Box::new(outbound), idle, traffic);
+
+        let bulk = pattern(32 * 1024 * 1024);
+        let mut received = vec![0; bulk.len()];
+        let mut most = 0;
+        let (sent, _) = tokio::join!(server.write_all(&bulk), async {
+            for piece in received.chunks_mut(64 * 1024) {
+                client.read_exact(piece).await.unwrap();
+                most = most.max(wakes_for(&watched));
+            }
+        });
+        sent.unwrap();
+        assert!(received == bulk, "download differs");
+        assert!(most >= 16 * 1024, "{most}");
+
+        let before = tokio::time::Instant::now();
+        server.write_all(b"the end").await.unwrap();
+        let mut end = [0; 7];
+        client.read_exact(&mut end).await.unwrap();
+        assert_eq!(&end, b"the end");
+        assert!(before.elapsed() <= Duration::from_millis(4));
+        // It may have come before the relay went to wait for it.
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        assert_eq!(wakes_for(&watched), 1);
+        relay.abort();
+    }
+
+    /// How many bytes a socket wakes its reader for.
+    fn wakes_for(socket: &OwnedFd) -> usize {
+        let mut least: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&least) as libc::socklen_t;
+        // SAFETY: the socket is open, and `least` and `len` describe a
+        // writable `c_int`.
+        let answer = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVLOWAT,
+                (&raw mut least).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(answer, 0);
+        usize::try_from(least).unwrap()
     }
 
     #[tokio::test]

@@ -60,6 +60,8 @@ pub mod reality_runtime;
 mod reality_rustls;
 mod reality_spider;
 mod route_probe;
+#[cfg(target_os = "linux")]
+mod server_socket;
 mod socket_options;
 pub mod stream;
 mod system_records;
@@ -101,6 +103,8 @@ pub use reality_runtime::{
 pub use reality_rustls::extract_server_hello_for_fuzzing;
 pub use reality_rustls::RustlsRealityTlsSessionProvider;
 pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
+#[cfg(target_os = "linux")]
+pub use server_socket::BulkReads;
 #[cfg(windows)]
 pub use socket_options::windows as windows_interface;
 pub use socket_options::{
@@ -682,7 +686,7 @@ impl TransportConnector for TcpConnector {
         }
 
         let stream = connect_tcp_target(target, self.socket_protector.as_deref()).await?;
-        Ok(Box::new(stream))
+        Ok(Box::new(server_socket(stream)))
     }
 }
 
@@ -747,6 +751,19 @@ pub async fn connect_tcp_stream(
     // Vision blocks, TLS records); Nagle would delay them behind ACKs.
     stream.set_nodelay(true).map_err(TransportError::Tcp)?;
     Ok(stream)
+}
+
+/// What a connection to a server reads and writes: its socket, on Linux with
+/// fewer wake-ups while the server sends a lot.
+#[cfg(target_os = "linux")]
+pub(crate) fn server_socket(stream: TcpStream) -> server_socket::ServerSocket {
+    stream.into()
+}
+
+/// What a connection to a server reads and writes: its socket.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn server_socket(stream: TcpStream) -> TcpStream {
+    stream
 }
 
 /// Opens a protected Multipath TCP socket to `addr`.
