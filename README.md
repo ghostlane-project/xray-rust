@@ -32,7 +32,8 @@ core its apps run on: one Rust library, `ghostlane-core`, with two engines
 inside.
 
 - **A proxy core** for the ordinary protocols: VLESS with REALITY, Vision,
-  XHTTP and Mux, VMess AEAD, Trojan, Shadowsocks, Hysteria 2 and WireGuard.
+  XHTTP and Mux, VMess AEAD, Trojan, Shadowsocks, Hysteria 2, WireGuard, MASQUE
+  and more. [What it carries](#what-it-carries) is the whole list.
 - **An olcRTC client.** olcRTC is the project's transport, a tunnel inside a
   WebRTC video call. Its engine in Go is
   [ghostlane-project/olcrtc](https://github.com/ghostlane-project/olcrtc).
@@ -40,6 +41,44 @@ inside.
 Both run on one Tokio runtime, with one allocator that counts the heap and one
 budget for the bytes held in flight, because an iPhone packet tunnel extension
 gets about 50 MB.
+
+## What it carries
+
+All of it is the client's side. "In the apps" is what a person connects with in
+Ghostlane today; the rest works here, from a configuration, and no screen of the
+apps opens it yet.
+
+| Protocol | In the apps | Whose work |
+| --- | --- | --- |
+| VLESS with REALITY or TLS, with Vision and VLESS Encryption | yes | upstream |
+| VMess AEAD, Trojan, Shadowsocks (AEAD and 2022), SOCKS5 | yes | upstream |
+| Hysteria 2, with Salamander, Gecko and port hopping | yes | upstream |
+| Hysteria 2 through a TURN relay of a meeting service | yes | **Ghostlane** |
+| olcRTC: a tunnel inside a video call, in eight meeting services | yes | **Ghostlane** |
+| WireGuard | not yet | upstream |
+| MASQUE: CONNECT-IP over HTTP/3 and HTTP/2 | not yet | upstream |
+| XDRIVE: VLESS through files in a cloud storage | not yet | upstream |
+| HTTP proxy, and the bridge side of VLESS reverse proxy | not yet | upstream |
+
+| Carried over | In the apps | Whose work |
+| --- | --- | --- |
+| TCP, WebSocket, HTTPUpgrade, gRPC, XHTTP | yes | upstream |
+| HTTP/2 (`type=http`), through XHTTP's `stream-one` | yes | **Ghostlane** |
+| mKCP | not yet | upstream |
+
+| Disguised as | In the apps | Whose work |
+| --- | --- | --- |
+| a TLS greeting cut into pieces, noise before the first packet | yes | upstream |
+| scripted headers, sudoku | not yet | upstream |
+| DNS queries (`xdns`), pings (`xicmp`), a Minecraft login (`xmc`) | not yet | upstream |
+| a meeting point for a server behind NAT (`realm`) | not yet | upstream |
+
+Routing can also go by the program a connection comes from, which is Ghostlane's.
+
+olcRTC was begun by [openlibrecommunity/olcrtc](https://github.com/openlibrecommunity/olcrtc),
+now archived. Ghostlane took it over: the meeting services added since and this
+client in Rust are ours. How far each part of the proxy core goes, and what it
+was checked against, is in upstream's [status](docs/status.md).
 
 ## Versions
 
@@ -75,6 +114,9 @@ kept in [`docs/`](docs) with our additions: [status](docs/status.md),
 - [`crates/ghostlane-core`](crates/ghostlane-core): the one library the apps link, with both engines
 - [`crates/ghostlane-runtime`](crates/ghostlane-runtime): the runtime, counting allocator and byte budget they share
 - [`crates/xray-ffi`](crates/xray-ffi): a [network reset](docs/ffi.md#network-reset) and a [log callback](docs/ffi.md#runtime-log-abi-121) in the C ABI
+- `crates/xray-transport/src/relay`: Hysteria 2 through a TURN relay
+- `crates/xray-config`: VLESS over HTTP/2 (`type=http`), through XHTTP's `stream-one`
+- `crates/xray-core-rs`, `xray-proxy`: routing by the program a connection comes from
 - `crates/xray-core-rs`, `xray-proxy`, `xray-config`: hev-socks5's [`FWD_UDP`](docs/xray-core-differences.md#socks-inbound-fwd_udp-hev-socks5), a [DNS forward rule](docs/config-compatibility.md#dns-outbound), a runtime log that follows the config
 - `crates/xray-transport`, [`vendor/`](vendor): one byte budget for the payload held in flight, HTTP/2 receive credit inside it
 - [`ghostlane-guards.yml`](.github/workflows/ghostlane-guards.yml): memory guards (size lints and release-profile size tests)
