@@ -2,10 +2,14 @@
 //! hand, over sockets of this machine.
 
 use super::*;
-use crate::{client::Stop, FlowLimits, PeerConfig};
+use crate::{
+    client::Stop,
+    stack::{Egress, Runner, Stack},
+    FlowLimits, PeerConfig,
+};
 use bytes::BytesMut;
 use std::net::Ipv4Addr;
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{net::UdpSocket, sync::Semaphore, time::timeout};
 use xray_proxy::wireguard::{Amnezia, AmneziaFields, KeyMaterial};
 
 const CLIENT: [u8; 32] = [0x42; 32];
@@ -390,6 +394,29 @@ async fn a_change_of_network_in_the_middle_of_a_batch() {
     server.client = Some(before);
     server.send(&packet(false, 90, 2)).await;
     assert!(client.next().await == [packet(false, 90, 2)]);
+}
+
+/// What finds the sockets without room goes as soon as they have some, though
+/// nobody has more to say.
+#[tokio::test]
+async fn what_found_no_room_goes_when_there_is_some() {
+    let (client, mut server) = plain().await;
+    let Client { line, out, comes } = client;
+    let stop = Stop::new();
+    let (near, far) = ("10.44.0.2".parse().unwrap(), "198.51.100.7:53");
+    let out = Egress::Line(Box::new(out));
+    let stack = Stack::new(&[near], 1420, FlowLimits::MOBILE, out);
+    let runner = tokio::spawn(Runner::new(Arc::clone(&stack), comes).run(stop.clone()));
+    let place = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let flow = stack.open_udp(near, far.parse().unwrap(), place).unwrap();
+    for round in 0..3 {
+        // Nobody knows yet whether these sockets have room.
+        line.open().await.unwrap();
+        flow.send(&[round; 100]).unwrap();
+        assert_eq!(server.packet().await[28..128], [round; 100]);
+    }
+    stop.close();
+    runner.await.unwrap();
 }
 
 #[tokio::test]
