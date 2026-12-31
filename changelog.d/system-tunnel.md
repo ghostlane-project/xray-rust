@@ -5,3 +5,8 @@
   server sends is written out of the buffer it was read into, in segments as
   large as the system takes. The small TCP is written after the one of
   Xray-core's `proxy/tun`.
+- `ghostlane-engine` takes the interface that the session file names (`tunnel`)
+  whenever it is there, with no right of its own: by its name on Linux and
+  Windows, and on a Mac from a socket of its maker, which hands over the
+  descriptor. `ghostlane-engine interface` makes the interface on Windows,
+  where one goes with who made it.

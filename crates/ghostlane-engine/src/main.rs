@@ -21,6 +21,7 @@ use ghostlane_engine::escape::Escape;
 use ghostlane_engine::events::{
     EndReason, Event, Events, FailureCode, Inbound, Severity, PROTOCOL,
 };
+use ghostlane_engine::interface::Interface;
 use ghostlane_engine::probe::{self, Outcome};
 use ghostlane_engine::room::{self, Room};
 use ghostlane_engine::session::{self, Session};
@@ -61,7 +62,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::CheckConfig => check_config(&invocation, &events),
-        Command::Run => run(&invocation, &events),
+        Command::Run => run(&invocation, &events, serve),
+        Command::Interface => run(&invocation, &events, keep),
         Command::Probe => ask(&invocation, &events, probe::probe, |answer| Event::Probe {
             ok: answer.ok,
             millis: answer.millis,
@@ -129,7 +131,8 @@ fn check_config(invocation: &Invocation, events: &Events) -> ExitCode {
     };
     let mut diagnostics = Vec::new();
     if let Some(core) = &session.core {
-        diagnostics.extend(core_run::check(core, session.geodata_dir.as_deref()));
+        let lists = session.geodata_dir.as_deref();
+        diagnostics.extend(core_run::check(core, lists, session.tunnel.as_ref()));
     }
     if let Some(spec) = &session.room {
         diagnostics.extend(room::check(spec));
@@ -158,7 +161,12 @@ fn ask(
     }
 }
 
-fn run(invocation: &Invocation, events: &Events) -> ExitCode {
+/// Runs `serve` on the session file until it has ended, and says why.
+fn run(
+    invocation: &Invocation,
+    events: &Events,
+    serve: impl AsyncFnOnce(&Path, &Events) -> (EndReason, Option<Failure>),
+) -> ExitCode {
     let (reason, failure) = match (invocation.session.as_deref(), ghostlane_runtime::handle()) {
         (None, _) => {
             let failure = Failure::new(FailureCode::Usage, "no session file is named");
@@ -197,12 +205,26 @@ struct Up {
 
 impl Up {
     /// Resolves when a half ends on its own. A line never does: it is
-    /// watched meanwhile for the computer's moves to another network.
+    /// watched meanwhile for the computer's moves to another network. The
+    /// system's tunnel is served for as long as this is polled.
     async fn ended(&mut self) -> Failure {
-        match (self.room.as_mut(), &self.core) {
-            (Some(room), _) => room.ended().await,
-            (None, Some(line)) => match line.follow_network().await {},
-            (None, None) => std::future::pending().await,
+        let Self { room, core } = self;
+        let half = async {
+            match (room, &core) {
+                (Some(room), _) => room.ended().await,
+                (None, Some(line)) => match line.follow_network().await {},
+                (None, None) => std::future::pending().await,
+            }
+        };
+        let tunnel = async {
+            match &core {
+                Some(line) => line.follow_tunnel().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            failure = half => failure,
+            never = tunnel => match never {},
         }
     }
 
@@ -215,6 +237,25 @@ impl Up {
             room.stop(HALF_STOP).await;
         }
     }
+}
+
+/// Makes the interface that the file describes, and keeps it until told to
+/// stop.
+async fn keep(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
+    let started = Stop::watch()
+        .map_err(|error| {
+            let why = format!("the stop cannot be watched for: {error}");
+            Failure::new(FailureCode::Internal, why)
+        })
+        .and_then(|stop| Ok((stop, Interface::load(path)?.make()?)));
+    let (mut stop, _made) = match started {
+        Ok(started) => started,
+        Err(failure) => return (EndReason::Failed, Some(failure)),
+    };
+    events.emit(&Event::Ready {
+        inbounds: Vec::new(),
+    });
+    (stop.asked().await, None)
 }
 
 /// One session, from its file to its end: why it ended, and the failure when
@@ -283,7 +324,8 @@ async fn start(path: &Path, events: &Events, up: &mut Up) -> Result<(), Failure>
         }
     }
     if let Some(core) = &core {
-        let line = CoreLine::start(core, session.geodata_dir.as_deref(), &ctx).await?;
+        let lists = session.geodata_dir.as_deref();
+        let line = CoreLine::start_behind(session.tunnel.as_ref(), core, lists, &ctx).await?;
         up.core = Some(line);
     }
     let inbounds = match (&up.core, &up.room) {
