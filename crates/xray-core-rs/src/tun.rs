@@ -3956,6 +3956,7 @@ async fn open_tcp_bridge_stream(
                 .await?);
             }
             TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
@@ -3974,6 +3975,7 @@ async fn open_tcp_bridge_stream(
                 .into());
             }
             TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
@@ -3987,6 +3989,7 @@ async fn open_tcp_bridge_stream(
                     outbound.primary(),
                     TcpOutbound::Vless(_)
                         | TcpOutbound::Trojan(_)
+                        | TcpOutbound::Anytls(_)
                         | TcpOutbound::Socks(_)
                         | TcpOutbound::Http(_)
                         | TcpOutbound::Vmess(_)
@@ -4007,6 +4010,7 @@ async fn open_tcp_bridge_stream(
     let destination_resolver = match outbound.primary() {
         TcpOutbound::Freedom(_) => context.dns_resolver.as_ref(),
         TcpOutbound::Trojan(_)
+        | TcpOutbound::Anytls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)

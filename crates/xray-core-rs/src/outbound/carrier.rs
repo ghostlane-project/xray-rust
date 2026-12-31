@@ -18,6 +18,11 @@ pub(super) const TROJAN_PATHS: ServerConfigPaths = ServerConfigPaths {
     endpoint: "settings.address/port or settings.servers[0].address/port",
 };
 
+pub(super) const ANYTLS_PATHS: ServerConfigPaths = ServerConfigPaths {
+    address: "settings.address",
+    endpoint: "settings.address and settings.port",
+};
+
 /// What an XHTTP download leg needs before it dials.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedDownload {

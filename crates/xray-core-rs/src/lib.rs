@@ -394,6 +394,8 @@ pub enum CoreError {
     #[error(transparent)]
     Trojan(#[from] xray_proxy::trojan::WireError),
     #[error(transparent)]
+    Anytls(#[from] xray_proxy::anytls::WireError),
+    #[error(transparent)]
     Socks(#[from] xray_proxy::outbound::SocksClientError),
     #[error(transparent)]
     Http(#[from] xray_proxy::outbound::HttpClientError),
@@ -945,6 +947,7 @@ impl Core {
                     xray_config::OutboundSettings::Vless(_)
                         | xray_config::OutboundSettings::Vmess(_)
                         | xray_config::OutboundSettings::Trojan(_)
+                        | xray_config::OutboundSettings::Anytls(_)
                         | xray_config::OutboundSettings::Shadowsocks2022(_)
                         | xray_config::OutboundSettings::Socks(_)
                         | xray_config::OutboundSettings::Http(_)

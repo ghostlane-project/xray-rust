@@ -151,6 +151,7 @@ fn compile_vless_tcp_outbound_one_shot(config: &CoreConfig) -> Result<VlessTcpOu
         TcpOutbound::Vless(outbound) => Ok(*outbound),
         TcpOutbound::Freedom(_)
         | TcpOutbound::Trojan(_)
+        | TcpOutbound::Anytls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)

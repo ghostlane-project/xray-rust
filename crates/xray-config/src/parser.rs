@@ -1,3 +1,4 @@
+mod anytls;
 mod blackhole;
 mod burst_observatory;
 mod dns;
@@ -1243,6 +1244,7 @@ impl Parser<'_> {
             Some("vless") => OutboundProtocol::Vless,
             Some("vmess") => OutboundProtocol::Vmess,
             Some("trojan") => OutboundProtocol::Trojan,
+            Some("anytls") => OutboundProtocol::Anytls,
             Some("shadowsocks") => OutboundProtocol::Shadowsocks2022,
             Some("hysteria") => OutboundProtocol::Hysteria,
             Some("wireguard") => OutboundProtocol::Wireguard,
@@ -1274,6 +1276,9 @@ impl Parser<'_> {
             }
             OutboundProtocol::Trojan => {
                 OutboundSettings::Trojan(self.parse_trojan_settings(outbound, index)?)
+            }
+            OutboundProtocol::Anytls => {
+                OutboundSettings::Anytls(self.parse_anytls_settings(outbound, index)?)
             }
             OutboundProtocol::Wireguard => {
                 OutboundSettings::Wireguard(self.parse_wireguard_settings(outbound, index)?)
@@ -1349,6 +1354,7 @@ impl Parser<'_> {
                         | OutboundProtocol::Vless
                         | OutboundProtocol::Vmess
                         | OutboundProtocol::Trojan
+                        | OutboundProtocol::Anytls
                         | OutboundProtocol::Shadowsocks2022
                         | OutboundProtocol::Socks
                         | OutboundProtocol::Http
@@ -1425,6 +1431,7 @@ impl Parser<'_> {
         self.validate_hysteria_pair(&settings, &stream, proxy_settings.is_some(), index);
         self.validate_masque_pair(&settings, &stream, proxy_settings.is_some(), index);
         self.validate_trojan_stream(&settings, &stream, index);
+        self.validate_anytls_stream(&settings, &stream, index);
         self.check_waived_verification(outbound, index, &settings, &stream);
 
         // Xray v26.7.28 applies this policy only to its simplified top-level
@@ -1445,6 +1452,7 @@ impl Parser<'_> {
             | OutboundSettings::Dns(_)
             | OutboundSettings::Hysteria(_)
             | OutboundSettings::Trojan(_)
+            | OutboundSettings::Anytls(_)
             | OutboundSettings::Vmess(_)
             | OutboundSettings::Shadowsocks2022(_)
             | OutboundSettings::Wireguard(_)

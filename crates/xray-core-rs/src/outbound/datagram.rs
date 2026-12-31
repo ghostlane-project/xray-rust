@@ -11,6 +11,7 @@ pub(crate) enum Session {
     /// VLESS native UDP as a `dialerProxy` hop carries it: a length prefix.
     VlessUdp(VlessUdpSession),
     Trojan(trojan::UdpSession),
+    Anytls(anytls::UdpSession),
     Socks(socks::UdpSession),
     Vmess(vmess::UdpSession),
     Shadowsocks2022(Box<shadowsocks::UdpSession>),
@@ -49,6 +50,9 @@ pub(crate) async fn open(
         )),
         UdpOutbound::Trojan(outbound) => Ok(Session::Trojan(
             Box::pin(outbound.open_udp(target, bootstrap, dialer, global_id)).await?,
+        )),
+        UdpOutbound::Anytls(outbound) => Ok(Session::Anytls(
+            Box::pin(outbound.open_udp(target, bootstrap, dialer)).await?,
         )),
         UdpOutbound::Socks(outbound) => Ok(Session::Socks(
             Box::pin(outbound.open_udp(target, bootstrap, dialer, global_id)).await?,
@@ -89,6 +93,7 @@ pub(crate) async fn open_within_handshake(
     let level = match outbound {
         UdpOutbound::Vless(outbound) => outbound.user().level,
         UdpOutbound::Trojan(outbound) => outbound.level(),
+        UdpOutbound::Anytls(outbound) => outbound.level(),
         UdpOutbound::Socks(outbound) => outbound.level(),
         UdpOutbound::Vmess(outbound) => outbound.level(),
         UdpOutbound::Shadowsocks2022(outbound) => outbound.level(),
@@ -145,6 +150,7 @@ impl Session {
                 xray_proxy::mux::MAX_PAYLOAD
             }
             Self::Trojan(_) => xray_proxy::trojan::MAX_UDP_PAYLOAD_LENGTH,
+            Self::Anytls(_) => usize::from(u16::MAX),
             Self::Vmess(session) => session.max_payload(),
             Self::Wireguard { session, .. } => session.max_payload(),
             Self::Masque { session, .. } => session.max_payload(),
@@ -165,6 +171,7 @@ impl Session {
             | Self::VlessXudp(_)
             | Self::VlessUdp(_)
             | Self::Trojan(_)
+            | Self::Anytls(_)
             | Self::Vmess(_) => false,
             Self::Shadowsocks2022(session) => session.loses_datagrams(),
             Self::Socks(_) | Self::Hysteria(_) | Self::Wireguard { .. } | Self::Masque { .. } => {
@@ -182,6 +189,7 @@ impl Session {
             Self::VlessXudp(session) => session.send(target, payload).await,
             Self::VlessUdp(session) => session.send(payload).await,
             Self::Trojan(session) => session.send(target, payload).await,
+            Self::Anytls(session) => session.send(target, payload).await,
             Self::Socks(session) => return session.send(target, payload).await,
             Self::Vmess(session) => session.send(target, payload).await,
             Self::Shadowsocks2022(session) => return session.send(target, payload).await,
@@ -208,6 +216,7 @@ impl Session {
             Self::VlessXudp(session) => session.recv().await,
             Self::VlessUdp(session) => session.recv().await,
             Self::Trojan(session) => session.recv().await,
+            Self::Anytls(session) => session.recv().await,
             Self::Socks(session) => session.recv().await,
             Self::Vmess(session) => session.recv().await,
             Self::Shadowsocks2022(session) => session.recv().await,

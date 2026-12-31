@@ -216,6 +216,7 @@ pub(crate) fn tcp_outbound_policy(
         TcpOutbound::Freedom(_) => return (Some(inbound.handshake), inbound),
         TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::Masque(_) => 0,
         TcpOutbound::Trojan(outbound) => outbound.level(),
+        TcpOutbound::Anytls(outbound) => outbound.level(),
         TcpOutbound::Socks(outbound) => outbound.level(),
         TcpOutbound::Http(outbound) => outbound.level(),
         TcpOutbound::Vmess(outbound) => outbound.level(),

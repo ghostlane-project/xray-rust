@@ -16,6 +16,15 @@ impl Parser<'_> {
     ) -> Option<MuxSettings> {
         let path = format!("$.outbounds[{index}]");
         let legacy = self.parse_legacy_mux(outbound, &path);
+        if matches!(settings, OutboundSettings::Anytls(_)) {
+            if legacy.is_some() {
+                self.error(
+                    format!("{path}.mux"),
+                    "anytls does not take Mux: its sessions are reused instead",
+                );
+            }
+            return None;
+        }
         let pools = matches!(
             settings,
             OutboundSettings::Vless(_) | OutboundSettings::Vmess(_)

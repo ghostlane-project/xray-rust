@@ -137,6 +137,7 @@ impl HopDatagrams {
             datagram::Session::VlessXudp(hop) => hop.send(server, datagram).await,
             datagram::Session::VlessUdp(hop) => hop.send(datagram).await,
             datagram::Session::Trojan(hop) => hop.send(server, datagram).await,
+            datagram::Session::Anytls(hop) => hop.send(server, datagram).await,
             datagram::Session::Vmess(hop) => hop.send(server, datagram).await,
             hop => return Box::pin(hop.send(server, datagram)).await,
         }?;
@@ -191,6 +192,7 @@ impl HopDatagrams {
             datagram::Session::VlessXudp(hop) => hop.recv().await,
             datagram::Session::VlessUdp(hop) => hop.recv().await,
             datagram::Session::Trojan(hop) => hop.recv().await,
+            datagram::Session::Anytls(hop) => hop.recv().await,
             datagram::Session::Vmess(hop) => hop.recv().await,
             hop => Box::pin(hop.recv()).await,
         }
