@@ -15,7 +15,8 @@
 //!
 //! A server nearby gets no mark: each acknowledgment below it costs that
 //! server more than the wake-up costs here, and with a round trip of nothing
-//! there are many. Its socket is read at the server's own [`pace`].
+//! there are many. Its socket is read at the server's own [`pace`], with a
+//! [`window`] that is right for it.
 
 use std::future::Future;
 use std::io::{self, IoSlice};
@@ -35,8 +36,10 @@ use crate::socket_options::sys::{get_int, set_int};
 use crate::{Carrier, ParallelRead, ParallelWrite, RawRead, RawWrite, TransportStream};
 
 mod pace;
+mod window;
 
 use pace::Pace;
+use window::Window;
 
 /// What a socket brings each time before its speed is taken.
 const PROOF: usize = 1 << 20;
@@ -80,8 +83,8 @@ struct Bulk {
     alarm: Option<Pin<Box<Sleep>>>,
     /// Whether the alarm is set for the wait under way.
     waiting: bool,
-    /// Whether the server is nearby. Then there is no mark.
-    nearby: bool,
+    /// Of a server nearby. Then there is no mark.
+    window: Option<Window>,
     /// Of a server nearby, once its reader has asked for it.
     pace: Option<Pace>,
 }
@@ -94,7 +97,7 @@ impl BulkReads {
     pub fn distant() -> Self {
         Self {
             taken: 0,
-            bulk: Some(Box::new(Bulk::new(false))),
+            bulk: Some(Box::new(Bulk::new(None))),
         }
     }
 
@@ -102,10 +105,14 @@ impl BulkReads {
     /// every read, and the task of `cx` is woken when it may go on. The kernel
     /// that moves the bytes itself has no use for a pace, and does not ask.
     fn holds(&mut self, cx: &mut Context<'_>) -> bool {
-        match &mut self.bulk {
-            Some(bulk) if bulk.nearby => bulk.pace.get_or_insert_with(Pace::new).holds(cx),
-            _ => false,
-        }
+        let Some(bulk) = &mut self.bulk else {
+            return false;
+        };
+        let Some(window) = &bulk.window else {
+            return false;
+        };
+        let pace = bulk.pace.get_or_insert_with(Pace::new);
+        pace.holds(window.is_large(), cx)
     }
 
     /// A read of `socket` gave `bytes`.
@@ -124,7 +131,10 @@ impl BulkReads {
         match &mut self.bulk {
             Some(bulk) => bulk.brought(socket, taken),
             // The first of them only starts the clock.
-            None => self.bulk = Some(Box::new(Bulk::new(pace::is_nearby(socket)))),
+            None => {
+                let window = window::is_nearby(socket).then(Window::new);
+                self.bulk = Some(Box::new(Bulk::new(window)));
+            }
         }
     }
 
@@ -146,21 +156,22 @@ impl BulkReads {
 }
 
 impl Bulk {
-    fn new(nearby: bool) -> Self {
+    fn new(window: Option<Window>) -> Self {
         Self {
             mark: None,
             since: Instant::now(),
             rests_until: None,
             alarm: None,
             waiting: false,
-            nearby,
+            window,
             pace: None,
         }
     }
 
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
-        if self.nearby {
+        if let Some(window) = &mut self.window {
+            window.brought(socket, taken);
             return;
         }
         let now = Instant::now();
@@ -253,6 +264,7 @@ pub(crate) struct ServerSocket {
 
 impl From<TcpStream> for ServerSocket {
     fn from(socket: TcpStream) -> Self {
+        window::open(&socket);
         Self {
             socket,
             reads: BulkReads::default(),
@@ -562,7 +574,7 @@ mod tests {
             panic!("a bare socket hides itself");
         };
         assert_eq!(mark_of(socket), 1);
-        Bulk::new(false).set(socket, Some(16 * 1024));
+        Bulk::new(None).set(socket, Some(16 * 1024));
         let RawRead::Socket(socket) = TransportStream::raw_read(&mut client) else {
             panic!("a bare socket hides itself");
         };

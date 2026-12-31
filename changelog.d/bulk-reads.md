@@ -8,3 +8,7 @@
   it writes. A faster reader found the socket empty after every record, and the
   server's system then sent each of them by itself: a download was half as fast
   and cost both twice the work.
+- On Linux the window for a server nearby is 64 KiB until it is one of a few
+  downloads. With the megabytes that the system would give it, a server with
+  many downloads writes for one until its queue is full, and a small page
+  waits for the turn of each.

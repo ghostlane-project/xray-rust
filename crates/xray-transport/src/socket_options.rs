@@ -557,10 +557,23 @@ pub(crate) mod sys {
     /// socket, by the kernel's own count.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn shortest_round_trip(fd: RawFd) -> io::Result<std::time::Duration> {
-        /// Where `tcpi_min_rtt` stands in the kernel's `struct tcp_info`,
-        /// which grows at its end alone. The libc crate's ends before it.
-        const MIN_RTT: usize = 148;
-        let mut info = [0u8; MIN_RTT + 4];
+        // `tcpi_min_rtt`.
+        let micros = tcp_info_at::<152>(fd)?;
+        Ok(std::time::Duration::from_micros(micros.into()))
+    }
+
+    /// How many segments with data a connected TCP socket has sent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn data_segments_sent(fd: RawFd) -> io::Result<u32> {
+        // `tcpi_data_segs_out`.
+        tcp_info_at::<160>(fd)
+    }
+
+    /// The number that ends at byte `END` of the kernel's `struct tcp_info`,
+    /// which grows at its end alone. The libc crate's ends before these.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn tcp_info_at<const END: usize>(fd: RawFd) -> io::Result<u32> {
+        let mut info = [0u8; END];
         let mut length = info.len() as socklen_t;
         // SAFETY: `fd` is a live socket, and `info` and `length` are local and
         // describe writable bytes.
@@ -576,13 +589,10 @@ pub(crate) mod sys {
         if result != 0 {
             return Err(io::Error::last_os_error());
         }
-        let [.., a, b, c, d] = info;
         // Kernels before 4.6 tell less.
-        if (length as usize) < info.len() {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let micros = u32::from_ne_bytes([a, b, c, d]);
-        Ok(std::time::Duration::from_micros(micros.into()))
+        let last = info.last_chunk().filter(|_| length as usize == info.len());
+        last.map(|number| u32::from_ne_bytes(*number))
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 
     /// Whether `fd` is a TCP socket or a datagram one, and of which family.
