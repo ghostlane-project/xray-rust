@@ -78,7 +78,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The codecs of both peer connections: VP8 with its resend stream, and
 /// opus so that an offered audio line is answered.
+///
+/// Reports go as pion's interceptors send them (`set_pion_rtcp`): a receiver
+/// report of its own for every stream. To a guest whose reports come as
+/// str0m sends them the relay holds back what it forwards by some 340 ms
+/// while the guest uploads, and with it the acknowledgements: 5 MB at 9.5
+/// Mbit/s, not 12.6.
 fn tune(config: RtcConfig) -> RtcConfig {
+    let config = config.set_pion_rtcp(true);
     with_codecs(
         config,
         &[

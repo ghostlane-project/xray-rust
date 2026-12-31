@@ -629,7 +629,8 @@ impl<'p> RelayBuffer<'p> {
             }
             size = (buffer / 2).clamp(smallest, size);
         }
-        self.permits.try_hold(self.unflushed().saturating_sub(floor));
+        self.permits
+            .try_hold(self.unflushed().saturating_sub(floor));
         None
     }
 
@@ -873,7 +874,8 @@ impl<'p> RelayBuffer<'p> {
 
     fn hold_for_unflushed(&mut self) {
         let floor = self.permits.budget().floor();
-        self.permits.try_hold(self.unflushed().saturating_sub(floor));
+        self.permits
+            .try_hold(self.unflushed().saturating_sub(floor));
     }
 
     fn give_back(&mut self) {

@@ -491,3 +491,11 @@ async fn what_is_missing_is_named_and_nothing_else() {
     };
     assert!(!format!("{join:?} {s:?}").contains("secret"));
 }
+
+/// The relay goes by the guest's reports ([`tune`]). Nothing here can tell how
+/// it takes them, so this holds the setting alone.
+#[test]
+fn reports_go_as_pion_sends_them() {
+    let config = format!("{:?}", tune(RtcConfig::new()));
+    assert!(config.contains("pion_rtcp: true"), "{config}");
+}
