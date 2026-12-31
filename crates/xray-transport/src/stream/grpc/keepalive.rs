@@ -23,7 +23,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
 use h2::Ping;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -32,7 +32,8 @@ use tokio::time::{Duration, Instant};
 
 use super::config::GrpcKeepalive;
 use crate::stream::h2_bdp::{BdpSampler, DataArrivals};
-use crate::BoxedTransportStream;
+use crate::stream::h2_reads::ReadTurn;
+use crate::{memory_class, BoxedTransportStream};
 
 /// When the peer last put anything on the connection.
 ///
@@ -98,6 +99,7 @@ pub(super) struct WatchedIo {
     /// Dropped once the estimate stops, or absent when `initialWindowsSize`
     /// pinned the windows.
     data: Option<DataArrivals>,
+    turn: ReadTurn,
 }
 
 impl WatchedIo {
@@ -116,6 +118,7 @@ impl WatchedIo {
             io,
             last_read: last_read.clone(),
             data: bdp.map(DataArrivals::new),
+            turn: ReadTurn::new(memory_class()),
         };
         (watched, last_read)
     }
@@ -128,8 +131,10 @@ impl AsyncRead for WatchedIo {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.turn.poll(cx));
         let before = output.filled().len();
         let polled = Pin::new(&mut this.io).poll_read(cx, output);
+        this.turn.took(&polled, output.filled().len() - before);
         // Only bytes count. A `Ready(Ok(()))` that filled nothing is the end of
         // the socket, which is the opposite of the peer being alive, and
         // stamping it would hold a dead connection off the ping that is
@@ -386,5 +391,16 @@ impl Pings {
             // for `lastRead + kp.Time` off the ACK it read in the meantime.
             previous_read = self.last_read.at();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_streams_are_read_between_two_turns_of_the_connection() {
+        let watch = |io| WatchedIo::new(io, None, None).0;
+        crate::stream::h2_reads::tests::reads_in_turns(watch).await;
     }
 }

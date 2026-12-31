@@ -27,6 +27,7 @@ use tokio::time::{Duration, Instant};
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::stream::h2_budget::{AdaptiveWindow, SharedGate};
+use crate::stream::h2_reads::ReadTurn;
 use crate::stream::h2_writes::data_frames_a_write;
 use crate::{memory_class, BoxedTransportStream, MemoryClass};
 
@@ -502,6 +503,7 @@ impl LastRead {
 struct WatchedIo {
     io: BoxedTransportStream,
     last_read: Option<Arc<LastRead>>,
+    turn: ReadTurn,
 }
 
 impl WatchedIo {
@@ -511,6 +513,7 @@ impl WatchedIo {
             Self {
                 io,
                 last_read: last_read.clone(),
+                turn: ReadTurn::new(memory_class()),
             },
             last_read,
         )
@@ -523,8 +526,10 @@ impl AsyncRead for WatchedIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        ready!(self.turn.poll(cx));
         let before = output.filled().len();
         let polled = Pin::new(&mut self.io).poll_read(cx, output);
+        self.turn.took(&polled, output.filled().len() - before);
         if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
             if let Some(last_read) = &self.last_read {
                 last_read.mark();
@@ -1147,6 +1152,12 @@ mod tests {
             ..XhttpConfigInput::default()
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_streams_are_read_between_two_turns_of_the_connection() {
+        let watch = |io| WatchedIo::new(io, false).0;
+        crate::stream::h2_reads::tests::reads_in_turns(watch).await;
     }
 
     #[test]
