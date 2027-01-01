@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "xray-quinn"
-version = "0.11.1200"
+version = "0.11.1201"
 dependencies = [
  "anyhow",
  "async-io",

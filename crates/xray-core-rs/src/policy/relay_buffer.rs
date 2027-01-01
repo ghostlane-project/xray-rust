@@ -583,6 +583,9 @@ const MANY_PIECES: u8 = 2;
 const IN_VAIN: u8 = 6;
 /// The same byte says that pieces were held, and nothing has come since.
 const HELD: u8 = 0x80;
+/// And that the direction moved [`super::COPY_FLUSH_THRESHOLD`] since the time
+/// was up last.
+const BURST: u8 = 0x40;
 
 /// A byte that tells one count of bytes from the next.
 fn mark(count: u64) -> u8 {
@@ -615,7 +618,8 @@ pub(crate) struct RelayBuffer<'p> {
     /// The pieces that came since the writer was last flushed: reads that
     /// brought something and left the reader with nothing.
     pieces: u8,
-    /// How often in a row pieces were held in vain, with [`HELD`].
+    /// How often in a row pieces were held in vain, with [`HELD`] and
+    /// [`BURST`].
     vain: u8,
     /// The [`mark`] of what the other direction had delivered when the last
     /// held pieces were written.
@@ -697,17 +701,22 @@ impl<'p> RelayBuffer<'p> {
         self.limit as usize
     }
 
-    /// Whether the direction moved [`super::COPY_FLUSH_THRESHOLD`] bytes, half
-    /// of what it gathers, or many pieces in the time it has for them.
-    pub(super) fn kept_pace(&mut self, kept: bool) {
-        self.fast = if kept { self.fast.saturating_add(1) } else { 0 };
+    /// The direction moved [`super::COPY_FLUSH_THRESHOLD`] bytes in the time it
+    /// has for them.
+    pub(super) fn moved_much(&mut self) {
+        self.vain |= BURST;
+        self.fast = self.fast.saturating_add(1);
     }
 
     /// Whether the direction moves fast enough that its small pieces are
     /// worth putting together.
     pub(super) fn is_fast(&self) -> bool {
-        let doubts = (self.vain & !HELD).saturating_sub(1);
+        let doubts = self.in_vain().saturating_sub(1);
         self.fast >= GATHER_AFTER << doubts
+    }
+
+    fn in_vain(&self) -> u8 {
+        self.vain & !(HELD | BURST)
     }
 
     /// More came, and `other` is what the other direction delivered so far. A
@@ -718,12 +727,13 @@ impl<'p> RelayBuffer<'p> {
         if self.vain & HELD == 0 {
             return;
         }
+        let burst = self.vain & BURST;
         if mark(other) == self.other {
-            self.vain = 0;
+            self.vain = burst;
             return;
         }
-        self.vain = ((self.vain & !HELD) + 1).min(IN_VAIN);
-        if self.vain > 1 {
+        self.vain = (self.in_vain() + 1).min(IN_VAIN) | burst;
+        if self.in_vain() > 1 {
             self.fast = 0;
         }
     }
@@ -769,11 +779,17 @@ impl<'p> RelayBuffer<'p> {
         } else {
             2 * MANY_PIECES
         };
-        if len + self.unflushed() > 0 {
-            self.kept_pace(came >= GATHER.min(self.cap as usize) / 2 || self.pieces >= many);
+        // What is left when a burst ends is little, and says nothing of the
+        // next one.
+        let burst = self.vain & BURST != 0;
+        self.vain &= !BURST;
+        if came >= GATHER.min(self.cap as usize) / 2 || self.pieces >= many {
+            self.fast = self.fast.saturating_add(1);
+        } else if len + self.unflushed() > 0 && !burst {
+            self.fast = 0;
         }
         // What was too little for its buffer is so for the next one too.
-        if len > 0 && len <= self.limit() / 2 {
+        if len > 0 && len <= self.limit() / 2 && !self.is_fast() {
             self.adapt(self.limit(), len);
         }
         len
@@ -924,9 +940,12 @@ impl<'p> RelayBuffer<'p> {
         if fills(len, size) && size == self.limit() {
             self.limit = (self.limit * 2).min(self.cap);
         } else if len > 0 && len <= size / 2 {
+            // By a half at a time: the end of a burst is a small read, and the
+            // next one would begin with four that grow.
             let cap = self.cap as usize;
             let floor = cap.min(super::INITIAL_COPY_BUFFER_SIZE);
-            self.limit = class_len(class_of(len)).clamp(floor, cap) as u32;
+            let enough = class_len(class_of(len)).max(size / 2);
+            self.limit = enough.clamp(floor, cap) as u32;
         }
     }
 
@@ -942,13 +961,12 @@ impl<'p> RelayBuffer<'p> {
         self.failed.take().map(Err)
     }
 
-    /// The first `len` bytes of the last read.
-    pub(crate) fn filled(&self, len: usize) -> &[u8] {
-        let buffer = self
-            .borrowed
-            .as_ref()
-            .expect("the last read's buffer is held until its bytes are written");
-        &buffer[..len]
+    /// The buffer of the last read, which begins with its bytes. Nobody needs
+    /// them once they are written.
+    pub(crate) fn whole(&mut self) -> &mut [u8] {
+        self.borrowed
+            .as_mut()
+            .expect("the last read's buffer is held until its bytes are written")
     }
 
     /// The last read's `len` bytes were written: its buffer goes back, and
@@ -1239,9 +1257,16 @@ pub(super) mod tests {
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
-        // The burst is over: one that brings less than half shrinks it.
+        // The burst is over: one that brings less than half shrinks it, by a
+        // half each time.
         assert_eq!(read(&mut buffer, &mut reader), Some(10 * KIB));
-        assert_eq!(read(&mut buffer, &mut reader), Some(16 * KIB));
+        assert_eq!(read(&mut buffer, &mut reader), Some(64 * KIB));
+        assert_eq!(buffer.limit(), 128 * KIB);
+        let mut reader = Scripted::new((0..8).map(|_| Step::Bytes(3 * KIB)));
+        for limit in [64, 32, 16, 8, 4, 4] {
+            assert_eq!(read(&mut buffer, &mut reader), Some(3 * KIB));
+            assert_eq!(buffer.limit(), limit * KIB);
+        }
     }
 
     /// A read of `n` KiB pieces, as steps.
@@ -1249,8 +1274,8 @@ pub(super) mod tests {
         (0..count).map(|_| Step::Bytes(kib * KIB)).collect()
     }
 
-    fn checked(buffer: &RelayBuffer<'_>, len: usize, from: u8) {
-        for (at, byte) in buffer.filled(len).iter().enumerate() {
+    fn checked(buffer: &mut RelayBuffer<'_>, len: usize, from: u8) {
+        for (at, byte) in buffer.whole()[..len].iter().enumerate() {
             assert_eq!(*byte, from.wrapping_add(at as u8), "byte {at}");
         }
     }
@@ -1266,7 +1291,7 @@ pub(super) mod tests {
             Step::Nothing,
         ]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(3 * KIB));
-        checked(&buffer, 3 * KIB, 0);
+        checked(&mut buffer, 3 * KIB, 0);
         buffer.written(3 * KIB);
         buffer.flushed();
         assert_eq!(reader.polls, 4);
@@ -1276,12 +1301,12 @@ pub(super) mod tests {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready(pieces(8, 3));
         assert_eq!(read_held(&mut buffer, &mut reader), Some(SMALL));
-        checked(&buffer, SMALL, 0);
+        checked(&mut buffer, SMALL, 0);
         assert_eq!(reader.polls, 2, "3 KiB and 1 KiB of the next piece");
         buffer.written(SMALL);
         buffer.flushed();
         assert_eq!(read_held(&mut buffer, &mut reader), Some(8 * KIB));
-        checked(&buffer, 8 * KIB, (SMALL % 256) as u8);
+        checked(&mut buffer, 8 * KIB, (SMALL % 256) as u8);
     }
 
     #[test]
@@ -1381,7 +1406,7 @@ pub(super) mod tests {
         buffer.flushed();
         assert_eq!(reader.polls, 3);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 5);
     }
 
@@ -1390,7 +1415,7 @@ pub(super) mod tests {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready([Step::Bytes(2 * KIB), Step::End, Step::Bytes(5)]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 2);
         buffer.written(2 * KIB);
         buffer.flushed();
@@ -1415,7 +1440,7 @@ pub(super) mod tests {
             Step::Bytes(5),
         ]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 2);
         buffer.written(2 * KIB);
         buffer.flushed();
@@ -1463,8 +1488,10 @@ pub(super) mod tests {
     fn fast(pool: &'static Pool, budget: &'static ByteBudget) -> RelayBuffer<'static> {
         let mut buffer = grown(pool, budget);
         for _ in 0..GATHER_AFTER {
-            buffer.kept_pace(true);
+            buffer.moved_much();
         }
+        // A new stretch of time begins.
+        assert_eq!(buffer.time_is_up(0), 0);
         buffer
     }
 
@@ -1479,7 +1506,7 @@ pub(super) mod tests {
             }
             assert_eq!(read_held(&mut buffer, &mut reader), Some(GATHER));
             assert_eq!(buffer.gathered(), 0);
-            checked(&buffer, GATHER, (round * GATHER) as u8);
+            checked(&mut buffer, GATHER, (round * GATHER) as u8);
             buffer.written(GATHER);
             buffer.flushed();
         }
@@ -1503,7 +1530,7 @@ pub(super) mod tests {
                     assert_eq!(budget.in_use(), gathers - budget.floor());
                 }
                 assert_eq!(read_held(&mut buffer, &mut reader), Some(gathers));
-                checked(&buffer, gathers, (round * gathers) as u8);
+                checked(&mut buffer, gathers, (round * gathers) as u8);
                 buffer.written(gathers);
                 buffer.flushed();
                 assert_eq!(buffer.limit(), gathers);
@@ -1518,7 +1545,7 @@ pub(super) mod tests {
         let mut reader = Scripted::new([Step::Bytes(40 * KIB), Step::Bytes(3 * KIB)]);
         assert!(poll(&mut buffer, &mut reader).is_pending());
         assert_eq!(buffer.time_is_up(0), 40 * KIB);
-        checked(&buffer, 40 * KIB, 0);
+        checked(&mut buffer, 40 * KIB, 0);
         buffer.written(40 * KIB);
         buffer.flushed();
         assert_eq!(buffer.time_is_up(0), 0);
@@ -1526,13 +1553,56 @@ pub(super) mod tests {
         // That was enough to stay a fast one, and the next piece waits too.
         assert!(poll(&mut buffer, &mut reader).is_pending());
         assert_eq!(buffer.time_is_up(0), 3 * KIB);
-        checked(&buffer, 3 * KIB, (40 * KIB) as u8);
+        checked(&mut buffer, 3 * KIB, (40 * KIB) as u8);
         buffer.written(3 * KIB);
         buffer.flushed();
 
         // This was not: what comes now is returned at once.
         let mut reader = Scripted::new([Step::Bytes(3 * KIB)]);
         assert_eq!(read(&mut buffer, &mut reader), Some(3 * KIB));
+    }
+
+    /// A hundred kilobytes at once and then nothing for a while, as each of
+    /// several downloads has them that one kernel sends: the little that is
+    /// left at the end of a burst says nothing of the next.
+    #[test]
+    fn a_direction_that_moves_much_in_bursts_is_a_fast_one() {
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let burst = |buffer: &mut RelayBuffer<'_>, much: bool| {
+            let mut left = if much { 100 * KIB } else { 9 * KIB };
+            while left > 0 {
+                let mut reader = Scripted::ready([Step::Bytes(left), Step::Nothing]);
+                let (len, due) = match poll(buffer, &mut reader) {
+                    Poll::Ready(read) => (read.unwrap(), false),
+                    Poll::Pending => (buffer.time_is_up(0), true),
+                };
+                buffer.written(len);
+                left -= len;
+                let full = buffer.unflushed() >= super::super::COPY_FLUSH_THRESHOLD;
+                if full {
+                    buffer.moved_much();
+                }
+                if full || due {
+                    buffer.flushed();
+                }
+            }
+            if buffer.unflushed() > 0 {
+                assert_eq!(buffer.time_is_up(0), 0);
+                buffer.flushed();
+            }
+        };
+        for _ in 0..GATHER_AFTER {
+            assert!(!buffer.is_fast());
+            burst(&mut buffer, true);
+        }
+        for _ in 0..8 {
+            assert!(buffer.is_fast());
+            burst(&mut buffer, true);
+            // And its next read is as large.
+            assert_eq!(buffer.limit(), GATHER);
+        }
+        burst(&mut buffer, false);
+        assert!(!buffer.is_fast(), "that was no burst");
     }
 
     #[test]
@@ -1563,7 +1633,7 @@ pub(super) mod tests {
             let mut reader = Scripted::new([Step::Bytes(5 * KIB), last]);
             assert!(poll(&mut buffer, &mut reader).is_pending());
             assert_eq!(read_held(&mut buffer, &mut reader), Some(5 * KIB));
-            checked(&buffer, 5 * KIB, 0);
+            checked(&mut buffer, 5 * KIB, 0);
             buffer.written(5 * KIB);
             let polls = reader.polls;
             match poll(&mut buffer, &mut reader) {
@@ -1700,7 +1770,7 @@ pub(super) mod tests {
             let Some(len) = read_held(&mut buffer, &mut reader) else {
                 continue;
             };
-            for byte in buffer.filled(len) {
+            for byte in &buffer.whole()[..len] {
                 assert_eq!(*byte, expected);
                 expected = expected.wrapping_add(1);
             }

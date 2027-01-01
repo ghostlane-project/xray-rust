@@ -36,7 +36,7 @@ use tokio::time::{interval_at, Instant, Interval, MissedTickBehavior};
 
 use super::http_headers::{websocket_request_target, write_upgrade_request};
 use super::websocket_frame::{
-    encode_client_frame, encode_frame, whole_records, FrameDecoder, FrameEvent, OPCODE_CLOSE,
+    encode_client_frame, encode_frame, payload_of, FrameDecoder, FrameEvent, OPCODE_CLOSE,
     OPCODE_PING, OPCODE_PONG,
 };
 use super::{apply_masquerade, serialize_request, HeaderMap};
@@ -406,8 +406,14 @@ impl WebSocketStream {
     fn poll_flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             while self.out_pos < self.out.len() {
-                let out = &self.out[self.out_pos..];
-                let written = ready!(Pin::new(&mut self.inner).poll_write(cx, out))?;
+                // Nothing is sent twice of a frame, so the carrier may seal it
+                // where it is, with the byte of room behind it.
+                let len = self.out.len() - self.out_pos;
+                self.out.push(0);
+                let out = &mut self.out[self.out_pos..];
+                let written = Pin::new(&mut *self.inner).poll_write_in_place(cx, out, len);
+                self.out.pop();
+                let written = ready!(written)?;
                 if written == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
@@ -587,7 +593,7 @@ impl AsyncWrite for WebSocketStream {
 
 impl TransportStream for WebSocketStream {
     fn whole_write(&self, most: usize) -> usize {
-        whole_records(most)
+        payload_of(self.inner.whole_write(most))
     }
 
     fn poll_read_direct(
@@ -810,7 +816,11 @@ impl AsyncWrite for DeferredWebSocketStream {
 
 impl TransportStream for DeferredWebSocketStream {
     fn whole_write(&self, most: usize) -> usize {
-        whole_records(most)
+        match &self.state {
+            DeferredState::Waiting(held) => payload_of(held.0.whole_write(most)),
+            DeferredState::Ready(stream) => stream.whole_write(most),
+            DeferredState::Dialing(_) | DeferredState::Failed => payload_of(most),
+        }
     }
 
     fn poll_read_direct(
@@ -871,6 +881,22 @@ mod tests {
             wire.len() > 100 + 32 * 1024 + 128 * 1024,
             "the frames arrived"
         );
+    }
+
+    /// A frame is sealed where it was built, a part of it after another when
+    /// the connection takes no more at once.
+    #[tokio::test]
+    async fn a_frame_is_sealed_where_it_was_built() {
+        let (mut stream, seen) = Wire::stream(&[], 1, false);
+        let data: Vec<u8> = (0..250_000u32).map(|i| (i % 249) as u8).collect();
+        stream.write_all(&data).await.expect("write");
+        stream.flush().await.expect("flush");
+        let written = std::mem::take(&mut seen.lock().unwrap().written);
+        assert_eq!(written[..2], [0x82, 0xff]);
+        assert_eq!(written[2..10], (data.len() as u64).to_be_bytes());
+        let (key, masked) = written[10..].split_at(4);
+        let came = masked.iter().zip(key.iter().cycle()).map(|(a, b)| a ^ b);
+        assert!(came.eq(data));
     }
 
     /// What a relay is told to write at a time leaves nothing behind the last
@@ -971,6 +997,22 @@ mod tests {
     }
 
     impl TransportStream for Wire {
+        /// A few bytes at a time, which are gone from the buffer then, as
+        /// TLS leaves none of what it encrypted there.
+        fn poll_write_in_place(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &mut [u8],
+            len: usize,
+        ) -> Poll<io::Result<usize>> {
+            assert!(buffer.len() > len, "no room behind the frame");
+            let taken = len.min(100_000);
+            let written = &mut self.seen.lock().unwrap().written;
+            written.extend_from_slice(&buffer[..taken]);
+            buffer[..taken].fill(0xee);
+            Poll::Ready(Ok(taken))
+        }
+
         fn poll_read_direct(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,

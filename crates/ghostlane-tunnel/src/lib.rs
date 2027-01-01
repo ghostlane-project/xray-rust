@@ -61,6 +61,10 @@ pub struct Options {
     /// The most a connection has on its way to the program. It is held here
     /// until it is acknowledged. Up to 2 MiB.
     pub flight: u32,
+    /// How much all connections together have on their way to the programs, as
+    /// long as there are few of them: each has its part, and 128 KiB when that
+    /// is less.
+    pub flights: usize,
     /// About how much all connections together take before it is read: the
     /// more of it there is, the less each is given. When there is twice as
     /// much, nothing more is taken but a packet of each that waits for none.
@@ -78,10 +82,11 @@ impl Options {
             mtu,
             packet: mtu,
             connections: 16 * 1024,
-            // One upload is a twentieth slower with half as much, and eight
-            // at once are no faster with less.
-            window: 1024 * 1024,
+            // So that a program sends on while a large part of a fast upload
+            // is being taken.
+            window: 2 * 1024 * 1024,
             flight: 512 * 1024,
+            flights: 1 << 20,
             unread: 16 << 20,
             datagrams: 16 << 20,
         }
@@ -96,6 +101,7 @@ impl Options {
             connections: 768,
             window: 256 * 1024,
             flight: 256 * 1024,
+            flights: 512 * 1024,
             unread: 4 << 20,
             datagrams: 4 << 20,
             ..Self::new(mtu)

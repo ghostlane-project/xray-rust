@@ -149,6 +149,13 @@ impl Device for Descriptor {
         }
     }
 
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        let start = buffer.len();
+        // What goes wrong is told to whoever waits for a packet.
+        let end = start + self.read(buffer).ok().filter(|read| *read > 0)?;
+        Some((start + self.framing.size()).min(end)..end)
+    }
+
     fn write(
         &self,
         headers: &[u8],

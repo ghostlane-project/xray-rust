@@ -19,6 +19,7 @@ use tokio::time::{sleep_until, timeout, Instant, Sleep};
 
 use crate::device::{Device, Offload};
 use crate::packet::{self, checksum, sum, u16_at, Packet, TCP, UDP};
+use crate::stack::Used;
 use crate::{Arrivals, Options, Stream, Tunnel};
 
 const CLIENT: &str = "10.0.0.2";
@@ -66,6 +67,15 @@ struct Link {
 }
 
 impl Way {
+    /// The next packet, if it has come.
+    fn take(&mut self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        let (_, packet) = self.packets.pop_front_if(|(at, _)| *at <= Instant::now())?;
+        let start = buffer.len();
+        buffer.put_slice(&[0; 10]);
+        buffer.put_slice(&packet);
+        Some(start + 10..buffer.len())
+    }
+
     fn send(&mut self, packet: Vec<u8>) {
         let now = Instant::now();
         let fate = self
@@ -148,26 +158,25 @@ impl Device for Link {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         loop {
+            if let Some(at) = way.take(buffer) {
+                return Poll::Ready(Ok(at));
+            }
             let Some((at, _)) = way.packets.front() else {
                 way.sleep = None;
                 way.reader = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            if *at > Instant::now() {
-                let mut sleep = Box::pin(sleep_until(*at));
-                if sleep.as_mut().poll(cx).is_pending() {
-                    way.sleep = Some(sleep);
-                    way.reader = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                continue;
+            let mut sleep = Box::pin(sleep_until(*at));
+            if sleep.as_mut().poll(cx).is_pending() {
+                way.sleep = Some(sleep);
+                way.reader = Some(cx.waker().clone());
+                return Poll::Pending;
             }
-            let (_, packet) = way.packets.pop_front().unwrap();
-            let start = buffer.len();
-            buffer.put_slice(&[0; 10]);
-            buffer.put_slice(&packet);
-            return Poll::Ready(Ok(start + 10..buffer.len()));
         }
+    }
+
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        self.back.lock().unwrap().take(buffer)
     }
 
     fn write(
@@ -538,6 +547,85 @@ async fn a_reader_that_waits_holds_the_writer_and_goes_on() {
         );
         drop(writer.await.unwrap());
     }
+}
+
+/// An upload has a few buffers, which go around for as long as it lasts.
+#[tokio::test(start_paused = true)]
+async fn buffers_are_given_up_once_no_packet_is_kept() {
+    const ROOM: usize = 1000;
+    let mut used = Used::new(ROOM);
+    let mut buffer = BytesMut::with_capacity(ROOM);
+    let mut waiting = VecDeque::new();
+    for byte in 0..100 {
+        buffer.extend_from_slice(&[byte; ROOM]);
+        waiting.push_back(buffer.split().freeze());
+        buffer = used.instead_of(buffer);
+        assert!(buffer.is_empty() && buffer.capacity() >= ROOM);
+        if waiting.len() > 3 {
+            assert!(waiting.pop_front().unwrap() == [byte - 3; ROOM][..]);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        poll_fn(|cx| {
+            used.rest(cx);
+            Poll::Ready(())
+        })
+        .await;
+        assert!((1..=4).contains(&used.len()), "{} buffers", used.len());
+    }
+    let given_up = poll_fn(|cx| {
+        used.rest(cx);
+        if used.len() == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let soon = timeout(Duration::from_millis(250), given_up).await;
+    assert!(soon.is_ok(), "the buffers of an upload that is over stay");
+}
+
+/// What a large window would have more of would only wait here.
+#[tokio::test(start_paused = true)]
+async fn who_reads_slowly_is_not_sent_much_ahead() {
+    const LARGE: usize = 2 << 20;
+    let kind = Kind {
+        window: LARGE as u32,
+        ..WHOLE
+    };
+    let mut pair = Pair::new(kind);
+    let (mut client, server) = pair.open().await;
+    let writer = tokio::spawn(async move {
+        // Until nobody is there any more.
+        while client.write_all(&[1; 64 * 1024]).await.is_ok() {}
+    });
+    let mut pieces = VecDeque::new();
+    for slowly in [true, false, true] {
+        let (mut came, mut held) = (0, 0);
+        while came < 16 << 20 {
+            if slowly {
+                // It takes a whole packet, and so about 30 MB a second.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // What was sent ahead before is still to be read at first.
+            if came > 8 << 20 {
+                held = held.max(pair.server.0.held());
+            }
+            came += poll_fn(|cx| server.poll_take(cx, 32 * 1024, &mut pieces))
+                .await
+                .unwrap();
+            pieces.clear();
+        }
+        if slowly {
+            assert!(held <= LARGE / 4, "{held} bytes waited to be read");
+        } else {
+            // As much as there may be for one that read fast.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held = pair.server.0.held();
+            assert!(held > LARGE / 10 * 9, "only {held} bytes were sent ahead");
+        }
+    }
+    drop(server);
+    writer.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1084,6 +1172,36 @@ async fn the_end_follows_what_the_interface_had_no_room_for() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_has_arrived_is_told_and_stays() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let (mut client, server) = pair.open().await;
+        let arrived = || poll_fn(|cx| server.poll_arrived(cx));
+        let none = timeout(Duration::from_secs(1), arrived()).await;
+        assert!(none.is_err(), "nothing was sent");
+        client.write_all(&[1; 300]).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(arrived().await.unwrap(), 300);
+        }
+        let mut pieces = VecDeque::new();
+        client.shutdown().await.unwrap();
+        for left in [300, 0] {
+            let taken = poll_fn(|cx| server.poll_take(cx, 1000, &mut pieces)).await;
+            assert_eq!(taken.unwrap(), left);
+        }
+        // The end, which stays too.
+        for _ in 0..2 {
+            assert_eq!(arrived().await.unwrap(), 0);
+        }
+
+        let (client, server) = pair.open().await;
+        client.refuse();
+        let gone = poll_fn(|cx| server.poll_arrived(cx)).await;
+        assert!(gone.is_err(), "the connection was reset");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_is_taken_in_pieces_is_what_came() {
     for kind in KINDS {
         let mut pair = Pair::new(kind);
@@ -1200,13 +1318,17 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
 
 /// The other side takes 1 MiB, and what it has acknowledged is news of 100 ms
 /// ago: without a limit all of that would be held here.
-#[tokio::test(start_paused = true)]
-async fn what_is_on_its_way_is_held_to_its_limit() {
+/// The most a connection has on its way when there are `many`.
+async fn on_its_way(many: usize) -> usize {
     let mut pair = Pair::new(SPLIT);
     pair.slow(Duration::from_millis(50), None);
+    let mut others = Vec::new();
+    for _ in 1..many {
+        others.push(pair.open().await);
+    }
     let (mut client, server) = pair.open().await;
     let held = Arc::new(Mutex::new(0));
-    let data = Dice(17).bytes(12 << 20);
+    let data = Dice(17).bytes(6 << 20);
     let out = data.clone();
     let writer = tokio::spawn(async move {
         let mut most = 0;
@@ -1223,10 +1345,38 @@ async fn what_is_on_its_way_is_held_to_its_limit() {
     let mut came = Vec::new();
     client.read_to_end(&mut came).await.unwrap();
     assert!(came == data);
-    let (_server, most) = writer.await.unwrap();
-    // A piece is held until the last of it has arrived.
-    let flight = Options::new(SPLIT.mtu).flight as usize;
-    assert!(most > flight * 9 / 10 && most <= flight + 20_000, "{most}");
+    writer.await.unwrap().1
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_on_its_way_is_held_to_its_limit() {
+    for (many, limit) in [(1, 512), (2, 512), (4, 256), (8, 128), (20, 128)] {
+        let most = on_its_way(many).await;
+        // A piece is held until the last of it has arrived.
+        let limit = limit * 1024;
+        assert!(
+            most > limit * 9 / 10 && most <= limit + 20_000,
+            "{most} of one in {many}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_has_no_room_takes_the_answers_that_are_there() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, server) = ByHand::open(&mut pair, 5555).await;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut sent = 0;
+    while server.poll_room(&mut cx).is_ready() {
+        server.send(Bytes::from_static(&[7; 1460])).unwrap();
+        sent += 1460;
+    }
+    assert!(sent > 0);
+    // What the interface brings, and nobody had a turn since.
+    let answer = hand.segment(1001, sent, 16, u16::MAX, &[]);
+    pair.up.lock().unwrap().send(answer);
+    assert!(server.poll_room(&mut cx).is_ready());
+    assert_eq!(pair.server.traffic().packets(), 1);
 }
 
 #[tokio::test(start_paused = true)]

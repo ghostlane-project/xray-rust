@@ -49,7 +49,7 @@ pub(crate) const RECORD_PLAINTEXT: usize = 16 * 1024;
 /// The most a full record adds to its plaintext: its header, and in TLS 1.2
 /// with AES-GCM the part of the nonce that goes with it and the tag. A
 /// TLS 1.3 record adds 22 bytes.
-const RECORD_OVERHEAD: usize = 5 + 8 + 16;
+pub(crate) const RECORD_OVERHEAD: usize = 5 + 8 + 16;
 
 /// Buffers a thread keeps: one for its sessions, and one for those whose
 /// carrier is a session too, which reads while they have theirs.

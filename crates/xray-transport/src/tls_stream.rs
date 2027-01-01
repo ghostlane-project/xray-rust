@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::{ClientConfig, ClientConnection, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::tls_receive::{self, Hold, Room, RECORD_PLAINTEXT, WORTH_HOLDING};
+use crate::tls_receive::{self, Hold, Room, RECORD_OVERHEAD, RECORD_PLAINTEXT, WORTH_HOLDING};
 use crate::TransportStream;
 
 const TLS_RECORD_HEADER_LEN: usize = 5;
@@ -335,6 +335,34 @@ where
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(written)),
         }
     }
+
+    /// `poll_write` of `buffer[..len]`, which is encrypted where it is. Its
+    /// records are the same, and one write for the carrier too: what that
+    /// does not take the session keeps, in a copy.
+    fn poll_write_sealed_in_place(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        // The parts of a record are apart: a carrier that takes one at a time
+        // would be written a header of five bytes by itself.
+        if self.io.is_write_vectored() {
+            ready!(self.poll_write_queued(cx))?;
+            let mut carrier = CarrierWriter {
+                io: &mut self.io,
+                cx,
+            };
+            let taken = self.session.write_in_place(buffer, len, &mut carrier)?;
+            if taken > 0 {
+                return match self.poll_write_queued(cx) {
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(taken)),
+                };
+            }
+        }
+        Pin::new(self).poll_write(cx, &buffer[..len])
+    }
 }
 
 impl<IO> ClientTlsStream<IO> {
@@ -574,6 +602,34 @@ where
         self.carrier_mut().expect_small_pieces();
     }
 
+    /// Full records, or as many bytes as end with a segment of the carrier's
+    /// where that knows its segments.
+    fn whole_write(&self, most: usize) -> usize {
+        let more = match self.session.protocol_version() {
+            Some(ProtocolVersion::TLSv1_3) => TLS_RECORD_HEADER_LEN + 1 + 16,
+            _ => RECORD_OVERHEAD,
+        };
+        let sealed = most + most.div_ceil(RECORD_PLAINTEXT) * more;
+        let whole = self.io.whole_write(sealed);
+        if whole < sealed {
+            return whole - whole.div_ceil(RECORD_PLAINTEXT + more) * more;
+        }
+        match most / RECORD_PLAINTEXT {
+            // Too little to fill one is taken as it is.
+            0 => most,
+            records => records * RECORD_PLAINTEXT,
+        }
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_sealed_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -751,6 +807,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rcgen::{generate_simple_self_signed, CertifiedKey};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
@@ -842,6 +900,173 @@ mod tests {
             .expect("server task")
             .expect("server handshake");
         (client, server)
+    }
+
+    /// A carrier that counts what is written to it and sends it in segments of
+    /// `segment` bytes, or knows of none.
+    struct Segmented {
+        io: DuplexStream,
+        segment: Option<usize>,
+        written: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Segmented {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_read(cx, output)
+        }
+    }
+
+    impl AsyncWrite for Segmented {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let written = ready!(Pin::new(&mut this.io).poll_write(cx, input))?;
+            this.written.fetch_add(written, Ordering::Relaxed);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::Carrier for Segmented {
+        #[cfg(target_os = "linux")]
+        fn raw_read(&mut self) -> crate::RawRead<'_> {
+            crate::RawRead::Never
+        }
+
+        #[cfg(target_os = "linux")]
+        fn raw_write(&mut self) -> crate::RawWrite<'_> {
+            crate::RawWrite::Never
+        }
+
+        fn whole_write(&self, most: usize) -> usize {
+            match self.segment {
+                Some(segment) if segment <= most => most - most % segment,
+                _ => most,
+            }
+        }
+    }
+
+    /// What a relay is told to write at a time ends with a segment of the
+    /// socket whatever the records add to it, or else with a record, and is
+    /// as much of what the relay has as that allows.
+    #[tokio::test]
+    async fn a_whole_write_ends_with_a_segment_or_a_record() {
+        const SEGMENT: usize = 1448;
+        let versions = [&rustls::version::TLS13, &rustls::version::TLS12];
+        for (version, segment) in [
+            (versions[0], Some(SEGMENT)),
+            (versions[1], Some(SEGMENT)),
+            (versions[0], None),
+        ] {
+            let (client, server) = configs(&[version]);
+            let (client_io, server_io) = duplex(1 << 20);
+            let written = Arc::new(AtomicUsize::new(0));
+            let carrier = Segmented {
+                io: client_io,
+                segment,
+                written: written.clone(),
+            };
+            let server = tokio::spawn(TlsAcceptor::from(server).accept(server_io));
+            let mut client = ClientTlsStream::connect(client, server_name(), carrier)
+                .await
+                .expect("client handshake");
+            let _server = server.await.expect("task").expect("server handshake");
+
+            for records in [1, 2, 8] {
+                let most = records * RECORD_PLAINTEXT;
+                let whole = client.whole_write(most);
+                let before = written.load(Ordering::Relaxed);
+                for _ in 0..2 {
+                    client.write_all(&vec![7; whole]).await.expect("write");
+                }
+                client.flush().await.expect("flush");
+                let sent = written.load(Ordering::Relaxed) - before;
+                match segment {
+                    Some(segment) => {
+                        assert_eq!(sent % (2 * segment), 0, "{records} records");
+                        assert!(whole + segment > most && whole <= most);
+                    }
+                    None => assert_eq!(whole, most),
+                }
+            }
+            // Too little to fill one is taken as it is.
+            assert_eq!(client.whole_write(1_000), 1_000);
+            if segment.is_none() {
+                assert_eq!(client.whole_write(40_000), 2 * RECORD_PLAINTEXT);
+            }
+        }
+    }
+
+    /// What a relay uploads is encrypted in the relay's own buffer, and the
+    /// server reads the same as of any other write, whatever the carrier
+    /// takes of it at a time.
+    #[tokio::test]
+    async fn an_upload_is_encrypted_where_it_is() {
+        for (versions, pipe) in [
+            (TLS12_AND_TLS13, 1 << 20),
+            (TLS12_AND_TLS13, 10_000),
+            (TLS12, 1 << 20),
+        ] {
+            let (mut client, mut server) = connect_pair(versions, pipe).await;
+            for len in [1, 5_000, RECORD_PLAINTEXT, RECORD_PLAINTEXT + 1, 130_144] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut buffer = data.clone();
+                buffer.extend([7; 2]);
+                let mut came = vec![0; len];
+                let upload = async {
+                    let mut at = 0;
+                    while at < len {
+                        let rest = &mut buffer[at..];
+                        at += poll_fn(|cx| client.poll_write_sealed_in_place(cx, rest, len - at))
+                            .await
+                            .expect("write");
+                    }
+                    client.flush().await.expect("flush");
+                };
+                let download = server.read_exact(&mut came);
+                tokio::join!(upload, async { download.await.expect("read") });
+                assert!(came == data, "{len} bytes through a pipe of {pipe}");
+                assert_eq!(buffer[len..], [7; 2], "what is behind the data");
+                // Only TLS 1.3 does it there.
+                assert_eq!(buffer[..len] == data, versions.len() == 1, "{len}");
+            }
+        }
+    }
+
+    /// A carrier that takes one buffer a write is not given the parts of a
+    /// record one by one.
+    #[tokio::test]
+    async fn a_carrier_that_does_not_gather_gets_whole_records() {
+        let (client, server) = configs(TLS12_AND_TLS13);
+        let (client_io, server_io) = duplex(1 << 20);
+        let carrier = Segmented {
+            io: client_io,
+            segment: None,
+            written: Arc::default(),
+        };
+        let server = tokio::spawn(TlsAcceptor::from(server).accept(server_io));
+        let mut client = ClientTlsStream::connect(client, server_name(), carrier)
+            .await
+            .expect("client handshake");
+        let _server = server.await.expect("task").expect("server handshake");
+        let mut buffer = vec![9; 101];
+        let written = poll_fn(|cx| client.poll_write_sealed_in_place(cx, &mut buffer, 100));
+        assert_eq!(written.await.expect("write"), 100);
+        assert_eq!(buffer, [9; 101]);
     }
 
     /// A carrier that remembers what every read asked for and got.

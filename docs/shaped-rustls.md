@@ -70,6 +70,10 @@ The root `Cargo.toml` names a commit of `ghostlane-project/shaped-rustls` in
   takes the plaintext from where it was decrypted
   (`process_new_packets_into`), a record in parts if it likes. `tls_receive`
   in `xray-transport` says how the core uses this.
+- A caller that has no more use for what it writes has it encrypted where it is
+  (`write_in_place`) in TLS 1.3: the records of a buffer leave in one write with
+  their headers and ends, and what the socket does not take is copied and
+  queued. `tls_send` in `xray-transport` says who does.
 
 A new release is merged into that copy first, and the commit in `Cargo.toml`
 is the merge.

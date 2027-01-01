@@ -41,9 +41,13 @@ const HELD: usize = 1024;
 const SMALLEST_MSS: usize = 48;
 /// How many segments are sent before any of them is acknowledged.
 const START: u32 = 10;
-/// The window a connection has at first. It has twice as much every time a
-/// whole one was read: what nobody reads is not worth the memory.
+/// The window a connection has at first, and the least. It has twice as much
+/// every time a whole one was read, as long as its reader had to wait for more
+/// or reads that much within [`WINDOW_LASTS`]. It has half when a slower
+/// reader took more than twice that time and always found something: what
+/// nobody reads is not worth the memory.
 pub(crate) const FIRST_WINDOW: u32 = 64 * 1024;
+const WINDOW_LASTS: Duration = Duration::from_millis(10);
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
 /// How large a payload is at least to stay in the buffer it was read into,
@@ -189,9 +193,7 @@ pub(crate) struct Connection {
     stack: Arc<Stack>,
     header: IpHeader,
     /// The most it takes before its reader has taken it.
-    window: u32,
-    /// The most it has on its way to the other side.
-    most: u32,
+    pub(crate) window: u32,
     /// Which of the tunnel's segments was the last of this connection.
     pub(crate) heard: AtomicU64,
     state: Mutex<State>,
@@ -220,10 +222,12 @@ struct State {
     sack: bool,
 
     received: Received,
-    /// What it takes now before its reader has taken it, and how much was read
-    /// since it takes so much.
+    /// What it takes now before its reader has taken it, how much of that was
+    /// read since when, and whether there was nothing to read for a while.
     window: u32,
     read: usize,
+    read_since: Instant,
+    waited: bool,
     rcv_nxt: u32,
     /// The last acknowledgment sent, and the end of what they were told they
     /// may send.
@@ -431,6 +435,8 @@ impl State {
             received: Received::default(),
             window: window.min(FIRST_WINDOW),
             read: 0,
+            read_since: Instant::now(),
+            waited: false,
             rcv_nxt: 0,
             rcv_acked: 0,
             rcv_edge: 0,
@@ -733,9 +739,8 @@ impl Connection {
             flow,
             header,
             window: stack.window(),
-            most: stack.flight(),
             heard: AtomicU64::new(0),
-            state: Mutex::new(State::new(stack.window(), stack.flight(), mss, start)),
+            state: Mutex::new(State::new(stack.window(), stack.whole_flight(), mss, start)),
             stack: Arc::clone(stack),
         }
     }
@@ -936,7 +941,7 @@ impl Connection {
                 } else if state.recovering.is_none() {
                     // A segment more for every window that arrives.
                     let grow = u64::from(mss) * u64::from(acked) / u64::from(state.cwnd);
-                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.most);
+                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.stack.whole_flight());
                 }
             }
         } else if sent != 0
@@ -994,9 +999,10 @@ impl Connection {
         // for every segment that is acknowledged. Unless the way is what holds
         // it back: what is sent as the acknowledgments come does not come to
         // it all at once.
-        let limit = state.snd_window.min(self.most);
+        let most = self.stack.flight();
+        let limit = state.snd_window.min(most);
         let enough = if state.cwnd < limit { mss } else { limit / 2 };
-        if state.blocked && (state.snd_una == state.snd_nxt || state.space(self.most) >= enough) {
+        if state.blocked && (state.snd_una == state.snd_nxt || state.space(most) >= enough) {
             state.blocked = false;
             wakes.writer(state);
         }
@@ -1212,6 +1218,23 @@ impl Connection {
         })
     }
 
+    pub(crate) fn poll_arrived(&self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        Self::arrived(&mut self.lock(), cx)
+    }
+
+    /// How much there is to take. Nothing is the end.
+    fn arrived(state: &mut State, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        if state.received.len > 0 || state.rcv_fin {
+            return Poll::Ready(Ok(state.received.len));
+        }
+        if let Some(gone) = state.gone {
+            return Poll::Ready(Err(gone.into()));
+        }
+        state.waited = true;
+        keep(&mut state.reader, cx);
+        Poll::Pending
+    }
+
     /// Has `take` take of what has come. Answers how much it took: nothing is
     /// the end.
     fn poll_received(
@@ -1220,34 +1243,33 @@ impl Connection {
         take: impl FnOnce(&mut Received),
     ) -> Poll<io::Result<usize>> {
         let mut state = self.lock();
-        let had = state.received.len;
-        if had > 0 {
-            take(&mut state.received);
-            let taken = had - state.received.len;
-            self.count(&mut state);
-            state.read += taken;
-            if state.read >= state.window as usize {
-                state.window = self.window.min(state.window * 2);
-                state.read = 0;
-            }
-            // They may also have stopped at the window they were told.
-            if state.gone.is_none()
-                && (state.rcv_acked != state.rcv_nxt
-                    || state.told() < self.stack.share(state.window) / 2)
-            {
-                self.send_ack(&mut state);
-                drop(self.push(state));
-            }
-            return Poll::Ready(Ok(taken));
-        }
-        if state.rcv_fin {
+        let had = ready!(Self::arrived(&mut state, cx))?;
+        if had == 0 {
             return Poll::Ready(Ok(0));
         }
-        if let Some(gone) = state.gone {
-            return Poll::Ready(Err(gone.into()));
+        take(&mut state.received);
+        let taken = had - state.received.len;
+        self.count(&mut state);
+        state.read += taken;
+        if state.read >= state.window as usize {
+            let now = Instant::now();
+            let took = now - std::mem::replace(&mut state.read_since, now);
+            state.read = 0;
+            if std::mem::take(&mut state.waited) || took <= WINDOW_LASTS {
+                state.window = self.window.min(state.window * 2);
+            } else if took > WINDOW_LASTS * 2 {
+                state.window = (state.window / 2).max(self.window.min(FIRST_WINDOW));
+            }
         }
-        keep(&mut state.reader, cx);
-        Poll::Pending
+        // They may also have stopped at the window they were told.
+        if state.gone.is_none()
+            && (state.rcv_acked != state.rcv_nxt
+                || state.told() < self.stack.share(state.window) / 2)
+        {
+            self.send_ack(&mut state);
+            drop(self.push(state));
+        }
+        Poll::Ready(Ok(taken))
     }
 
     pub(crate) fn poll_write(
@@ -1279,17 +1301,33 @@ impl Connection {
     ) -> Poll<io::Result<(MutexGuard<'a, State>, usize)>> {
         let mut state = self.lock();
         self.writable(&state)?;
-        // Not a part of a segment when all of it can go later, with what is
-        // acknowledged by then.
-        let room = state.space(self.most).saturating_sub(state.unsent()) as usize;
-        let idle = state.snd_una == state.snd_end;
-        if state.phase != Phase::Open || room < size.min(state.mss) && !(idle && room > 0) {
+        let mut room = self.room(&state, size);
+        if room.is_none() {
+            drop(state);
+            self.stack.look();
+            state = self.lock();
+            self.writable(&state)?;
+            room = self.room(&state, size);
+        }
+        let Some(room) = room else {
             state.blocked = true;
             keep(&mut state.writer, cx);
             self.arm(&mut state);
             return Poll::Pending;
-        }
+        };
         Poll::Ready(Ok((state, room)))
+    }
+
+    /// How much can be written now, when it is worth a segment.
+    fn room(&self, state: &State, size: usize) -> Option<usize> {
+        // Not a part of a segment when all of it can go later, with what is
+        // acknowledged by then.
+        let room = state
+            .space(self.stack.flight())
+            .saturating_sub(state.unsent()) as usize;
+        let idle = state.snd_una == state.snd_end;
+        let waits = room < size.min(state.mss) && !(idle && room > 0);
+        (state.phase == Phase::Open && !waits).then_some(room)
     }
 
     fn writable(&self, state: &State) -> io::Result<()> {
@@ -1389,7 +1427,7 @@ impl Connection {
     /// one now.
     fn next(&self, state: &State) -> usize {
         let left = state.unsent() as usize;
-        let space = state.space(self.most) as usize;
+        let space = state.space(self.stack.flight()) as usize;
         if left == 0
             || space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt)
         {

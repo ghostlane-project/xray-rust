@@ -102,7 +102,7 @@ rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 regex = "1"
-quinn = { package = "xray-quinn", path = "vendor/quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { package = "xray-quinn", path = "vendor/quinn", version = "=0.11.1201", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # Named only for congestion-controller callback types; quinn selects the features.
 quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", version = "=0.11.1901", default-features = false }
 # The ClientHello-shaping fork of rustls, from crates.io under its own package
@@ -175,6 +175,7 @@ turn-client-proto = { path = "olc/vendor/turn-client-proto-0.8.0" }
 # The ClientHello-shaping fork of rustls as our own copy of it: the published
 # 0.23.4600 (474a31b7) with ALPS as BoringSSL's client does it, an idle
 # connection that gives its receive buffer back, the advertised-only suite a
-# server chose named in the error, and reads into a buffer the caller lends,
-# from which it takes the plaintext where it was decrypted.
-shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "5c5619bdda58e5c69632d8981337e26d28ef5ade" }
+# server chose named in the error, reads into a buffer the caller lends, from
+# which it takes the plaintext where it was decrypted, and writes that are
+# encrypted in the caller's buffer.
+shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "000a6f0c5fe38f51bc2532cb3cd5c018a88d2516" }

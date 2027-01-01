@@ -3173,7 +3173,7 @@ dependencies = [
 [[package]]
 name = "shaped-rustls"
 version = "0.23.4600"
-source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=5c5619bdda58e5c69632d8981337e26d28ef5ade#5c5619bdda58e5c69632d8981337e26d28ef5ade"
+source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=000a6f0c5fe38f51bc2532cb3cd5c018a88d2516#000a6f0c5fe38f51bc2532cb3cd5c018a88d2516"
 dependencies = [
  "aws-lc-rs",
  "brotli",
@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "xray-quinn"
-version = "0.11.1200"
+version = "0.11.1201"
 dependencies = [
  "bytes",
  "cfg_aliases",

@@ -255,6 +255,119 @@ mod tests {
         serving.abort();
     }
 
+    /// Takes any number of datagrams at once, sends each by itself, and keeps
+    /// how many they were and how long the whole of them was.
+    #[derive(Debug)]
+    struct Batches {
+        inner: Arc<dyn AsyncUdpSocket>,
+        taken: Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl AsyncUdpSocket for Batches {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            self.inner.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+            let len = transmit.contents.len();
+            let segment = transmit.segment_size.unwrap_or(len);
+            let datagrams = transmit.contents.chunks(segment);
+            self.taken.lock().unwrap().push((datagrams.len(), len));
+            for contents in datagrams {
+                // One that finds no room is lost, as on any way.
+                let _ = self.inner.try_send(&udp::Transmit {
+                    destination: transmit.destination,
+                    ecn: transmit.ecn,
+                    contents,
+                    segment_size: None,
+                    src_ip: transmit.src_ip,
+                });
+            }
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.inner.poll_recv(cx, bufs, meta)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.local_addr()
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            1 << 10
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            self.inner.max_receive_segments()
+        }
+
+        fn may_fragment(&self) -> bool {
+            self.inner.may_fragment()
+        }
+    }
+
+    /// An upload hands the system up to 40 datagrams at a time, and never more
+    /// bytes than an IP packet holds, however long each of them is.
+    #[tokio::test]
+    async fn an_upload_leaves_in_batches_that_the_system_takes() {
+        const UPLOAD: usize = 8 << 20;
+        for (mtu, most) in [(1_400_u16, 40), (9_000, 7)] {
+            let (mut server_config, mut client_config) = loopback_configs("quic.test");
+            let mut transport = quinn::TransportConfig::default();
+            transport
+                .initial_mtu(mtu)
+                .min_mtu(mtu)
+                .mtu_discovery_config(None);
+            let transport = Arc::new(transport);
+            server_config.transport_config(transport.clone());
+            client_config.transport_config(transport);
+            let mut endpoint = quinn::EndpointConfig::default();
+            endpoint.max_udp_payload_size(mtu).unwrap();
+            let bound = || std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)));
+            let runtime = Arc::new(quinn::TokioRuntime);
+            let server = quinn::Endpoint::new(
+                endpoint.clone(),
+                Some(server_config),
+                bound().unwrap(),
+                runtime.clone(),
+            )
+            .unwrap();
+            let address = server.local_addr().unwrap();
+            let serving = tokio::spawn(async move {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                let mut upload = connection.accept_uni().await.unwrap();
+                upload.read_to_end(UPLOAD).await.unwrap().len()
+            });
+
+            let socket = Arc::new(Batches {
+                inner: quinn::Runtime::wrap_udp_socket(&*runtime, bound().unwrap()).unwrap(),
+                taken: Mutex::default(),
+            });
+            let mut client =
+                quinn::Endpoint::new_with_abstract_socket(endpoint, None, socket.clone(), runtime)
+                    .unwrap();
+            client.set_default_client_config(client_config);
+            let connection = client.connect(address, "quic.test").unwrap();
+            let connection = connection.await.unwrap();
+            let mut upload = connection.open_uni().await.unwrap();
+            upload.write_all(&vec![7; UPLOAD]).await.unwrap();
+            upload.finish().unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(60), serving).await;
+            assert_eq!(received.expect("in time").unwrap(), UPLOAD);
+
+            let taken = socket.taken.lock().unwrap();
+            let largest = taken.iter().map(|batch| batch.0).max().unwrap();
+            assert_eq!(largest, most, "datagrams of {mtu} bytes at once");
+            assert!(taken.iter().all(|batch| batch.1 <= 64_000));
+        }
+    }
+
     #[tokio::test]
     async fn a_capped_endpoint_offers_only_its_batch_of_gro_slots() {
         let slot = 1_472 * 64;

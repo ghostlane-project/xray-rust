@@ -695,7 +695,7 @@
  
  [[package]]
 +name = "xray-quinn"
-+version = "0.11.1200"
++version = "0.11.1201"
 +dependencies = [
 + "anyhow",
 + "async-io",
@@ -761,7 +761,7 @@
 -name = "quinn"
 -version = "0.11.12"
 +name = "xray-quinn"
-+version = "0.11.1200"
++version = "0.11.1201"
  build = "build.rs"
 +exclude = [
 +    "Cargo.toml.orig",
@@ -839,7 +839,7 @@
 +The library is still named `quinn`:
 +
 +```toml
-+quinn = { package = "xray-quinn", version = "0.11.1200" }
++quinn = { package = "xray-quinn", version = "0.11.1201" }
 +```
 +
 +Its protocol state machine is `xray-quinn-proto` and its TLS is
@@ -847,7 +847,7 @@
 +where upstream uses quinn-proto and rustls.
 +
 +The patch number of a version is quinn's patch release times 100 plus the
-+fork's release: `0.11.1200` is quinn 0.11.12, fork release 0.
++fork's release: `0.11.1201` is quinn 0.11.12, fork release 1.
 +`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 +is the whole difference from the crates.io archive of quinn 0.11.12.
 +
@@ -874,7 +874,18 @@
      /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
      ///
      /// No streams may be opened by the peer unless fewer than `count` are already open. Large
-@@ -1331,7 +1338,7 @@
+@@ -1020,7 +1027,9 @@
+         let max_datagrams = self
+             .socket
+             .max_transmit_segments()
+-            .min(MAX_TRANSMIT_SEGMENTS);
++            .min(MAX_TRANSMIT_SEGMENTS)
++            .min(MAX_TRANSMIT_BYTES / usize::from(self.inner.current_mtu()))
++            .max(1);
+ 
+         loop {
+             // Retry the last transmit, or get a new one.
+@@ -1331,11 +1340,17 @@
  ///
  /// This limits the amount of CPU resources consumed by datagram generation,
  /// and allows other tasks (like receiving ACKs) to run in between.
@@ -883,6 +894,19 @@
  
  /// The maximum amount of datagrams that are sent in a single transmit
  ///
+ /// This can be lower than the maximum platform capabilities, to avoid excessive
+-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
+-/// that numbers around 10 are a good compromise.
+-const MAX_TRANSMIT_SEGMENTS: usize = 10;
++/// memory allocations when calling `poll_transmit()`. What the pacer lets go at
++/// once does not depend on it: a transmit ends where the tokens do.
++const MAX_TRANSMIT_SEGMENTS: usize = 40;
++
++/// The maximum size of a single transmit
++///
++/// A system takes no more at once than an IP packet holds, and a socket may put
++/// a few bytes before each datagram.
++const MAX_TRANSMIT_BYTES: usize = 64_000;
 --- a/src/endpoint.rs
 +++ b/src/endpoint.rs
 @@ -18,7 +18,7 @@

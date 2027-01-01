@@ -16,7 +16,7 @@ a crates.io package itself. All seven are, and the root manifest has no
 | `vendor/h3` | `xray-h3` | 0.0.800 | h3 0.0.8 | 2026-11-23, from `06ad5e23` |
 | `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1000 | h3-quinn 0.0.10 | 2026-11-23, from `06ad5e23` |
 | `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23`; 0.11.1901 not yet |
-| `vendor/quinn` | `xray-quinn` | 0.11.1200 | quinn 0.11.12 | 2026-11-23, from `06ad5e23` |
+| `vendor/quinn` | `xray-quinn` | 0.11.1201 | quinn 0.11.12 | 0.11.1200 on 2026-11-23, from `06ad5e23`; 0.11.1201 not yet |
 | `vendor/smoltcp` | `xray-smoltcp` | 0.14.3 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857` |
 | `vendor/gotatun` | `xray-gotatun` | 0.9.102 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857`; 0.9.102 not yet |
 
@@ -40,6 +40,10 @@ allocation of its own size, and small frames that wait are put together
 chunks it holds behind a gap: into blocks of 64 KiB while those fit its chunk
 limit, not always into one buffer
 (`vendor/quinn-proto/XRAY-PATCH.md`).
+
+`xray-quinn` 0.11.1201 differs from 0.11.1200 in how much one transmit takes:
+up to 40 datagrams in place of 10, and 64,000 bytes at most
+(`vendor/quinn/XRAY-PATCH.md`).
 
 `xray-gotatun` 0.9.101 differs from 0.9.100 in two patches. These are
 upstream's fix for RUSTSEC-2026-0663 (Windows only) and the TAI64N base of

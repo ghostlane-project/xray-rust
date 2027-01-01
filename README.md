@@ -57,9 +57,9 @@ configuration, and no screen of the apps opens it yet.
 | Hysteria 2 through a TURN relay of a meeting service | yes | **Ghostlane** |
 | olcRTC: a tunnel inside a video call, in nine meeting services | yes | **Ghostlane** |
 | TUIC version 5, and AnyTLS over TLS or REALITY | yes | **Ghostlane** |
-| WireGuard | yes | upstream |
+| WireGuard | yes | upstream, on a TCP and UDP stack by **Ghostlane** |
 | AmneziaWG, up to version 3.1 | yes | **Ghostlane** |
-| MASQUE: CONNECT-IP over HTTP/3 and HTTP/2 | yes | upstream |
+| MASQUE: CONNECT-IP over HTTP/3 and HTTP/2 | yes | upstream, on the same stack |
 | XDRIVE: VLESS through files in a cloud storage | not yet | upstream |
 | HTTP proxy, and the bridge side of VLESS reverse proxy | not yet | upstream |
 

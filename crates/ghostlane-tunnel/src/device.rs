@@ -41,6 +41,10 @@ pub trait Device: Send + Sync + 'static {
         buffer: &mut BytesMut,
     ) -> Poll<io::Result<Range<usize>>>;
 
+    /// Reads a packet that is there already, as [`Device::poll_read`] does.
+    /// Nobody is told when one comes later.
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>>;
+
     /// Writes the packet that is `headers` and `payload`, of at most
     /// [`PARTS`] slices.
     ///

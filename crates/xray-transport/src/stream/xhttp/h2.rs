@@ -48,15 +48,18 @@ const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 /// this is not an RSS bound (TLS, framing and application buffers add to it).
 const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 
-/// A desktop returns stream credit once 4 KiB of it has been read, x/net/http2's
-/// `inflowMinRefresh`: a sender that hears from its reader often sleeps and
-/// wakes less, so it spends less CPU on the same download.
+/// A desktop returns stream credit once 64 KiB of it has been read, so the
+/// sender keeps all but a sixty-fourth of the window. x/net/http2 returns it
+/// for every 4 KiB. That is a segment for every record or two of a download,
+/// and each wakes the server's reader: from a server nearby the same download
+/// took two to three times the CPU and was a third slower.
 ///
 /// A constrained host returns it a sixteenth of the opening window at a time,
-/// never less than those 4 KiB, so the sender keeps at least 15/16 of the
+/// never less than x/net/http2 does, so the sender keeps at least 15/16 of the
 /// window and the phone sends fewer WINDOW_UPDATEs. h2 alone waits for half the
 /// remaining window, about 1.4 MB of a 4 MiB one, and at 113 ms that left our
 /// downloads 28% behind Go's (`docs/issue28-client-comparison.md`).
+const DESKTOP_STREAM_WINDOW_UPDATE: u32 = 64 * 1024;
 const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
 const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
 
@@ -87,7 +90,8 @@ impl H2ReceiveWindow {
     pub fn fixed(window: u32, class: MemoryClass) -> Self {
         let update = match class {
             MemoryClass::Constrained => sixteenth_of(window),
-            MemoryClass::Standard => MIN_STREAM_WINDOW_UPDATE,
+            // A small window has more of it on its way at a time.
+            MemoryClass::Standard => DESKTOP_STREAM_WINDOW_UPDATE.min(sixteenth_of(window)),
         };
         Self::Fixed { window, update }
     }
@@ -1166,7 +1170,7 @@ mod tests {
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
             H2ReceiveWindow::Fixed {
                 window: 4 << 20,
-                update: 4 << 10
+                update: 64 << 10
             }
         );
     }
@@ -1195,7 +1199,7 @@ mod tests {
     #[test]
     fn a_configured_window_stays_fixed_on_every_host() {
         for (class, update) in [
-            (MemoryClass::Standard, 4 << 10),
+            (MemoryClass::Standard, 64 << 10),
             (MemoryClass::Constrained, 512 << 10),
         ] {
             assert_eq!(
@@ -1206,6 +1210,15 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A desktop's step is no larger a part of a small window than a phone's.
+    #[test]
+    fn a_small_window_returns_its_credit_in_sixteenths() {
+        let window = H2ReceiveWindow::fixed(65_535, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 4 << 10);
+        let window = H2ReceiveWindow::fixed(512 << 10, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 32 << 10);
     }
 
     /// The upload loop against a real HTTP/2 peer whose windows run out: the

@@ -22,9 +22,18 @@ pub(crate) trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {
 
     /// [`TransportStream::expect_small_pieces`] of the carrier.
     fn expect_small_pieces(&mut self) {}
+
+    /// [`TransportStream::whole_write`] of the carrier.
+    fn whole_write(&self, most: usize) -> usize {
+        most
+    }
 }
 
 impl Carrier for TcpStream {
+    fn whole_write(&self, most: usize) -> usize {
+        TransportStream::whole_write(self, most)
+    }
+
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         crate::RawRead::Socket(self)
@@ -49,6 +58,10 @@ impl Carrier for crate::BoxedTransportStream {
 
     fn expect_small_pieces(&mut self) {
         TransportStream::expect_small_pieces(&mut **self);
+    }
+
+    fn whole_write(&self, most: usize) -> usize {
+        TransportStream::whole_write(&**self, most)
     }
 }
 
@@ -239,6 +252,22 @@ where
         if let PenetratingTlsState::Tls(Some(stream)) = &mut self.state {
             stream.release_record_alignment();
         }
+    }
+
+    fn whole_write(&self, most: usize) -> usize {
+        match &self.state {
+            PenetratingTlsState::Tls(Some(stream)) => stream.whole_write(most),
+            _ => most,
+        }
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.get_mut().stream_mut()?).poll_write_in_place(cx, buffer, len)
     }
 
     /// The carrier's socket, once the plaintext the session had already
