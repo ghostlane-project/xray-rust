@@ -6,7 +6,8 @@
 # its memory from /proc/<pid>/status and /proc/<pid>/smaps and prints it with
 # the host's transparent huge page mode.
 #
-# `enforce` fails unless no mapping of the engine holds huge pages and
+# `enforce` fails unless no mapping of the engine holds huge pages, the kernel
+# is told to give it none later either (`THP_enabled`, Linux 5.0 and newer), and
 # RssAnon is at most 4096 KiB. `record` only prints. Extra arguments are
 # environment variables for the engine. Only the process this script starts is
 # stopped, by its pid, by closing its stdin.
@@ -35,10 +36,12 @@ sleep 3
 thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo unknown)
 rss_anon=$(awk '/^RssAnon:/ {print $2}' "/proc/$pid/status")
 huge=$(awk '/^AnonHugePages:/ {s += $2} END {print s + 0}' "/proc/$pid/smaps")
-echo "engine pid $pid ($*): RssAnon ${rss_anon} KiB, AnonHugePages ${huge} KiB, THP mode: ${thp}"
+allowed=$(awk '/^THP_enabled:/ {print $2}' "/proc/$pid/status")
+echo "engine pid $pid ($*): RssAnon ${rss_anon} KiB, AnonHugePages ${huge} KiB, huge pages for it: ${allowed:-unknown}, THP mode: ${thp}"
 if [ "$mode" = enforce ]; then
   fail=0
   [ "$huge" -eq 0 ] || { echo "a mapping of the engine holds huge pages"; fail=1; }
+  [ "${allowed:-0}" -eq 0 ] || { echo "the kernel may give the engine huge pages"; fail=1; }
   [ "$rss_anon" -le 4096 ] || { echo "RssAnon is above 4096 KiB"; fail=1; }
   exit "$fail"
 fi

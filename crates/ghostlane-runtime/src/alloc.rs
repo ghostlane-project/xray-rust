@@ -132,28 +132,38 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 }
 
-/// mimalloc commits the whole arena it reserves at start (its default for
+/// Two of mimalloc's defaults that cost a program of a few megabytes more than
+/// they give it.
+///
+/// It commits the whole arena it reserves at start (its default for
 /// `arena_eager_commit` is 2, "on systems that overcommit"): a 1 GiB mapping
 /// that the kernel backs with 2 MiB pages as the first allocations touch it,
 /// so the engine holds about 10 MiB at idle. With 0 the arena is committed
 /// slice by slice as it is used.
 ///
-/// The default is set, not the option: the environment variable
-/// `MIMALLOC_ARENA_EAGER_COMMIT` still overrides it. mimalloc reads every
-/// option once, in its own process-start constructor (`mi_process_init`,
-/// from `_mi_options_init`), and `mi_option_set_default` is ignored for an
-/// option read by then, so this runs from an `.init_array` entry of priority
-/// 100, which sorts before mimalloc's constructor (101 under clang, the
-/// default priority under gcc). `mi_option_set_default` only stores into the
-/// static option table and allocates nothing, so it is safe before mimalloc
-/// has started.
+/// And it lets the kernel back what it commits with huge pages (`allow_thp` is
+/// 1), which a system set to `always` does, as Debian's and Red Hat's are. The
+/// buffers of a load lie among blocks that stay, so most of the huge pages
+/// outlive it: after eight downloads over XHTTP the engine held 34 MiB, and 13
+/// with pages of 4 KiB. With 0 mimalloc asks the kernel for none in this
+/// process (`PR_SET_THP_DISABLE`).
+///
+/// The defaults are set, not the options: the environment variables
+/// `MIMALLOC_ARENA_EAGER_COMMIT` and `MIMALLOC_ALLOW_THP` still override them.
+/// mimalloc reads every option once, in its own process-start constructor
+/// (`mi_process_init`, from `_mi_options_init`), and `mi_option_set_default` is
+/// ignored for an option read by then, so this runs from an `.init_array`
+/// entry of priority 100, which sorts before mimalloc's constructor (101 under
+/// clang, the default priority under gcc). `mi_option_set_default` only stores
+/// into the static option table and allocates nothing, so it is safe before
+/// mimalloc has started.
 #[cfg(all(
     feature = "mimalloc",
     target_os = "linux",
     target_env = "musl",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod arena_commit {
+mod defaults {
     use std::os::raw::{c_int, c_long};
 
     extern "C" {
@@ -168,16 +178,22 @@ mod arena_commit {
     /// deprecated_eager_commit. The crate's own binding has no constant for
     /// it, and its other constants use the numbering of mimalloc 2.
     const ARENA_EAGER_COMMIT: c_int = 4;
+    /// `mi_option_allow_thp` (include/mimalloc.h:483), the entry after
+    /// page_cross_thread_max_reclaim.
+    const ALLOW_THP: c_int = 43;
 
-    extern "C" fn commit_on_demand() {
-        // SAFETY: a store into mimalloc's static option table, which needs no
-        // initialisation and allocates nothing.
-        unsafe { mi_option_set_default(ARENA_EAGER_COMMIT, 0) };
+    extern "C" fn set() {
+        // SAFETY: stores into mimalloc's static option table, which need no
+        // initialisation and allocate nothing.
+        unsafe {
+            mi_option_set_default(ARENA_EAGER_COMMIT, 0);
+            mi_option_set_default(ALLOW_THP, 0);
+        }
     }
 
     #[used]
     #[link_section = ".init_array.00100"]
-    static INIT: extern "C" fn() = commit_on_demand;
+    static INIT: extern "C" fn() = set;
 
     #[cfg(test)]
     #[test]
@@ -189,6 +205,17 @@ mod arena_commit {
             from_environment || value == 0,
             "arena_eager_commit is {value}"
         );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_process_has_no_huge_pages_unless_the_environment_says_otherwise() {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+            return;
+        }
+        // SAFETY: it reads a flag of this process.
+        let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        assert_eq!(off, 1, "the kernel may give this process huge pages");
     }
 }
 
