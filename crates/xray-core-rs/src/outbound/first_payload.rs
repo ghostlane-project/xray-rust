@@ -1002,7 +1002,7 @@ mod tests {
 
     /// A codec over a carrier that holds the header the codec writes first,
     /// as the VMess and Shadowsocks outbounds build it.
-    fn codec<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    fn codec<S: AsyncRead + xray_proxy::SealInPlace + Unpin + Send>(
         wait: Duration,
         build: impl FnOnce(BoxedTransportStream) -> S,
     ) -> (
@@ -1027,7 +1027,7 @@ mod tests {
     /// payload leaves in one carrier write behind the header, and without one
     /// the header leaves alone only once the wait is over. Returns the
     /// lengths of the merged write, the lone header and the lone record.
-    async fn codec_holds_its_header<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    async fn codec_holds_its_header<S: AsyncRead + xray_proxy::SealInPlace + Unpin + Send>(
         wait: Duration,
         build: impl Fn(BoxedTransportStream) -> S,
     ) -> (usize, usize, usize) {
