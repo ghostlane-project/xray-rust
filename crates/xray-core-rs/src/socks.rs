@@ -925,7 +925,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             &route_target,
             &dial_target,
             true,
-            dns_resolvers.destination.as_ref(),
+            dns_resolvers.rules.as_ref(),
         ),
     )
     .await
@@ -2022,7 +2022,7 @@ async fn bridge_socks_udp_flow(
             &route_target,
             &dial_target,
             true,
-            context.dns_resolvers.destination.as_ref(),
+            context.dns_resolvers.rules.as_ref(),
         )
         .await
     {

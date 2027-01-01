@@ -331,7 +331,7 @@ pub(super) async fn select_node(
             &route,
             &sniffed.route_target,
             &sniffed.dial_target,
-            context.dns_resolver.as_ref(),
+            context.rule_resolver.as_ref(),
         )
         .await
 }

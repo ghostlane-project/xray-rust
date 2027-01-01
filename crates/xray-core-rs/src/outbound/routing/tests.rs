@@ -320,6 +320,41 @@ async fn ip_on_demand_checks_the_last_address_at_the_limit_and_rejects_overflow(
     ));
 }
 
+/// Clash's `no-resolve`: the rule has no name looked up, and is held against
+/// the address an earlier rule had looked up.
+#[tokio::test]
+async fn a_rule_without_lookup_asks_for_no_address_and_takes_a_known_one() {
+    let keeps = json!({"ip": ["203.0.113.7/32"], "resolve": false, "outboundTag": "ip"});
+    let asks = json!({"ip": ["198.51.100.0/24"], "outboundTag": "second"});
+    let selected = |rules: Value, target: Target| async move {
+        let routing = json!({"domainStrategy": "IPOnDemand", "rules": rules});
+        let router = OutboundRouter::new(Arc::new(config(routing)));
+        let resolver = Resolver::new(vec!["203.0.113.7".parse().unwrap()]);
+        let tag = selected_tag(&router, &target, &resolver).await;
+        (tag, resolver.calls.load(Ordering::SeqCst))
+    };
+    let address = Target::new(
+        TargetAddr::Ip("203.0.113.7".parse().unwrap()),
+        443,
+        RoutingNetwork::Tcp,
+    );
+
+    let chosen = |tag: &str, asked: usize| (tag.to_owned(), asked);
+    assert_eq!(
+        selected(json!([keeps]), target()).await,
+        chosen("default", 0)
+    );
+    assert_eq!(selected(json!([keeps]), address).await, chosen("ip", 0));
+    assert_eq!(
+        selected(json!([asks, keeps]), target()).await,
+        chosen("ip", 1)
+    );
+    assert_eq!(
+        selected(json!([keeps, asks]), target()).await,
+        chosen("default", 1)
+    );
+}
+
 #[tokio::test]
 async fn ip_on_demand_empty_success_does_not_retry_or_skip_later_domain_rules() {
     let mut config = on_demand_config();

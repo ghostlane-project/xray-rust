@@ -1,13 +1,13 @@
 //! DNS selection, static hosts, fake IP and DNS outbound configuration.
 use super::*;
-use crate::DnsForwardTarget;
+use crate::{DnsForwardTarget, RoutingBalancer, RoutingRuleTarget};
 use xray_routing::canonicalize_ip;
 
 /// DNS RCODE values that fit the 4-bit header field without an EDNS OPT record.
 const MAX_DNS_HOST_RCODE: u8 = 15;
 
 /// The fields only a DNS outbound `forward` rule takes.
-const DNS_FORWARD_FIELDS: [&str; 3] = ["address", "port", "outboundTag"];
+const DNS_FORWARD_FIELDS: [&str; 4] = ["address", "port", "outboundTag", "balancerTag"];
 
 /// Where a `forward` rule asks when it names no port, as a DNS server does.
 const DNS_FORWARD_DEFAULT_PORT: u16 = 53;
@@ -523,6 +523,10 @@ impl Parser<'_> {
                     )
                     .unwrap_or(false),
             },
+            dial_tag: self
+                .nullable_string_at(dns, "dialTag", "$.dns.dialTag".to_owned())
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned),
         }
     }
 
@@ -1956,7 +1960,9 @@ impl Parser<'_> {
     /// A `forward` rule's server and outbound: `address`, an IP address
     /// (a name would need a lookup before the query could leave); `port`,
     /// 53 when absent or `null`; `outboundTag`, checked against the
-    /// outbounds once they are all read ([`Self::validate_dns_forward_targets`]).
+    /// outbounds once they are all read ([`Self::validate_dns_forward_targets`]),
+    /// or `balancerTag` ([`Self::check_dns_forward_balancers`]). As in a
+    /// routing rule, a nonempty `outboundTag` wins.
     fn parse_dns_forward_target(
         &mut self,
         rule: &Value,
@@ -1998,24 +2004,79 @@ impl Parser<'_> {
             },
         };
 
-        let tag_path = format!("{rule_path}.outboundTag");
-        let outbound_tag = match rule.get("outboundTag") {
-            Some(Value::String(tag)) if !tag.is_empty() => tag.clone(),
-            Some(Value::String(_)) | None | Some(Value::Null) => {
-                self.error(tag_path, "dns forward rule requires an outboundTag");
-                return None;
-            }
-            Some(_) => {
-                self.error(tag_path, "field `outboundTag` must be a string");
-                return None;
-            }
+        let outbound = self.routing_tag(rule, "outboundTag", rule_path)?;
+        let balancer = self.routing_tag(rule, "balancerTag", rule_path)?;
+        let through = if !outbound.is_empty() {
+            RoutingRuleTarget::Outbound(outbound.to_owned())
+        } else if !balancer.is_empty() {
+            RoutingRuleTarget::Balancer(balancer.to_owned())
+        } else {
+            self.error(
+                format!("{rule_path}.outboundTag"),
+                "dns forward rule requires an outboundTag or a balancerTag",
+            );
+            return None;
         };
 
         Some(DnsForwardTarget {
             address,
             port,
-            outbound_tag,
+            through,
         })
+    }
+
+    /// Every balancer a `forward` rule names is configured. Runs once the
+    /// routing is read, which comes after the outbounds.
+    pub(super) fn check_dns_forward_balancers(
+        &mut self,
+        outbounds: &[OutboundConfig],
+        balancers: &[RoutingBalancer],
+    ) {
+        for (index, outbound) in outbounds.iter().enumerate() {
+            let OutboundSettings::Dns(settings) = &outbound.settings else {
+                continue;
+            };
+            for (rule_index, rule) in settings.rules.iter().enumerate() {
+                let DnsOutboundRuleAction::Forward(target) = &rule.action else {
+                    continue;
+                };
+                let RoutingRuleTarget::Balancer(tag) = &target.through else {
+                    continue;
+                };
+                if !balancers.iter().any(|balancer| balancer.tag == *tag) {
+                    self.error(
+                        format!("$.outbounds[{index}].settings.rules[{rule_index}].balancerTag"),
+                        format!("dns forward balancerTag {tag:?} is not configured"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `dns.dialTag` names a DNS outbound with servers of its own: the first
+    /// outbound with the tag, as routing reads tags, whose `rewriteAddress` is
+    /// an IP address beside a `rewritePort`. The core's own questions have no
+    /// address a client meant them for, which it could fall back on.
+    pub(super) fn check_dns_dial_tag(&mut self, dns: &DnsConfig, outbounds: &[OutboundConfig]) {
+        let Some(tag) = dns.dial_tag.as_deref() else {
+            return;
+        };
+        let named = outbounds
+            .iter()
+            .find(|outbound| outbound.tag.as_deref() == Some(tag));
+        let problem = match named.map(|outbound| &outbound.settings) {
+            None => "names no outbound",
+            Some(OutboundSettings::Dns(settings)) => {
+                if matches!(settings.rewrite_address, Some(TargetAddr::Ip(_)))
+                    && settings.rewrite_port != 0
+                {
+                    return;
+                }
+                "names a DNS outbound without an IP rewriteAddress and a rewritePort"
+            }
+            Some(_) => "names an outbound that is no DNS outbound",
+        };
+        self.error("$.dns.dialTag", format!("dns dialTag {tag:?} {problem}"));
     }
 
     /// Every `forward` rule names an outbound that carries a flow: the first
@@ -2031,10 +2092,13 @@ impl Parser<'_> {
                 let DnsOutboundRuleAction::Forward(target) = &rule.action else {
                     continue;
                 };
+                let RoutingRuleTarget::Outbound(tag) = &target.through else {
+                    continue;
+                };
                 let path = format!("$.outbounds[{index}].settings.rules[{rule_index}].outboundTag");
                 let named = outbounds
                     .iter()
-                    .find(|outbound| outbound.tag.as_deref() == Some(target.outbound_tag.as_str()));
+                    .find(|outbound| outbound.tag.as_deref() == Some(tag.as_str()));
                 let refusal = match named.map(|outbound| &outbound.settings) {
                     None => "names no outbound",
                     Some(OutboundSettings::Dns(_)) => {
@@ -2048,13 +2112,7 @@ impl Parser<'_> {
                     }
                     Some(_) => continue,
                 };
-                self.error(
-                    path,
-                    format!(
-                        "dns forward outboundTag {:?} {refusal}",
-                        target.outbound_tag
-                    ),
-                );
+                self.error(path, format!("dns forward outboundTag {tag:?} {refusal}"));
             }
         }
     }

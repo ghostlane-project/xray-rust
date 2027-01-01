@@ -88,7 +88,7 @@ pub(crate) async fn forward_plain_request(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.rules.as_ref(),
         )
         .await;
     // Only access lines name the source.

@@ -1290,6 +1290,7 @@ pub(crate) async fn serve_tun_endpoint(
     inbound_policy: EffectivePolicy,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
+    rule_resolver: Arc<dyn DnsResolver>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
@@ -1345,6 +1346,7 @@ pub(crate) async fn serve_tun_endpoint(
         inbound_policy,
         config,
         outbound_router,
+        rule_resolver,
         dns_resolver,
         dns_bootstrap_resolver,
         dns_outbound_runtime,
@@ -1882,6 +1884,7 @@ struct TunRuntimeContext {
     inbound_policy: EffectivePolicy,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
+    rule_resolver: Arc<dyn DnsResolver>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
@@ -4193,7 +4196,7 @@ async fn open_tcp_flow(
         () = wait_for_tun_shutdown(&mut shutdown) => return None,
         result = context.outbound_router.select_session_node_with_resolver(
             &route, route_target.as_ref().unwrap_or(client_target), client_target,
-            context.dns_resolver.as_ref(),
+            context.rule_resolver.as_ref(),
         ) => result,
     };
     let Ok(routed) = routed else {

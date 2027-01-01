@@ -143,7 +143,7 @@ async fn serve_tcp(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.rules.as_ref(),
         )
         .await
     {

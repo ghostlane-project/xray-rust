@@ -619,6 +619,17 @@ impl Parser<'_> {
             ),
             _ => None,
         };
+        // Clash's `no-resolve`; Xray-core has no such field.
+        let ip_matchers = match rule.get("resolve") {
+            None | Some(Value::Null) => ip_matchers,
+            Some(_) => {
+                if self.optional_bool_at(rule, "resolve", format!("{rule_path}.resolve"))? {
+                    ip_matchers
+                } else {
+                    ip_matchers.map(IpMatcherSet::without_lookup)
+                }
+            }
+        };
         let local_os = self.parse_routing_local_os(rule, &rule_path)?;
         let origin = self.routing_rule_origin(rule, &rule_path)?;
         // As in Xray-core, any entry sets a condition, and empty names drop.
@@ -789,7 +800,12 @@ impl Parser<'_> {
 
     /// `outboundTag` or `balancerTag`: a string, or empty when absent or
     /// `null`.
-    fn routing_tag<'v>(&mut self, rule: &'v Value, key: &str, rule_path: &str) -> Option<&'v str> {
+    pub(super) fn routing_tag<'v>(
+        &mut self,
+        rule: &'v Value,
+        key: &str,
+        rule_path: &str,
+    ) -> Option<&'v str> {
         match rule.get(key) {
             None | Some(Value::Null) => Some(""),
             Some(Value::String(tag)) => Some(tag),

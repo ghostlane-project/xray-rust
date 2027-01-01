@@ -40,6 +40,7 @@ mod health;
 mod http;
 mod http_forward;
 mod outbound;
+mod own_names;
 mod policy;
 mod process_lookup;
 mod reverse;
@@ -463,6 +464,8 @@ pub enum CoreError {
     UnauthenticatedLanExposure,
     #[error("invalid fake-IP configuration")]
     InvalidFakeIpConfiguration,
+    #[error("dns dialTag names no DNS outbound with an IP rewriteAddress and a rewritePort")]
+    InvalidDnsDialTag,
     #[error("invalid observatory probe URL")]
     InvalidObservatoryProbeUrl,
     #[error("outbound network is not supported")]
@@ -594,6 +597,9 @@ pub struct Core {
     managed_dns_fallback_resolver: Option<Arc<dyn DnsResolver>>,
     dns_rules: DnsRules,
     managed_dns_resolver: bool,
+    /// What the core asks its own names with, when `dns.dialTag` has it ask
+    /// them itself: the resolvers above are then its own.
+    own_names: Option<dns_outbound_runtime::DnsDirectExecutor>,
     transport_dialer: Arc<TransportDialer>,
     /// What `addressPortStrategy` asks on a phone without `/etc/resolv.conf`.
     unconfigured_records: Arc<xray_transport::RecordResolverSlot>,
@@ -623,6 +629,7 @@ struct CoreDnsDependencies {
     managed_fallback: Option<Arc<dyn DnsResolver>>,
     rules: DnsRules,
     managed: bool,
+    own_names: Option<dns_outbound_runtime::DnsDirectExecutor>,
 }
 
 impl Core {
@@ -654,6 +661,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             Arc::new(TransportDialer::system()?),
             TunRuntimeOptions::default(),
@@ -727,9 +735,32 @@ impl Core {
         transport_dialer: Arc<TransportDialer>,
         tun_runtime_options: TunRuntimeOptions,
     ) -> Result<Self, CoreError> {
+        let dns_limits = DnsRuntimeLimits::for_profile(tun_runtime_options.profile);
+        let own_names = own_names::OwnNames::from_config(
+            &config,
+            &transport_dialer,
+            dns_limits.max_concurrent_operations,
+            || {
+                direct_dns_executor(
+                    Arc::new(FailClosedDnsResolver),
+                    Arc::clone(&transport_dialer),
+                    forbidden_dns_servers(has_tun_inbound(&config)),
+                    dns_limits,
+                )
+            },
+        )?;
         let dns_rules = DnsRules::from_config(&mut config);
+        // A core that asks for its own names leaves the host's resolver alone.
+        let (platform_dns_resolver, dns_bootstrap, own_names) = match own_names {
+            Some(own) => (own.resolver, DnsBootstrapMode::System, Some(own.executor)),
+            None => (
+                platform_dns_resolver,
+                tun_runtime_options.dns_bootstrap,
+                None,
+            ),
+        };
         let (dns_resolver, dns_bootstrap_resolver, managed_dns_fallback_resolver) =
-            match tun_runtime_options.dns_bootstrap {
+            match dns_bootstrap {
                 DnsBootstrapMode::System => (
                     configured_dns_resolver_for_config_with_socket_protector(
                         &config,
@@ -764,6 +795,7 @@ impl Core {
                 managed_fallback: managed_dns_fallback_resolver,
                 rules: dns_rules,
                 managed: true,
+                own_names,
             },
             transport_dialer,
             tun_runtime_options,
@@ -784,6 +816,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             transport_dialer,
             TunRuntimeOptions::default(),
@@ -806,6 +839,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             transport_dialer,
             tun_runtime_options,
@@ -1043,6 +1077,7 @@ impl Core {
             managed_dns_fallback_resolver: dns.managed_fallback,
             dns_rules: dns.rules,
             managed_dns_resolver: dns.managed,
+            own_names: dns.own_names,
             transport_dialer,
             unconfigured_records,
             outbound_router,
@@ -1347,11 +1382,7 @@ impl Core {
             return Ok(());
         };
         let mut cancellation = self.startup_probe_shutdown.subscribe();
-        let has_tun = self
-            .config
-            .inbounds
-            .iter()
-            .any(|inbound| matches!(inbound.protocol, InboundProtocol::Tun));
+        let has_tun = has_tun_inbound(&self.config);
         let dns = self.runtime_dns_resolvers(&self.config, &self.outbound_router, has_tun);
         self.runtime_logger
             .debug(|| "Debug startupProbe preflight start".to_owned());
@@ -1523,24 +1554,19 @@ impl Core {
             .dns_bootstrap_resolver
             .clone()
             .unwrap_or_else(|| Arc::clone(&self.dns_resolver));
-        let forbidden_servers: Vec<SocketAddr> = if forbid_tun_runtime_servers {
-            vec![
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_DNS_ANCHOR), 0),
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_CLIENT_IPV4), 0),
-            ]
-        } else {
-            Vec::new()
-        };
+        let forbidden_servers = forbidden_dns_servers(forbid_tun_runtime_servers);
         let dns_limits = DnsRuntimeLimits::for_profile(self.tun_runtime_options.profile);
-        let direct_executor = Arc::new(dns_outbound_runtime::DnsDirectExecutor::with_pool_config(
-            Arc::clone(&bootstrap),
-            Arc::clone(&self.transport_dialer),
-            forbidden_servers.clone(),
-            dns_outbound_runtime::DnsDirectPoolConfig::from_runtime_limit(
-                dns_limits.max_concurrent_operations,
-                dns_limits.idle_ttl_cap,
+        let direct_executor = Arc::new(match &self.own_names {
+            Some(executor) => {
+                executor.for_runtime(Arc::clone(&bootstrap), Arc::clone(&self.transport_dialer))
+            }
+            None => direct_dns_executor(
+                Arc::clone(&bootstrap),
+                Arc::clone(&self.transport_dialer),
+                forbidden_servers.clone(),
+                dns_limits,
             ),
-        ));
+        });
         let fake_ip_mapper = fake_ip_pool(config)
             .and_then(|fake_ip| {
                 fake_dns::FakeIpMapper::from_config(
@@ -1581,7 +1607,7 @@ impl Core {
             .managed_dns_fallback_resolver
             .as_ref()
             .filter(|_| self.managed_dns_resolver);
-        let destination = if let Some(fallback) = fallback {
+        let rules = if let Some(fallback) = fallback {
             let resolver = configured_dns_resolver_from_config_with_transport(
                 config.as_ref(),
                 Arc::clone(fallback),
@@ -1605,7 +1631,7 @@ impl Core {
         };
         let mut outbound =
             dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
-                Arc::clone(&destination),
+                Arc::clone(&rules),
                 direct_executor.clone(),
                 fake_ip_mapper.clone(),
                 Arc::clone(&self.dns_rules.static_hosts),
@@ -1613,7 +1639,7 @@ impl Core {
             )
             .with_forward_router(Arc::clone(outbound_router));
         // A split `fakedns` answers applications from its own plan; names it
-        // does not fake go to `destination` and its cache.
+        // does not fake go to `rules` and its cache.
         if let (Some(split), Some(mapper), Some(fallback)) =
             (&self.dns_rules.fake_split, &fake_ip_mapper, fallback)
         {
@@ -1631,7 +1657,7 @@ impl Core {
                     inner,
                     Arc::clone(split),
                     Arc::new(fake_dns::FakeIpAddresses(Arc::clone(mapper))),
-                    Arc::clone(&destination),
+                    Arc::clone(&rules),
                 ));
             if let Some(probe) = self.dns_rules.route_probe.as_ref() {
                 if config.dns.check_system_routes {
@@ -1649,7 +1675,13 @@ impl Core {
             .with_forward_router(Arc::clone(outbound_router));
         }
         let outbound = Arc::new(outbound);
+        let destination = Arc::clone(if self.own_names.is_some() {
+            &bootstrap
+        } else {
+            &rules
+        });
         dns::RuntimeDnsResolvers {
+            rules,
             destination,
             bootstrap,
             outbound,
@@ -1919,6 +1951,7 @@ impl Core {
                     .unwrap_or_default(),
                 Arc::clone(&config),
                 Arc::clone(&outbound_router),
+                Arc::clone(&runtime_dns_resolvers.rules),
                 Arc::clone(&runtime_dns_resolvers.destination),
                 Some(Arc::clone(&runtime_dns_resolvers.bootstrap)),
                 Arc::clone(&runtime_dns_resolvers.outbound),
@@ -2125,6 +2158,41 @@ fn system_dns_resolver(network_changes: &NetworkChanges) -> Arc<dyn DnsResolver>
     Arc::new(
         CachingDnsResolver::new(Arc::new(SystemDnsResolver))
             .following_network_changes(network_changes),
+    )
+}
+
+fn has_tun_inbound(config: &CoreConfig) -> bool {
+    config
+        .inbounds
+        .iter()
+        .any(|inbound| matches!(inbound.protocol, InboundProtocol::Tun))
+}
+
+/// The addresses a core with a TUN inbound answers DNS at itself: a question
+/// sent there would come back to it.
+fn forbidden_dns_servers(has_tun: bool) -> Vec<SocketAddr> {
+    if !has_tun {
+        return Vec::new();
+    }
+    [tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4]
+        .map(|address| SocketAddr::new(std::net::IpAddr::V4(address), 0))
+        .to_vec()
+}
+
+fn direct_dns_executor(
+    bootstrap: Arc<dyn DnsResolver>,
+    transport_dialer: Arc<TransportDialer>,
+    forbidden_servers: Vec<SocketAddr>,
+    limits: DnsRuntimeLimits,
+) -> dns_outbound_runtime::DnsDirectExecutor {
+    dns_outbound_runtime::DnsDirectExecutor::with_pool_config(
+        bootstrap,
+        transport_dialer,
+        forbidden_servers,
+        dns_outbound_runtime::DnsDirectPoolConfig::from_runtime_limit(
+            limits.max_concurrent_operations,
+            limits.idle_ttl_cap,
+        ),
     )
 }
 

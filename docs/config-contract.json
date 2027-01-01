@@ -602,10 +602,11 @@
         "tag",
         "selector",
         "strategy",
-        "fallbackTag"
+        "fallbackTag",
+        "members"
       ],
       "id": "BALANCER",
-      "notes": "Value types, bounds and activation rules are enforced by the executable parser."
+      "notes": "members, which Xray-core does not have, makes the balancer a group: the exact tags of its members in order, of outbounds or of other balancers, up to eight groups one in another and 16384 members in all. It stands instead of selector and fallbackTag, and has strategies of its own. Value types, bounds and activation rules are enforced by the executable parser."
     },
     {
       "context": "$.routing.balancers[].strategy",
@@ -614,7 +615,7 @@
         "settings"
       ],
       "id": "BALANCER_STRATEGY",
-      "notes": "random, roundRobin, leastPing and leastLoad only; settings for random, roundRobin and leastPing must be an object or null and are ignored, while leastLoad interprets them."
+      "notes": "random, roundRobin, leastPing and leastLoad; settings for random, roundRobin and leastPing must be an object or null and are ignored, while leastLoad interprets them. A balancer with members takes others, which Xray-core does not have: select (the application's choice, the default), fastest, firstAlive, bySite and inTurn."
     },
     {
       "context": "$.outbounds[].settings (loopback)",
@@ -1313,6 +1314,44 @@
       ],
       "id": "LEAST_LOAD",
       "notes": "Value types, bounds and activation rules are enforced by the executable parser."
+    },
+    {
+      "context": "$.routing.balancers[].strategy.settings (firstAlive, bySite, inTurn)",
+      "fields": [
+        "first",
+        "url",
+        "interval",
+        "timeout",
+        "status",
+        "lazy"
+      ],
+      "id": "GROUP_CHECK",
+      "notes": "How a group asks its members, which Xray-core does not have. first: the member firstAlive goes by until one answers, the first of members by default. url: http or https, https://www.gstatic.com/generate_204 by default. interval: 300s by default, 10s to 24h, 0s for never by the clock. timeout: 5s by default, 100ms to 60s. status: the HTTP statuses that count as an answer, such as 200-299,404; any by default. lazy, true by default: nothing is asked while no flow goes by the group."
+    },
+    {
+      "context": "$.routing.balancers[].strategy.settings (fastest)",
+      "fields": [
+        "first",
+        "url",
+        "interval",
+        "timeout",
+        "tolerance",
+        "status",
+        "lazy"
+      ],
+      "id": "GROUP_FASTEST",
+      "notes": "As for firstAlive. tolerance, 0s by default and at most 60s: a member slower than the fastest by no more than this stays."
+    },
+    {
+      "context": "$.routing.balancers[].strategy.settings (select)",
+      "fields": [
+        "first",
+        "url",
+        "timeout",
+        "status"
+      ],
+      "id": "GROUP_SELECT",
+      "notes": "first: the member used until the application chooses one; the first of members by default. url, timeout and status, as for firstAlive: how the members are asked when the application wants to know who answers; the choice does not depend on it."
     },
     {
       "context": "$.routing.balancers[].strategy.settings.costs[]",

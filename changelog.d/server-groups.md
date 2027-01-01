@@ -12,3 +12,9 @@
 - `ghostlane-engine` takes commands on stdin, one JSON object a line, and
   answers each with a `reply` event: the groups, a choice, a question to all
   members, the connections, and closing them.
+- `dns.dialTag` names a DNS outbound whose servers are asked, straight out of
+  the device, for every name the core dials itself: an outbound's server and a
+  site reached directly. `dns.servers` then answer only the rules by address,
+  and may be asked through an outbound whose server has a name.
+- A routing rule with `"resolve": false` has no name looked up for its `ip`,
+  and a DNS outbound's `forward` rule may name a `balancerTag`.

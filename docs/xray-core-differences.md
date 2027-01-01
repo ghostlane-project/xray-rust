@@ -1678,7 +1678,7 @@ tunnel.
 ## DNS outbound `forward` rule
 
 A DNS outbound rule may take `"action": "forward"` with an `address`, a
-`port` (53 when absent) and an `outboundTag`
+`port` (53 when absent) and an `outboundTag` or a `balancerTag`
 ([details](config-compatibility.md#dns-outbound)): the query goes unchanged to
 that server through that outbound, as a new flow, and its answer is returned
 unchanged. Xray-core v26.10.31 has no such action: its `dns_proxy.go` refuses
@@ -1697,6 +1697,16 @@ supports carries it.
 Deliberate scope: the flow is not routed and not entered in the connection
 registry or its traffic counts, as the managed `dns.servers` exchanges are not.
 Each query opens its own flow; there is no session reuse across queries.
+
+## Names the core dials itself
+
+Xray-core looks an outbound's server and a `freedom` destination up with the
+host's resolver, unless a `domainStrategy` sends the name to `dns.servers`. This
+core asks `dns.servers` for a `freedom` destination and the host's resolver for
+an outbound's server. With `dns.dialTag`, which Xray-core does not have, both
+are asked of one DNS outbound's own servers, straight out of the device
+([details](config-compatibility.md#names-the-core-dials-itself)). Without the
+field nothing changes.
 
 ## UDP-hop modes
 
@@ -2074,6 +2084,10 @@ their own, of outbounds or of other balancers, with the strategies `select`,
 configuration without `members` is read, and its flows are routed, as before.
 Described under [Groups of
 servers](config-compatibility.md#groups-of-servers).
+
+A rule with `"resolve": false` has no name looked up for its `ip` under
+`IPOnDemand` ([details](config-compatibility.md#routing)). Xray-core has no such
+field, and looks the name up at the first rule with an `ip` that gets so far.
 
 ## burstObservatory
 

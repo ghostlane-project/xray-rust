@@ -89,6 +89,38 @@ async fn a_forward_through_a_chained_outbound_is_answered() {
     );
 }
 
+/// With several servers the queries go where a balancer leads, and a choice
+/// that carries nothing answers none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_goes_where_its_balancer_leads() {
+    let line = LineServer::spawn(Mode::Answer).await;
+    let mut config = global_config(line.addr);
+    config["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"tag": "block", "protocol": "blackhole"}));
+    config["outbounds"][2]["settings"]["rules"][1] = json!({
+        "action": "forward", "qType": FORWARD_QTYPES,
+        "address": "1.1.1.1", "port": 53, "balancerTag": "rest"
+    });
+    config["routing"]["balancers"] = json!([{"tag": "rest", "members": ["out", "block"]}]);
+    let (mut core, socks) = start(&config, TunRuntimeProfile::Mobile).await;
+
+    let through_the_line = udp_dns(socks, &query(0x1605, "example.org", QTYPE_TXT), WAIT)
+        .await
+        .expect("TXT answered");
+    core.set_outbound_selector_override("rest", "block")
+        .expect("another member");
+    let blocked = udp_dns(socks, &query(0x1606, "example.org", QTYPE_TXT), WAIT)
+        .await
+        .expect("a refusal");
+    core.stop().await.unwrap();
+
+    assert_eq!(Answer::parse(&through_the_line).txt(), Some(VIA_LINE));
+    assert_eq!(Answer::parse(&blocked).rcode, RCODE_SERVFAIL);
+    assert_eq!(line.seen(), vec![("1.1.1.1:53".to_owned(), "udp")]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn addresses_stay_fake_and_https_stays_refused() {
     let line = LineServer::spawn(Mode::Answer).await;

@@ -56,6 +56,10 @@ const MANAGED_DNS_WAITERS_PER_OPERATION: usize = 4;
 /// upstream or proxy server needed to open it.
 #[derive(Clone)]
 pub(crate) struct RuntimeDnsResolvers {
+    /// Asked for the address of a site by a rule that routes by it.
+    pub(crate) rules: Arc<dyn DnsResolver>,
+    /// Asked for a site an outbound reaches by its address, freedom first of
+    /// all. The same as `rules`, unless `dns.dialTag` names another.
     pub(crate) destination: Arc<dyn DnsResolver>,
     pub(crate) bootstrap: Arc<dyn DnsResolver>,
     pub(crate) outbound: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,

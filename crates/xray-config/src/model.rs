@@ -382,6 +382,11 @@ pub struct DnsConfig {
     pub client_ip: Option<IpAddr>,
     /// Xray-core's `enableParallelQuery`: query every selected server at once.
     pub enable_parallel_query: bool,
+    /// The DNS outbound whose servers are asked for every name the core dials
+    /// itself: an outbound's server, and a site a freedom outbound reaches.
+    /// `servers` then answer only the rules by address and the DNS outbounds'
+    /// own answers. Xray-core has no such field.
+    pub dial_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -933,7 +938,7 @@ pub const LOCAL_OS: &str = if cfg!(target_os = "macos") {
     std::env::consts::OS
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RoutingRuleTarget {
     Outbound(String),
     Balancer(String),
@@ -2119,13 +2124,13 @@ pub enum DnsOutboundRuleAction {
 }
 
 /// Where a `forward` rule sends a query: `address`:`port`, reached through
-/// the outbound tagged `outbound_tag`, which is never a DNS, blackhole or
-/// loopback outbound.
+/// the outbound `through` names, which is never a DNS, blackhole or loopback
+/// outbound, or through the one its balancer picks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsForwardTarget {
     pub address: IpAddr,
     pub port: u16,
-    pub outbound_tag: String,
+    pub through: RoutingRuleTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

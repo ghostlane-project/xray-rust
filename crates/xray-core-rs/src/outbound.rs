@@ -49,7 +49,7 @@ mod xudp;
 pub(crate) use carrier::direct_udp_masks;
 use carrier::{ResolvedDownload, StreamCarrier};
 pub(crate) use groups::RoutedNode;
-use groups::{FlowSite, GroupPath};
+pub(crate) use groups::{FlowSite, GroupPath};
 pub use groups::{OutboundGroupAnswer, OutboundGroupMember, OutboundGroupSnapshot, RoutePath};
 mod freedom_udp;
 pub(crate) use freedom_udp::FreedomUdpSocket;
@@ -839,7 +839,7 @@ impl DnsOutbound {
         )
     }
 
-    fn new_with_stream(
+    pub(crate) fn new_with_stream(
         settings: DnsOutboundSettings,
         stream: &StreamSettings,
         conn_idle_timeout: Duration,
@@ -4833,19 +4833,28 @@ impl OutboundRouter {
         site: FlowSite<'_>,
     ) -> Result<RoutedNode, CoreError> {
         let mut groups = GroupPath::default();
-        let node = match target {
-            RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag)?,
-            RoutingRuleTarget::Balancer(tag) => {
-                match self.selection().select(tag, site, &mut groups)? {
-                    Some(node) => node,
-                    None => self.select_default_configured_node()?,
-                }
-            }
-        };
+        let node = self.node_by(target, site, &mut groups)?;
         Ok(RoutedNode {
             node,
             path: RoutePath::new(rule, groups),
         })
+    }
+
+    /// The outbound `target` leads a flow to `site` to. The balancers on the
+    /// way are added to `groups`.
+    pub(crate) fn node_by(
+        &self,
+        target: &RoutingRuleTarget,
+        site: FlowSite<'_>,
+        groups: &mut GroupPath,
+    ) -> Result<OutboundNodeId, CoreError> {
+        match target {
+            RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag),
+            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag, site, groups)? {
+                Some(node) => Ok(node),
+                None => self.select_default_configured_node(),
+            },
+        }
     }
 }
 

@@ -17,7 +17,7 @@ use std::net::SocketAddr;
 
 use tokio::io::AsyncWriteExt;
 use tokio::time::{timeout_at, Instant};
-use xray_config::DnsForwardTarget;
+use xray_config::{DnsForwardTarget, RoutingRuleTarget};
 use xray_proxy::vless::{
     encode_udp_packet, encode_xudp_new_packet, read_udp_packet, read_xudp_packet,
 };
@@ -27,10 +27,11 @@ use crate::dns::{
     direct_dns_response_matches_query, exchange_correlated_dns_tcp_message, exchange_freedom_udp,
     exchange_masked_freedom_udp, open_routed_freedom_dns_tcp_stream,
 };
+use crate::dns_outbound::parse_dns_query_prefix;
 use crate::dns_outbound_runtime::DnsDirectExecutor;
 use crate::outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_udp_stream_with_resolver_and_dialer,
-    FreedomOutbound, OutboundNode, OutboundNodeId, OutboundNodeKind, TcpOutbound, UdpOutbound,
+    FlowSite, FreedomOutbound, GroupPath, OutboundNode, OutboundNodeId, OutboundNodeKind, TcpOutbound, UdpOutbound,
     VlessUdpFraming,
 };
 use crate::OutboundRouter;
@@ -58,7 +59,7 @@ pub(crate) async fn exchange(
     prefer_udp: bool,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
-    let node = carrier_node(router, &forward.outbound_tag)?;
+    let node = carrier_node(router, &forward.through, query)?;
     let server = not_ours(executor, SocketAddr::new(forward.address, forward.port))?;
 
     let udp = prefer_udp
@@ -91,16 +92,31 @@ pub(crate) async fn exchange(
     }
 }
 
-/// The outbound a forward rule names, if it carries flows. The parser
-/// refuses the others; this keeps a config built in code from reaching them.
-fn carrier_node(router: &OutboundRouter, tag: &str) -> io::Result<OutboundNodeId> {
+/// The outbound a forward rule names, or the one its balancer picks for the
+/// name `query` asks for, if it carries flows. The parser refuses an outbound
+/// that does not; a balancer may pick one, such as a blackhole.
+fn carrier_node(
+    router: &OutboundRouter,
+    through: &RoutingRuleTarget,
+    query: &[u8],
+) -> io::Result<OutboundNodeId> {
+    let asked = match through {
+        RoutingRuleTarget::Outbound(_) => None,
+        RoutingRuleTarget::Balancer(_) => parse_dns_query_prefix(query).ok(),
+    };
+    let site = FlowSite {
+        domain: asked.as_ref().map(|query| query.domain()),
+        ip: None,
+    };
+    let node = router
+        .node_by(through, site, &mut GroupPath::default())
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "dns forward outbound was not found",
+            )
+        })?;
     let graph = router.graph();
-    let node = graph.node_for_tag(tag).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "dns forward outbound was not found",
-        )
-    })?;
     match graph.node(node).map(OutboundNode::kind) {
         Some(
             OutboundNodeKind::Dns

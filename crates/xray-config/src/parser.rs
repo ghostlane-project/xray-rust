@@ -459,6 +459,8 @@ impl Parser<'_> {
         let observatory = self.parse_observatory();
         let burst_observatory = self.parse_burst_observatory();
         let dns = self.parse_dns();
+        self.check_dns_forward_balancers(&outbounds, &routing.balancers);
+        self.check_dns_dial_tag(&dns, &outbounds);
         let policy = self.parse_policy();
         let default_outbound_tag = outbounds.first().and_then(|outbound| outbound.tag.clone());
 

@@ -619,3 +619,28 @@ fn process_combines_with_the_other_conditions() {
     assert!(!combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Tcp), Some(443)));
     assert!(combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Udp), Some(443)));
 }
+
+/// Clash's `no-resolve`. Xray-core has no such field.
+#[test]
+fn resolve_says_whether_a_rule_has_names_looked_up() {
+    let looks_up = |raw: Value| {
+        let addresses = rule(raw).ip_matchers.expect("the rule's addresses");
+        addresses.looks_names_up()
+    };
+    let with = |resolve: Value| json!({"ip": "10.0.0.0/8", "resolve": resolve, "outboundTag": "direct"});
+    assert!(looks_up(
+        json!({"ip": "10.0.0.0/8", "outboundTag": "direct"})
+    ));
+    assert!(looks_up(with(json!(null))));
+    assert!(looks_up(with(json!(true))));
+    assert!(!looks_up(with(json!(false))));
+
+    // It says how `ip` is held against a flow, and is no condition itself.
+    let by_port = rule(json!({"port": "53", "resolve": false, "outboundTag": "direct"}));
+    assert!(by_port.ip_matchers.is_none());
+    assert_eq!(
+        rejection(json!({"resolve": false, "outboundTag": "direct"})),
+        "$.routing.rules[0]"
+    );
+    assert_eq!(rejection(with(json!("no"))), "$.routing.rules[0].resolve");
+}

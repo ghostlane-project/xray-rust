@@ -597,6 +597,20 @@ impl DnsDirectExecutor {
         }
     }
 
+    /// The same budget of sockets and connections for a running core, which
+    /// looks outbounds' servers up with `bootstrap` and dials with `dialer`.
+    pub(crate) fn for_runtime(
+        &self,
+        bootstrap: Arc<dyn DnsResolver>,
+        dialer: Arc<TransportDialer>,
+    ) -> Self {
+        Self {
+            bootstrap,
+            dialer,
+            ..self.clone()
+        }
+    }
+
     /// Reserves one Core-wide DNS UDP exchange slot, waiting for one in turn
     /// when all are taken, for as long as the caller's deadline lets it.
     ///

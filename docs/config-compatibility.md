@@ -4810,6 +4810,12 @@ Each selection attempts at most one lookup through the shared managed
 resolver/cache. On lookup failure or an empty answer, later domain/metadata
 rules still apply, otherwise the configured default is used. Internal DNS
 bootstrap routing skips resolution for both strategies to prevent recursion.
+
+A rule with `"resolve": false`, which Xray-core does not have, has no name
+looked up for its `ip` under `IPOnDemand`. The `ip` is held against the address
+the flow has or one an earlier rule had looked up, as Clash's `no-resolve` has
+it; a flow whose name nobody has looked up does not match. Other conditions are
+unchanged, and a rule without `ip` has no use for the field.
 The new strategy inherits configured DNS families, single-flight, bounded
 stale service, and cancellation; it does not introduce its own resolver or
 background tasks. Literal IP targets never require DNS.
@@ -5585,6 +5591,40 @@ The raw path retains its own transport-aware per-attempt and five-second
 per-query budget; those protect the TUN adapter rather than model a managed
 Xray DNS client.
 
+### Names the core dials itself
+
+`dns.dialTag`, which Xray-core does not have, names a DNS outbound whose
+servers are asked for every name the core dials itself: an outbound's server,
+and a site a `freedom` outbound reaches.
+
+```json
+"dns": {
+  "servers": [{"address": "1.1.1.1", "tag": "rules"}],
+  "dialTag": "names"
+},
+"outbounds": [
+  {"tag": "names", "protocol": "dns", "settings": {
+    "rewriteAddress": "192.168.1.1", "rewritePort": 53,
+    "rewriteFallbacks": ["1.1.1.1", "9.9.9.9"]}}
+]
+```
+
+- The questions leave straight out of the device, past the tunnel, whatever
+  the rules say, over sockets that go through the socket protector. The host's
+  resolver is asked for nothing: inside a VPN it would answer with the tunnel's
+  own addresses.
+- `dns.servers` are left to the rules by address and to the DNS outbounds' own
+  answers, so their questions may be routed through an outbound whose server
+  has a name of its own.
+- `dns.hosts` come first. Answers are kept for as long as they say, and
+  forgotten at a change of network. Only the address families the network has a
+  route for are asked for, whatever `queryStrategy` says.
+- The outbound must have an IP `rewriteAddress` and a `rewritePort`, and its
+  `rewriteFallbacks` stand in for it as for any query ([DNS
+  outbound](#dns-outbound)). Its `rules` do not apply to these questions.
+- A core given a resolver by its host in code (`with_dns_resolver`,
+  `with_runtime_dependencies`) keeps to that one.
+
 ### DNS outbound
 
 `outbounds[].protocol: "dns"` accepts Xray's canonical settings:
@@ -5684,8 +5724,10 @@ config that uses one:
 
 `address` must be an IP address, never a tunnel-local DNS address; `port`
 defaults to 53; `outboundTag` must name an outbound that carries flows, not a
-`dns`, `blackhole` or `loopback` one. Only a Forward rule takes these three
-fields, and a rule of another action that has one is an error. The query goes
+`dns`, `blackhole` or `loopback` one. `balancerTag` in its place leaves the
+choice to a balancer, for the name the query asks for; when the one it picks
+carries nothing, the query is answered SERVFAIL. Only a Forward rule takes these
+four fields, and a rule of another action that has one is an error. The query goes
 over UDP when the client asked over UDP and the outbound carries UDP, and over
 TCP when either does not; a UDP answer with TC set is asked again over TCP
 before the deadline. The flow is opened through the outbound's own protocol
