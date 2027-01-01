@@ -80,9 +80,9 @@ impl Size {
     }
 }
 
-/// When each of the sockets that bring a lot did so last, in milliseconds of
-/// one clock. More than there are places for share one: that they are many is
-/// seen all the same.
+/// When each of the sockets that bring a lot in small pieces did so last, in
+/// milliseconds of one clock. More than there are places for share one: that
+/// they are many is seen all the same.
 struct Downloads {
     places: [AtomicU32; 16],
     next: AtomicUsize,
@@ -117,10 +117,12 @@ fn clock() -> u32 {
     (passed as u32).wrapping_add(LATELY + 1)
 }
 
-/// The small window of a socket that has brought a lot.
+/// The window of a socket that has brought a lot in small pieces: a small one
+/// at first.
 pub(super) struct Window {
     place: usize,
     since_look: usize,
+    pub(super) large: bool,
 }
 
 impl Window {
@@ -132,11 +134,12 @@ impl Window {
         Self {
             place: downloads.place(),
             since_look: 0,
+            large: false,
         }
     }
 
     /// The socket has brought `bytes` more. Whether it is to have a large
-    /// window from now on.
+    /// window from now on. One that has it still counts.
     pub(super) fn is_due(&mut self, bytes: usize) -> bool {
         self.is_due_among(&DOWNLOADS, clock(), bytes)
     }
@@ -144,7 +147,7 @@ impl Window {
     fn is_due_among(&mut self, downloads: &Downloads, now: u32, bytes: usize) -> bool {
         downloads.places[self.place].store(now, Ordering::Relaxed);
         self.since_look += bytes;
-        if self.since_look < LOOK {
+        if self.large || self.since_look < LOOK {
             return false;
         }
         self.since_look = 0;
@@ -181,6 +184,24 @@ mod tests {
                 let due = window.is_due_among(&downloads, now, STEP);
                 assert_eq!(due, step == LOOK / STEP);
             }
+        }
+    }
+
+    #[test]
+    fn those_with_a_large_one_count_as_well() {
+        let downloads = Downloads::new();
+        let mut now = LATELY + 1;
+        let mut windows: Vec<Window> = Vec::new();
+        for before in 0..8 {
+            windows.push(Window::among(&downloads));
+            // Each begins when those before it have gone on for a while.
+            for _ in 0..LOOK / STEP {
+                now += 20;
+                for window in &mut windows {
+                    window.large |= window.is_due_among(&downloads, now, STEP);
+                }
+            }
+            assert_eq!(windows[before].large, before + 1 < MANY, "after {before}");
         }
     }
 

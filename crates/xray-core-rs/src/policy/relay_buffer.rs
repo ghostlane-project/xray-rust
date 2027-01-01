@@ -36,11 +36,11 @@
 //! read planned; filling more of it takes nothing more.
 //!
 //! The size of a read starts small and doubles each time a read fills it,
-//! up to the cap, as a direction that grew its own buffer did; a read that
+//! up to the cap, as a direction that grew its own buffer did; each read that
 //! brings no more than half of what it could take, counting everything it
-//! gathered, sets the next size from what it brought, so a burst's size does
-//! not outlive the burst. A read that had to wait for its pieces leaves the
-//! size at what it gathers.
+//! gathered, halves the next one, so a burst's size does not outlive the
+//! burst for long. A read that had to wait for its pieces leaves the size at
+//! what it gathers.
 //!
 //! Bytes beyond the flow's floor come out of the process's byte budget
 //! ([`xray_transport::memory_budget`]): a read takes them for its buffer
@@ -755,10 +755,10 @@ impl<'p> RelayBuffer<'p> {
     }
 
     /// The time that bytes may wait is up. Ends the read that is gathering:
-    /// its bytes, [`Self::filled`] until [`Self::written`], are to be written
-    /// now. 0 when none is under way. The pace goes by what came in that
-    /// time, with what the writer's system was given of it. `other` is what
-    /// the other direction delivered so far.
+    /// its bytes, the first of [`Self::whole`] until [`Self::written`], are to
+    /// be written now. 0 when none is under way. The pace goes by what came in
+    /// that time, with what the writer's system was given of it. `other` is
+    /// what the other direction delivered so far.
     pub(super) fn time_is_up(&mut self, other: u64) -> usize {
         let len = usize::from(std::mem::take(&mut self.gathered));
         let came = if self.writer_keeps {
@@ -795,8 +795,8 @@ impl<'p> RelayBuffer<'p> {
         len
     }
 
-    /// Reads what the stream has ready, in one buffer. The bytes are
-    /// [`Self::filled`] until [`Self::written`].
+    /// Reads what the stream has ready, in one buffer. The bytes are the first
+    /// of [`Self::whole`] until [`Self::written`].
     pub(crate) fn poll_read<R: AsyncRead + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,

@@ -1315,7 +1315,8 @@ mod socket_tests {
         }
     }
 
-    #[cfg(unix)]
+    // macOS has no such size for a socket that is not connected.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn a_whole_write_fills_segments() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

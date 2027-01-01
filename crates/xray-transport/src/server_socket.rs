@@ -96,7 +96,7 @@ struct Bulk {
     waiting: bool,
     /// Whether the server is nearby. Then there is no mark.
     nearby: bool,
-    /// While it is a small one.
+    /// Of a server nearby that writes a few kilobytes at a time.
     window: Option<Window>,
     /// Of a server nearby, once its reader has asked for it.
     pace: Option<Pace>,
@@ -133,7 +133,7 @@ impl BulkReads {
         if !bulk.nearby {
             return false;
         }
-        let large = bulk.window.is_none();
+        let large = bulk.window.as_ref().is_none_or(|window| window.large);
         bulk.pace.get_or_insert_with(Pace::new).holds(large, cx)
     }
 
@@ -199,8 +199,8 @@ impl Bulk {
     /// `socket` brought `taken` bytes since the last time.
     fn brought(&mut self, socket: &TcpStream, taken: usize) {
         if let Some(window) = &mut self.window {
-            if window.is_due(taken) && window::Size::Large.make(socket) {
-                self.window = None;
+            if window.is_due(taken) {
+                window.large = window::Size::Large.make(socket);
             }
         }
         if self.nearby {
