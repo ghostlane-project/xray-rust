@@ -34,6 +34,22 @@ impl Stream {
         self.0.flow.ours
     }
 
+    /// What the connection takes before it is read, at most
+    /// ([`Options::window`](crate::Options::window)).
+    #[must_use]
+    pub fn window(&self) -> usize {
+        self.0.window as usize
+    }
+
+    /// Waits until something has come, and says how much there is to take:
+    /// none is the end.
+    ///
+    /// # Errors
+    /// When the connection is gone and all that had come is taken.
+    pub fn poll_arrived(&self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.0.poll_arrived(cx)
+    }
+
     /// Takes what has come in the pieces it is held in, until these are
     /// `most` bytes or more. Answers how many bytes they are: none is the end.
     ///

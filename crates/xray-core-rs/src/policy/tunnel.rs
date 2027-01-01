@@ -123,6 +123,15 @@ fn copy_upload<'a, 's>(
     }
 }
 
+/// How often all else has a turn first while there is more to come of a part
+/// of an upload.
+#[cfg(target_os = "linux")]
+const UPLOAD_TURNS: u32 = 3;
+
+/// Less than this is a request or the end of a page, and is taken at once.
+#[cfg(target_os = "linux")]
+const UPLOAD_LEAST: usize = 16 * 1024;
+
 /// The upload: copied until the stream settles on its socket, and written to
 /// that from there on.
 #[cfg(target_os = "linux")]
@@ -151,9 +160,21 @@ fn copy_upload<'a, 's>(
         if !matches!(sink, Rest::Socket) {
             return Ok(delivered.total);
         }
+        // To take is to acknowledge, and then the program's system sends its
+        // next data in this thread. A fast upload is taken in few and large
+        // parts, and the program fills the rest of its window meanwhile. Of a
+        // slow one the tunnel takes little.
+        let most = size.max(ghostlane_tunnel::lab_knob!("GL_PART", 768) * 1024);
         let mut pieces = std::collections::VecDeque::new();
         loop {
-            let len = poll_fn(|cx| client.poll_take(cx, size, &mut pieces)).await?;
+            for _ in 0..ghostlane_tunnel::lab_knob!("GL_TURNS", UPLOAD_TURNS as usize) {
+                let arrived = poll_fn(|cx| client.poll_arrived(cx)).await?;
+                if !(UPLOAD_LEAST..most).contains(&arrived) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let len = poll_fn(|cx| client.poll_take(cx, most, &mut pieces)).await?;
             if len == 0 {
                 writer.shutdown().await?;
                 return Ok(delivered.total);
@@ -230,7 +251,7 @@ mod tests {
     use std::time::Duration;
 
     use ghostlane_tunnel::device::memory;
-    use ghostlane_tunnel::Tunnel;
+    use ghostlane_tunnel::{Traffic, Tunnel};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinSet;
@@ -247,8 +268,9 @@ mod tests {
         assert!(phone.connections < host.connections, "{phone:?}");
     }
 
-    /// A connection of a program, from its end to the one here.
-    async fn connection(segments: bool) -> (Stream, Stream, JoinSet<io::Result<()>>) {
+    /// A connection of a program, from its end to the one here, and what the
+    /// program's system is sent.
+    async fn connection(segments: bool) -> (Stream, Stream, Arc<Traffic>, JoinSet<io::Result<()>>) {
         let (one, other) = memory::pair(segments);
         let options = Options::new(1500);
         let (system, _) = Tunnel::new(Box::new(one), &options);
@@ -260,7 +282,8 @@ mod tests {
         }
         let (from, to) = ("10.0.0.2".parse().unwrap(), "10.0.0.1:80".parse().unwrap());
         let (program, here) = tokio::join!(system.connect(from, to), arrivals.streams.recv());
-        (program.unwrap(), here.unwrap(), tunnels)
+        let sent = system.traffic();
+        (program.unwrap(), here.unwrap(), sent, tunnels)
     }
 
     /// Bytes whose value depends on where they sit, so a reordering shows.
@@ -280,14 +303,15 @@ mod tests {
     }
 
     /// A program sends `up` and ends, the server has it and sends `down`.
+    /// Answers how many packets the program's system was sent.
     async fn exchange(
         segments: bool,
         mut outbound: BoxedTransportStream,
         server: impl AsyncRead + AsyncWrite + Unpin,
         up: Vec<u8>,
         down: Vec<u8>,
-    ) {
-        let (mut program, mut here, _tunnels) = connection(segments).await;
+    ) -> u64 {
+        let (mut program, mut here, sent, _tunnels) = connection(segments).await;
         let traffic = Arc::new(ConnectionTraffic::default());
         let counted = Arc::clone(&traffic);
         let relay = tokio::spawn(async move {
@@ -320,9 +344,10 @@ mod tests {
         let counted = [&traffic.uplink_bytes, &traffic.downlink_bytes];
         let counted = counted.map(|bytes| bytes.load(Ordering::Relaxed));
         assert_eq!((counted[0], counted[1]), both);
+        sent.packets()
     }
 
-    async fn over_a_socket(segments: bool, up: usize, down: usize) {
+    async fn over_a_socket(segments: bool, up: usize, down: usize) -> u64 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dialed = TcpStream::connect(listener.local_addr().unwrap());
         let (outbound, server) = tokio::join!(dialed, listener.accept());
@@ -334,7 +359,7 @@ mod tests {
             pattern(up),
             pattern(down),
         )
-        .await;
+        .await
     }
 
     async fn over_a_codec(segments: bool, up: usize, down: usize) {
@@ -366,11 +391,77 @@ mod tests {
         }
     }
 
+    /// What the server does not take at once waits here, in the relay and in
+    /// the tunnel.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn little_is_held_of_an_upload_to_a_slow_server() {
+        const KERNEL: u32 = 16 * 1024;
+        let listening = tokio::net::TcpSocket::new_v4().unwrap();
+        listening.set_recv_buffer_size(KERNEL).unwrap();
+        listening.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listening.listen(1).unwrap();
+        let dialing = tokio::net::TcpSocket::new_v4().unwrap();
+        dialing.set_send_buffer_size(KERNEL).unwrap();
+        let dialed = dialing.connect(listener.local_addr().unwrap());
+        let (outbound, server) = tokio::join!(dialed, listener.accept());
+        let mut outbound: BoxedTransportStream = Box::new(outbound.unwrap());
+        let mut server = server.unwrap().0;
+        let (mut program, mut here, _, _tunnels) = connection(true).await;
+        let traffic = Arc::new(ConnectionTraffic::default());
+        let delivered = Arc::clone(&traffic);
+        let relay = tokio::spawn(async move {
+            let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
+            copy_bidirectional_with_tunnel(
+                &mut here,
+                &mut outbound,
+                &timeouts,
+                128 * 1024,
+                &traffic,
+            )
+            .await
+        });
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        let sending = tokio::spawn(async move {
+            let data = vec![1; 64 * 1024];
+            while let Ok(more) = program.write(&data).await {
+                counted.fetch_add(more, Ordering::Relaxed);
+            }
+        });
+        let (mut came, mut held) = (0, 0);
+        let mut part = vec![0; 16 * 1024];
+        while came < 8 << 20 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let gone = delivered.uplink_bytes.load(Ordering::Relaxed) as usize;
+            let now = sent.load(Ordering::Relaxed) - gone;
+            held = held.max(now);
+            came += server.read(&mut part).await.unwrap();
+        }
+        // What the program's own system holds of it, and the tunnel and the
+        // relay.
+        let most = (512 + 768) * 1024;
+        assert!(held <= most, "{held} bytes are not delivered yet");
+        sending.abort();
+        relay.abort();
+    }
+
+    /// An acknowledgment has the program's system send its next data in the
+    /// thread that writes it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fast_upload_is_seldom_acknowledged() {
+        let size = 64 << 20;
+        let packets = over_a_socket(true, size, 0).await;
+        let most = size as u64 / (256 * 1024);
+        assert!(packets <= most, "{packets} packets for 64 MiB");
+    }
+
     #[tokio::test]
     async fn a_program_that_does_not_read_holds_the_server_back() {
         let (outbound, mut server) = tokio::io::duplex(64 * 1024);
         let mut outbound: BoxedTransportStream = Box::new(outbound);
-        let (mut program, mut here, _tunnels) = connection(true).await;
+        let (mut program, mut here, _, _tunnels) = connection(true).await;
         let relay = tokio::spawn(async move {
             let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
             let traffic = ConnectionTraffic::default();
@@ -409,7 +500,7 @@ mod tests {
             // It never ends the stream, and sends no more than the answer.
             let (outbound, mut server) = tokio::io::duplex(64 * 1024);
             let mut outbound: BoxedTransportStream = Box::new(outbound);
-            let (mut program, mut here, _tunnels) = connection(true).await;
+            let (mut program, mut here, _, _tunnels) = connection(true).await;
             let relay = tokio::spawn(async move {
                 let timeouts = RelayTimeouts {
                     conn_idle: Duration::from_secs(300),
@@ -452,7 +543,7 @@ mod tests {
     async fn a_program_that_is_gone_ends_the_relay() {
         let (outbound, mut server) = tokio::io::duplex(64 * 1024);
         let mut outbound: BoxedTransportStream = Box::new(outbound);
-        let (program, mut here, _tunnels) = connection(false).await;
+        let (program, mut here, _, _tunnels) = connection(false).await;
         let relay = tokio::spawn(async move {
             let timeouts = RelayTimeouts::uniform(Duration::from_secs(20));
             let traffic = ConnectionTraffic::default();

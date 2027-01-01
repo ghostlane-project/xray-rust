@@ -23,6 +23,19 @@ use ghostlane_atomic64::AtomicU64;
 use tokio::sync::mpsc;
 
 pub mod device;
+/// Lab: a number told by the environment.
+#[macro_export]
+macro_rules! lab_knob {
+    ($name:literal, $default:expr) => {{
+        static KNOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *KNOB.get_or_init(|| {
+            std::env::var($name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or($default)
+        })
+    }};
+}
 mod fragments;
 mod packet;
 mod stack;
@@ -78,10 +91,10 @@ impl Options {
             mtu,
             packet: mtu,
             connections: 16 * 1024,
-            // One upload is a twentieth slower with half as much, and eight
-            // at once are no faster with less.
-            window: 1024 * 1024,
-            flight: 512 * 1024,
+            // So that a program sends on while a large part of a fast upload
+            // is being taken.
+            window: lab_knob!("GL_WINDOW", 2048) as u32 * 1024,
+            flight: lab_knob!("GL_FLIGHT", 512) as u32 * 1024,
             unread: 16 << 20,
             datagrams: 16 << 20,
         }
