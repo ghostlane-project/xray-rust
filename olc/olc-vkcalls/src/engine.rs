@@ -3650,7 +3650,9 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(at, Error::Auth(_)), "{at}");
-            assert_eq!(stub.seen().len(), 1);
+            // The first of the API's calls, and the login beside it when it
+            // got out before the refusal.
+            assert!((1..=2).contains(&stub.seen().len()));
 
             // Credentials, however they came.
             let long_endpoint =
@@ -4287,14 +4289,16 @@ mod tests {
             assert_eq!(first.url, crate::auth::tests::ENDPOINT);
             assert_eq!(first.url, second.url);
             assert!(first.ice_servers.contains("turn:91.231.135.155:19302"));
-            let seen = stub.seen();
+            // The login goes beside the API's calls: the SDK's two are
+            // counted, the API's three are in their order.
+            let mut seen = stub.seen();
+            assert_eq!(seen.iter().filter(|s| s.target == "/fb.do").count(), 4);
+            seen.retain(|s| s.target != "/fb.do");
             let targets: Vec<&str> = seen.iter().map(|s| s.target.as_str()).collect();
             let chain = [
                 "/method/auth.getAnonymToken",
                 "/method/messages.getCallPreview",
                 "/method/messages.getAnonymCallToken",
-                "/fb.do",
-                "/fb.do",
             ];
             assert_eq!(targets, [chain, chain].concat());
             let value = |index: usize, name: &str| {
@@ -4304,7 +4308,7 @@ mod tests {
             };
             assert_eq!(value(0, "anonymName"), "Anna");
             assert_eq!(value(0, "device_id"), value(2, "device_id"));
-            assert_ne!(value(0, "device_id"), value(5, "device_id"));
+            assert_ne!(value(0, "device_id"), value(3, "device_id"));
             assert!(value(0, "device_id").starts_with("olcrtc-"));
         })
         .await;

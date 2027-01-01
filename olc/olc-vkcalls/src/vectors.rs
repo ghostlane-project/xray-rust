@@ -870,7 +870,7 @@ async fn the_credentials_of_a_join_are_gos() {
         let name = str_of(&case["name"]);
         vk.reply(auth::STAGE_JOIN, 200, str_of(&case["join"]));
         let got = vk.issue(TEST_ROOM, "Test").await;
-        assert_eq!(vk.taken().len(), 5, "{name}");
+        assert_eq!(vk.taken().len(), 4, "{name}");
         match (got, present(case, "error")) {
             (Ok(creds), None) => {
                 issued += 1;
@@ -905,7 +905,7 @@ async fn the_chain_refuses_step_by_step_as_gos() {
             ..vk.request(str_of(&case["link"]), str_of(&case["nickname"]))
         };
         let got = auth::issue(&req).await;
-        let steps: Vec<&str> = list(&case["steps"]).iter().map(str_of).collect();
+        let steps = steps_of(&case["steps"]);
         assert_eq!(vk.taken(), steps, "{name}");
         match (got, present(case, "error")) {
             (Ok(creds), None) => {
@@ -923,6 +923,16 @@ async fn the_chain_refuses_step_by_step_as_gos() {
         issued >= 5 && refused >= 23,
         "{issued} issued, {refused} refused"
     );
+}
+
+/// The steps Go took, without the login: ours goes beside the API's calls
+/// ([`FakeVk::taken`]).
+fn steps_of(steps: &Value) -> Vec<&str> {
+    list(steps)
+        .iter()
+        .map(str_of)
+        .filter(|step| *step != auth::STAGE_LOGIN)
+        .collect()
 }
 
 /// `text` with every `prefix` that `digits` lower-case hex digits follow
@@ -962,7 +972,7 @@ async fn the_service_sees_the_requests_go_sends() {
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         same_credentials(&creds, &flow["credentials"], name);
-        let steps: Vec<&str> = list(&flow["steps"]).iter().map(str_of).collect();
+        let steps = steps_of(&flow["steps"]);
         assert_eq!(vk.taken(), steps, "{name}");
 
         let mut devices = Vec::new();

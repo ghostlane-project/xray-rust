@@ -11,10 +11,18 @@
 //! (`calls.okcdn.ru`). The join's answer becomes the [`Credentials`] the
 //! engine connects with.
 //!
-//! Every call is one `POST` of a form on its own connection
-//! (`olc_net::retry::fetch`); nothing is kept between calls but the three
-//! tokens, the secret and the session key the next call presents, and those
-//! are wiped when the chain ends. A reply is bounded by [`REPLY_LIMIT`]
+//! | request         | host  | needs of another                |
+//! |-----------------|-------|---------------------------------|
+//! | anonymous token | API   | nothing                         |
+//! | preview         | API   | the anonymous token             |
+//! | call token      | API   | the preview's id and secret     |
+//! | login           | okcdn | nothing: it goes beside the API |
+//! | join            | okcdn | the call token and the key      |
+//!
+//! Every call is one `POST` of a form; the calls of one sign-in share their
+//! connections ([`olc_net::session`]). Nothing is kept between calls but the
+//! three tokens, the secret and the session key the next call presents, and
+//! those are wiped when the chain ends. A reply is bounded by [`REPLY_LIMIT`]
 //! before it is read and dropped once decoded; every text taken out of one
 //! is bounded before it is copied.
 //!
@@ -34,9 +42,9 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 pub use olc_net::agent::{Agent, GO_USER_AGENT_H2, GO_USER_AGENT_HTTP1};
-use olc_net::http::{self, HttpError, HttpRequest};
-use olc_net::stream::Offer;
-use olc_net::{fetch, form, retry, stream};
+use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session as Connections};
+use olc_net::{form, stream};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -1437,6 +1445,19 @@ struct Chain<'a> {
     fb_base: &'a str,
     client: &'a Client<'a>,
     deadline: Instant,
+    http: Connections,
+}
+
+/// The step as the log names it, and whether it makes a guest or a place in
+/// the call: such a request is never sent twice.
+fn step_of(stage: &str) -> (&'static str, bool) {
+    match stage {
+        STAGE_ANON_TOKEN => ("vkcalls anonymous token", true),
+        STAGE_CALL_TOKEN => ("vkcalls call token", true),
+        STAGE_LOGIN => ("vkcalls login", true),
+        STAGE_JOIN => ("vkcalls join", true),
+        _ => ("vkcalls preview", false),
+    }
 }
 
 impl Chain<'_> {
@@ -1455,38 +1476,25 @@ impl Chain<'_> {
         if left.is_zero() {
             return Err(transport("timed out".to_owned()));
         }
-        // `olc_net::retry::fetch` taken apart, for the one thing it cannot
-        // be told: what to send once the protocol is known. Only the TCP
-        // dial is tried again (D4); the request is written at most once,
-        // and the whole call ends within what is left of the chain's time.
-        let exchange = async {
-            let dialed = retry::dial_for(&target, Offer::Fetch).await?;
-            // Go's order on the wire: the User-Agent, then the form's type.
-            let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
-            let agent = self.client.user_agent.on(dialed.h2);
-            if !agent.is_empty() {
-                headers.push(("User-Agent", agent));
-            }
-            headers.push(("Content-Type", FORM_TYPE));
-            let req = HttpRequest {
-                method: "POST",
-                host: &target.authority,
-                path: &target.path,
-                headers: &headers,
-                body: form.as_bytes(),
-                max_body: REPLY_LIMIT,
-                timeout: left,
-            };
-            if dialed.h2 {
-                fetch::request_h2(dialed.stream, &req).await
-            } else {
-                let mut stream = dialed.stream;
-                http::request(&mut stream, &req).await
-            }
+        // Go's order on the wire: the User-Agent, then the form's type. Only
+        // the TCP dial is tried again (D4), and the whole call ends within
+        // what is left of the chain's time.
+        let req = HttpRequest {
+            method: "POST",
+            host: &target.authority,
+            path: &target.path,
+            headers: &[("Content-Type", FORM_TYPE)],
+            body: form.as_bytes(),
+            max_body: REPLY_LIMIT,
+            timeout: left,
         };
-        let mut resp = tokio::time::timeout(left, exchange)
+        let (step, once) = step_of(stage);
+        let mut how = Options::new(step).retried().agent(self.client.user_agent);
+        how.once = once;
+        let mut resp = self
+            .http
+            .fetch(&target, &req, how)
             .await
-            .unwrap_or(Err(HttpError::Timeout))
             .map_err(|e| transport(e.to_string()))?;
         let body = Zeroizing::new(std::mem::take(&mut resp.body));
         if resp.status != 200 {
@@ -1560,6 +1568,7 @@ pub(crate) async fn issue_within(req: &Request<'_>, wait: Duration) -> Result<Cr
         },
         client,
         deadline: Instant::now() + wait,
+        http: Connections::new(),
     };
     let device_id = req.device_id.map_or_else(
         || {
@@ -1582,83 +1591,7 @@ pub(crate) async fn issue_within(req: &Request<'_>, wait: Duration) -> Result<Cr
     held.add(&device_id);
     held.add(&name);
 
-    // Step 1: the bootstrap anonymous token.
-    let body = chain
-        .vk_call(
-            STAGE_ANON_TOKEN,
-            &[
-                ("client_id", client.client_id),
-                ("link", link.as_str()),
-                ("device_id", device_id.as_str()),
-                ("anonymName", name.as_str()),
-                ("lang", client.lang),
-            ],
-        )
-        .await?;
-    let bootstrap = Zeroizing::new(
-        decode::<Response<Bootstrap>>(&body, STAGE_ANON_TOKEN, &held)?
-            .0
-            .token,
-    );
-    drop(body);
-    if bootstrap.is_empty() {
-        return Err(Error::api(STAGE_ANON_TOKEN, "missing_token"));
-    }
-    held.add(&bootstrap);
-
-    // Step 2: the call's preview: the guest's user id and a secret.
-    let body = chain
-        .vk_call(
-            STAGE_PREVIEW,
-            &[
-                ("anonymous_token", bootstrap.as_str()),
-                ("device_id", device_id.as_str()),
-                ("link", link.as_str()),
-                ("lang", client.lang),
-                ("extended", "1"),
-                ("fields", PREVIEW_FIELDS),
-            ],
-        )
-        .await?;
-    let mut preview = decode::<Response<Preview>>(&body, STAGE_PREVIEW, &held)?.0;
-    drop(body);
-    let secret = Zeroizing::new(std::mem::take(&mut preview.secret));
-    if secret.is_empty() {
-        return Err(Error::api(STAGE_PREVIEW, "missing_secret"));
-    }
-    let UserId::Whole(user_id) = preview.user_id else {
-        return Err(Error::api(STAGE_PREVIEW, "invalid_user_id"));
-    };
-    held.add(&secret);
-    held.add(&user_id);
-
-    // Step 3: the call's own anonymous token.
-    let body = chain
-        .vk_call(
-            STAGE_CALL_TOKEN,
-            &[
-                ("anonymous_token", bootstrap.as_str()),
-                ("device_id", device_id.as_str()),
-                ("link", link.as_str()),
-                ("lang", client.lang),
-                ("name", name.as_str()),
-                ("user_id", user_id.as_str()),
-                ("secret", secret.as_str()),
-            ],
-        )
-        .await?;
-    let call_token = Zeroizing::new(
-        decode::<Response<Issued>>(&body, STAGE_CALL_TOKEN, &held)?
-            .0
-            .token,
-    );
-    drop(body);
-    if call_token.is_empty() {
-        return Err(Error::api(STAGE_CALL_TOKEN, "missing_token"));
-    }
-    held.add(&call_token);
-
-    // Step 4: the SDK's anonymous login.
+    // The SDK's device id, for the login.
     let sdk_device_id = req.sdk_device_id.map_or_else(
         || {
             format!(
@@ -1677,9 +1610,105 @@ pub(crate) async fn issue_within(req: &Request<'_>, wait: Duration) -> Result<Cr
         go_json_string(&sdk_device_id),
         client.sdk_version
     );
-    let body = chain
-        .fb_call(STAGE_LOGIN, &[("session_data", session_data.as_str())])
-        .await?;
+
+    // The three calls to the API, each needing the one before; the login
+    // needs none of them.
+    let ((call_token, user_id), body) = {
+        let api = async {
+            // Step 1: the bootstrap anonymous token.
+            let body = chain
+                .vk_call(
+                    STAGE_ANON_TOKEN,
+                    &[
+                        ("client_id", client.client_id),
+                        ("link", link.as_str()),
+                        ("device_id", device_id.as_str()),
+                        ("anonymName", name.as_str()),
+                        ("lang", client.lang),
+                    ],
+                )
+                .await?;
+            let bootstrap = Zeroizing::new(
+                decode::<Response<Bootstrap>>(&body, STAGE_ANON_TOKEN, &held)?
+                    .0
+                    .token,
+            );
+            drop(body);
+            if bootstrap.is_empty() {
+                return Err(Error::api(STAGE_ANON_TOKEN, "missing_token"));
+            }
+            held.add(&bootstrap);
+
+            // Step 2: the call's preview: the guest's user id and a secret.
+            let body = chain
+                .vk_call(
+                    STAGE_PREVIEW,
+                    &[
+                        ("anonymous_token", bootstrap.as_str()),
+                        ("device_id", device_id.as_str()),
+                        ("link", link.as_str()),
+                        ("lang", client.lang),
+                        ("extended", "1"),
+                        ("fields", PREVIEW_FIELDS),
+                    ],
+                )
+                .await?;
+            let mut preview = decode::<Response<Preview>>(&body, STAGE_PREVIEW, &held)?.0;
+            drop(body);
+            let secret = Zeroizing::new(std::mem::take(&mut preview.secret));
+            if secret.is_empty() {
+                return Err(Error::api(STAGE_PREVIEW, "missing_secret"));
+            }
+            let UserId::Whole(user_id) = preview.user_id else {
+                return Err(Error::api(STAGE_PREVIEW, "invalid_user_id"));
+            };
+            held.add(&secret);
+            held.add(&user_id);
+
+            // Step 3: the call's own anonymous token.
+            let body = chain
+                .vk_call(
+                    STAGE_CALL_TOKEN,
+                    &[
+                        ("anonymous_token", bootstrap.as_str()),
+                        ("device_id", device_id.as_str()),
+                        ("link", link.as_str()),
+                        ("lang", client.lang),
+                        ("name", name.as_str()),
+                        ("user_id", user_id.as_str()),
+                        ("secret", secret.as_str()),
+                    ],
+                )
+                .await?;
+            let call_token = Zeroizing::new(
+                decode::<Response<Issued>>(&body, STAGE_CALL_TOKEN, &held)?
+                    .0
+                    .token,
+            );
+            drop(body);
+            if call_token.is_empty() {
+                return Err(Error::api(STAGE_CALL_TOKEN, "missing_token"));
+            }
+            held.add(&call_token);
+            Ok::<_, Error>((call_token, user_id))
+        };
+        // Step 4: the SDK's anonymous login. Its answer is read once the API's
+        // are, so that its words are cleared of all the chain holds.
+        let login_fields = [("session_data", session_data.as_str())];
+        let login = chain.fb_call(STAGE_LOGIN, &login_fields);
+        tokio::pin!(api, login);
+        tokio::select! {
+            biased;
+            done = &mut api => {
+                let done = done?;
+                (done, login.await?)
+            }
+            body = &mut login => {
+                let done = api.await?;
+                (done, body?)
+            }
+        }
+    };
     let session_key = Zeroizing::new(decode::<Session>(&body, STAGE_LOGIN, &held)?.session_key);
     drop(body);
     if session_key.is_empty() {
@@ -1841,9 +1870,12 @@ pub(crate) mod tests {
             self.replies.lock().unwrap().clear();
         }
 
-        /// The methods asked so far, taken.
+        /// The methods asked so far, taken, without the login: it goes
+        /// beside the API's calls, so its place among them is chance.
         pub(crate) fn taken(&self) -> Vec<String> {
-            std::mem::take(&mut *self.steps.lock().unwrap())
+            let mut steps = std::mem::take(&mut *self.steps.lock().unwrap());
+            steps.retain(|step| step != STAGE_LOGIN);
+            steps
         }
 
         pub(crate) fn request<'a>(&'a self, room_url: &'a str, name: &'a str) -> Request<'a> {
@@ -1869,12 +1901,20 @@ pub(crate) mod tests {
         STAGE_JOIN,
     ];
 
+    /// [`CHAIN`] as [`FakeVk::taken`] tells it.
+    const STEPS: [&str; 4] = [
+        STAGE_ANON_TOKEN,
+        STAGE_PREVIEW,
+        STAGE_CALL_TOKEN,
+        STAGE_JOIN,
+    ];
+
     // TestIssueHappyPath.
     #[tokio::test]
     async fn issue_happy_path() {
         let vk = FakeVk::start().await;
         let creds = vk.issue(TEST_ROOM, "Test").await.unwrap();
-        assert_eq!(vk.taken(), CHAIN, "chain order");
+        assert_eq!(vk.taken(), STEPS, "chain order");
         assert_eq!(creds.url, ENDPOINT);
         assert_eq!(creds.token, "join-token");
         let extra: HashMap<&str, &str> = creds.extra().into_iter().collect();
@@ -1954,6 +1994,28 @@ pub(crate) mod tests {
         assert!(creds.extra().contains(&(KEY_P2P_FORBIDDEN, "true")));
     }
 
+    /// One sign-in against a service 50 ms a round trip away: one
+    /// connection a host, the login beside the API's calls.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = std::time::Duration::from_millis(50);
+        let vk = FakeVk::start().await;
+        let api = olc_net::testfront::Front::start(&vk.api.base, rtt).await;
+        let fb = olc_net::testfront::Front::start(&vk.fb.base, rtt).await;
+        let req = Request {
+            api_base: &api.base,
+            fb_base: &fb.base,
+            ..vk.request(TEST_ROOM, "Test")
+        };
+        let began = std::time::Instant::now();
+        bounded(issue(&req)).await.unwrap();
+        let trips = began.elapsed().as_millis() / rtt.as_millis();
+        eprintln!("vkcalls sign-in: {trips} round trips");
+        assert_eq!((api.connections(), api.requests()), (1, 3));
+        assert_eq!((fb.connections(), fb.requests()), (1, 2));
+        assert!((5..=6).contains(&trips), "{trips}");
+    }
+
     // TestIssueAPIErrors.
     #[tokio::test]
     async fn issue_api_errors() {
@@ -1972,7 +2034,7 @@ pub(crate) mod tests {
             got.unwrap_err().to_string(),
             "vkcalls: messages.getCallPreview: api error 14 (Captcha needed)"
         );
-        assert_eq!(vk.taken(), CHAIN[..2]);
+        assert_eq!(vk.taken(), STEPS[..2]);
         // Every method answers a JSON string.
         vk.reset();
         for method in CHAIN {
@@ -2094,7 +2156,7 @@ pub(crate) mod tests {
             let vk = FakeVk::start_as(proto).await;
             let issued = vk.issue(TEST_ROOM, "Name").await;
             assert!(issued.is_ok(), "{proto:?}: {issued:?}");
-            assert_eq!(vk.taken(), CHAIN, "{proto:?}");
+            assert_eq!(vk.taken(), STEPS, "{proto:?}");
             let (api, fb) = (vk.api.seen(), vk.fb.seen());
             assert_eq!((api.len(), fb.len()), (3, 2), "{proto:?}");
             for seen in api.iter().chain(&fb) {
@@ -2267,13 +2329,13 @@ pub(crate) mod tests {
         let token = |n: usize| format!(r#"{{"response":{{"token":"{}"}}}}"#, long(n));
         vk.reply(STAGE_ANON_TOKEN, 200, &token(TOKEN_MAX));
         vk.issue(TEST_ROOM, "").await.unwrap();
-        assert_eq!(vk.taken(), CHAIN);
+        assert_eq!(vk.taken(), STEPS);
         vk.reply(STAGE_ANON_TOKEN, 200, &token(TOKEN_MAX + 1));
         assert_eq!(
             vk.issue(TEST_ROOM, "").await,
             Err(Error::FieldTooLong(STAGE_ANON_TOKEN))
         );
-        assert_eq!(vk.taken(), CHAIN[..1]);
+        assert_eq!(vk.taken(), STEPS[..1]);
         vk.reset();
 
         // The other secrets and the join's texts.
