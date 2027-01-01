@@ -19,7 +19,7 @@
 //! |-------------------|--------------------------|
 //! | context           | nothing                  |
 //! | authorize/session | the context's cookies    |
-//! | rooms/<room>      | the session's token      |
+//! | `rooms/<room>`    | the session's token      |
 //!
 //! All go to one host, over one connection ([`olc_net::session`]).
 //!
