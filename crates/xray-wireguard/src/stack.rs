@@ -128,7 +128,7 @@ impl Egress {
     /// of another tunnel handles every packet by itself.
     fn windows(&self) -> Nearby {
         let (least, beside_small) = match self {
-            Self::Line(_) => (64 * 1024, 16 * 1024),
+            Self::Line(_) => (96 * 1024, 8 * 1024),
             Self::Tunnel(_) => (24 * 1024, 2 * 1024),
         };
         Nearby {
