@@ -155,6 +155,23 @@ impl Window {
     }
 }
 
+/// A socket and its server's, which is nearby. On a busy machine the first
+/// round trip of a pair may take longer than one to a server elsewhere.
+#[cfg(test)]
+pub(super) async fn nearby_pair() -> (TcpStream, TcpStream) {
+    for _ in 0..200 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let server = listener.accept().await.unwrap().0;
+        if is_nearby(&client) {
+            return (client, server);
+        }
+    }
+    panic!("no round trip of this machine is a short one");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -628,7 +628,7 @@ mod tests {
     /// move less at a time.
     #[tokio::test]
     async fn the_window_is_the_systems_where_the_kernel_moves_the_bytes() {
-        let (client, _server) = pair().await;
+        let (client, _server) = window::nearby_pair().await;
         let room = || get_int(client.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
         let bring_much = |mut reads: BulkReads| {
             for _ in 0..40 {
