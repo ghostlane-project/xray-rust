@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use olc_net::link::{DataSink, DatagramSink, LinkEvent};
+use olc_smux::HostClass;
 use olc_vp8channel::channel::{Carrier, Config as ChannelConfig, Options, DEFAULT_BATCH_SIZE};
 use olc_vp8channel::engine::{EngineEvent, Joined, VideoEngine};
 use olc_vp8channel::transport::{Event, Stream, Transport};
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
+use crate::sizes::host_class;
 
 /// The FPS when the config names none: the app's (60, `appVP8FPS`), which
 /// the gate gives both ends.
@@ -89,7 +91,7 @@ pub struct LinkHeld {
 
 /// The channel's settings from the client's: the room's channel (or its
 /// URL) for the binding token, the FPS and batch (the app's when unset),
-/// the phone's buffer profile; and the engine's codec.
+/// the windows of the machine it runs on; and the engine's codec.
 #[must_use]
 pub fn channel_config(cfg: &Config, carrier: Carrier) -> ChannelConfig {
     let fps = if cfg.vp8_fps == 0 {
@@ -106,7 +108,7 @@ pub fn channel_config(cfg: &Config, carrier: Carrier) -> ChannelConfig {
         channel_id: cfg.channel.clone(),
         room_url: cfg.url.clone(),
         options: Options::with_defaults(fps, batch),
-        constrained: true,
+        constrained: host_class() == HostClass::Constrained,
         carrier,
     }
 }
@@ -433,7 +435,7 @@ mod tests {
         assert_eq!(ch.channel_id, "c1");
         assert_eq!(ch.room_url, "tcp://127.0.0.1:9/r?ice=udp");
         assert_eq!(ch.options, Options::with_defaults(60, 64));
-        assert!(ch.constrained);
+        assert_eq!(ch.constrained, host_class() == HostClass::Constrained);
         assert_eq!(ch.carrier, Carrier::Vp8);
         assert_eq!(channel_config(&cfg, Carrier::Vp9).carrier, Carrier::Vp9);
         let tuned = Config::from_json(
@@ -496,7 +498,7 @@ mod tests {
                 return true;
             };
             let frame = match self.carrier {
-                Carrier::Vp8 => Some(sample),
+                Carrier::Vp8 | Carrier::Vp8Sparing => Some(sample),
                 Carrier::Vp9 => vp9::undress(sample),
             };
             let handler = locked(&peer.on_frame).clone();

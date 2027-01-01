@@ -9,6 +9,7 @@
 //!   "core": { "inbounds": [], "outbounds": [] },
 //!   "room": { },
 //!   "bind": { "interface": "eth0" },
+//!   "tunnel": { "interface": "tun0" },
 //!   "geodata_dir": "/path/to/lists"
 //! }
 //! ```
@@ -22,6 +23,8 @@
 //! - `bind`: the interface every socket but loopback's leaves by, when a
 //!   tunnel holds the default route. The escape of the system reads it and
 //!   may read more fields than `interface`.
+//! - `tunnel`: the system's tunnel that the core's `tun` inbound serves
+//!   (`tunnel.rs`).
 //! - `geodata_dir`: the one directory `ext:` and `geosite:` lists are read
 //!   from; without it, the core's own search (the working directory, then
 //!   the program's).
@@ -54,6 +57,9 @@ pub struct Session {
     /// The way out past a tunnel.
     #[serde(default)]
     pub bind: Option<Bind>,
+    /// The system's tunnel that the core serves.
+    #[serde(default)]
+    pub tunnel: Option<Tunnel>,
     /// The one directory lists are read from.
     #[serde(default)]
     pub geodata_dir: Option<PathBuf>,
@@ -70,6 +76,19 @@ pub struct Bind {
     pub more: Map<String, Value>,
 }
 
+/// The system's tunnel that the core's `tun` inbound serves.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tunnel {
+    /// The interface's name. It is made by whoever has the right to and left
+    /// to the user the engine runs as; it may come after the engine's start.
+    pub interface: String,
+    /// The Unix socket its maker hands it over at, on a system where nobody
+    /// takes an interface by its name: a Mac.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+}
+
 // The halves hold keys and passwords: a debug line says only which are there.
 impl fmt::Debug for Session {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -79,6 +98,7 @@ impl fmt::Debug for Session {
             .field("core", &self.core.is_some())
             .field("room", &self.room.is_some())
             .field("bind", &self.bind.as_ref().map(|bind| &bind.interface))
+            .field("tunnel", &self.tunnel)
             .field("geodata_dir", &self.geodata_dir)
             .finish()
     }
@@ -95,15 +115,22 @@ fn refused(message: impl Into<String>) -> Failure {
 /// or write it (Unix), or it is not a session of this protocol. The message
 /// never quotes the file.
 pub fn load(path: &Path) -> Result<Session, Failure> {
+    parse(&read(path)?)
+}
+
+/// The text of the file at `path`, which other users cannot read or write.
+///
+/// # Errors
+/// [`FailureCode::Session`], as [`load`].
+pub fn read(path: &Path) -> Result<String, Failure> {
     let metadata = std::fs::metadata(path)
         .map_err(|error| refused(format!("the session file cannot be read: {error}")))?;
     if !metadata.is_file() {
         return Err(refused("the session file is not a regular file"));
     }
     check_mode(&metadata)?;
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| refused(format!("the session file cannot be read: {error}")))?;
-    parse(&text)
+    std::fs::read_to_string(path)
+        .map_err(|error| refused(format!("the session file cannot be read: {error}")))
 }
 
 #[cfg(unix)]
@@ -158,6 +185,16 @@ pub fn parse(text: &str) -> Result<Session, Failure> {
             return Err(refused("the session's `bind.interface` is empty"));
         }
     }
+    if let Some(tunnel) = &session.tunnel {
+        if tunnel.interface.is_empty() {
+            return Err(refused("the session's `tunnel.interface` is empty"));
+        }
+        if session.core.is_none() {
+            return Err(refused(
+                "the session names a `tunnel` and has no `core` to serve it",
+            ));
+        }
+    }
     Ok(session)
 }
 
@@ -182,7 +219,7 @@ mod tests {
                 "geodata_dir":"/lists"}"#,
         )
         .unwrap();
-        assert!(both.core.is_some() && both.room.is_some());
+        assert!(both.core.is_some() && both.room.is_some() && both.tunnel.is_none());
         let bind = both.bind.unwrap();
         assert_eq!(bind.interface, "eth0");
         assert_eq!(bind.more["index"], 2);
@@ -200,6 +237,12 @@ mod tests {
         assert!(message(r#"{"version":1,"room":"r"}"#).contains("`room` must be a JSON object"));
         assert!(message(r#"{"version":1,"core":{},"bind":{"interface":""}}"#).contains("empty"));
         assert!(message(r#"{"version":1,"core":{},"bind":{}}"#).contains("interface"));
+        assert!(message(r#"{"version":1,"core":{},"tunnel":{"interface":""}}"#).contains("empty"));
+        assert!(message(r#"{"version":1,"core":{},"tunnel":{"mtu":1500}}"#).contains("mtu"));
+        assert!(
+            message(r#"{"version":1,"room":{},"tunnel":{"interface":"tun0"}}"#)
+                .contains("no `core`")
+        );
         assert!(message(r#"{"version":1,"core":{},"sesion":1}"#).contains("sesion"));
     }
 

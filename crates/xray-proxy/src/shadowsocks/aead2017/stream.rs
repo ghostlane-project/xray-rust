@@ -1,4 +1,5 @@
 use super::{Method, Records, MAX_PAYLOAD_LENGTH, MAX_WRITE_PAYLOAD, TAG_LENGTH};
+use crate::record_batch::{Next, OpenRecords, RecordBatch};
 use crate::shadowsocks::address;
 use rand::RngCore;
 use std::{
@@ -11,35 +12,38 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use xray_routing::{Network, Target};
 use zeroize::{Zeroize, Zeroizing};
 
-/// The most records one write seals: 4 records of 8192 bytes, 32 KiB. Eight
-/// (64 KiB) cut 4 more points of instructions from 8 uploading flows and
-/// cost three times the peak memory.
-const WRITE_BATCH_RECORDS: usize = 4;
 /// A whole record as this stream writes it: sealed length, payload and tag.
 const MAX_RECORD: usize = 2 + 2 * TAG_LENGTH + MAX_WRITE_PAYLOAD;
-/// The largest record a peer may send: a 0x3FFF payload.
-const MAX_WIRE_RECORD: usize = 2 + 2 * TAG_LENGTH + MAX_PAYLOAD_LENGTH;
-/// The most plaintext one read delivers. A read takes records straight into
-/// the caller's room only when that room holds what the record buffer hands
-/// back as unread plus one whole largest record, so a direct read always
-/// opens a record; otherwise the frame path reads, which also progresses.
-/// The bound exceeds the largest unread tail (one largest record's frame
-/// buffer, rounded) plus one largest record, so a bounded read can always
-/// take the direct path.
-const READ_BOUND: usize = 64 * 1024;
-const _: () =
-    assert!(READ_BOUND > (MAX_WIRE_RECORD + 2 + TAG_LENGTH).next_multiple_of(64) + MAX_WIRE_RECORD);
-
-thread_local! {
-    /// The batch room (32 KiB) a flush gave back on this thread, for the next
-    /// write that needs one: a stream that moves bulk holds a batch only
-    /// between its write and its flush, and the allocator is not asked for a
-    /// new one each time (freed blocks of this size stay in the footprint).
-    static SPARE_BATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
+/// The most records one write seals.
+const WRITE_BATCH_RECORDS: usize = crate::write_batch::MAX_BATCH / MAX_RECORD;
+/// A sealed length.
+const LENGTH_LEN: usize = 2 + TAG_LENGTH;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+impl OpenRecords for Records {
+    fn length_len(&self) -> usize {
+        LENGTH_LEN
+    }
+
+    fn open_length(&mut self, sealed: &mut [u8]) -> io::Result<Option<usize>> {
+        self.open(sealed)?;
+        match usize::from(u16::from_be_bytes([sealed[0], sealed[1]])) {
+            // Xray's reader ends the stream at an empty record and never
+            // reads past it (`common/crypto/auth.go`).
+            0 => Ok(None),
+            length if length > MAX_PAYLOAD_LENGTH => {
+                Err(invalid("Shadowsocks AEAD record exceeds 0x3FFF"))
+            }
+            length => Ok(Some(length + TAG_LENGTH)),
+        }
+    }
+
+    fn open_payload(&mut self, sealed: &mut [u8]) -> io::Result<usize> {
+        self.open(sealed)
+    }
 }
 
 /// One bounded client stream with no background tasks. As in Xray-core's
@@ -55,6 +59,7 @@ pub struct ClientStream<S> {
     pending: Zeroizing<Vec<u8>>,
     pending_pos: usize,
     body: crate::record_buffer::RecordBuffer,
+    batch: RecordBatch,
     plain_len: usize,
     plain_pos: usize,
     phase: Phase,
@@ -105,7 +110,8 @@ impl<S> ClientStream<S> {
             reader: None,
             pending,
             pending_pos: 0,
-            body: crate::record_buffer::RecordBuffer::new(method.cipher.key_len(), 2 + TAG_LENGTH),
+            body: crate::record_buffer::RecordBuffer::new(method.cipher.key_len(), LENGTH_LEN),
+            batch: RecordBatch::default(),
             plain_len: 0,
             plain_pos: 0,
             phase: Phase::Salt,
@@ -132,127 +138,30 @@ impl<S> ClientStream<S> {
         match self.phase {
             Phase::Salt => {
                 self.reader = Some(Records::new(&self.method, self.body.frame()));
-                self.require_body(2 + TAG_LENGTH, Phase::Length);
+                self.require_body(LENGTH_LEN, Phase::Length);
             }
             Phase::Length => {
-                self.reader.as_mut().unwrap().open(self.body.frame())?;
-                let length =
-                    u16::from_be_bytes(self.body.frame()[..2].try_into().unwrap()) as usize;
-                if length == 0 {
-                    // Xray's reader ends the stream at an empty record and
-                    // never reads past it (`common/crypto/auth.go`).
-                    self.body.frame().zeroize();
-                    self.eof = true;
-                    return Ok(());
+                let reader = self.reader.as_mut().unwrap();
+                match reader.open_length(self.body.frame())? {
+                    Some(sealed) => {
+                        self.batch.count(LENGTH_LEN + sealed);
+                        self.require_body(sealed, Phase::Payload);
+                    }
+                    None => {
+                        self.body.frame().zeroize();
+                        self.eof = true;
+                    }
                 }
-                if length > MAX_PAYLOAD_LENGTH {
-                    return Err(invalid("Shadowsocks AEAD record exceeds 0x3FFF"));
-                }
-                self.require_body(length + TAG_LENGTH, Phase::Payload);
             }
             Phase::Payload => {
-                self.plain_len = self.reader.as_mut().unwrap().open(self.body.frame())?;
+                let reader = self.reader.as_mut().unwrap();
+                self.plain_len = reader.open_payload(self.body.frame())?;
                 self.plain_pos = 0;
                 self.phase = Phase::Plain;
             }
             Phase::Plain => unreachable!(),
         }
         Ok(())
-    }
-}
-
-impl<S: AsyncRead + Unpin> ClientStream<S> {
-    /// Reads ciphertext into the caller's free room, after what the record
-    /// buffer held, and opens every whole record there in place, the
-    /// plaintext moved down to the end of what is filled. A trailing partial
-    /// record goes back to the record buffer; the rest of the room is erased.
-    /// No second buffer holds the batch.
-    fn read_direct(&mut self, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let room = out.initialize_unfilled();
-        let unread = self.body.take_unread();
-        let held = unread.len();
-        room[..held].copy_from_slice(unread);
-        let mut read = ReadBuf::new(&mut room[held..]);
-        // The carrier's outcome is kept apart: whole records the record
-        // buffer handed back come first in the stream, so they are opened
-        // and delivered before a carrier error or end is acted on.
-        let (pending, carrier) = match Pin::new(&mut self.inner).poll_read(cx, &mut read) {
-            Poll::Pending => (true, Ok(())),
-            Poll::Ready(result) => (false, result),
-        };
-        let end = held + read.filled().len();
-        let closed = !pending && carrier.is_ok() && end == held;
-        if closed && end == 0 {
-            self.eof = true;
-            return Poll::Ready(Ok(()));
-        }
-        let (mut pos, mut put, mut result) = (0, 0, Ok(()));
-        // The sealed payload the read ended before the end of, its length
-        // record already open. Its size does not tell that: one of a byte or
-        // two is no longer than a length record.
-        let mut payload = None;
-        let reader = self.reader.as_mut().unwrap();
-        while result.is_ok() && end - pos >= 2 + TAG_LENGTH {
-            let frame = &mut room[pos..pos + 2 + TAG_LENGTH];
-            if let Err(e) = reader.open(frame) {
-                result = Err(e);
-                break;
-            }
-            let length = u16::from_be_bytes([frame[0], frame[1]]) as usize;
-            if length == 0 {
-                // Xray's reader ends the stream here and never reads past it.
-                self.eof = true;
-                pos = end;
-                break;
-            }
-            if length > MAX_PAYLOAD_LENGTH {
-                result = Err(invalid("Shadowsocks AEAD record exceeds 0x3FFF"));
-                break;
-            }
-            pos += 2 + TAG_LENGTH;
-            if end - pos < length + TAG_LENGTH {
-                payload = Some(length + TAG_LENGTH);
-                break;
-            }
-            if let Err(e) = reader.open(&mut room[pos..pos + length + TAG_LENGTH]) {
-                result = Err(e);
-                break;
-            }
-            room.copy_within(pos..pos + length, put);
-            put += length;
-            pos += length + TAG_LENGTH;
-        }
-        // A record failure comes first in the stream and wins; then the
-        // carrier's error, the end (an error inside a record, clean at a
-        // record boundary, after which the carrier is not read again), or a
-        // partial record kept for the next read.
-        let partial = pos < end || payload.is_some();
-        if result.is_ok() && !self.eof {
-            result = match carrier {
-                Err(e) => Err(e),
-                Ok(()) if closed && partial => Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(()) if closed => {
-                    self.eof = true;
-                    Ok(())
-                }
-                Ok(()) => {
-                    if partial {
-                        let needed = payload.unwrap_or(2 + TAG_LENGTH);
-                        self.body.load(&room[pos..end], needed);
-                        if payload.is_some() {
-                            self.phase = Phase::Payload;
-                        }
-                    }
-                    Ok(())
-                }
-            };
-        }
-        crate::erase::erase(&mut room[put..end]);
-        out.advance(put);
-        if pending && put == 0 && result.is_ok() && !self.eof {
-            return Poll::Pending;
-        }
-        Poll::Ready(result)
     }
 }
 
@@ -287,27 +196,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientStream<S> {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if out.remaining() <= READ_BOUND {
-            return this.read_records(cx, out);
-        }
-        // One read fills at most READ_BOUND bytes of the caller's room and
-        // touches nothing past them, so a large relay buffer is not dirtied
-        // to its end by every read.
-        let mut part = ReadBuf::new(out.initialize_unfilled_to(READ_BOUND));
-        let polled = this.read_records(cx, &mut part);
-        let n = part.filled().len();
-        out.advance(n);
-        polled
-    }
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
-    fn read_records(
-        &mut self,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self;
         if this.failed {
             let error = this.deferred.take();
             return Poll::Ready(Err(
@@ -322,10 +210,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
         if let Poll::Ready(result) = this.drain(cx) {
             result?;
         }
-        // Every record already here is delivered while the caller has room;
-        // what stops the loop after some bytes were delivered (no more data,
-        // an error, the end) returns those bytes first. A failure is then
-        // reported by the next read.
+        // Every record already here is delivered while the caller has room,
+        // or whole ones by one read into it; what stops the loop after some
+        // bytes were delivered (no more data, an error, the end) returns
+        // those bytes first. A failure is then reported by the next read.
         let start = out.filled().len();
         let delivered = |out: &ReadBuf<'_>| out.filled().len() > start;
         let mut result = Ok(());
@@ -340,12 +228,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
                         return Poll::Ready(Ok(()));
                     }
                 }
-                this.require_body(2 + TAG_LENGTH, Phase::Length);
+                this.require_body(LENGTH_LEN, Phase::Length);
             }
-            let step = if matches!(this.phase, Phase::Length)
-                && out.remaining() >= this.body.unread_len() + MAX_WIRE_RECORD
-            {
-                this.read_direct(cx, out)
+            let share = match this.phase {
+                Phase::Length => this.batch.share(out.remaining(), this.body.unread_len()),
+                _ => None,
+            };
+            let before = out.filled().len();
+            let step = if let Some(share) = share {
+                let (next, step) = this.batch.poll_read(
+                    share,
+                    &mut this.inner,
+                    cx,
+                    out,
+                    &mut this.body,
+                    this.reader.as_mut().unwrap(),
+                );
+                match next {
+                    Next::Length => {}
+                    Next::Payload => this.phase = Phase::Payload,
+                    Next::End => this.eof = true,
+                }
+                step
             } else {
                 this.body
                     .poll_frame(&mut this.inner, cx)
@@ -362,7 +266,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientStream<S> {
             match step {
                 Poll::Pending if delivered(out) => break,
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(())) if this.eof || out.remaining() == 0 => break,
+                // A read into the room took as many whole records as fit: a
+                // piece of the next one would have to be copied.
+                Poll::Ready(Ok(())) if this.eof || out.filled().len() > before => break,
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => {
                     this.failed = true;
@@ -402,15 +308,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
         // record of one read to a single writev; each is the size it was.
         let n = input.len().min(WRITE_BATCH_RECORDS * MAX_WRITE_PAYLOAD);
         let records = n.div_ceil(MAX_WRITE_PAYLOAD);
-        let room = records * (2 + 2 * TAG_LENGTH) + n;
-        if room > this.pending.capacity() && records > 1 {
-            let spare = SPARE_BATCH
-                .try_with(std::cell::Cell::take)
-                .unwrap_or_default();
-            // Pending is empty here; either buffer held only ciphertext.
-            *this.pending = spare;
-        }
-        this.pending.reserve_exact(room);
+        crate::write_batch::reserve(&mut this.pending, records * (2 + 2 * TAG_LENGTH) + n);
         let result = input[..n].chunks(MAX_WRITE_PAYLOAD).try_for_each(|chunk| {
             let start = this.pending.len();
             this.pending
@@ -426,6 +324,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             this.failed = true;
             return Poll::Ready(Err(e));
         }
+        // What was sealed leaves now: a relay flushes a quiet writer 2 ms
+        // after its write, which every small request would wait. What the
+        // carrier does not take yet goes ahead of the next write.
+        if let Poll::Ready(Err(e)) = this.drain(cx) {
+            return Poll::Ready(Err(e));
+        }
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -434,13 +338,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(this.drain(cx))?;
-        if this.pending.capacity() > MAX_RECORD {
-            // A batch's room is not kept past the flush that sent it: a flow
-            // that went quiet holds no more than one record's, as before.
-            // Ciphertext only, so it is handed on without a wipe.
-            let batch = std::mem::take(&mut *this.pending);
-            let _ = SPARE_BATCH.try_with(|spare| spare.set(batch));
-        }
+        crate::write_batch::release(&mut this.pending);
         let result = ready!(Pin::new(&mut this.inner).poll_flush(cx));
         if result.is_err() {
             this.failed = true;
@@ -473,11 +371,15 @@ mod tests {
             let request = unhex(case["request"].as_str().unwrap());
             let salt = &request[..case["saltLength"].as_u64().unwrap() as usize];
             let mut stream =
-                ClientStream::with_salt(tokio::io::sink(), method(&case), &target(), salt).unwrap();
+                ClientStream::with_salt(Vec::new(), method(&case), &target(), salt).unwrap();
             assert_eq!(*stream.pending, request, "{}", case["method"]);
+            // The record is on the wire with its write: nobody flushes here.
             stream.write_all(b"after-header").await.unwrap();
-            assert_eq!(*stream.pending, unhex(case["nextRecord"].as_str().unwrap()));
-            stream.flush().await.unwrap();
+            assert_eq!(stream.inner[..request.len()], request);
+            assert_eq!(
+                stream.inner[request.len()..],
+                unhex(case["nextRecord"].as_str().unwrap())
+            );
             // Capture one 20000-byte write the way Xray's writer splits it.
             let (inner, mut peer) = tokio::io::duplex(1 << 16);
             let mut stream =
@@ -592,8 +494,8 @@ mod tests {
         let mut stream = ClientStream::new(tokio::io::sink(), method(case), &target()).unwrap();
         stream.flush().await.unwrap();
         stream.write_all(&[7; MAX_WRITE_PAYLOAD]).await.unwrap();
-        assert_eq!(stream.pending.len(), 2 + 2 * TAG_LENGTH + MAX_WRITE_PAYLOAD);
-        assert_eq!(stream.pending.len(), 8192);
+        assert_eq!(MAX_RECORD, 8192);
+        assert_eq!(stream.pending.capacity(), MAX_RECORD);
         let pointer = stream.pending.as_ptr();
         for size in [1, 1200, MAX_WRITE_PAYLOAD, 32] {
             stream.flush().await.unwrap();
@@ -608,6 +510,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_stream_holds_no_room() {
+        let case = &fixtures()[0];
+        let method = method(case);
+        let mut room = vec![0; 64 * 1024];
+        for size in [1, 4096] {
+            let (inner, mut peer) = tokio::io::duplex(1 << 16);
+            let mut stream = ClientStream::new(inner, method.clone(), &target()).unwrap();
+            stream.write_all(&vec![7; size]).await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(stream.pending.capacity(), 0);
+            let record = vec![9; size];
+            let wire = response(&method, &[&record, &record]);
+            peer.write_all(&wire).await.unwrap();
+            let mut received = 0;
+            while received < 2 * size {
+                received += stream.read(&mut room).await.unwrap();
+            }
+            let mut read = ReadBuf::new(&mut room);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut read)
+                .is_pending());
+            assert_eq!(stream.body.capacity(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn one_write_seals_a_batch_of_records_that_the_reader_decodes() {
         for case in fixtures() {
             let method = method(&case);
@@ -618,11 +547,11 @@ mod tests {
             // One call takes at most the batch, sealed into one buffer.
             let n = stream.write(&input).await.unwrap();
             assert_eq!(n, WRITE_BATCH_RECORDS * MAX_WRITE_PAYLOAD);
-            assert_eq!(stream.pending.len(), WRITE_BATCH_RECORDS * MAX_RECORD);
+            assert!(stream.pending.capacity() <= WRITE_BATCH_RECORDS * MAX_RECORD);
             stream.write_all(&input[n..]).await.unwrap();
             stream.flush().await.unwrap();
-            // A flushed flow keeps no more room than one record's.
-            assert!(stream.pending.capacity() <= MAX_RECORD);
+            // A flushed flow keeps no room.
+            assert_eq!(stream.pending.capacity(), 0);
             stream.shutdown().await.unwrap();
             drop(stream);
             // The request is a salt and records, the shape of a response:
@@ -655,19 +584,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_returns_every_buffered_record_up_to_its_room() {
+    async fn a_read_returns_every_buffered_record_it_has_room_for() {
         let method = method(&fixtures()[0]);
         let records: Vec<Vec<u8>> = (0..12u8).map(|i| vec![i; 3000 + i as usize]).collect();
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         let plain = records.concat();
         let wire = response(&method, &refs);
-        // A large room takes them all at once; a small one is filled exactly.
-        for room in [1 << 17, 20_000, 10_000, 5_000] {
+        // A large room takes them all at once, a small one as many whole ones
+        // as fit, going by the length of the first: each is a byte longer.
+        for (room, fit) in [(1 << 17, 12), (20_000, 5), (10_000, 2), (3_100, 1)] {
             let mut stream = buffered(&wire).await;
             let mut buf = vec![0; room];
             let mut out = Vec::new();
             let n = stream.read(&mut buf).await.unwrap();
-            assert_eq!(n, room.min(plain.len()), "room {room}");
+            assert!(
+                n <= room && n >= records[..fit].concat().len(),
+                "room {room}"
+            );
             out.extend_from_slice(&buf[..n]);
             stream.read_to_end(&mut out).await.unwrap();
             assert_eq!(out, plain, "room {room}");
@@ -723,29 +656,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_read_delivers_at_most_its_bound_and_nothing_is_lost() {
+    async fn one_read_leaves_the_end_of_a_large_room_alone_and_nothing_is_lost() {
+        // The first record comes through the record buffer, and what follows
+        // it by one read of the carrier.
+        const MOST: usize = 3_000 + 66 * 1024;
         let method = method(&fixtures()[0]);
-        let records: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 3000 + i as usize]).collect();
+        let records: Vec<Vec<u8>> = (0..80u8).map(|i| vec![i; 3000 + i as usize]).collect();
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
-        let plain = records.concat();
-        assert!(plain.len() > READ_BOUND);
         let mut stream = buffered(&response(&method, &refs)).await;
         let mut buf = vec![0xee; 1 << 17];
         let n = stream.read(&mut buf).await.unwrap();
-        assert!(n > 0 && n <= READ_BOUND, "{n}");
-        // Nothing past the bound was written, erased or zeroed.
-        assert!(buf[READ_BOUND..].iter().all(|&b| b == 0xee));
+        assert!(n > 60_000 && n <= MOST, "{n}");
+        assert!(buf[MOST..].iter().all(|&b| b == 0xee));
         let mut out = buf[..n].to_vec();
         loop {
             match stream.read(&mut buf).await.unwrap() {
                 0 => break,
                 n => {
-                    assert!(n <= READ_BOUND);
+                    assert!(n <= MOST);
                     out.extend_from_slice(&buf[..n]);
                 }
             }
         }
-        assert!(out == plain);
+        assert!(out == records.concat());
     }
 
     #[tokio::test]

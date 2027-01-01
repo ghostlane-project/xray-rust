@@ -1,5 +1,7 @@
 //! Bounded, demand-driven parallelism for owned VMess codec halves.
-use super::{copy_direction_with_counter, CopyActivity, RelayTimeouts};
+use super::pieces::KeepPieces;
+use super::shared::Delivered;
+use super::{copy_direction_with_counter, to_the_end, CopyActivity, RelayTimeouts};
 use crate::connection::ConnectionTraffic;
 use std::{io, time::Duration};
 #[cfg(test)]
@@ -135,7 +137,7 @@ pub(crate) async fn copy_split_with_idle_timeout<R, W>(
 ) -> io::Result<(u64, u64)>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + KeepPieces + Unpin + Send + 'static,
 {
     let (mut a_read, mut a_write) = inbound;
     let (mut b_read, mut b_write) = outbound;
@@ -157,9 +159,10 @@ where
         copy_direction_with_counter(
             &mut a_read,
             &mut b_write,
-            up_reporter,
+            &mut Delivered::new(&up_traffic.uplink_bytes, up_reporter)
+                .beside(&up_traffic.downlink_bytes),
             buffer_size,
-            Some(&up_traffic.uplink_bytes),
+            to_the_end,
         )
         .await
     }));
@@ -167,9 +170,10 @@ where
         copy_direction_with_counter(
             &mut b_read,
             &mut a_write,
-            down_reporter,
+            &mut Delivered::new(&traffic.downlink_bytes, down_reporter)
+                .beside(&traffic.uplink_bytes),
             buffer_size,
-            Some(&traffic.downlink_bytes),
+            to_the_end,
         )
         .await
     });

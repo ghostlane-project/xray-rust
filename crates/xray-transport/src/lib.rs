@@ -39,6 +39,7 @@ mod network_change;
 pub mod realm;
 pub mod relay;
 pub mod sudoku;
+pub mod tuic;
 pub mod xdns;
 pub mod xdrive;
 pub mod xicmp;
@@ -52,6 +53,7 @@ pub mod httpupgrade_key_fallback;
 mod penetrating_tls;
 pub mod process_owner;
 mod quic_congestion;
+mod quic_pieces;
 mod quic_receive_batch;
 pub mod reality;
 pub mod reality_connector;
@@ -60,10 +62,13 @@ pub mod reality_runtime;
 mod reality_rustls;
 mod reality_spider;
 mod route_probe;
+#[cfg(target_os = "linux")]
+mod server_socket;
 mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+mod tls_receive;
 #[cfg(test)]
 mod tls_send;
 mod tls_stream;
@@ -101,6 +106,8 @@ pub use reality_runtime::{
 pub use reality_rustls::extract_server_hello_for_fuzzing;
 pub use reality_rustls::RustlsRealityTlsSessionProvider;
 pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
+#[cfg(target_os = "linux")]
+pub use server_socket::BulkReads;
 #[cfg(windows)]
 pub use socket_options::windows as windows_interface;
 pub use socket_options::{
@@ -256,7 +263,7 @@ pub enum TransportError {
 }
 
 #[cfg(target_os = "linux")]
-pub use xray_proxy::vless::RawRead;
+pub use xray_proxy::vless::{RawRead, RawWrite};
 
 pub type ParallelRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type ParallelWrite = Box<dyn AsyncWrite + Send + Unpin>;
@@ -276,6 +283,36 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
     /// into Vision direct mode, so any record-boundary read alignment kept
     /// for a lossless direct-mode unwrap can be dropped. Default: no-op.
     fn release_record_alignment(&mut self) {}
+
+    /// The longest write of at most `most` bytes that this stream sends in
+    /// whole records, and its socket in whole segments: what a relay with more
+    /// than that at hand writes at a time. A socket answers less than `most`,
+    /// and so does a stream with a framing of its own. One byte more, and a
+    /// packet or a record of a few bytes follows each of the relay's writes,
+    /// which the server acknowledges, reads, and hands on, by itself.
+    fn whole_write(&self, most: usize) -> usize {
+        most
+    }
+
+    /// [`poll_write`](AsyncWrite::poll_write) of `buffer[..len]` for a writer
+    /// that has no more use for it: a stream that encrypts does it where the
+    /// bytes are, and copies nothing. So many of them as were written, the
+    /// answer, may be anything from then on; the others and what is behind
+    /// them are as they were. TLS needs a byte behind the data for a moment,
+    /// and copies the last record of a buffer that has none.
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write(cx, &buffer[..len])
+    }
+
+    /// Says that the server writes a few kilobytes at a time, as one behind a
+    /// WebSocket does, whatever it has. A stream passes it on to the socket
+    /// that it reads.
+    fn expect_small_pieces(&mut self) {}
 
     /// The application protocol that this stream's own TLS handshake
     /// negotiated (ALPN). Only the raw transport's TLS reports one, the
@@ -313,6 +350,21 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
         RawRead::Never
     }
 
+    /// Whether what `poll_write` is given from now on reaches a TCP socket
+    /// unchanged, so that a relay may move it there in the kernel instead.
+    /// Only a stream that writes a bare socket, or one that has become such a
+    /// stream for good, answers anything but [`RawWrite::Never`].
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> RawWrite<'_> {
+        RawWrite::Never
+    }
+
+    /// [`raw_write`](Self::raw_write) for what `poll_write_direct` is given.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> RawWrite<'_> {
+        RawWrite::Never
+    }
+
     fn poll_write_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -329,6 +381,10 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
 }
 
 impl TransportStream for TcpStream {
+    fn whole_write(&self, most: usize) -> usize {
+        socket_options::whole_segments(self, most)
+    }
+
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {
         let (read, write) = (*self).into_split();
         (Box::new(read), Box::new(write))
@@ -342,6 +398,16 @@ impl TransportStream for TcpStream {
     #[cfg(target_os = "linux")]
     fn raw_read_direct(&mut self) -> RawRead<'_> {
         RawRead::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> RawWrite<'_> {
+        RawWrite::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> RawWrite<'_> {
+        RawWrite::Socket(self)
     }
 
     fn poll_read_direct(
@@ -657,7 +723,7 @@ impl TransportConnector for TcpConnector {
         }
 
         let stream = connect_tcp_target(target, self.socket_protector.as_deref()).await?;
-        Ok(Box::new(stream))
+        Ok(Box::new(server_socket(stream)))
     }
 }
 
@@ -722,6 +788,19 @@ pub async fn connect_tcp_stream(
     // Vision blocks, TLS records); Nagle would delay them behind ACKs.
     stream.set_nodelay(true).map_err(TransportError::Tcp)?;
     Ok(stream)
+}
+
+/// What a connection to a server reads and writes: its socket, on Linux with
+/// fewer wake-ups while the server sends a lot.
+#[cfg(target_os = "linux")]
+pub(crate) fn server_socket(stream: TcpStream) -> server_socket::ServerSocket {
+    stream.into()
+}
+
+/// What a connection to a server reads and writes: its socket.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn server_socket(stream: TcpStream) -> TcpStream {
+    stream
 }
 
 /// Opens a protected Multipath TCP socket to `addr`.

@@ -31,6 +31,7 @@ use crate::wire::{
     binding_token, datagram_frame, epoch_header, format_peer_id, parse_epoch_header, parse_peer_id,
     random_epoch, split_datagram_batch_bounded, split_datagram_payload, split_kcp_payload,
     EpochHeader, TooLarge, CONTROL_EPOCH_FLAG, EPOCH_HDR_LEN, MAX_INBOUND_FRAME, MAX_PAYLOAD_SIZE,
+    VP8_INTERFRAME,
 };
 use crate::writer::{SampleSink, Tick, Writer, DATAGRAM_QUEUE};
 
@@ -57,6 +58,9 @@ pub const KCP_CONSTRAINED_WND: i32 = 1024;
 /// in front of a phone's line of 5 Mbit/s. 512 are what it was named then,
 /// 400 ms of the 1290 packets a second it writes.
 pub const KCP_OLD_PEER_RCV_WND: i32 = 512;
+/// How much longer a round trip gets inside a sparing relay under load, ns
+/// (`relayDelay`, Telemost's engine): no queue of ours.
+pub const RELAY_DELAY: i64 = 600_000_000;
 
 /// `vp8channel.Options` after `withDefaults`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,12 @@ pub enum Carrier {
     /// MTS Link: re-headed as a VP9 keyframe ([`crate::vp9`]); the relay's
     /// keyframe requests are answered.
     Vp9,
+    /// VP8 through a relay that goes by what a frame says it is and takes
+    /// few keyframes (Telemost's). A frame says it is one at the start,
+    /// after a reconnect, when the relay asks, and in each beat of a client
+    /// nobody has answered yet. The relay's own delay under load
+    /// ([`RELAY_DELAY`]) is not taken for a queue.
+    Vp8Sparing,
 }
 
 /// What the channel is built from.
@@ -259,9 +269,15 @@ impl Channel {
             control: Plane::new(CONTROL_OUTBOUND_QUEUE, false, kcp, now),
             datagram: VecDeque::new(),
             on_datagram: None,
-            writer: Writer::new(fi),
+            writer: {
+                let mut writer = Writer::new(fi);
+                if cfg.carrier == Carrier::Vp8Sparing {
+                    writer.data.set_line_slack(RELAY_DELAY);
+                }
+                writer
+            },
             params: LaneParams::new(fi, cfg.options.batch_size, send_window),
-            keyframe_wanted: false,
+            keyframe_wanted: cfg.carrier == Carrier::Vp8Sparing,
             carrier: cfg.carrier,
             dress_buf: Vec::new(),
             closed: false,
@@ -308,13 +324,23 @@ impl Channel {
     /// `epochHeader`: the data epoch, broadcast.
     #[must_use]
     pub fn epoch_header(&self) -> EpochHeader {
-        epoch_header(self.token, self.local_epoch, 0)
+        self.header(self.local_epoch, 0)
     }
 
     /// `controlEpochHeader`.
     #[must_use]
     pub fn control_epoch_header(&self) -> EpochHeader {
-        epoch_header(self.token, self.control_epoch(), 0)
+        self.header(self.control_epoch(), 0)
+    }
+
+    /// The header of a frame, which says it is no keyframe where the relay
+    /// goes by that. The CRC covers none of the VP8 bytes.
+    fn header(&self, src: u32, dst: u32) -> EpochHeader {
+        let mut hdr = epoch_header(self.token, src, dst);
+        if self.carrier == Carrier::Vp8Sparing {
+            hdr[0] |= VP8_INTERFRAME;
+        }
+        hdr
     }
 
     /// `Connect` past the provider: both planes up (once).
@@ -367,8 +393,7 @@ impl Channel {
         if epoch == 0 || epoch & CONTROL_EPOCH_FLAG != 0 {
             return Err(ConfirmError::NotData(epoch));
         }
-        self.data
-            .set_header(epoch_header(self.token, self.local_epoch, epoch));
+        self.data.set_header(self.header(self.local_epoch, epoch));
         self.peer_epoch = epoch;
         self.last_peer_frame = Some(now);
         self.peer_restarting = false;
@@ -397,7 +422,15 @@ impl Channel {
     /// `requestKeyframe`: a relay asked; only a carrier whose relay asks
     /// this way answers.
     pub fn request_keyframe(&mut self) {
-        if self.carrier == Carrier::Vp9 {
+        if matches!(self.carrier, Carrier::Vp9 | Carrier::Vp8Sparing) {
+            self.keyframe_wanted = true;
+        }
+    }
+
+    /// `startWithKeyframe`: the track of a new connection begins like the
+    /// first one.
+    pub fn start_with_keyframe(&mut self) {
+        if self.carrier == Carrier::Vp8Sparing {
             self.keyframe_wanted = true;
         }
     }
@@ -439,7 +472,7 @@ impl Channel {
         if self.closed {
             return Err(DatagramError::Closed);
         }
-        let hdr = epoch_header(self.token, self.local_epoch, self.peer_epoch);
+        let hdr = self.header(self.local_epoch, self.peer_epoch);
         let frame = datagram_frame(&hdr, data).map_err(|TooLarge| DatagramError::TooLarge)?;
         if self.datagram.len() >= DATAGRAM_QUEUE {
             return Err(DatagramError::QueueFull);
@@ -537,6 +570,8 @@ impl Channel {
             params: &self.params,
             keepalive,
             keyframe_wanted: &mut self.keyframe_wanted,
+            sparing: carrier == Carrier::Vp8Sparing,
+            peer_confirmed: self.peer_confirmed,
             sink: &mut sink,
             now: ns,
         };
@@ -743,11 +778,120 @@ struct Dress<'a> {
 impl SampleSink for Dress<'_> {
     fn write(&mut self, sample: &[u8], keyframe: bool) -> bool {
         match self.carrier {
-            Carrier::Vp8 => (self.out)(sample),
+            Carrier::Vp8 | Carrier::Vp8Sparing => (self.out)(sample),
             Carrier::Vp9 => {
                 vp9::dress(self.buf, sample, keyframe);
                 (self.out)(self.buf)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TICK: Duration = Duration::from_nanos(16_666_667);
+
+    struct Rig {
+        channel: Channel,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new(carrier: Carrier) -> Self {
+            let now = Instant::now();
+            let cfg = Config {
+                channel_id: String::new(),
+                room_url: "room".into(),
+                options: Options::with_defaults(60, 64),
+                constrained: true,
+                carrier,
+            };
+            let mut channel = Channel::with_epoch(&cfg, now, 9);
+            channel.connect(now);
+            Self { channel, now }
+        }
+
+        /// `ticks` ticks with a datagram queued on each: the ticks' frames,
+        /// and where among them the ones that say they are keyframes are.
+        fn frames(&mut self, ticks: usize) -> (Vec<Vec<u8>>, Vec<usize>) {
+            let mut written = Vec::new();
+            for _ in 0..ticks {
+                self.now += TICK;
+                self.channel.send_datagram(b"data").unwrap();
+                self.channel.tick(self.now, &mut |s| {
+                    written.push(s.to_vec());
+                    true
+                });
+            }
+            let at = written
+                .iter()
+                .enumerate()
+                .filter(|(_, f): &(usize, &Vec<u8>)| f[0] & VP8_INTERFRAME == 0)
+                .map(|(i, _)| i)
+                .collect();
+            (written, at)
+        }
+
+        fn confirm(&mut self) {
+            self.channel
+                .confirm_peer(&format_peer_id(2), self.now)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn few_frames_say_they_are_keyframes() {
+        let mut r = Rig::new(Carrier::Vp8Sparing);
+        r.confirm();
+        let (frames, at) = r.frames(1200);
+        assert_eq!(at, [0], "the first frame alone");
+        assert!(frames.len() >= 1200 + 10, "the beat goes on");
+        for f in &frames {
+            let h = parse_epoch_header(f).expect("read as it was");
+            assert_eq!(h.token, r.channel.token());
+        }
+        r.channel.request_keyframe();
+        let (_, at) = r.frames(60);
+        assert!(at.len() == 1 && at[0] <= 6, "after a request: {at:?}");
+        r.channel.start_with_keyframe();
+        let (_, at) = r.frames(60);
+        assert!(at.len() == 1 && at[0] <= 6, "after a reconnect: {at:?}");
+    }
+
+    #[test]
+    fn a_client_nobody_answers_goes_on_with_keyframes() {
+        let mut r = Rig::new(Carrier::Vp8Sparing);
+        let beats = |r: &mut Rig| {
+            // Idle: the beats among the keepalives are what is left of them.
+            let mut keyframes = 0;
+            for _ in 0..600 {
+                r.now += TICK;
+                r.channel.tick(r.now, &mut |s| {
+                    keyframes += usize::from(s[0] & VP8_INTERFRAME == 0);
+                    true
+                });
+            }
+            keyframes
+        };
+        assert_eq!(
+            beats(&mut r),
+            5,
+            "one at the start and one every two seconds"
+        );
+        r.confirm();
+        assert_eq!(beats(&mut r), 0);
+    }
+
+    #[test]
+    fn every_other_relay_is_sent_keyframes_alone() {
+        let mut r = Rig::new(Carrier::Vp8);
+        r.confirm();
+        let (frames, at) = r.frames(600);
+        assert_eq!(at.len(), frames.len());
+        r.channel.request_keyframe();
+        r.channel.start_with_keyframe();
+        assert!(!r.channel.keyframe_wanted);
     }
 }

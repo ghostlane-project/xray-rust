@@ -28,6 +28,7 @@ flowchart LR
 | `xray-utls` | uTLS fingerprint names and normalization, shared by plain TLS and REALITY |
 | `xray-transport` | DNS, socket protection, TCP, TLS, REALITY handshake, and shaped ClientHello support |
 | `xray-tun` | Bounded packet queues, counters, and diagnostic events |
+| `ghostlane-tunnel` | The packets of a system's tunnel turned into connections and datagrams: a small TCP, fragments, ICMP |
 | `xray-runtime` | Cooperative shutdown primitive |
 | `xray-core-rs` | Lifecycle, listeners, routing, outbound selection, policy, TUN TCP/UDP/ICMP runtime |
 | `xray-ffi` | Stable C ABI and embedded Tokio runtime |
@@ -135,6 +136,15 @@ platform TUN file descriptor. `xray-core-rs` drives the userspace TCP/UDP path,
 applies sniffing and routing, and emits response packets through bounded
 `xray-tun` queues. Android uses raw-IP fd framing; Darwin's optional direct path
 uses the four-byte utun address-family header.
+
+A host may serve its tunnels through `ghostlane-tunnel` instead: it makes a
+`Tunnel` over the interface and sends it to the channel that
+`Core::serve_tunnels` gave it before the start. What comes through is relayed
+like what comes to a proxy's port (`socks/tunnel.rs`), without `TunEndpoint`
+and its queues; a host that set a flow admission is asked here too. The bytes
+of a download are written into the interface out of the buffer they were read
+into (`policy/tunnel.rs`). `ghostlane-engine` serves the desktops' interfaces
+so, and `xray_core_serve_tunnel` the phones'.
 
 The packet-pump and fd-backed modes are alternatives for the same `TunEndpoint`.
 Android defaults to fd-backed operation. The Apple provider uses a discovered
@@ -247,9 +257,13 @@ keywords one Aho-Corasick automaton, and regexes a `Vec<Regex>` matched with
 whole set). A geosite category joins a rule's set as the cached, shared
 `DomainPatternSet` rather than as copies of its names, and a GeoIP category
 that is the only entry of its group keeps the cached ranges.
+A `.dat` file is indexed by the code each entry begins with, where Xray-core
+looks for it too, and the rest of an entry is passed over unread.
 Geodata entries are read in place from the entry body
 (`xray-config`'s `geodata_wire`), without a `String` per domain; a body that
 is not plain protobuf, such as one with groups, is decoded by prost as before.
+A long entry is walked twice, once to check and count and once to compile, and
+a walk looks at each record once.
 Static `dns.hosts` compile into `xray_routing::DomainHostIndex`, a hash map of
 DNS-normalized `full:` names that wins over the remaining matchers scanned in
 config order; the core converts it once and shares it with every configured

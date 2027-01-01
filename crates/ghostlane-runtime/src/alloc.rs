@@ -52,6 +52,25 @@ type Under = std::alloc::System;
 )))]
 const UNDER: Under = std::alloc::System;
 
+/// A block of zeroes from the allocator underneath.
+#[cfg(not(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+    // SAFETY: the caller's contract, passed on.
+    unsafe { UNDER.alloc_zeroed(layout) }
+}
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use large_zeroes::alloc_zeroed;
+
 /// The counting allocator over the system allocator, or over mimalloc on the
 /// static Linux engine.
 #[derive(Debug, Default, Clone, Copy)]
@@ -85,7 +104,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let p = unsafe { UNDER.alloc_zeroed(layout) };
+        let p = unsafe { alloc_zeroed(layout) };
         if !p.is_null() {
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             grew(layout.size());
@@ -170,6 +189,132 @@ mod arena_commit {
             from_environment || value == 0,
             "arena_eager_commit is {value}"
         );
+    }
+}
+
+/// Large blocks of zeroes that take no memory until they are written to.
+///
+/// mimalloc zeroes a block whose pages have been in use before by writing to
+/// all of it. A QUIC endpoint receives into 3 MiB, of which datagrams ever
+/// reach a tenth: whether the rest was the process's memory from the start
+/// was up to which pages the endpoint got. So the pages of such a block are
+/// given back to the kernel, which has a page of zeroes for each when it is
+/// first touched.
+#[cfg(all(
+    feature = "mimalloc",
+    target_os = "linux",
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod large_zeroes {
+    use super::{Layout, UNDER};
+    use std::alloc::GlobalAlloc;
+
+    /// The smallest such block. A smaller one is written to in full soon
+    /// enough, and costs less to zero than the call.
+    const LARGE: usize = 256 * 1024;
+
+    pub(super) unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+        if layout.size() < LARGE {
+            // SAFETY: the caller's contract, passed on.
+            return unsafe { UNDER.alloc_zeroed(layout) };
+        }
+        // SAFETY: the caller's contract, passed on.
+        let block = unsafe { UNDER.alloc(layout) };
+        if !block.is_null() {
+            // SAFETY: the block is this long and nobody else's.
+            unsafe { zero(block, layout.size()) };
+        }
+        block
+    }
+
+    /// Makes `size` bytes at `block` zero, its whole pages without a write.
+    unsafe fn zero(block: *mut u8, size: usize) {
+        // SAFETY: it reads a constant of the system.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let before = block.align_offset(page).min(size);
+        let pages = (size - before) / page * page;
+        // SAFETY: whole pages of the block, private to the process and with
+        // nothing in them that is of use to anyone.
+        let given_back = pages > 0
+            && unsafe {
+                let first = block.add(before);
+                libc::madvise(first.cast(), pages, libc::MADV_DONTNEED) == 0
+            };
+        let (before, after) = if given_back {
+            (before, before + pages)
+        } else {
+            (size, size)
+        };
+        // SAFETY: both ranges are within the block.
+        unsafe {
+            block.write_bytes(0, before);
+            block.add(after).write_bytes(0, size - after);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{alloc_zeroed, Layout, LARGE, UNDER};
+        use std::alloc::GlobalAlloc;
+
+        /// How many of the block's whole pages the process holds.
+        fn pages_held(block: *mut u8, size: usize) -> usize {
+            // SAFETY: it reads a constant of the system.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let before = block.align_offset(page);
+            let mut held = vec![0u8; (size - before) / page];
+            // SAFETY: whole pages of a block that is allocated, and a byte
+            // for each.
+            let told = unsafe {
+                let first = block.add(before);
+                libc::mincore(first.cast(), held.len() * page, held.as_mut_ptr())
+            };
+            assert_eq!(told, 0);
+            held.iter().filter(|page| **page & 1 != 0).count()
+        }
+
+        #[test]
+        fn a_large_block_of_zeroes_is_no_memory_until_it_is_written_to() {
+            let layout = Layout::from_size_align(8 * LARGE + 100, 16).unwrap();
+            for _ in 0..4 {
+                // SAFETY: each block is used within its layout and freed once.
+                unsafe {
+                    // Its pages are used and free when the next one comes.
+                    let used = UNDER.alloc(layout);
+                    used.write_bytes(7, layout.size());
+                    UNDER.dealloc(used, layout);
+
+                    let block = alloc_zeroed(layout);
+                    assert!(pages_held(block, layout.size()) <= 1);
+                    let bytes = std::slice::from_raw_parts(block, layout.size());
+                    assert!(bytes.iter().all(|byte| *byte == 0));
+                    block.write_bytes(1, layout.size());
+                    UNDER.dealloc(block, layout);
+                }
+            }
+        }
+
+        #[test]
+        fn blocks_of_any_size_and_alignment_are_zero() {
+            for size in [1, 100, LARGE - 1, LARGE, LARGE + 1, 3 * LARGE + 5000] {
+                for align in [1, 64, 4096, 65536] {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    // SAFETY: each block is used within its layout and freed
+                    // once.
+                    unsafe {
+                        let used = UNDER.alloc(layout);
+                        used.write_bytes(7, size);
+                        UNDER.dealloc(used, layout);
+                        let block = alloc_zeroed(layout);
+                        assert_eq!(block.align_offset(align), 0);
+                        let bytes = std::slice::from_raw_parts(block, size);
+                        assert!(bytes.iter().all(|byte| *byte == 0), "{layout:?}");
+                        UNDER.dealloc(block, layout);
+                    }
+                }
+            }
+        }
     }
 }
 

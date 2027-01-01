@@ -1,0 +1,10 @@
+{
+  "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": 1080, "settings": {"auth": "noauth", "udp": true}}],
+  "outbounds": [{
+    "tag": "proxy",
+    "protocol": "anytls",
+    "settings": {"address": "server.example", "port": 443, "password": "synthetic-example-password",
+      "idleSessionCheckInterval": 30, "idleSessionTimeout": 30, "minIdleSession": 0},
+    "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "server.example", "fingerprint": "chrome"}}
+  }]
+}

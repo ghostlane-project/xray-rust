@@ -1332,6 +1332,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-aead"
+version = "0.12.0"
+dependencies = [
+ "aes-gcm",
+ "aws-lc-rs",
+ "chacha20poly1305 0.11.0",
+ "ring",
+ "zeroize",
+]
+
+[[package]]
 name = "ghostlane-atomic64"
 version = "0.12.0"
 dependencies = [
@@ -1354,6 +1365,7 @@ name = "ghostlane-engine"
 version = "0.12.0"
 dependencies = [
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "olc-ffi",
@@ -1372,8 +1384,20 @@ name = "ghostlane-runtime"
 version = "0.12.0"
 dependencies = [
  "ghostlane-atomic64",
+ "libc",
  "mimalloc",
  "tokio",
+]
+
+[[package]]
+name = "ghostlane-tunnel"
+version = "0.12.0"
+dependencies = [
+ "bytes",
+ "ghostlane-atomic64",
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2123,6 +2147,7 @@ dependencies = [
  "olc-rtc",
  "olc-salutejazz",
  "olc-smux",
+ "olc-telemost",
  "olc-vkcalls",
  "olc-vp8channel",
  "olc-wire",
@@ -2312,7 +2337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.11.3",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "xray-h2",
@@ -2380,6 +2405,25 @@ name = "olc-smux"
 version = "0.1.0"
 dependencies = [
  "tokio",
+]
+
+[[package]]
+name = "olc-telemost"
+version = "0.12.0"
+dependencies = [
+ "base64 0.23.1",
+ "olc-net",
+ "olc-rtc",
+ "olc-vp8channel",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3129,7 +3173,7 @@ dependencies = [
 [[package]]
 name = "shaped-rustls"
 version = "0.23.4600"
-source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=27bc31283d5d7c5b6602ed6a3806cddda26322b3#27bc31283d5d7c5b6602ed6a3806cddda26322b3"
+source = "git+https://github.com/ghostlane-project/shaped-rustls?rev=2b67e9c870ed9c4a6225dac7d430c4fb9cd5b1f6#2b67e9c870ed9c4a6225dac7d430c4fb9cd5b1f6"
 dependencies = [
  "aws-lc-rs",
  "brotli",
@@ -4471,6 +4515,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghostlane-atomic64",
+ "ghostlane-tunnel",
  "hkdf",
  "http",
  "libc",
@@ -4506,6 +4551,7 @@ version = "0.12.0"
 dependencies = [
  "bytes",
  "ghostlane-runtime",
+ "ghostlane-tunnel",
  "libc",
  "olc-dion",
  "serde_json",
@@ -4520,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "xray-gotatun"
-version = "0.9.101"
+version = "0.9.102"
 dependencies = [
  "aead 0.5.2",
  "base64 0.22.1",
@@ -4560,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "xray-h2"
-version = "0.4.2001"
+version = "0.4.2002"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4612,6 +4658,7 @@ dependencies = [
  "chacha20 0.10.2",
  "chacha20poly1305 0.11.0",
  "crc32fast",
+ "ghostlane-aead",
  "idna",
  "md-5 0.11.0",
  "prost",
@@ -4628,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "xray-quinn"
-version = "0.11.1200"
+version = "0.11.1201"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4725,6 +4772,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "ghash",
+ "ghostlane-aead",
  "ghostlane-atomic64",
  "ghostlane-runtime",
  "hkdf",
@@ -4787,6 +4835,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "ctr",
+ "ghostlane-aead",
  "rand 0.8.8",
  "serde_json",
  "thiserror 2.0.21",
@@ -4800,7 +4849,10 @@ name = "xray-wireguard"
 version = "0.12.0"
 dependencies = [
  "base64 0.23.1",
+ "blake2 0.11.0",
  "bytes",
+ "chacha20 0.10.2",
+ "chacha20poly1305 0.11.0",
  "ghostlane-atomic64",
  "libc",
  "rand 0.8.8",

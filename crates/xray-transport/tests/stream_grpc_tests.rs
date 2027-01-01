@@ -137,17 +137,15 @@ mod stream_grpc_framing_write_tests {
     /// `MaxRecvMsgSize`) and what `HunkDecoder` holds one to.
     const RECEIVE_LIMIT: usize = 4 * 1024 * 1024;
 
-    /// The clamp `GrpcStream::poll_write` holds a write to, pinned from both
-    /// sides so the `- 5` in its definition cannot drift: at the limit the
-    /// encoded body is exactly the receive cap, and one byte more is one byte
-    /// over it.
+    /// The most a peer accepts, pinned from both sides so the `- 5` in its
+    /// definition cannot drift: at the limit the encoded body is exactly the
+    /// receive cap, and one byte more is one byte over it.
     ///
     /// The `+ 1` case is deliberately still encoded rather than refused.
     /// `MAX_HUNK_PAYLOAD_LEN` is what a *peer* accepts, not what the framing
-    /// can express — gRPC's own ceiling is the `u32` length prefix, three
-    /// orders of magnitude further out — so keeping the clamp in the one place
-    /// that has a caller to report a short write to is what makes it a clamp
-    /// rather than a second failure mode.
+    /// can express: gRPC's own ceiling is the `u32` length prefix, three
+    /// orders of magnitude further out. What cuts a write is the one place
+    /// that has a caller to report a short write to.
     #[test]
     fn the_largest_hunk_payload_exactly_fills_the_receive_limit() {
         let at_the_limit = encode_hunk(&vec![0x41; MAX_HUNK_PAYLOAD_LEN]);
@@ -257,9 +255,11 @@ mod stream_grpc_framing_write_tests {
 }
 
 mod stream_grpc_framing_read_tests {
+    use bytes::Bytes;
+
     use xray_transport::stream::grpc_test_only::{encode_hunk, HunkDecoder, HunkMode};
 
-    fn drain(decoder: &mut HunkDecoder) -> Vec<Vec<u8>> {
+    fn drain(decoder: &mut HunkDecoder) -> Vec<Bytes> {
         let mut out = Vec::new();
         while let Some(payload) = decoder.next_payload().expect("well-formed stream") {
             out.push(payload);
@@ -697,10 +697,10 @@ mod stream_grpc_h2_tests {
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::Instant;
     use xray_transport::stream::grpc_test_only::{
-        encode_hunk, open_grpc_h2_stream, GrpcStream, MAX_HUNK_PAYLOAD_LEN,
+        encode_hunk, open_grpc_h2_stream, GrpcStream, HunkDecoder, HunkMode,
     };
     use xray_transport::stream::GrpcConfig;
-    use xray_transport::BoxedTransportStream;
+    use xray_transport::{BoxedTransportStream, TransportStream};
 
     /// `grpcSettings.authority` when it is set; the tests never exercise the
     /// fallbacks (`Xray-core/transport/internet/grpc/dial.go:159-167`), which
@@ -1665,62 +1665,74 @@ mod stream_grpc_h2_tests {
         );
     }
 
-    /// A write bigger than one `Hunk` may carry is a short write, not a panic
-    /// and not a message the peer would refuse.
-    ///
-    /// `AsyncWrite` allows a short write and `write_all` loops on one, so the
-    /// caller loses nothing and nothing has to thread a `Result` back through
-    /// the framing. The alternative the write path had was to encode it anyway,
-    /// which puts a message on the wire past the 4 MiB a stock grpc-go peer
-    /// receives (`grpc@v1.81.0/server.go:60,191`) — and past what our own
-    /// `HunkDecoder` accepts, which is why the echo below fails outright
-    /// without the clamp rather than merely returning the wrong count.
-    ///
-    /// Unreachable from this crate's relay, whose buffer is capped at 1 MiB
-    /// (`crates/xray-core-rs/src/policy.rs:15`). But `poll_write` is public
-    /// surface, and how big a caller's buffer is must not be a question of
-    /// whether a proxy stays up.
+    /// A long write goes out in messages of 16 KiB with the head of the DATA
+    /// frame each fits: a peer that opened one TLS record has one message, in
+    /// one piece. A write takes no more than that, so what waits here for the
+    /// window is one message and not all the caller has.
     #[tokio::test]
-    async fn a_write_past_the_hunk_limit_is_short_and_the_rest_follows() {
-        let payload = vec![0x7e; MAX_HUNK_PAYLOAD_LEN + 1];
-
+    async fn a_long_write_is_messages_of_one_frame_each() {
+        const MESSAGE: usize = 16 * 1024 - 9;
+        const PAYLOAD: usize = MESSAGE - 8;
+        let payload: Vec<u8> = (0..300_000usize).map(|i| (i % 251) as u8).collect();
         let (client_io, server_io) = duplex(64 * 1024);
-        tokio::spawn(serve_one_call(server_io, Script::Echo));
-        let stream = within_deadline(open(client_io)).await;
-
-        // Read concurrently or the echo deadlocks: the peer stops reading the
-        // request body while its own send is blocked on a window this side is
-        // not reopening.
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let expected = payload.clone();
-        let downlink = tokio::spawn(async move {
-            let mut echoed = vec![0u8; expected.len()];
-            reader.read_exact(&mut echoed).await.expect("downlink read");
-            assert_eq!(echoed, expected, "the payload arrives whole");
+        let serving = tokio::spawn(async move {
+            let mut connection = server::handshake(server_io)
+                .await
+                .expect("server handshake");
+            let accepted = connection.accept().await.expect("a call");
+            let (request, _respond) = accepted.expect("a well-formed request");
+            let mut body = request.into_body();
+            let mut wire = Vec::new();
+            tokio::select! {
+                () = async {
+                    while let Some(frame) = body.data().await {
+                        let frame = frame.expect("a DATA frame");
+                        let window = body.flow_control();
+                        window.release_capacity(frame.len()).expect("the window reopens");
+                        wire.extend_from_slice(&frame);
+                    }
+                } => {}
+                _ = poll_fn(|cx| connection.poll_closed(cx)) => panic!("the connection ended first"),
+            }
+            wire
         });
 
-        within_deadline(async {
+        let mut stream = within_deadline(open(client_io)).await;
+        // What a relay writes at a time is full messages and no short one.
+        assert_eq!(stream.whole_write(128 * 1024), 8 * PAYLOAD);
+        assert_eq!(stream.whole_write(32 * 1024), 2 * PAYLOAD);
+        assert_eq!(stream.whole_write(PAYLOAD - 1), PAYLOAD - 1);
+        let wire = within_deadline(async {
             // `write_all` would hide the short count by looping over it, so
             // the first write is driven by hand.
-            let taken = poll_fn(|cx| Pin::new(&mut writer).poll_write(cx, &payload))
+            let taken = poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, &payload))
                 .await
                 .expect("the write is accepted");
-            assert_eq!(
-                taken, MAX_HUNK_PAYLOAD_LEN,
-                "an over-long write is clamped, not framed whole"
-            );
-
-            writer
-                .write_all(&payload[taken..])
-                .await
-                .expect("the tail follows in a second Hunk");
-            writer.flush().await.expect("uplink flush");
+            assert_eq!(taken, PAYLOAD);
+            stream.write_all(&payload[taken..]).await.expect("the rest");
+            stream.shutdown().await.expect("the half-close");
+            serving.await.expect("the server finishes")
         })
         .await;
 
-        within_deadline(downlink)
-            .await
-            .expect("the downlink task finishes");
+        let mut messages = Vec::new();
+        let mut rest = &wire[..];
+        while !rest.is_empty() {
+            let body = u32::from_be_bytes(rest[1..5].try_into().expect("four bytes"));
+            messages.push(5 + body as usize);
+            rest = &rest[5 + body as usize..];
+        }
+        let (last, full) = messages.split_last().expect("messages");
+        assert_eq!(full, vec![MESSAGE; payload.len() / PAYLOAD]);
+        assert_eq!(*last, payload.len() % PAYLOAD + 8);
+
+        let mut decoder = HunkDecoder::new(HunkMode::Single);
+        decoder.push(&wire);
+        let mut arrived = Vec::new();
+        while let Some(piece) = decoder.next_payload().expect("whole messages") {
+            arrived.extend_from_slice(&piece);
+        }
+        assert!(arrived == payload, "the payload arrives whole and in order");
     }
 
     /// The read path's leftover buffer, which nothing else here reaches even
@@ -4172,7 +4184,7 @@ mod stream_grpc_oracle_tests {
             decoder.push(&expected);
             assert_eq!(
                 decoder.next_payload().expect("a legal Hunk"),
-                Some(payload),
+                Some(payload.into()),
                 "the payload read back out of a {} byte message",
                 vector.payload_len
             );
@@ -4226,7 +4238,7 @@ mod stream_grpc_oracle_tests {
             decoder.push(&expected);
             assert_eq!(
                 decoder.next_payload().expect("a legal MultiHunk"),
-                Some(elements.concat()),
+                Some(elements.concat().into()),
                 "every element of a MultiHunk of {lengths:?} reaches the caller, in order"
             );
             assert_eq!(decoder.buffered_len(), 0, "the message was consumed whole");
@@ -4242,7 +4254,7 @@ mod stream_grpc_oracle_tests {
                 wrong_mode.push(&expected);
                 assert_eq!(
                     wrong_mode.next_payload().expect("a legal Hunk"),
-                    elements.last().cloned(),
+                    elements.last().cloned().map(Into::into),
                     "single mode over a MultiHunk of {lengths:?} keeps only the last element"
                 );
             } else {

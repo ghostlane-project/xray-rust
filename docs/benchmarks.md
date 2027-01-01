@@ -219,6 +219,53 @@ Do not commit to the repository while a `compare` runs: each run records the
 workspace revision and state, and a summary refuses runs whose provenance
 differs ("cannot summarize mixed benchmark provenance").
 
+## WireGuard, AmneziaWG and MASQUE, 2026-12-31
+
+The core is a SOCKS proxy with one outbound, alone on one hardware thread of
+an x86-64 Linux host with eight that did other work (load 1 to 4). The servers
+stand in a network namespace behind a veth pair: Linux's own WireGuard, which
+sends one datagram after another, amneziawg-go v3.1.20261221 with what 3x-ui
+gives a new server, which sends many in one call, and Xray-core 26.12.22 for
+MASQUE. What goes through is TLS 1.3. Two tries of two seconds for each load;
+the figures are the means. CPU is the core's, user plus kernel, in seconds for
+each gigabyte. The page, of which both tries are given, is 64 KiB over a
+connection of its own, beside the eight downloads. Memory is the anonymous
+memory of the process, with 500 open connections and at most under the eight
+downloads.
+
+| | Download, Gbit/s | CPU s/GB | Upload, Gbit/s | CPU s/GB | Eight downloads, Gbit/s | CPU s/GB | Page, ms | 500 open, MiB | At most, MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| WireGuard | 1.96 | 1.7 | 3.67 | 1.3 | 1.75 | 2.2 | 51 and 55 | 5.0 | 4.7 |
+| AmneziaWG 3.1 | 5.74 | 1.4 | 5.28 | 1.5 | 5.22 | 1.5 | 41 and 41 | 5.0 | 7.2 |
+| MASQUE | 1.08 | 6.3 | 1.04 | 4.1 | 0.93 | 7.6 | 25 and 25 | 5.1 | 5.7 |
+
+The host's other work moves the figures: half an hour earlier the same program
+gave 2.63 Gbit/s at 2.6 s/GB for the WireGuard download.
+
+Of the core's processor time in one WireGuard download a third is the kernel's
+work for the datagrams that arrive, before anybody reads them, and 29 % the
+calls that read them. Both shrink when datagrams come many together, as a
+network card with receive offload hands them over and as amneziawg-go's arrive
+here. The cipher takes a quarter, writing to the application 13 % and the
+core's TCP/IP stack about 5 %.
+
+Before it had that stack and handed the system many messages at a time, at
+commit `8d3ae442`, the core moved 0.92 and 0.99 Gbit/s down and 1.20 up, twice,
+through a plain WireGuard outbound at 13.2 and 11.5 s/GB
+(`scripts/interop/awg-peer/speed.sh`: amneziawg-go over its userspace netstack
+on loopback, MTU 1420, one TCP flow, two runs of 5 s on the same host, load 4
+to 7).
+
+AmneziaWG's parameters cost nothing that such runs can tell apart. The outbound
+driven directly (`cargo test --release -p xray-wireguard --test amnezia_interop
+speed -- --ignored --nocapture`) with padding on all four messages, ranges of
+types, junk and signatures moved 0.97 and 0.89 Gbit/s down and 1.07 and 1.06
+up; plain WireGuard 0.95 and 0.97 down, 1.07 and 1.11 up. The header protection
+of 3.1 for one transport message, a ChaCha20 cipher keyed and 16 bytes of it
+applied, took 203 ns on this host (`cargo test --release -p xray-wireguard
+--lib cost_of -- --ignored --nocapture`), about 0.15 CPU seconds for each
+gigabyte.
+
 ## Android device protocol comparison, 2026-11-01
 
 The [2026-11-01 OnePlus 15 group](benchmarks/results/2026-11-01-android-oneplus15-protocols/README.md)

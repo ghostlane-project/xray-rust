@@ -3620,11 +3620,13 @@ async fn proxy_udp_payload(
                 let outbound_timeout = match &outbound {
                     UdpOutbound::Freedom(_) => DNS_PROXY_FREEDOM_ATTEMPT_TIMEOUT,
                     UdpOutbound::Trojan(_)
+                    | UdpOutbound::Anytls(_)
                     | UdpOutbound::Socks(_)
                     | UdpOutbound::Vmess(_)
                     | UdpOutbound::Shadowsocks2022(_)
                     | UdpOutbound::Vless(_)
                     | UdpOutbound::Hysteria(_)
+                    | UdpOutbound::Tuic(_)
                     | UdpOutbound::Wireguard(_)
                     | UdpOutbound::Masque(_)
                     | UdpOutbound::Chained { .. } => DNS_PROXY_VLESS_ATTEMPT_TIMEOUT,

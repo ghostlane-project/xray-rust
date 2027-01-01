@@ -31,11 +31,14 @@ members = [
     "olc/olc-vkcalls",
     "olc/olc-myteam",
     "olc/olc-dion",
+    "olc/olc-telemost",
     "olc/olc-client",
     "olc/olc-ffi",
     "olc/interop/oracle-client",
     "crates/ghostlane-atomic64",
+    "crates/ghostlane-aead",
     "crates/ghostlane-runtime",
+    "crates/ghostlane-tunnel",
     "crates/ghostlane-core",
     "crates/ghostlane-engine",
 ]
@@ -56,6 +59,8 @@ publish = false
 [workspace.dependencies]
 # AtomicU64/AtomicI64 for every target, mips32 included (crates/ghostlane-atomic64).
 ghostlane-atomic64 = { path = "crates/ghostlane-atomic64" }
+# AES-GCM and ChaCha20-Poly1305 from the faster of aws-lc-rs and ring (crates/ghostlane-aead).
+ghostlane-aead = { path = "crates/ghostlane-aead" }
 aho-corasick = "1.1.4"
 aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.11", features = ["zeroize"] }
@@ -81,7 +86,7 @@ ghash = { version = "0.6", features = ["zeroize"] }
 # X.Y.PPRR: upstream patch release PP, fork release RR, so 0.4.2000 is h2
 # 0.4.20. The path is what this workspace builds; the version is what a
 # published crate depends on. See docs/vendored-forks.md.
-h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2001" }
+h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2002" }
 h3 = { package = "xray-h3", path = "vendor/h3", version = "=0.0.800" }
 h3-quinn = { package = "xray-h3-quinn", path = "vendor/h3-quinn", version = "=0.0.1000" }
 hkdf = "0.13"
@@ -95,8 +100,9 @@ polyval = { version = "0.7", features = ["zeroize"] }
 prost = "0.14"
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 regex = "1"
-quinn = { package = "xray-quinn", path = "vendor/quinn", version = "=0.11.1200", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { package = "xray-quinn", path = "vendor/quinn", version = "=0.11.1201", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # Named only for congestion-controller callback types; quinn selects the features.
 quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", version = "=0.11.1901", default-features = false }
 # The ClientHello-shaping fork of rustls, from crates.io under its own package
@@ -168,6 +174,8 @@ stun-proto = { path = "olc/vendor/stun-proto-2.0.5" }
 turn-client-proto = { path = "olc/vendor/turn-client-proto-0.8.0" }
 # The ClientHello-shaping fork of rustls as our own copy of it: the published
 # 0.23.4600 (474a31b7) with ALPS as BoringSSL's client does it, an idle
-# connection that gives its receive buffer back, and the advertised-only suite
-# a server chose named in the error.
-shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "27bc31283d5d7c5b6602ed6a3806cddda26322b3" }
+# connection that gives its receive buffer back, the advertised-only suite a
+# server chose named in the error, reads into a buffer the caller lends, from
+# which it takes the plaintext where it was decrypted, and writes that are
+# encrypted in the caller's buffer.
+shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "2b67e9c870ed9c4a6225dac7d430c4fb9cd5b1f6" }

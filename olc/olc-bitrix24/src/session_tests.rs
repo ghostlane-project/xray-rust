@@ -168,7 +168,7 @@ fn config(issue: Issue) -> Config {
 /// A link built but not yet joined, so that a test can set seams first.
 fn built(cfg: Config) -> (Arc<Shared>, mpsc::Receiver<()>, mpsc::Receiver<LinkEvent>) {
     let (events, receiver) = mpsc::channel(16);
-    let (sh, requests) = Shared::new(cfg, ROOM, LOOPBACK, events);
+    let (sh, requests) = Shared::new(cfg, ROOM, events);
     (sh, requests, receiver)
 }
 
@@ -197,6 +197,31 @@ async fn started(
         datagrams,
         events,
     })
+}
+
+/// The address of a network that is gone cannot be bound to: a rejoin goes
+/// by the one there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_join_takes_the_address_there_is() {
+    let Ok(now) = olc_rtc::ice::default_ipv4() else {
+        return; // A machine without a network.
+    };
+    for (named, want) in [(None, now), (Some(LOOPBACK), LOOPBACK)] {
+        let f = FakeSfu::start().await;
+        let provider = Arc::default();
+        let mut cfg = config(issue_of(&provider, "guest", "a", &f.url()));
+        cfg.host_ip = named;
+        let (sh, _requests, _events) = built(cfg);
+        let joining = tokio::spawn({
+            let sh = sh.clone();
+            let first = creds("guest", "a", &f.url());
+            async move { sh.join(Some(first)).await }
+        });
+        eventually("the call", || sh.current().is_some()).await;
+        assert_eq!(sh.current().unwrap().host_ip, want);
+        sh.terminate();
+        let _ = joining.await;
+    }
 }
 
 /// A connected end with the fake's channels toward it.

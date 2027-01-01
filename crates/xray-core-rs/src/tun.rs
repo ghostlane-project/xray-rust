@@ -42,7 +42,7 @@ use xray_tun::{
 };
 
 use crate::connection::{
-    wait_for_connection_close, ConnectionLease, ConnectionRegistry, ConnectionTraffic,
+    wait_for_connection_close, CloseSignal, ConnectionLease, ConnectionRegistry, ConnectionTraffic,
 };
 use crate::dns_outbound_runtime::{FakeIpTargetProvenance, RestoredClientTarget};
 use crate::fake_dns::FakeIpMapper;
@@ -1213,7 +1213,7 @@ impl FlowBudgetState {
             let Some(flow) = flows.get(key).filter(|flow| flow.is_joined()) else {
                 return false;
             };
-            if (sweep_idle && flow.last_used_sequence <= mark) || *lease.close_receiver().borrow() {
+            if (sweep_idle && flow.last_used_sequence <= mark) || lease.close_signal().is_asked() {
                 flows.remove(key);
                 return false;
             }
@@ -3956,12 +3956,14 @@ async fn open_tcp_bridge_stream(
                 .await?);
             }
             TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
+            | TcpOutbound::Tuic(_)
             | TcpOutbound::Wireguard(_)
                 if upstream
                     .socket_addr()
@@ -3974,12 +3976,14 @@ async fn open_tcp_bridge_stream(
                 .into());
             }
             TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
+            | TcpOutbound::Tuic(_)
             | TcpOutbound::Wireguard(_)
             | TcpOutbound::Masque(_) => {}
             TcpOutbound::Chained { .. } => {
@@ -3987,6 +3991,7 @@ async fn open_tcp_bridge_stream(
                     outbound.primary(),
                     TcpOutbound::Vless(_)
                         | TcpOutbound::Trojan(_)
+                        | TcpOutbound::Anytls(_)
                         | TcpOutbound::Socks(_)
                         | TcpOutbound::Http(_)
                         | TcpOutbound::Vmess(_)
@@ -4007,12 +4012,14 @@ async fn open_tcp_bridge_stream(
     let destination_resolver = match outbound.primary() {
         TcpOutbound::Freedom(_) => context.dns_resolver.as_ref(),
         TcpOutbound::Trojan(_)
+        | TcpOutbound::Anytls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Vless(_)
         | TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
         // MASQUE resolves destinations through its tunnel.
         | TcpOutbound::Masque(_) => context.bootstrap_dns_resolver(),
         TcpOutbound::Wireguard(_) => context.dns_resolver.as_ref(),
@@ -4470,7 +4477,7 @@ struct OpenTcpBridge {
     /// of the registry. The first field, so that it is the first dropped:
     /// the connection leaves the registry before its stream closes.
     _connection: ConnectionLease,
-    connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
     traffic: Arc<ConnectionTraffic>,
     handle: SocketHandle,
     generation: u64,
@@ -4509,7 +4516,7 @@ impl OpenTcpBridge {
                     self.idle_timeout,
                     self.operation_timeout,
                     self.client_upload_allowed,
-                    &mut self.connection_close,
+                    &self.connection_close,
                     &self.traffic,
                 )
                 .await
@@ -4529,7 +4536,7 @@ impl OpenTcpBridge {
                     self.idle_timeout,
                     self.operation_timeout,
                     self.client_upload_allowed,
-                    &mut self.connection_close,
+                    &self.connection_close,
                     &self.traffic,
                 )
                 .await
@@ -4745,7 +4752,7 @@ async fn open_tcp_bridge(
             outbound_tag.clone(),
             client_target.clone(),
         );
-        let mut connection_close = connection.close_receiver();
+        let connection_close = connection.close_signal().clone();
         let (policy_timeout, _) =
             tcp_outbound_policy(&context.config, context.inbound_policy, &outbound);
         let open_timeout = match candidate_deadline {
@@ -4773,7 +4780,7 @@ async fn open_tcp_bridge(
         let open_result = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => return None,
-            () = wait_for_connection_close(&mut connection_close) => return None,
+            () = wait_for_connection_close(&connection_close) => return None,
             result = await_with_optional_timeout(
                 open_timeout,
                 open_tcp_bridge_stream(
@@ -4831,7 +4838,7 @@ async fn open_tcp_bridge(
         route_target,
         routing_inbound_tag,
         connection,
-        mut connection_close,
+        connection_close,
     )) = opened
     else {
         let (error, outbound_tag) = last_failure
@@ -4884,7 +4891,7 @@ async fn open_tcp_bridge(
     connection.mark_active();
     let packet_transport = matches!(
         outbound.primary(),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_)
+        TcpOutbound::Hysteria(_) | TcpOutbound::Tuic(_) | TcpOutbound::Wireguard(_)
     );
     // QUIC and the WireGuard TCP stack already have send windows. A short
     // bridge queue feeds them without keeping another 8 MiB per flow in TUN.
@@ -4893,7 +4900,7 @@ async fn open_tcp_bridge(
         && !matches!(
             tokio::select! {
                 biased;
-                () = wait_for_connection_close(&mut connection_close) => None,
+                () = wait_for_connection_close(&connection_close) => None,
                 result = await_with_optional_timeout(
                     bridge_operation_timeout,
                     context
@@ -4949,7 +4956,7 @@ async fn open_tcp_bridge(
         && !matches!(
             tokio::select! {
                 biased;
-                () = wait_for_connection_close(&mut connection_close) => None,
+                () = wait_for_connection_close(&connection_close) => None,
                 result = await_with_optional_timeout(
                     bridge_operation_timeout,
                     write_prebuffered_stack_data(
@@ -5088,7 +5095,7 @@ async fn bridge_tcp_flow_loop<R, W, T>(
     idle_timeout: Duration,
     operation_timeout: Option<Duration>,
     client_upload_allowed: bool,
-    connection_close: &mut watch::Receiver<bool>,
+    connection_close: &CloseSignal,
     traffic: &ConnectionTraffic,
 ) -> TcpBridgeTermination
 where
@@ -6103,7 +6110,7 @@ async fn bridge_udp_flow(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     let outbound = match selected.outbound {
         UdpSessionOutbound::Transport(outbound) => outbound,
         UdpSessionOutbound::Dns(_) => unreachable!("the DNS handler consumed its flow"),
@@ -6349,13 +6356,13 @@ async fn bridge_udp_freedom_flow(
     udp_timing_start: Option<StdInstant>,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let resolver = DomainStrategyResolver::new(context.dns_resolver.as_ref(), domain_strategy);
     let rules = freedom.final_rules();
     let resolved = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = final_rules::resolve_udp_destination(&target, &resolver, rules) => result,
     };
     let (target_addr, addresses) = match resolved {
@@ -6396,7 +6403,7 @@ async fn bridge_udp_freedom_flow(
         absorb_udp_datagrams_until(
             &mut from_stack,
             &mut shutdown,
-            &mut connection_close,
+            &connection_close,
             UDP_IDLE_TIMEOUT,
             Some(deadline),
         )
@@ -6441,7 +6448,7 @@ async fn bridge_udp_freedom_flow(
     };
     let socket = match tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = UdpSocket::bind(bind_addr) => result,
     } {
         Ok(socket) => socket,
@@ -6484,7 +6491,7 @@ async fn bridge_udp_freedom_flow(
     // and the noises included, goes through the masks.
     let masked = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.udp_socket(socket, target_addr, dialer.socket_protector_arc()) => result,
     };
     let socket = match masked {
@@ -6516,7 +6523,7 @@ async fn bridge_udp_freedom_flow(
         );
         let sent = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => return,
+            () = wait_for_connection_close(&connection_close) => return,
             result = socket.send_to(&header, target_addr) => result,
         };
         if sent.is_err() {
@@ -6531,7 +6538,7 @@ async fn bridge_udp_freedom_flow(
     // Xray-core's noise writer goes after the header, before the payload.
     let noise_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.send_udp_noises(&socket, target_addr) => result,
     };
     let Ok(noise_len) = noise_sent else {
@@ -6607,7 +6614,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
     timing: &mut T,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
     traffic: Arc<ConnectionTraffic>,
 ) where
     T: UdpFirstResponseTiming,
@@ -6621,7 +6628,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
     let first_payload_len = first_payload.len();
     let first_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = async {
             #[cfg(test)]
             if let Some(error) = backpressure_tests::take_freedom_udp_first_send_error() {
@@ -6661,7 +6668,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
         rearm_idle = true;
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -6780,7 +6787,7 @@ async fn bridge_udp_vless_flow(
     udp_timing_start: Option<StdInstant>,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     // Regular xtls-rprx-vision cannot carry UDP/443 (QUIC); reject it
     // unconditionally as upstream xray-core does. xtls-rprx-vision-udp443 still
@@ -6814,7 +6821,7 @@ async fn bridge_udp_vless_flow(
         effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake;
     let opened = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         // Boxed so the open does not stay in the flow's task once it relays.
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
@@ -6954,7 +6961,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     timing: &mut T,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
     traffic: Arc<ConnectionTraffic>,
 ) where
     R: AsyncRead + Unpin,
@@ -6992,7 +6999,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     if let Some(frame) = frame {
         let first_write = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => return,
+            () = wait_for_connection_close(&connection_close) => return,
             result = remote_writer.write_all(&frame) => result,
         };
         if first_write.is_err() {
@@ -7005,7 +7012,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         }
         let first_flush = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => return,
+            () = wait_for_connection_close(&connection_close) => return,
             result = remote_writer.flush() => result,
         };
         if first_flush.is_err() {
@@ -7035,7 +7042,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         rearm_idle = true;
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;

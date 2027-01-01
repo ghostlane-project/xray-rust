@@ -869,7 +869,11 @@ mod tests {
         /// server never pings, so the client's own probes and writes decide.
         async fn die(room: &str, fault: Fault) -> Death {
             let (link, lane, io, server_io) = plane(room).await;
-            let cfg = olc_smux::Config::client_data(DATACHANNEL.max_payload_size, false);
+            let cfg = olc_smux::Config::client_data(
+                crate::sizes::host_class(),
+                DATACHANNEL.max_payload_size,
+                false,
+            );
             let (client, driver) = Session::client(io, cfg.clone()).unwrap();
             tokio::spawn(driver);
             let (server, driver) = Session::server(server_io, cfg).unwrap();

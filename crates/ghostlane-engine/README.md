@@ -45,6 +45,7 @@ write.
   "core": { "inbounds": [], "outbounds": [] },
   "room": { },
   "bind": { "interface": "eth0" },
+  "tunnel": { "interface": "tun0" },
   "geodata_dir": "/path/to/lists"
 }
 ```
@@ -55,6 +56,7 @@ write.
 | `core` | The core half: an Xray JSON config. Alone, the session is a core line. |
 | `room` | The room half. Alone, the session is a room whose SOCKS port the parent uses directly. With `core`, the core runs in front of the room in the same process, and its rules decide what goes to the room. |
 | `bind` | The interface every socket but loopback's leaves by, for when a tunnel holds the default route. |
+| `tunnel` | The system's tunnel, served by the core's `tun` inbound. On Linux, macOS and Windows: see "The system's tunnel". |
 | `geodata_dir` | The one directory `ext:` and `geosite:` lists are read from. Without it the core searches the working directory, then the program's own. |
 
 `core` or `room` must be present, and a half that is `null` is absent. A field
@@ -82,11 +84,75 @@ line. The fields `engine`, `token`, `room_id`, `provider_base`,
 `engine_extra` and `ice_transport_policy` are for the tests' fake carriers
 (`olc/interop`); no app names them.
 
+## The system's tunnel
+
+With `tunnel`, what the programs of the machine send into the interface goes
+through the core half as if each connection had come to a proxy's port, with
+no proxy and no second program in between. The core half needs an inbound for
+it, whose tag and `sniffing` count as they do on any other:
+
+```json
+{ "tag": "in", "protocol": "tun" }
+```
+
+The engine makes no interface and needs no right of its own. Whoever has the
+right to makes one, leaves it to the user the engine runs as, and sees to its
+addresses and routes:
+
+```sh
+ip tuntap add dev tun0 mode tun user ghost
+ip addr add 10.0.88.88/32 dev tun0
+ip link set tun0 mtu 1500 up
+```
+
+On Windows an interface goes with who made it. So that it outlives a session's
+engine, another run of the program makes it and keeps it, as an administrator
+and with Wintun's `wintun.dll` in the program's folder:
+
+```sh
+ghostlane-engine interface --session interface.json
+```
+
+```json
+{ "version": 1, "interface": "Ghostlane-Tun", "mtu": 65535, "addresses": ["198.18.0.1", "fd67:686c:6e00::1"] }
+```
+
+It prints `ready` once the interface is there with its addresses, and takes it
+away when it ends, which it does as `run` does. The routes are its parent's to
+lay. The engine that takes the interface has to be an administrator's too.
+
+On a Mac an interface is made by root and nobody else opens it by its name. Its
+maker hands it over at a Unix socket, which the session names:
+
+```json
+"tunnel": { "interface": "utun9", "socket": "/var/run/maker.sock" }
+```
+
+The engine connects, writes `{"verb":"take","interface":"utun9"}` and a line's
+end, and is answered with one line: `{"ok":true,"mtu":1500}` with the
+interface's descriptor beside it (`SCM_RIGHTS`), or `{"ok":false,"error":"…"}`,
+with `"state":"idle"` where the interface is not there yet. Both keep the
+connection for as long as the interface is theirs: the maker closes it to have
+the interface given up, and the engine has given it up when it closes it.
+
+- The interface may come after the engine's start. The engine takes it when it
+  is there, prints `tunnel` with `taken: true`, and again with `taken: false`
+  when it is gone; then it waits for the next of the name.
+- One that refuses to be taken for two seconds (another program has it, or it
+  is another user's) is said in a `log` line whose `source` is `engine`.
+- The interface outlives the engine. What it is sent while nobody has it is
+  lost: it does not leave by another way as long as the routes lead there.
+- Names: the core answers a question for a name that the routing sends to a
+  `dns` outbound, and with `dns.fakeIp` it knows the name again when something
+  connects to the address it gave.
+- The engine's own sockets must not follow the routes into the tunnel: name
+  the way out in `bind`.
+
 ## How it stops
 
-`run` ends on SIGTERM or SIGINT (Ctrl+C on Windows), and when its stdin
-closes. A parent that dies closes it, so an engine never outlives its parent.
-There is no command channel: bytes read from stdin are ignored.
+`run` and `interface` end on SIGTERM or SIGINT (Ctrl+C on Windows), and when
+their stdin closes. A parent that dies closes it, so an engine never outlives
+its parent.
 
 The parent must therefore hold the engine's stdin open as a pipe. Started with
 stdin at end of file (`< /dev/null`, or a shell's background job), `run` ends
@@ -154,6 +220,7 @@ is for people and is no part of the contract.
 | `version` | `version` | `engine`, `protocol`, `pin` (40 hex digits, or `unknown`), `boringssl`, `rooms`, `target` |
 | `check_config` | `check-config` | `ok`, `diagnostics`: each `severity` (`warning`, `error`), `source`, `path`, `message` |
 | `bound` | `run` | `interface`: the session's sockets leave by it. Before `ready`, and again whenever the way out moves |
+| `tunnel` | `run` | `interface`, `taken`: whether the engine has the session's tunnel. After `ready`, each time it takes it and each time it is gone |
 | `warning` | `run` | `source`, `path`, `message`: the session is accepted with a remark |
 | `ready` | `run` | `inbounds`: each `tag` and `address` as bound. Printed once, when every listener is bound and a room is joined |
 | `session_opened` | `run` | `room`, `session_id`: a room session opened, the first and each one after a hop or a reconnect |

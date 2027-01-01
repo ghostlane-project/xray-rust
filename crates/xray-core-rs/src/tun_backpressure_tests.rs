@@ -158,7 +158,7 @@ async fn remote_read_error_ends_the_flow_without_a_half_close() {
     let (stack_tx, mut events) = mpsc::channel(1);
     let (_client, mut upload) = mpsc::channel(1);
     let (_stop, mut shutdown) = watch::channel(false);
-    let (_host, mut close) = watch::channel(false);
+    let close = crate::connection::CloseSignal::default();
     let runtime = TcpBridgeRuntime {
         tun: Arc::new(TunEndpoint::new(xray_tun::TunConfig {
             mtu: 1500,
@@ -194,7 +194,7 @@ async fn remote_read_error_ends_the_flow_without_a_half_close() {
             Duration::from_secs(300),
             None,
             true,
-            &mut close,
+            &close,
             &ConnectionTraffic::default(),
         ),
     )
@@ -222,7 +222,7 @@ async fn remote_half_close_releases_next_read_grant_and_keeps_queued_download() 
     let (stack_tx, mut events) = mpsc::channel(1);
     let (client, mut upload) = mpsc::channel(1);
     let (_stop, mut shutdown) = watch::channel(false);
-    let (_host, mut close) = watch::channel(false);
+    let close = crate::connection::CloseSignal::default();
     let runtime = TcpBridgeRuntime {
         tun: Arc::new(TunEndpoint::new(xray_tun::TunConfig {
             mtu: 1500,
@@ -261,7 +261,7 @@ async fn remote_half_close_releases_next_read_grant_and_keeps_queued_download() 
         Duration::from_secs(300),
         None,
         true,
-        &mut close,
+        &close,
         &traffic,
     ));
     let mut cx = Context::from_waker(Waker::noop());

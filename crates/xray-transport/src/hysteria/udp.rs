@@ -43,23 +43,26 @@ struct Entries {
 
 /// A session's last send or receive, in milliseconds since its registry's
 /// epoch, or `EVICTED` once the registry closed it to admit a new flow.
-struct Activity(AtomicU64);
+pub(crate) struct Activity(AtomicU64);
 
 impl Activity {
-    const EVICTED: u64 = u64::MAX;
+    pub(crate) const EVICTED: u64 = u64::MAX;
 
-    fn at(&self) -> u64 {
+    pub(crate) fn new(now: u64) -> Self {
+        Self(AtomicU64::new(now))
+    }
+    pub(crate) fn at(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
     /// Records activity; false once the session is evicted.
-    fn touch(&self, now: u64) -> bool {
+    pub(crate) fn touch(&self, now: u64) -> bool {
         self.0
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
                 (at != Self::EVICTED).then_some(at.max(now))
             })
             .is_ok()
     }
-    fn evict(&self) {
+    pub(crate) fn evict(&self) {
         self.0.store(Self::EVICTED, Ordering::Relaxed);
     }
 }
@@ -141,7 +144,7 @@ impl Registry {
             }
         }
         entries.next_id += 1;
-        let activity = Arc::new(Activity(AtomicU64::new(self.tick(Instant::now()))));
+        let activity = Arc::new(Activity::new(self.tick(Instant::now())));
         entries.sessions.insert(
             id,
             Sink {

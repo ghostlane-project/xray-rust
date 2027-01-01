@@ -1,6 +1,6 @@
 use super::*;
 use crate::{WireguardOutboundSettings, WireguardPeerSettings};
-use xray_proxy::wireguard::{AllowedIp, KeyMaterial};
+use xray_proxy::wireguard::{AllowedIp, Amnezia, AmneziaFields, KeyMaterial};
 
 impl Parser<'_> {
     pub(super) fn parse_wireguard_settings(
@@ -92,6 +92,15 @@ impl Parser<'_> {
                     bytes.filter(|bytes| *bytes != [0; 3])
                 }
             };
+            let amnezia =
+                self.parse_amnezia(settings.get("amnezia"), &format!("{path}.amnezia"))?;
+            if reserved.is_some() && amnezia.as_ref().is_some_and(Amnezia::changes_messages) {
+                self.error(
+                    format!("{path}.amnezia"),
+                    "s1..s4 and h1..h4 cannot be used with reserved: both are written where a WireGuard message has its type",
+                );
+                return None;
+            }
             let secret_key = KeyMaterial::parse(settings.get("secretKey")?.as_str()?).ok()?;
             let values = settings.get("peers")?.as_array()?;
             if values.is_empty() || values.len() > 8 {
@@ -124,7 +133,10 @@ impl Parser<'_> {
                     return None;
                 }
                 let (endpoint, port) = parse_endpoint(peer.get("endpoint")?.as_str()?)?;
-                let keepalive = optional_u16(peer.get("keepAlive"), 0)?;
+                let (keepalive, keepalive_max) = match peer.get("keepAlive") {
+                    Some(Value::String(text)) => keepalive_range(text)?,
+                    value => (optional_u16(value, 0)?, 0),
+                };
                 let allowed_ips = match peer.get("allowedIPs") {
                     None => vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
                     Some(value) => {
@@ -149,6 +161,7 @@ impl Parser<'_> {
                     port,
                     allowed_ips,
                     keepalive,
+                    keepalive_max,
                 });
             }
             let mtu = optional_u16(settings.get("mtu"), 1420)?;
@@ -229,12 +242,152 @@ impl Parser<'_> {
                 mtu,
                 remote_dns,
                 reserved,
+                amnezia,
             })
         })();
         if parsed.is_none() {
             self.error(path, "invalid or unsupported WireGuard configuration (1..8 distinct peers, at most 256 total allowed IPs, valid keys/endpoints/addresses, MTU 1280..1420)");
         }
         parsed
+    }
+
+    /// The `amnezia` object. The outer `None` is a refusal, already said.
+    fn parse_amnezia(&mut self, value: Option<&Value>, path: &str) -> Option<Option<Amnezia>> {
+        let object = match value {
+            None | Some(Value::Null) => return Some(None),
+            Some(Value::Object(object)) => object,
+            Some(_) => {
+                self.error(path, "amnezia must be an object");
+                return None;
+            }
+        };
+        self.reject_unknown_fields(value?, path, &surface::WIREGUARD_AMNEZIA);
+        let field = |key: &str| object.get(key).filter(|value| !value.is_null());
+        let mut fields = AmneziaFields::default();
+        let [s1, s2, s3, s4] = &mut fields.s;
+        for (key, into) in [
+            ("jc", &mut fields.jc),
+            ("jmin", &mut fields.jmin),
+            ("jmax", &mut fields.jmax),
+            ("s1", s1),
+            ("s2", s2),
+            ("s3", s3),
+            ("s4", s4),
+        ] {
+            let Some(value) = field(key) else { continue };
+            *into = match value {
+                Value::Number(number) => number.as_u64(),
+                Value::String(text) if text.bytes().all(|b| b.is_ascii_digit()) => {
+                    text.parse().ok()
+                }
+                _ => None,
+            };
+            if into.is_none() {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be a whole number, or one as a decimal string"),
+                );
+                return None;
+            }
+        }
+        let mut headers = <[Option<String>; 4]>::default();
+        for (key, into) in ["h1", "h2", "h3", "h4"].into_iter().zip(&mut headers) {
+            let Some(value) = field(key) else { continue };
+            *into = match value {
+                Value::Number(number) => number.as_u64().map(|number| number.to_string()),
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            };
+            if into.is_none() {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be a number, or a range from-to as a string"),
+                );
+                return None;
+            }
+        }
+        fields.h = headers.each_ref().map(Option::as_deref);
+        let mut settings = <[Option<String>; 6]>::default();
+        for (key, into) in [
+            "contentPaddingAddition",
+            "rekeyAfterTime",
+            "rekeyTimeout",
+            "rejectAfterTime",
+            "keepaliveTimeout",
+            "maxHandshakeAttempts",
+        ]
+        .into_iter()
+        .zip(&mut settings)
+        {
+            let Some(value) = field(key) else { continue };
+            *into = match value {
+                Value::Number(number) => number.as_u64().map(|number| number.to_string()),
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            };
+            if into.is_none() {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be a number, or a range from-to as a string"),
+                );
+                return None;
+            }
+        }
+        for (key, into) in [
+            ("randomTrailers", &mut fields.random_trailers),
+            ("disableCookies", &mut fields.disable_cookies),
+        ] {
+            let Some(value) = field(key) else { continue };
+            let Some(value) = value.as_bool() else {
+                self.error(
+                    format!("{path}.{key}"),
+                    format!("{key} must be true or false"),
+                );
+                return None;
+            };
+            *into = value;
+        }
+        if let Some(value) = field("headerProtectionKey") {
+            let Some(text) = value.as_str() else {
+                self.error(
+                    format!("{path}.headerProtectionKey"),
+                    "headerProtectionKey must be text",
+                );
+                return None;
+            };
+            fields.header_protection_key = text;
+        }
+        let [content_padding, rekey_after, rekey_timeout, reject_after, keepalive, attempts] =
+            settings
+                .each_ref()
+                .map(|text| text.as_deref().unwrap_or(""));
+        fields.content_padding_addition = content_padding;
+        fields.rekey_after_time = rekey_after;
+        fields.rekey_timeout = rekey_timeout;
+        fields.reject_after_time = reject_after;
+        fields.keepalive_timeout = keepalive;
+        fields.max_handshake_attempts = attempts;
+        for (key, into) in ["i1", "i2", "i3", "i4", "i5"]
+            .into_iter()
+            .zip(&mut fields.i)
+        {
+            let Some(value) = field(key) else { continue };
+            let Some(text) = value.as_str() else {
+                self.error(format!("{path}.{key}"), format!("{key} must be text"));
+                return None;
+            };
+            *into = text;
+        }
+        match Amnezia::new(fields) {
+            Ok(parameters) => Some(parameters),
+            Err(error) => {
+                self.error(
+                    format!("{path}.{}", error.field),
+                    format!("{} {}", error.field, error.message),
+                );
+                None
+            }
+        }
     }
 }
 /// The runtime's test for sending DNS through the tunnel: a peer covers the
@@ -250,6 +403,18 @@ fn tunnel_routes(peers: &[WireguardPeerSettings], addresses: &[IpAddr], ip: IpAd
 }
 fn optional_u16(value: Option<&Value>, fallback: u16) -> Option<u16> {
     value.map_or(Some(fallback), |v| u16::try_from(v.as_u64()?).ok())
+}
+/// `from-to` seconds, neither of them 0.
+fn keepalive_range(text: &str) -> Option<(u16, u16)> {
+    let (from, to) = text.split_once('-')?;
+    let number = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| part.parse::<u16>().ok())
+            .flatten()
+    };
+    let (from, to) = (number(from)?, number(to)?);
+    (from != 0 && from <= to).then_some((from, to))
 }
 fn parse_address(input: &str) -> Option<IpAddr> {
     let (text, prefix) = input

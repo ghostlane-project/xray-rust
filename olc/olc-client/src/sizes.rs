@@ -19,7 +19,8 @@
 //! 2.4 to 24 KB (`vendor/str0m-0.25.0/XRAY-PATCH.md`, the answer to a NACK),
 //! and stays so while the stream lives.
 
-use ghostlane_runtime::ByteBudgetSettings;
+use ghostlane_runtime::{ByteBudgetSettings, MemoryClass};
+use olc_smux::HostClass;
 
 use crate::copy::{COPY_BUFFER, POOL_KEEP};
 use crate::dns::{MAX_IN_FLIGHT, MAX_MESSAGE};
@@ -46,14 +47,29 @@ pub struct Row {
 /// the 64 of S1 as the peak).
 pub const BURST_CONNECTIONS: usize = 64;
 
-/// The client's rows, on the process's byte budget as it is now.
-pub fn budget() -> Vec<Row> {
-    budget_with(ghostlane_runtime::byte_budget())
+/// Whose windows a room's client takes: a phone's where memory is short, and
+/// a server's on a computer, as the Go client does there. They hold what a
+/// room half a second away has under way at its full rate.
+#[must_use]
+pub fn host_class() -> HostClass {
+    host_class_for(ghostlane_runtime::memory_class())
 }
 
-/// The client's rows on a byte budget of `bytes`.
-pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
-    let smux = olc_smux::Config::client_data(DATACHANNEL.max_payload_size, false);
+const fn host_class_for(class: MemoryClass) -> HostClass {
+    match class {
+        MemoryClass::Constrained => HostClass::Constrained,
+        MemoryClass::Standard => HostClass::Server,
+    }
+}
+
+/// The client's rows, on the process's byte budget as it is now.
+pub fn budget() -> Vec<Row> {
+    budget_with(ghostlane_runtime::byte_budget(), host_class())
+}
+
+/// The client's rows on a byte budget of `bytes` and with `host`'s windows.
+pub fn budget_with(bytes: ByteBudgetSettings, host: HostClass) -> Vec<Row> {
+    let smux = olc_smux::Config::client_data(host, DATACHANNEL.max_payload_size, false);
     let inbound = olc_muxconn::conn::inbound_capacity(DATACHANNEL.max_record_plaintext());
     let copy_floor = bytes.floor.min(COPY_BUFFER);
     let socks = |moving: usize| {
@@ -141,6 +157,7 @@ pub fn budget_with(bytes: ByteBudgetSettings) -> Vec<Row> {
     rows.extend(vkcalls_rows());
     rows.extend(myteam_rows());
     rows.extend(dion_rows());
+    rows.extend(telemost_rows());
     rows.extend(jitsi_rows());
     rows.extend(ktalk_rows());
     rows.extend(bitrix24_rows());
@@ -399,6 +416,39 @@ fn mtslink_rows() -> [Row; 6] {
             burst: REFRESH_HELD,
             formula: "MAX_ROOM_LINK (2 KiB) + MAX_NAME (256) + 64, kept for the session; \
                       the supervisor itself holds a flag and two counters",
+        },
+    ]
+}
+
+/// Telemost's rows: what a session of `olc-telemost` holds beside its two
+/// peer connections ([`olc_telemost::session`]). The caps are the crate's
+/// bounds.
+fn telemost_rows() -> [Row; 3] {
+    use olc_telemost::auth::CREDENTIALS_HELD;
+    use olc_telemost::session::{GENERATION_HELD, PENDING_ICE_HELD, RESEND_HELD};
+    use olc_vp8channel::rtp_reader::{ALONE_HELD, MAX_ASSEMBLED_FRAME, REORDER_IDLE};
+    [
+        Row {
+            layer: "Telemost signalling message",
+            cap: olc_telemost::WS_READ_LIMIT + PENDING_ICE_HELD,
+            // An offer of eight slots, some tens of KiB.
+            burst: 64 << 10,
+            formula: "WS_READ_LIMIT (1 MiB, one message at a time) + PENDING_ICE_HELD (2 x 32 \
+                      candidates of 2 KiB)",
+        },
+        Row {
+            layer: "Telemost generation (resend cache, one reader per video slot)",
+            cap: GENERATION_HELD,
+            // The one publisher of a tunnel's room: its reader at rest and
+            // the resend cache.
+            burst: RESEND_HELD + REORDER_IDLE + MAX_ASSEMBLED_FRAME + ALONE_HELD,
+            formula: "RESEND_HELD (257 x 1200) + 8 x READER_HELD",
+        },
+        Row {
+            layer: "Telemost guest credentials (kept for the rejoin)",
+            cap: CREDENTIALS_HELD,
+            burst: 4 << 10,
+            formula: "CREDENTIALS_HELD: 4 x MAX_FIELD (16 KiB) + the room link",
         },
     ]
 }
@@ -884,6 +934,38 @@ mod tests {
         }
     }
 
+    /// Telemost's rows are the crate's constants, and each burst is under
+    /// its cap.
+    #[test]
+    fn telemost_rows_fit_the_budget() {
+        use olc_telemost::session::{GENERATION_HELD, PENDING_ICE_HELD, RESEND_HELD};
+        let rows = budget();
+        let got: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.layer.starts_with("Telemost"))
+            .collect();
+        assert_eq!(got.len(), 3);
+        let row = |name: &str| *got.iter().find(|r| r.layer.starts_with(name)).unwrap();
+        assert_eq!(
+            row("Telemost signalling").cap,
+            olc_telemost::WS_READ_LIMIT + PENDING_ICE_HELD
+        );
+        assert_eq!(row("Telemost generation").cap, GENERATION_HELD);
+        assert_eq!(RESEND_HELD, 257 * 1200);
+        assert_eq!(
+            row("Telemost guest").cap,
+            olc_telemost::auth::CREDENTIALS_HELD
+        );
+        for r in &got {
+            assert!(r.burst <= r.cap, "{}", r.layer);
+            assert!(!r.formula.is_empty());
+        }
+        let burst: usize = got.iter().map(|r| r.burst).sum();
+        assert!(burst <= 9 << 18, "{burst}");
+        let cap: usize = got.iter().map(|r| r.cap).sum();
+        assert!(cap <= 20 << 20, "{cap}");
+    }
+
     /// DION's rows are the crate's constants, and each burst is under its cap.
     #[test]
     fn dion_rows_fit_the_budget() {
@@ -1069,7 +1151,7 @@ mod tests {
     #[test]
     fn the_jitsi_bosh_row_follows_the_constants() {
         use olc_jitsi::xmpp::bosh::{INBOX_BYTES, REPLY_LIMIT};
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let bosh = rows
             .iter()
             .find(|r| r.layer.starts_with("Jitsi BOSH"))
@@ -1088,7 +1170,7 @@ mod tests {
     #[test]
     fn the_jitsi_occupants_row_follows_the_constants() {
         use olc_jitsi::xmpp::conn::{MAX_IQ_WAITERS, MAX_NICK, MAX_OCCUPANTS};
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let row = rows
             .iter()
             .find(|r| r.layer.starts_with("Jitsi occupants"))
@@ -1098,13 +1180,44 @@ mod tests {
         assert!(row.formula.contains("MAX_NICK (64)"), "{}", row.formula);
     }
 
+    /// A phone's windows are what its budget is counted on; a computer has
+    /// the memory for a server's.
+    #[test]
+    fn a_phone_and_a_computer_take_windows_of_their_own() {
+        assert_eq!(
+            host_class_for(MemoryClass::Constrained),
+            HostClass::Constrained
+        );
+        assert_eq!(host_class_for(MemoryClass::Standard), HostClass::Server);
+        let receive = |host| {
+            let rows = budget_with(phone(), host);
+            let smux = |r: &&Row| r.layer.starts_with("smux session receive");
+            rows.iter().find(smux).unwrap().cap
+        };
+        assert_eq!(receive(HostClass::Constrained), 4 << 20);
+        assert_eq!(receive(HostClass::Server), 32 << 20);
+    }
+
     #[test]
     fn the_burst_fits_the_engine_budget() {
-        let rows = budget_with(phone());
-        let burst: usize = rows.iter().map(|r| r.burst).sum();
+        let rows = budget_with(phone(), HostClass::Constrained);
+        let sum = |of: &str| -> usize {
+            rows.iter()
+                .filter(|r| r.layer.starts_with(of))
+                .map(|r| r.burst)
+                .sum()
+        };
         // Plan §9: the engine at or below 12 MiB, the SOCKS front 3 MiB,
         // UDP 0.5 MiB, the smux receive 4 MiB, the muxconn queue 1 MiB.
+        // A client runs one carrier at a time: Telemost's rows are counted
+        // in the place of DION's, not on top of them.
+        let burst = sum("") - sum("Telemost");
         assert!(burst <= 12 << 20, "the client's rows at the burst: {burst}");
+        let instead = burst - sum("DION") + sum("Telemost");
+        assert!(
+            instead <= 12 << 20,
+            "with Telemost as the carrier: {instead}"
+        );
         let row = |name: &str| rows.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert!(row("SOCKS front").burst <= 3 << 20);
         assert!(row("UDP flow table").cap <= 1 << 20);
@@ -1122,7 +1235,7 @@ mod tests {
         let held = |moving: usize| (moving * 2 + POOL_KEEP) * COPY_BUFFER;
         assert!(held(BURST_CONNECTIONS / 2) <= 3 << 20);
         assert!(held(0) <= 128 << 10, "256 idle connections");
-        let rows = budget_with(phone());
+        let rows = budget_with(phone(), HostClass::Constrained);
         let fwd = rows
             .iter()
             .find(|r| r.layer.starts_with("FWD_UDP"))
@@ -1139,7 +1252,7 @@ mod tests {
         // phone's (B 3,000,000 bytes, floors of 4 KiB): B + 4 MiB + 128 KiB,
         // and B is the process's, not the front's alone.
         let b = phone();
-        let rows = budget_with(b);
+        let rows = budget_with(b, HostClass::Constrained);
         let row = |name: &str| rows.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert_eq!(
             row("SOCKS front").cap,
@@ -1151,10 +1264,11 @@ mod tests {
             b.capacity + MAX_SOCKS_CONNS * b.floor
         );
         // A budget larger than every read: the reads' own sizes bound them.
-        let roomy = budget_with(ByteBudgetSettings {
+        let roomy = ByteBudgetSettings {
             capacity: usize::MAX,
             floor: b.floor,
-        });
+        };
+        let roomy = budget_with(roomy, HostClass::Constrained);
         let row = |name: &str| roomy.iter().find(|r| r.layer.starts_with(name)).unwrap();
         assert_eq!(
             row("SOCKS front").cap,

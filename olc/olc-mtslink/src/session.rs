@@ -519,8 +519,9 @@ pub struct Settings {
     /// What the provider issued (`engine.Credentials`): the room join, the
     /// guest's cookies, and what takes the guest's conference back.
     pub credentials: Credentials,
-    /// The address the peer's socket binds and its host candidate names.
-    pub host_ip: IpAddr,
+    /// The address the peer's socket binds and its host candidate names;
+    /// none takes the default route's at each join.
+    pub host_ip: Option<IpAddr>,
     /// What the join, the pin and the take-back say about their sender;
     /// `None` is what the Go client at the pin sends ([`Agent::Go`]).
     pub user_agent: Option<String>,
@@ -560,7 +561,7 @@ struct Media {
 /// An MTS Link session: `engine.Session` over one endless room.
 pub struct Session {
     creds: Mutex<Credentials>,
-    host_ip: IpAddr,
+    host_ip: Option<IpAddr>,
     user_agent: Option<String>,
     connect_wait: Duration,
     /// How long a first join may take ([`CONNECT_BOUND`]).
@@ -897,7 +898,10 @@ impl Session {
             name: "mtslink",
             crypto: olc_rtc::crypto(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: self.host_ip,
+            host_ip: olc_rtc::ice::host_ipv4(self.host_ip).map_err(|e| Error::Peer {
+                step: "new peer connection",
+                cause: first_line(&e),
+            })?,
             sctp_max_buffered: SCTP_BUFFERED,
             // `webrtc.Configuration{}`: no STUN, no TURN.
             turn: Vec::new(),
@@ -1616,17 +1620,10 @@ pub async fn join(j: Join<'_>) -> Result<Joined, Error> {
         Some(refresh) => refresh.issue().await?,
         None => direct(&j),
     };
-    let host_ip = match j.host_ip {
-        Some(ip) => ip,
-        None => olc_rtc::ice::default_ipv4().map_err(|e| Error::Peer {
-            step: "new peer connection",
-            cause: first_line(&e),
-        })?,
-    };
     olc_rtc::init();
     let (session, events) = Session::new(Settings {
         credentials,
-        host_ip,
+        host_ip: j.host_ip,
         user_agent: None,
         refresh,
         max_joins: j.max_joins,
@@ -1868,7 +1865,7 @@ mod tests {
     fn settings(credentials: Credentials) -> Settings {
         Settings {
             credentials,
-            host_ip: LOOPBACK,
+            host_ip: Some(LOOPBACK),
             user_agent: None,
             refresh: None,
             max_joins: 0,
@@ -1939,6 +1936,33 @@ mod tests {
                 format!("{kind} {direction}")
             })
             .collect()
+    }
+
+    /// The address of a network that is gone cannot be bound to: a rejoin
+    /// goes by the one there is.
+    #[tokio::test]
+    async fn each_join_takes_the_address_there_is() {
+        let Ok(now) = olc_rtc::ice::default_ipv4() else {
+            return; // A machine without a network.
+        };
+        for (named, want) in [(None, now), (Some(LOOPBACK), LOOPBACK)] {
+            let (s, _news) = Session::new(Settings {
+                host_ip: named,
+                ..settings(Credentials {
+                    url: Zeroizing::new("http://127.0.0.1:9/rtc".to_owned()),
+                    token: Zeroizing::default(),
+                    gateway: String::new(),
+                    session_id: String::new(),
+                    user_id: String::new(),
+                    conference_id: String::new(),
+                    ice: None,
+                })
+            })
+            .unwrap();
+            let (peer, _, _) = s.start_peer(IceMode::Udp).unwrap();
+            assert_eq!(peer.local_addr().ip(), want);
+            s.close().await;
+        }
     }
 
     // TestNewNeedsTheRoomJoin.

@@ -1,6 +1,6 @@
 use super::*;
+use crate::aead::Algorithm;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
 
 pub(super) fn derive(context: &str, key: &[u8], salt: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut hasher = Zeroizing::new(blake3::Hasher::new_derive_key(context));
@@ -15,9 +15,9 @@ impl Aead {
     pub(super) fn session(method: &Method, salt: &[u8]) -> Self {
         let key = derive("shadowsocks 2022 session subkey", method.psk(), salt);
         let algorithm = match method.cipher {
-            Cipher::Aes128Gcm => &AES_128_GCM,
-            Cipher::Aes256Gcm => &AES_256_GCM,
-            Cipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+            Cipher::Aes128Gcm => Algorithm::Aes128Gcm,
+            Cipher::Aes256Gcm => Algorithm::Aes256Gcm,
+            Cipher::ChaCha20Poly1305 => Algorithm::ChaCha20Poly1305,
         };
         Self(crate::aead::Key::new(
             algorithm,
@@ -80,7 +80,7 @@ impl Records {
             exhausted: false,
         }
     }
-    fn next(&mut self) -> io::Result<[u8; 12]> {
+    pub(super) fn next(&mut self) -> io::Result<[u8; 12]> {
         if self.exhausted {
             return Err(invalid("Shadowsocks 2022 nonce exhausted"));
         }

@@ -764,7 +764,7 @@ fn w36_w37_the_track_reader() {
         let s = &v[name];
         let id = u16::try_from(s["picture_id"].as_u64().unwrap()).unwrap();
         let payloader = match carrier {
-            Carrier::Vp8 => Payloader::Vp8(Vp8Payloader::with_picture_id(id)),
+            Carrier::Vp8 | Carrier::Vp8Sparing => Payloader::Vp8(Vp8Payloader::with_picture_id(id)),
             Carrier::Vp9 => Payloader::Vp9(vp9::Payloader::with_picture_id(id)),
         };
         let seq = u16::try_from(s["seq"].as_u64().unwrap()).unwrap();

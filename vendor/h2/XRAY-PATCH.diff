@@ -38,7 +38,7 @@
  
  [[package]]
 +name = "xray-h2"
-+version = "0.4.2001"
++version = "0.4.2002"
 +dependencies = [
 + "atomic-waker",
 + "bytes",
@@ -75,7 +75,7 @@
 -name = "h2"
 -version = "0.4.20"
 +name = "xray-h2"
-+version = "0.4.2001"
++version = "0.4.2002"
  authors = [
      "Carl Lerche <me@carllerche.com>",
      "Sean McArthur <sean@seanmonstar.com>",
@@ -120,11 +120,11 @@
 +The library is still named `h2`:
 +
 +```toml
-+h2 = { package = "xray-h2", version = "0.4.2001" }
++h2 = { package = "xray-h2", version = "0.4.2002" }
 +```
 +
 +The patch number of a version is h2's patch release times 100 plus the
-+fork's release: `0.4.2001` is h2 0.4.20, fork release 1.
++fork's release: `0.4.2002` is h2 0.4.20, fork release 2.
 +`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 +is the whole difference from the crates.io archive of h2 0.4.20.
 +
@@ -137,7 +137,7 @@
  A Tokio aware, HTTP/2 client & server implementation for Rust.
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -348,6 +348,23 @@
+@@ -348,6 +348,26 @@
      ///
      /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
      data_frame_budget: proto::DataFrameBudget,
@@ -158,10 +158,13 @@
 +
 +    /// xray-rust: request pseudo-headers in the order of Go's client.
 +    go_request_pseudo_order: bool,
++
++    /// xray-rust: the most DATA frames one write to the carrier takes.
++    data_frames_a_write: usize,
  }
  
  #[derive(Debug)]
-@@ -375,6 +392,14 @@
+@@ -375,6 +395,14 @@
          Poll::Ready(Ok(()))
      }
  
@@ -176,7 +179,7 @@
      /// Consumes `self`, returning a future that returns `self` back once it is
      /// ready to send a request.
      ///
-@@ -669,6 +694,11 @@
+@@ -669,6 +697,12 @@
              stream_id: 1.into(),
              local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
              data_frame_budget: proto::DataFrameBudget::Auto,
@@ -185,10 +188,11 @@
 +            authority_after_method: false,
 +            go_hpack_choices: false,
 +            go_request_pseudo_order: false,
++            data_frames_a_write: 1,
          }
      }
  
-@@ -1175,6 +1205,53 @@
+@@ -1175,6 +1209,70 @@
          self
      }
  
@@ -239,10 +243,27 @@
 +        self
 +    }
 +
++    /// Lets one write to the carrier take up to `most` DATA frames of the
++    /// protocol's default maximum size, 16 KiB each, where upstream writes
++    /// every DATA frame by itself.
++    ///
++    /// Nothing waits for company: a write takes the frames that are due when
++    /// it is made. How many it may take starts at one, doubles with every full
++    /// write the carrier takes at once and halves with every one it makes
++    /// wait, so a slow link keeps upstream's order of streams, a frame each.
++    ///
++    /// The frames of one write are copied into the connection's buffer, which
++    /// grows to hold `most` of them and is given back once a few writes in a
++    /// row were small.
++    pub fn gather_data_frames(&mut self, most: usize) -> &mut Self {
++        self.data_frames_a_write = most;
++        self
++    }
++
      /// Sets the first stream ID to something other than 1.
      #[cfg(feature = "unstable")]
      pub fn initial_stream_id(&mut self, stream_id: u32) -> &mut Self {
-@@ -1349,6 +1426,13 @@
+@@ -1349,6 +1447,14 @@
              codec.set_max_recv_header_list_size(max as usize);
          }
  
@@ -252,11 +273,12 @@
 +        codec.set_authority_first(builder.authority_after_method);
 +        codec.set_go_hpack_choices(builder.go_hpack_choices);
 +        codec.set_go_pseudo_order(builder.go_request_pseudo_order);
++        codec.gather_data_frames(builder.data_frames_a_write);
 +
          // Send initial settings frame
          codec
              .buffer(builder.settings.clone().into())
-@@ -1366,6 +1450,7 @@
+@@ -1366,6 +1472,7 @@
                  local_error_reset_streams_max: builder.local_max_error_reset_streams,
                  settings: builder.settings,
                  data_frame_budget: builder.data_frame_budget,
@@ -266,7 +288,7 @@
          let send_request = SendRequest {
 --- a/src/codec/framed_read.rs
 +++ b/src/codec/framed_read.rs
-@@ -8,22 +8,73 @@
+@@ -8,22 +8,76 @@
  
  use futures_core::Stream;
  
@@ -289,21 +311,23 @@
 +/// xray-rust: bytes of a frame's header that carry its payload length.
 +const LENGTH_FIELD_LEN: usize = 3;
 +
-+/// xray-rust: the first allocation for a frame, its header included:
-+/// `HEADER_LEN + DEFAULT_MAX_FRAME_SIZE` = 9 + 16,384 = 16,393 B. A frame no
-+/// larger than the protocol's default maximum is read into one allocation of
++/// xray-rust: the first allocation for a frame's payload, the protocol's
++/// default maximum of 16,384 B; any frame but DATA has its 9-byte header in
++/// front of it. A frame no larger than that is read into one allocation of
 +/// exactly its size. A larger one starts here and doubles each time it is
 +/// full of bytes that have arrived, ending at exactly its size: while it is
-+/// read it holds at most max(16,393 B, 2 × the bytes arrived), and never more
-+/// than `HEADER_LEN + max_frame_size`.
-+const FRAME_FIRST_ALLOCATION: usize = frame::HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize;
++/// read it holds at most max(this, 2 × the bytes arrived), and never more
++/// than `max_frame_size`.
++const FRAME_FIRST_ALLOCATION: usize = DEFAULT_MAX_FRAME_SIZE as usize;
 +
 +/// xray-rust: reads each frame into an allocation of its own size, its
 +/// header first. Upstream read through tokio-util's `FramedRead` and
 +/// `LengthDelimitedCodec`: one buffer that grew to the largest frame read and
 +/// was never shrunk, and whose frames, split off it, each kept a share of a
 +/// larger allocation alive. Here a frame's bytes are exactly its bytes, and
-+/// between frames the reader holds no heap.
++/// between frames the reader holds no heap. A DATA frame, whose payload may
++/// wait long for its stream's reader, is read without its header: 16,384 B
++/// is a size allocators have, and 9 more is a quarter of it wasted.
 +///
 +/// The cost is reads: the reader never reads past the frame it is reading
 +/// (at most the 9-byte header, then at most the rest of the frame), so a
@@ -333,11 +357,12 @@
 +    /// Bytes of `head` read so far.
 +    head_len: usize,
 +
-+    /// The frame being read, header included, once its header is in: sized
-+    /// from the length the header gives and handed to the decoder whole.
++    /// The frame being read, once its header is in: sized from the length the
++    /// header gives and handed to the decoder whole. A DATA frame's payload
++    /// alone, any other frame with its header.
 +    frame: Vec<u8>,
 +
-+    /// The size, header included, of the frame in `frame`.
++    /// The size `frame` ends at.
 +    frame_len: usize,
 +
 +    /// A read failed: the next poll ends the stream, as tokio-util's did.
@@ -345,7 +370,7 @@
  
      decoder: FrameDecoder,
  }
-@@ -59,23 +110,32 @@
+@@ -59,23 +113,32 @@
  }
  
  impl<T> FramedRead<T> {
@@ -384,7 +409,7 @@
      }
  
      /// Updates the max frame size setting.
-@@ -84,7 +144,7 @@
+@@ -84,7 +147,7 @@
      #[inline]
      pub fn set_max_frame_size(&mut self, val: usize) {
          assert!(DEFAULT_MAX_FRAME_SIZE as usize <= val && val <= MAX_MAX_FRAME_SIZE as usize);
@@ -393,13 +418,14 @@
          // Update max CONTINUATION frames too, since its based on this
          self.decoder.set_max_frame_size(val);
      }
-@@ -103,6 +163,69 @@
+@@ -103,6 +166,75 @@
      }
  }
  
 +impl<T: AsyncRead + Unpin> FramedRead<T> {
-+    /// xray-rust: reads one whole frame, header included; `None` at EOF
-+    /// between frames.
++    /// xray-rust: reads one whole frame, a DATA frame's payload and any other
++    /// with its header; `None` at EOF between frames. `self.head` is its
++    /// header until the next one is read.
 +    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<BytesMut>, Error>> {
 +        while self.head_len < frame::HEADER_LEN {
 +            let mut buf = ReadBuf::new(&mut self.head[self.head_len..]);
@@ -423,9 +449,14 @@
 +                return Poll::Ready(Err(Error::library_go_away(Reason::FRAME_SIZE_ERROR)));
 +            }
 +            if self.head_len == frame::HEADER_LEN {
-+                self.frame_len = frame::HEADER_LEN + payload_len;
-+                self.frame = Vec::with_capacity(self.frame_len.min(FRAME_FIRST_ALLOCATION));
-+                self.frame.extend_from_slice(&self.head);
++                let head: &[u8] = match frame::Head::parse(&self.head).kind() {
++                    Kind::Data => &[],
++                    _ => &self.head,
++                };
++                self.frame_len = head.len() + payload_len;
++                self.frame =
++                    Vec::with_capacity(head.len() + payload_len.min(FRAME_FIRST_ALLOCATION));
++                self.frame.extend_from_slice(head);
 +            }
 +        }
 +
@@ -463,7 +494,47 @@
  fn calc_max_continuation_frames(header_max: usize, frame_max: usize) -> usize {
      // At least this many frames needed to use max header list size
      let min_frames_for_list = (header_max / frame_max).max(1);
-@@ -419,12 +542,19 @@
+@@ -140,23 +272,24 @@
+         self.hpack.queue_size_update(val);
+     }
+ 
+-    fn decode(&mut self, bytes: BytesMut) -> Result<Option<Frame>, Error> {
+-        decode_frame(self, bytes)
++    fn decode(&mut self, head: frame::Head, bytes: BytesMut) -> Result<Option<Frame>, Error> {
++        decode_frame(self, head, bytes)
+     }
+ }
+ 
+ /// Decodes a frame.
+ ///
+ /// This function is intentionally de-generified and outlined because it is very large.
+-fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Option<Frame>, Error> {
++fn decode_frame(
++    decoder: &mut FrameDecoder,
++    head: frame::Head,
++    mut bytes: BytesMut,
++) -> Result<Option<Frame>, Error> {
+     let span = tracing::trace_span!("FramedRead::decode_frame", offset = bytes.len());
+     let _e = span.enter();
+ 
+     tracing::trace!("decoding frame from {}B", bytes.len());
+ 
+-    // Parse the head
+-    let head = frame::Head::parse(&bytes);
+-
+     if decoder.partial.is_some() && head.kind() != Kind::Continuation {
+         proto_err!(conn: "expected CONTINUATION, got {:?}", head.kind());
+         return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+@@ -256,7 +389,7 @@
+             .into()
+         }
+         Kind::Data => {
+-            bytes.advance(frame::HEADER_LEN);
++            // xray-rust: it was read without its header.
+             let res = frame::Data::load(head, bytes.freeze());
+ 
+             // TODO: Should this always be connection level? Probably not...
+@@ -419,16 +552,24 @@
      fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
          let span = tracing::trace_span!("FramedRead::poll_next");
          let _e = span.enter();
@@ -487,7 +558,13 @@
              };
  
              tracing::trace!(read.bytes = bytes.len());
-@@ -436,17 +566,6 @@
+-            if let Some(frame) = self.decoder.decode(bytes)? {
++            let head = frame::Head::parse(&self.head);
++            if let Some(frame) = self.decoder.decode(head, bytes)? {
+                 tracing::debug!(?frame, "received");
+                 return Poll::Ready(Some(Ok(frame)));
+             }
+@@ -436,17 +577,6 @@
      }
  }
  
@@ -505,7 +582,7 @@
  // ===== impl Continuable =====
  
  impl Continuable {
-@@ -490,4 +609,453 @@
+@@ -490,4 +620,455 @@
              }
          }
      }
@@ -787,11 +864,10 @@
 +    /// The largest frame the protocol allows, 16,777,215 B of payload with
 +    /// SETTINGS_MAX_FRAME_SIZE at its maximum, is read whole into an
 +    /// allocation that ends at exactly its size and never holds more than
-+    /// max(16,393 B, twice what has arrived).
++    /// max(16,384 B, twice what has arrived).
 +    #[test]
 +    fn the_largest_frame_the_protocol_allows_is_read_whole() {
 +        let payload = pattern(MAX_MAX_FRAME_SIZE as usize, 10);
-+        let frame_len = frame::HEADER_LEN + payload.len();
 +        let steps = in_pieces(&data(1, &payload), 1 << 20);
 +        let mut reader = FramedRead::new(Script(steps.into()));
 +        reader.set_max_frame_size(MAX_MAX_FRAME_SIZE as usize);
@@ -800,7 +876,11 @@
 +            match poll_once(&mut reader) {
 +                Poll::Pending => {
 +                    let (len, capacity) = (reader.frame.len(), reader.frame.capacity());
-+                    assert!(capacity <= frame_len, "capacity {} past the frame", capacity);
++                    assert!(
++                        capacity <= payload.len(),
++                        "capacity {} past the frame",
++                        capacity
++                    );
 +                    assert!(
 +                        capacity <= FRAME_FIRST_ALLOCATION.max(2 * len),
 +                        "capacity {} for {} B arrived",
@@ -813,7 +893,7 @@
 +                Poll::Ready(other) => panic!("expected DATA, got {:?}", other.map(|_| ())),
 +            }
 +        };
-+        assert_eq!(largest, frame_len, "ends at exactly the frame's size");
++        assert_eq!(largest, payload.len(), "ends at exactly the frame's size");
 +        assert_eq!(delivered.len(), payload.len());
 +        assert!(delivered == payload[..], "the payload arrived changed");
 +        assert_eq!(reader.frame.capacity(), 0, "nothing kept after it");
@@ -904,13 +984,12 @@
 +    }
 +
 +    /// A frame up to the default maximum is read into one allocation of
-+    /// exactly its size; a larger one doubles from there to exactly its size,
-+    /// never holding more than max(16,393 B, twice what has arrived).
++    /// exactly its payload; a larger one doubles from there to exactly its
++    /// size, never holding more than max(16,384 B, twice what has arrived).
 +    #[test]
 +    fn a_frame_is_read_into_an_allocation_of_its_size() {
 +        for (payload_len, piece) in [(8 * 1024, 1000), (16 * 1024, 4096), (1 << 20, 4096)] {
 +            let payload = pattern(payload_len, 8);
-+            let frame_len = frame::HEADER_LEN + payload_len;
 +            let steps = in_pieces(&data(1, &payload), piece);
 +            let mut reader = FramedRead::new(Script(steps.into()));
 +            reader.set_max_frame_size(1 << 20);
@@ -923,7 +1002,7 @@
 +                            allocations.push(capacity);
 +                        }
 +                        assert!(
-+                            capacity <= frame_len,
++                            capacity <= payload_len,
 +                            "{}: capacity {} past the frame",
 +                            payload_len,
 +                            capacity
@@ -943,12 +1022,12 @@
 +            assert_eq!(delivered, payload);
 +            assert_eq!(
 +                allocations.last(),
-+                Some(&frame_len),
++                Some(&payload_len),
 +                "{}: ends at exactly the frame's size",
 +                payload_len
 +            );
-+            if frame_len <= FRAME_FIRST_ALLOCATION {
-+                assert_eq!(allocations, [frame_len], "{}: one allocation", payload_len);
++            if payload_len <= FRAME_FIRST_ALLOCATION {
++                assert_eq!(allocations, [payload_len], "{}: one allocation", payload_len);
 +            } else {
 +                assert_eq!(
 +                    allocations[0], FRAME_FIRST_ALLOCATION,
@@ -961,10 +1040,186 @@
  }
 --- a/src/codec/framed_write.rs
 +++ b/src/codec/framed_write.rs
-@@ -343,6 +343,26 @@
+@@ -52,6 +52,31 @@
+ 
+     /// Min buffer required to attempt to write a frame
+     min_buffer_capacity: usize,
++
++    /// xray-rust: DATA frames gathered into one write, or upstream's one a
++    /// write.
++    gather: Option<Gather>,
++}
++
++/// xray-rust: how many DATA frames go out in one write.
++///
++/// It starts at one and doubles with every full write the carrier takes at
++/// once. A carrier that makes a write wait has a queue of its own already, and
++/// what is gathered behind it would only be further ahead of the next stream's
++/// frame: that halves it. So do [`SMALL_WRITES`] in a row, for the buffer's
++/// sake.
++#[derive(Debug)]
++struct Gather {
++    /// The most full frames a write may take.
++    most: usize,
++    /// How many the next one may take.
++    now: usize,
++    /// The write under way took in all it might.
++    full: bool,
++    /// The carrier made the write under way wait.
++    waited: bool,
++    /// The writes of a frame or less since the last larger one.
++    small: u8,
+ }
+ 
+ #[derive(Debug)]
+@@ -76,6 +101,17 @@
+ /// fragmented data being sent, and hereby improve the throughput.
+ const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
+ 
++/// xray-rust: a DATA frame of the default maximum size, with its head.
++const FULL_FRAME: usize = frame::HEADER_LEN + frame::DEFAULT_MAX_FRAME_SIZE as usize;
++
++/// xray-rust: room beside the gathered DATA frames for the others that go out
++/// with them: a request's head, window updates, pings.
++const OTHER_FRAMES: usize = 4 * 1_024;
++
++/// xray-rust: after this many writes of a frame or less, the next ones may
++/// gather half of what they might.
++const SMALL_WRITES: u8 = 4;
++
+ // TODO: Make generic
+ impl<T, B> FramedWrite<T, B>
+ where
+@@ -99,6 +135,7 @@
+                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
+                 chain_threshold,
+                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
++                gather: None,
+             },
+         }
+     }
+@@ -109,6 +146,9 @@
+     /// to be flushed to `T`.
+     pub fn poll_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+         if !self.encoder.has_capacity() {
++            if let Some(gather) = &mut self.encoder.gather {
++                gather.full = true;
++            }
+             // Try flushing
+             ready!(self.flush(cx))?;
+ 
+@@ -136,6 +176,22 @@
+ 
+     /// Flush buffered data to the wire
+     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
++        let due = self.encoder.buf.get_ref().len();
++        let flushed = self.flush_buffered(cx);
++        match flushed {
++            Poll::Pending => {
++                if let Some(gather) = &mut self.encoder.gather {
++                    gather.waited = true;
++                }
++            }
++            Poll::Ready(Ok(())) => self.encoder.gathered(due),
++            // What was not written is still in the buffer.
++            Poll::Ready(Err(_)) => {}
++        }
++        flushed
++    }
++
++    fn flush_buffered(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+         let span = tracing::trace_span!("FramedWrite::flush");
+         let _e = span.enter();
+ 
+@@ -237,7 +293,11 @@
+                     return Err(PayloadTooBig);
+                 }
+ 
+-                if len >= self.chain_threshold {
++                // xray-rust: a frame of no more than the default size is
++                // gathered whole.
++                let gathered = self.gather.is_some() && len + frame::HEADER_LEN <= FULL_FRAME;
++
++                if len >= self.chain_threshold && !gathered {
+                     let head = v.head();
+ 
+                     // Encode the frame head to the buffer
+@@ -307,9 +367,13 @@
+     }
+ 
+     fn has_capacity(&self) -> bool {
++        let buf = self.buf.get_ref();
+         self.next.is_none()
+-            && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
+-                >= self.min_buffer_capacity)
++            && buf.capacity() - buf.len() >= self.min_buffer_capacity
++            && match &self.gather {
++                Some(gather) => buf.len() < gather.now * frame::DEFAULT_MAX_FRAME_SIZE as usize,
++                None => true,
++            }
+     }
+ 
+     fn is_empty(&self) -> bool {
+@@ -324,6 +388,36 @@
+     fn max_frame_size(&self) -> usize {
+         self.max_frame_size as usize
+     }
++
++    /// xray-rust: settles what the next write may take, from how the last one
++    /// went: `due` bytes were buffered for it.
++    fn gathered(&mut self, due: usize) {
++        let Some(gather) = &mut self.gather else {
++            return;
++        };
++        match due {
++            0 => {}
++            1..=FULL_FRAME => gather.small += 1,
++            _ => gather.small = 0,
++        }
++        let was = gather.now;
++        if gather.waited || gather.small >= SMALL_WRITES {
++            gather.now = (was / 2).max(1);
++            gather.small = 0;
++        } else if gather.full {
++            gather.now = (was * 2).min(gather.most);
++        }
++        gather.waited = false;
++        gather.full = false;
++
++        // The buffer is empty here, so it is replaced and not grown.
++        let room = gather.now * FULL_FRAME + OTHER_FRAMES;
++        let kept = self.buf.get_ref().capacity();
++        if kept < room || (gather.now == 1 && was > 1) {
++            debug_assert!(self.buf.get_ref().is_empty());
++            self.buf = Cursor::new(BytesMut::with_capacity(room));
++        }
++    }
+ }
+ 
+ impl<T, B> FramedWrite<T, B> {
+@@ -343,6 +437,45 @@
          self.encoder.hpack.update_max_size(val);
      }
  
++    /// xray-rust: lets one write take up to `most` DATA frames of the default
++    /// maximum size, with whatever other frames are due.
++    ///
++    /// Before the first frame: it replaces the buffer.
++    pub fn gather_data_frames(&mut self, most: usize) {
++        if most <= 1 {
++            return;
++        }
++        self.encoder.gather = Some(Gather {
++            most,
++            now: 1,
++            full: false,
++            waited: false,
++            small: 0,
++        });
++        self.encoder.min_buffer_capacity = FULL_FRAME;
++        self.encoder.gathered(0);
++    }
++
 +    /// xray-rust: caps the HPACK encoder's dynamic table at `val` bytes.
 +    pub fn set_header_table_size_limit(&mut self, val: usize) {
 +        self.encoder.hpack.set_max_allowed_size(val);
@@ -988,6 +1243,211 @@
      /// Retrieve the last data frame that has been sent
      pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
          self.encoder.last_data_frame.take()
+@@ -376,3 +509,204 @@
+         }
+     }
+ }
++
++// xray-rust: DATA frames gathered into one write.
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::frame::{Data, StreamId, WindowUpdate};
++    use bytes::Bytes;
++    use std::io::IoSlice;
++    use std::task::Waker;
++
++    const FRAME: usize = frame::DEFAULT_MAX_FRAME_SIZE as usize;
++
++    /// Takes every write whole and keeps it, or makes it wait, or is gone.
++    #[derive(Debug, Default)]
++    struct Carrier {
++        writes: Vec<Vec<u8>>,
++        waits: bool,
++        gone: bool,
++    }
++
++    impl AsyncWrite for Carrier {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            input: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            self.poll_write_vectored(cx, &[IoSlice::new(input)])
++        }
++
++        fn poll_write_vectored(
++            mut self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            inputs: &[IoSlice<'_>],
++        ) -> Poll<io::Result<usize>> {
++            if self.gone {
++                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++            }
++            if self.waits {
++                return Poll::Pending;
++            }
++            let taken: Vec<u8> = inputs.iter().flat_map(|input| input.to_vec()).collect();
++            let len = taken.len();
++            self.writes.push(taken);
++            Poll::Ready(Ok(len))
++        }
++
++        fn is_write_vectored(&self) -> bool {
++            true
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    fn writer(gathers: usize) -> FramedWrite<Carrier, Bytes> {
++        let mut writer = FramedWrite::new(Carrier::default());
++        writer.gather_data_frames(gathers);
++        writer
++    }
++
++    /// Sends `frames` as a connection does: as many as there is room for, then
++    /// a flush, and one more flush at the end.
++    fn send(writer: &mut FramedWrite<Carrier, Bytes>, frames: Vec<Frame<Bytes>>) {
++        let cx = &mut Context::from_waker(Waker::noop());
++        for frame in frames {
++            assert!(writer.poll_ready(cx).is_ready());
++            writer.buffer(frame).unwrap();
++            writer.take_last_data_frame();
++        }
++        assert!(writer.flush(cx).is_ready());
++    }
++
++    fn data(len: usize, count: usize) -> Vec<Frame<Bytes>> {
++        (0..count)
++            .map(|n| Data::new(StreamId::from(1), Bytes::from(vec![n as u8; len])).into())
++            .collect()
++    }
++
++    /// The full frames each write took.
++    fn frames_a_write(writer: &FramedWrite<Carrier, Bytes>) -> Vec<usize> {
++        let writes = &writer.inner.writes;
++        writes.iter().map(|w| w.len() / FULL_FRAME).collect()
++    }
++
++    #[test]
++    fn a_data_frame_is_a_write_of_its_own_unless_told_otherwise() {
++        let mut writer = writer(1);
++        send(&mut writer, data(FRAME, 5));
++        assert_eq!(frames_a_write(&writer), [1; 5]);
++        assert_eq!(writer.encoder.buf.get_ref().capacity(), DEFAULT_BUFFER_CAPACITY);
++    }
++
++    #[test]
++    fn the_frames_a_write_takes_double_while_the_carrier_takes_them_at_once() {
++        let mut whole = writer(8);
++        send(&mut whole, data(FRAME, 40));
++        assert_eq!(frames_a_write(&whole), [1, 2, 4, 8, 8, 8, 8, 1]);
++        // Frames that are a TLS record each with their heads.
++        let mut records = writer(8);
++        send(&mut records, data(FRAME - frame::HEADER_LEN, 31));
++        let lens: Vec<_> = records.inner.writes.iter().map(Vec::len).collect();
++        assert_eq!(lens, [1, 2, 4, 8, 8, 8].map(|frames| frames * FRAME));
++    }
++
++    #[test]
++    fn what_is_gathered_is_what_goes_out_frame_by_frame() {
++        let frames = || {
++            let mut frames = data(FRAME, 9);
++            frames.insert(4, WindowUpdate::new(StreamId::from(0), 77).into());
++            frames.extend(data(100, 3));
++            frames
++        };
++        let (mut one, mut gathered) = (writer(1), writer(8));
++        send(&mut one, frames());
++        send(&mut gathered, frames());
++        assert!(gathered.inner.writes.len() < one.inner.writes.len());
++        assert!(gathered.inner.writes.concat() == one.inner.writes.concat());
++    }
++
++    #[test]
++    fn a_small_frame_goes_with_the_data_behind_it() {
++        let mut writer = writer(8);
++        let mut frames = vec![WindowUpdate::new(StreamId::from(0), 77).into()];
++        frames.extend(data(FRAME, 1));
++        send(&mut writer, frames);
++        assert_eq!(writer.inner.writes.len(), 1);
++    }
++
++    #[test]
++    fn a_carrier_that_makes_writes_wait_gets_a_frame_a_write_and_the_buffer_back() {
++        let mut writer = writer(8);
++        send(&mut writer, data(FRAME, 15));
++        assert!(writer.encoder.buf.get_ref().capacity() >= 8 * FULL_FRAME);
++
++        let cx = &mut Context::from_waker(Waker::noop());
++        for left in [4, 2, 1, 1] {
++            writer.buffer(data(FRAME, 1).remove(0)).unwrap();
++            writer.take_last_data_frame();
++            writer.inner.waits = true;
++            assert!(writer.flush(cx).is_pending());
++            assert!(writer.flush(cx).is_pending());
++            writer.inner.waits = false;
++            assert!(writer.flush(cx).is_ready());
++            assert_eq!(writer.encoder.gather.as_ref().unwrap().now, left);
++        }
++        assert_eq!(
++            writer.encoder.buf.get_ref().capacity(),
++            FULL_FRAME + OTHER_FRAMES
++        );
++    }
++
++    #[test]
++    fn a_carrier_that_is_gone_is_an_error_and_what_it_did_not_take_stays() {
++        let mut writer = writer(8);
++        let cx = &mut Context::from_waker(Waker::noop());
++        writer.buffer(data(FRAME, 1).remove(0)).unwrap();
++        writer.inner.gone = true;
++        for _ in 0..2 {
++            let Poll::Ready(Err(error)) = writer.poll_ready(cx) else {
++                panic!("the carrier is gone");
++            };
++            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++            assert_eq!(writer.encoder.buf.get_ref().len(), FULL_FRAME);
++        }
++    }
++
++    #[test]
++    fn small_writes_in_a_row_give_the_buffer_back_and_one_between_large_ones_does_not() {
++        let mut writer = writer(8);
++        send(&mut writer, data(FRAME, 15));
++        for _ in 0..8 {
++            send(&mut writer, data(FRAME, 8));
++            send(&mut writer, data(10, 1));
++        }
++        assert_eq!(writer.encoder.gather.as_ref().unwrap().now, 8);
++
++        for _ in 0..3 * SMALL_WRITES {
++            send(&mut writer, data(10, 1));
++        }
++        assert_eq!(writer.encoder.gather.as_ref().unwrap().now, 1);
++        assert_eq!(
++            writer.encoder.buf.get_ref().capacity(),
++            FULL_FRAME + OTHER_FRAMES
++        );
++    }
++
++    #[test]
++    fn a_frame_larger_than_the_default_is_not_copied() {
++        let mut writer = writer(8);
++        writer.set_max_frame_size(1 << 20);
++        send(&mut writer, data(1 << 20, 2));
++        let lens: Vec<_> = writer.inner.writes.iter().map(Vec::len).collect();
++        assert_eq!(lens, [frame::HEADER_LEN + (1 << 20); 2]);
++        assert!(writer.encoder.buf.get_ref().capacity() < FRAME * 3);
++    }
++}
 --- a/src/codec/mod.rs
 +++ b/src/codec/mod.rs
 @@ -16,7 +16,6 @@
@@ -1017,13 +1477,18 @@
  
          // Use FramedRead's method since it checks the value is within range.
          inner.set_max_frame_size(max_frame_size);
-@@ -95,6 +88,26 @@
+@@ -95,6 +88,31 @@
          self.framed_write().set_header_table_size(val)
      }
  
 +    /// xray-rust: caps the encoder's dynamic table, whatever the peer allows.
 +    pub fn set_send_header_table_size_limit(&mut self, val: usize) {
 +        self.framed_write().set_header_table_size_limit(val)
++    }
++
++    /// xray-rust: lets one write take up to `most` DATA frames.
++    pub fn gather_data_frames(&mut self, most: usize) {
++        self.framed_write().gather_data_frames(most)
 +    }
 +
 +    /// xray-rust: puts `:authority` right after `:method` in header blocks.
@@ -1589,7 +2054,17 @@
  }
  
  impl Deque {
-@@ -82,6 +103,7 @@
+@@ -78,10 +99,17 @@
+         }
+     }
+ 
++    /// xray-rust: the last value of the sequence.
++    pub fn back_mut<'a, T>(&self, buf: &'a mut Buffer<T>) -> Option<&'a mut T> {
++        let idxs = self.indices.as_ref()?;
++        Some(&mut buf.slab[idxs.tail].value)
++    }
++
+     pub fn pop_front<T>(&mut self, buf: &mut Buffer<T>) -> Option<T> {
          match self.indices {
              Some(mut idxs) => {
                  let mut slot = buf.slab.remove(idxs.head);
@@ -1597,7 +2072,7 @@
  
                  if idxs.head == idxs.tail {
                      assert!(slot.next.is_none());
-@@ -97,3 +119,32 @@
+@@ -97,3 +125,32 @@
          }
      }
  }
@@ -1632,7 +2107,21 @@
 +}
 --- a/src/proto/streams/counts.rs
 +++ b/src/proto/streams/counts.rs
-@@ -390,6 +390,7 @@
+@@ -137,6 +137,13 @@
+         }
+     }
+ 
++    /// xray-rust: a small DATA frame of `payload_len` that waits took in the
++    /// `by` bytes of the next one, whose own overhead is therefore none.
++    pub fn grow_data_frame(&mut self, payload_len: usize, by: usize) {
++        self.data_frame_budget
++            .replenish(by.min(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD.saturating_sub(payload_len)));
++    }
++
+     /// Releases the framing overhead of a DATA frame that is no longer
+     /// buffered internally.
+     pub fn release_data_frame(&mut self, payload_len: usize) {
+@@ -390,6 +397,7 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
@@ -1640,6 +2129,36 @@
          }
      }
  
+@@ -478,6 +486,29 @@
+         }
+     }
+ 
++    /// Two small frames put together are charged as the one they become, and
++    /// that is what comes back once it is read.
++    #[test]
++    fn frames_put_together_are_charged_as_one() {
++        for (first, next) in [(1, 1), (100, 100), (100, 200), (255, 255)] {
++            let mut counts = counts();
++            let max = counts.data_frame_budget.available();
++            counts.record_data_frame(first).unwrap();
++            counts.grow_data_frame(first, next);
++
++            let together = first + next;
++            assert_eq!(
++                max - counts.data_frame_budget.available(),
++                DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD.saturating_sub(together),
++                "{} B and {} B",
++                first,
++                next
++            );
++            counts.release_data_frame(together);
++            assert_eq!(counts.data_frame_budget.available(), max);
++        }
++    }
++
+     #[test]
+     fn empty_data_frames_do_not_consume_data_frame_budget() {
+         let mut counts = counts();
 --- a/src/proto/streams/flow_control.rs
 +++ b/src/proto/streams/flow_control.rs
 @@ -26,6 +26,45 @@
@@ -1854,7 +2373,79 @@
  
          Ok(())
      }
-@@ -1159,6 +1252,7 @@
+@@ -648,7 +741,13 @@
+         stream.pending_recv.is_empty()
+     }
+ 
+-    pub fn recv_data(&mut self, frame: frame::Data, stream: &mut store::Ptr) -> Result<(), Error> {
++    /// xray-rust: `Some` when the frame went into the small one that waits at
++    /// the end of the stream's queue, with the length that one had.
++    pub fn recv_data(
++        &mut self,
++        frame: frame::Data,
++        stream: &mut store::Ptr,
++    ) -> Result<Option<usize>, Error> {
+         // could include padding
+         let sz = frame.flow_controlled_len();
+ 
+@@ -682,7 +781,7 @@
+                 "recv_data; frame ignored on locally reset {:?} for some time",
+                 stream.id,
+             );
+-            return self.ignore_data(sz);
++            return self.ignore_data(sz).map(|()| None);
+         }
+ 
+         // Ensure that there is enough capacity on the connection before acting
+@@ -734,7 +833,7 @@
+                 stream.id,
+             );
+             self.release_connection_capacity(sz, &mut None);
+-            return Ok(());
++            return Ok(None);
+         }
+ 
+         // Update stream level flow control
+@@ -764,12 +863,27 @@
+         // message. Padding has already been accounted for and released above,
+         // so there is no event to pass to the user.
+         if frame.payload().is_empty() && !frame.is_end_stream() {
+-            return Ok(());
++            return Ok(None);
+         }
+ 
+         let is_budgeted = !frame.is_end_stream();
++        let payload = frame.into_payload();
++
++        // xray-rust: small frames that wait are put together, so that a reader
++        // that stopped keeps little more than their bytes, and they never add
++        // up to what ends the connection.
++        if is_budgeted && payload.len() < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
++            if let Some(Event::Data(last)) = stream.pending_recv.back_mut(&mut self.buffer) {
++                let waiting = last.payload.len();
++                if last.is_budgeted && waiting < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
++                    last.payload = [&last.payload[..], &payload[..]].concat().into();
++                    return Ok(Some(waiting));
++                }
++            }
++        }
++
+         let event = Event::Data(DataEvent {
+-            payload: frame.into_payload(),
++            payload,
+             is_budgeted,
+         });
+ 
+@@ -777,7 +891,7 @@
+         stream.pending_recv.push_back(&mut self.buffer, event);
+         stream.notify_recv();
+ 
+-        Ok(())
++        Ok(None)
+     }
+ 
+     pub fn ignore_data(&mut self, sz: WindowSize) -> Result<(), Error> {
+@@ -1159,6 +1273,7 @@
          T: AsyncWrite + Unpin,
          B: Buf,
      {
@@ -1862,7 +2453,7 @@
          loop {
              // Ensure the codec has capacity
              if !dst.has_send_capacity() {
-@@ -1186,7 +1280,7 @@
+@@ -1186,7 +1301,7 @@
                  }
  
                  // TODO: de-dup
@@ -1871,7 +2462,7 @@
                      // Create the WINDOW_UPDATE frame
                      let frame = frame::WindowUpdate::new(stream.id, incr);
  
-@@ -1273,6 +1367,51 @@
+@@ -1273,6 +1388,51 @@
  mod tests {
      use super::*;
  
@@ -1923,7 +2514,7 @@
      #[test]
      fn clear_recv_buffer_caps_capacity_before_overflow() {
          const FRAME_LEN: usize = 1 << 20;
-@@ -1291,6 +1430,7 @@
+@@ -1291,6 +1451,7 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
@@ -1931,7 +2522,7 @@
          };
          let mut recv = Recv::new(peer::Dyn::Server, &config);
          let mut store = Store::new();
-@@ -1319,6 +1459,129 @@
+@@ -1319,6 +1480,177 @@
          assert_eq!(stream.in_flight_recv_data, 0);
          assert_eq!(recv.in_flight_data, 0);
      }
@@ -1984,6 +2575,54 @@
 +
 +    fn data(len: usize) -> frame::Data {
 +        frame::Data::new(StreamId::from(1), Bytes::from(vec![0; len]))
++    }
++
++    /// Small frames nobody has read yet are put together until they are no
++    /// longer small. A large frame and the last one of a response stay apart.
++    #[test]
++    fn small_frames_that_wait_are_put_together() {
++        let mut recv = Recv::new(peer::Dyn::Client, &config());
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++
++        let mut sent = Vec::new();
++        for (byte, (len, waiting)) in [
++            (100, None),
++            (100, Some(100)),
++            (100, Some(200)),
++            (100, None),
++            (5000, None),
++            (1, None),
++            (0, None),
++            (2, Some(1)),
++            (3, None),
++        ]
++        .iter()
++        .enumerate()
++        {
++            let payload = vec![byte as u8; *len];
++            sent.extend_from_slice(&payload);
++            let mut frame = frame::Data::new(StreamId::from(1), Bytes::from(payload));
++            frame.set_end_stream(byte == 8);
++            let joined = recv.recv_data(frame, &mut stream).unwrap();
++            assert_eq!(joined, *waiting, "frame {}", byte);
++        }
++
++        let mut arrived = Vec::new();
++        let mut lengths = Vec::new();
++        while let Some(event) = stream.pending_recv.pop_front(&mut recv.buffer) {
++            match event {
++                Event::Data(data) => {
++                    lengths.push(data.payload.len());
++                    arrived.extend_from_slice(&data.payload);
++                }
++                other => panic!("expected DATA, got {:?}", other),
++            }
++        }
++        assert_eq!(lengths, [300, 100, 5000, 3, 3]);
++        assert_eq!(arrived, sent);
++        assert_eq!(stream.in_flight_recv_data as usize, sent.len());
 +    }
 +
 +    #[test]
@@ -2118,7 +2757,42 @@
              },
              store: Store::new(),
              refs: 1,
-@@ -795,6 +820,7 @@
+@@ -652,15 +677,25 @@
+             let sz = frame.flow_controlled_len();
+             let is_end_stream = frame.is_end_stream();
+             let payload_len = frame.payload().len();
+-            let mut res = actions.recv.recv_data(frame, stream);
+-            // A stream can receive at most one final DATA frame, so it cannot
+-            // be used to create unbounded framing overhead on that stream.
+-            if res.is_ok() && !is_end_stream {
+-                res = counts.record_data_frame(payload_len).map_err(|_| {
+-                    tracing::debug!("too many small DATA frames");
+-                    Error::library_go_away_data(Reason::ENHANCE_YOUR_CALM, "too_many_data_frames")
+-                });
+-            }
++            let res = match actions.recv.recv_data(frame, stream) {
++                // xray-rust: it went into the small frame that waits.
++                Ok(Some(waiting)) => {
++                    counts.grow_data_frame(waiting, payload_len);
++                    Ok(())
++                }
++                // A stream can receive at most one final DATA frame, so it cannot
++                // be used to create unbounded framing overhead on that stream.
++                Ok(None) if !is_end_stream => {
++                    counts.record_data_frame(payload_len).map_err(|_| {
++                        tracing::debug!("too many small DATA frames");
++                        Error::library_go_away_data(
++                            Reason::ENHANCE_YOUR_CALM,
++                            "too_many_data_frames",
++                        )
++                    })
++                }
++                res => res.map(|_| ()),
++            };
+ 
+             // Any stream error after receiving a DATA frame means
+             // we won't give the data to the user, and so they can't
+@@ -795,6 +830,7 @@
          });
  
          actions.conn_error = Some(err);
@@ -2126,7 +2800,7 @@
  
          last_processed_id
      }
-@@ -826,6 +852,7 @@
+@@ -826,6 +862,7 @@
          });
  
          actions.conn_error = Some(err);
@@ -2134,7 +2808,7 @@
  
          Ok(())
      }
-@@ -953,6 +980,7 @@
+@@ -953,6 +990,7 @@
                  .into(),
              );
          }
@@ -2142,7 +2816,7 @@
  
          tracing::trace!("Streams::recv_eof");
  
-@@ -1580,6 +1608,44 @@
+@@ -1580,6 +1618,44 @@
              .release_capacity(capacity, &mut stream, &mut me.actions.task)
      }
  
@@ -2187,7 +2861,7 @@
      /// Clear the receive queue and set the status to no longer receive data frames.
      pub(crate) fn clear_recv_buffer(&mut self) {
          let mut me = self.inner.lock().unwrap();
-@@ -1833,6 +1899,13 @@
+@@ -1833,6 +1909,13 @@
          }
      }
  

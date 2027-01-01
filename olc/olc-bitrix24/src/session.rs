@@ -330,7 +330,8 @@ pub(crate) struct Shared {
     relay_only: bool,
     /// [`Config::ws_url`].
     ws_url: Option<String>,
-    host_ip: IpAddr,
+    /// [`Config::host_ip`].
+    host_ip: Option<IpAddr>,
     crypto: Arc<CryptoProvider>,
     events: mpsc::Sender<LinkEvent>,
     cur: Mutex<Option<Arc<Call>>>,
@@ -373,6 +374,8 @@ struct CallState {
 
 /// One attempt at the media room. A rejoin replaces it wholesale.
 pub(crate) struct Call {
+    /// The address both its peer connections are bound to.
+    pub(crate) host_ip: IpAddr,
     pub(crate) plane: Arc<Plane>,
     /// Both peer connections up and the publisher's channels open.
     ready: CancellationToken,
@@ -387,7 +390,7 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    fn new(plane: Plane, creds: &Credentials) -> Call {
+    fn new(plane: Plane, creds: &Credentials, host_ip: IpAddr) -> Call {
         let portal = creds.room.split('/').next().unwrap_or("");
         let alias = creds.room.split_once('/').map_or("", |r| r.1);
         let label = portal.split('.').next().unwrap_or("");
@@ -400,6 +403,7 @@ impl Call {
             secrets.push(Zeroizing::new(target.host));
         }
         Call {
+            host_ip,
             plane: Arc::new(plane),
             ready: CancellationToken::new(),
             failed: CancellationToken::new(),
@@ -604,13 +608,8 @@ impl Link {
     /// The guest's way in, the dial, the join's refusal or its timeout.
     pub async fn connect(cfg: Config, events: mpsc::Sender<LinkEvent>) -> Result<Arc<Link>, Error> {
         olc_rtc::init();
-        let host_ip = match cfg.host_ip {
-            Some(ip) => ip,
-            None => olc_rtc::ice::default_ipv4()
-                .map_err(|e| Error::Other(format!("bitrix24: local address: {e}")))?,
-        };
         let first = (cfg.issue)().await?;
-        let (sh, requests) = Shared::new(cfg, &first.room, host_ip, events);
+        let (sh, requests) = Shared::new(cfg, &first.room, events);
         Link::start(sh, requests, first).await
     }
 
@@ -767,7 +766,6 @@ impl Shared {
     pub(crate) fn new(
         cfg: Config,
         room: &str,
-        host_ip: IpAddr,
         events: mpsc::Sender<LinkEvent>,
     ) -> (Arc<Shared>, mpsc::Receiver<()>) {
         let (requests, receiver) = mpsc::channel(1);
@@ -797,7 +795,7 @@ impl Shared {
                 issue: cfg.issue,
                 relay_only: cfg.relay_only,
                 ws_url: cfg.ws_url,
-                host_ip,
+                host_ip: cfg.host_ip,
                 crypto: olc_rtc::crypto(),
                 events,
                 cur: Mutex::new(None),
@@ -1103,7 +1101,7 @@ impl Shared {
     }
 
     /// Gets the session into the conference.
-    async fn join(self: &Arc<Self>, creds: Option<Credentials>) -> Result<(), Error> {
+    pub(crate) async fn join(self: &Arc<Self>, creds: Option<Credentials>) -> Result<(), Error> {
         if let Err(e) = self.try_join(creds).await {
             // The network may not be the one the addresses were learnt on.
             self.known.clear();
@@ -1139,7 +1137,9 @@ impl Shared {
     }
 
     async fn attempt(self: &Arc<Self>, creds: &Credentials) -> Result<(), Error> {
-        let call = Arc::new(Call::new(self.lanes.new_plane(), creds));
+        let host_ip = olc_rtc::ice::host_ipv4(self.host_ip)
+            .map_err(|e| Error::Other(format!("bitrix24: local address: {e}")))?;
+        let call = Arc::new(Call::new(self.lanes.new_plane(), creds, host_ip));
         if !self.install(&call) {
             return Err(Error::SessionClosed);
         }
@@ -1270,6 +1270,7 @@ impl Shared {
 
     fn new_peer(
         &self,
+        call: &Call,
         servers: &[IceServer],
         name: &'static str,
         buffered: usize,
@@ -1278,7 +1279,7 @@ impl Shared {
             name,
             crypto: self.crypto.clone(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: self.host_ip,
+            host_ip: call.host_ip,
             sctp_max_buffered: buffered,
             turn: turn_servers(servers),
             relay_only: self.relay_only,
@@ -1366,7 +1367,7 @@ impl Shared {
         neg: &mut Negotiation,
     ) -> Result<(), Error> {
         let (peer, events) = self
-            .new_peer(&neg.servers, "publisher", PUB_SCTP_BUFFERED)
+            .new_peer(call, &neg.servers, "publisher", PUB_SCTP_BUFFERED)
             .map_err(|e| call.other("new PUBLISHER peer connection", e))?;
         let channel = |label: &str, reliability| ChannelConfig {
             label: label.into(),
@@ -1427,7 +1428,7 @@ impl Shared {
             Some(peer) => peer.clone(),
             None => {
                 let (peer, events) = self
-                    .new_peer(&neg.servers, "subscriber", SUB_SCTP_BUFFERED)
+                    .new_peer(call, &neg.servers, "subscriber", SUB_SCTP_BUFFERED)
                     .map_err(|e| call.other("new SUBSCRIBER peer connection", e))?;
                 {
                     let mut state = lock(&call.state);
@@ -1699,15 +1700,14 @@ mod offer_tests {
             ws_url: None,
             known: Arc::default(),
         };
-        let (sh, _requests) = Shared::new(
-            cfg,
-            &creds.room,
+        let (sh, _requests) = Shared::new(cfg, &creds.room, events);
+        let call = Arc::new(Call::new(
+            sh.lanes.new_plane(),
+            &creds,
             std::net::Ipv4Addr::LOCALHOST.into(),
-            events,
-        );
-        let call = Arc::new(Call::new(sh.lanes.new_plane(), &creds));
+        ));
         assert!(sh.install(&call));
-        let (maker, _events) = sh.new_peer(&[], "maker", 1 << 20).unwrap();
+        let (maker, _events) = sh.new_peer(&call, &[], "maker", 1 << 20).unwrap();
         let (offer, _pending) = maker
             .with_rtc(|rtc| {
                 let mut api = rtc.sdp_api();

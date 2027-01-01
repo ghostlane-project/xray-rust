@@ -1,10 +1,12 @@
 //! WireGuard client transport and an independently bounded userspace IP interface.
-mod bridge;
+mod amnezia;
+mod carrier;
 mod client;
 mod config;
-mod io;
+mod line;
 mod netstack;
-mod ring;
+mod pages;
+mod socket;
 mod stack;
 #[cfg(test)]
 mod test_wire;

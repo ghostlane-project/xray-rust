@@ -1,6 +1,6 @@
 use crate::Error;
 use std::net::{IpAddr, SocketAddr};
-use xray_proxy::wireguard::{AllowedIp, KeyMaterial};
+use xray_proxy::wireguard::{AllowedIp, Amnezia, KeyMaterial};
 
 /// One device with 1..8 peers and at most one local address per IP family.
 /// PSK is optional.
@@ -15,6 +15,10 @@ pub struct Config {
     /// datagram received are cleared whether this is set or not, as Xray-core
     /// clears them. `None` and `Some([0; 3])` send the same bytes.
     pub reserved: Option<[u8; 3]>,
+    /// AmneziaWG's parameters, one set for every peer; `None` is WireGuard.
+    /// Padding and types of their own cannot be used with a nonzero
+    /// `reserved`: both are written where a message has its type.
+    pub amnezia: Option<Amnezia>,
 }
 #[derive(Clone, Debug)]
 pub struct PeerConfig {
@@ -23,6 +27,9 @@ pub struct PeerConfig {
     pub endpoint: SocketAddr,
     pub allowed_ips: Vec<AllowedIp>,
     pub keepalive: u16,
+    /// Above `keepalive`, the interval is drawn anew from `keepalive` up to
+    /// this for each one, as AmneziaWG 3 does; 0 keeps it fixed.
+    pub keepalive_max: u16,
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Error> {
@@ -40,6 +47,8 @@ impl Config {
                 .map(|p| p.allowed_ips.len())
                 .sum::<usize>()
                 > 256
+            || (self.reserved.is_some_and(|reserved| reserved != [0; 3])
+                && self.amnezia.as_ref().is_some_and(Amnezia::changes_messages))
         {
             return Err(Error::Configuration);
         }
@@ -50,6 +59,8 @@ impl Config {
                 || !usable_ip(peer.endpoint.ip())
                 || scoped(peer.endpoint)
                 || peer.allowed_ips.is_empty()
+                || (peer.keepalive_max != 0
+                    && (peer.keepalive == 0 || peer.keepalive_max < peer.keepalive))
                 || self.peers[..index]
                     .iter()
                     .any(|p| p.public_key == peer.public_key)
@@ -63,89 +74,106 @@ impl Config {
     }
 }
 
-/// How many TCP flows one stack carries at once, how many more may wait for a
-/// place, and how much each one may buffer.
+/// What the flows of one stack may hold together, and how many there may be.
 ///
-/// [`Self::tcp_buffer`] is the most an admitted TCP flow buffers each way:
-/// the size of its receive ring, which bounds the window it advertises, and
-/// the most its send ring grows to. So `2 × tcp × tcp_buffer` bounds the
-/// admitted flows' buffers, and a flow holds its part of that only as far as
-/// it uses it. The receive ring is address space from the start, of which
-/// the pages that data has reached are memory, until the flow closes. The
-/// send ring is there from the first bytes the flow sends: 2 KiB that double
-/// while more waits to be sent than the ring holds, up to the flow's share
-/// of the 1 MiB of send credit a stack's flows divide. Every five seconds
-/// the stack looks at the send rings, and one that held little or nothing
-/// since the last look is replaced by a smaller one or given up as soon as
-/// the peer has acknowledged what is in it. An open flow that is idle holds
-/// neither ring. A flow past [`Self::tcp`] waits, in arrival order, for an
-/// earlier one to close, for at most three seconds; giving up its wait
-/// leaves the queue at once. One that would make more than
-/// [`Self::tcp_waiting`] waiters is refused at once with [`Error::Busy`], and
-/// so is one whose wait runs out. Nothing closes an idle flow to make room,
-/// so the wait helps a burst of short flows; once idle connections hold
-/// every place, a new flow waits its three seconds and is refused.
+/// What bounds them is [`Self::memory`]: the bytes that came for all flows
+/// and nobody has read, those that came before something that was lost
+/// among them, and those that were written and have not arrived. A flow holds
+/// what it uses and no more, so an open one that is idle costs little more
+/// than a kilobyte, and there may be many: [`Self::tcp`] and [`Self::udp`]. A
+/// TCP flow's window, what the other side may send ahead of the application, and
+/// what it has on the way itself, grows with what goes through it, up to
+/// [`Self::window`]. No flow holds more than an equal part of what is free, so
+/// those whose applications have stopped reading leave something for the
+/// others; beyond that each has a segment at most. What comes when there is
+/// no room for it is dropped, and the other side sends it again.
 ///
-/// The presets let at most half as many flows wait as the TUN runtime
-/// profile of the same name lets TCP opens be pending: a waiting TUN flow
-/// holds one of those, and the rest stay for other outbounds.
+/// A TCP flow past [`Self::tcp`] waits, in arrival order, for an earlier one
+/// to close, for at most three seconds; giving up its wait leaves the queue at
+/// once. One that would make more than [`Self::tcp_waiting`] waiters is
+/// refused at once with [`Error::Busy`], and so is one whose wait runs out,
+/// and a UDP flow past [`Self::udp`]. Nothing closes an idle flow to make
+/// room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlowLimits {
     tcp: usize,
     tcp_waiting: usize,
-    tcp_buffer: usize,
+    udp: usize,
+    window: usize,
+    memory: usize,
 }
 impl FlowLimits {
-    /// The most TCP flows a stack takes at once.
-    pub const MAX_TCP: usize = 1024;
+    /// The most flows of either kind a stack takes at once: to one
+    /// destination there are no more ports to leave from.
+    pub const MAX_FLOWS: usize = 32 * 1024;
     /// The most TCP flows that may wait for a place.
     pub const MAX_TCP_WAITING: usize = 4096;
-    /// The smallest TCP buffer: a flow advertises a 64 KiB window when it
-    /// opens and needs room for more.
-    pub const MIN_TCP_BUFFER: usize = 128 * 1024;
-    /// The largest TCP buffer: the stack shares 1 MiB of receive and of send
-    /// credit among its flows, so a larger buffer would never fill.
-    pub const MAX_TCP_BUFFER: usize = 1024 * 1024;
+    /// The smallest window a flow may grow to: every one has 64 KiB when it
+    /// opens.
+    pub const MIN_WINDOW: usize = 128 * 1024;
+    /// The largest: more does not fit a TCP window as they are told here.
+    pub const MAX_WINDOW: usize = 16 * 1024 * 1024 - 256;
+    /// How much more memory than two windows there has to be. A flow fills
+    /// half of it at most, in blocks of up to 64 KiB.
+    const BEYOND_WINDOWS: usize = 256 * 1024;
 
-    /// 32 TCP flows of up to 256 KiB each way, 16 MiB at most in all; 16 may
-    /// wait.
+    /// A phone's VPN extension has 50 MB for everything.
     pub const LOW_MEMORY: Self = Self {
-        tcp: 32,
+        tcp: 1024,
         tcp_waiting: 16,
-        tcp_buffer: 256 * 1024,
+        udp: 1024,
+        window: 4 * 1024 * 1024,
+        memory: 9 * 1024 * 1024,
     };
-    /// 64 TCP flows of up to 256 KiB each way: 32 MiB at most in all, the
-    /// bound 16 flows of 1 MiB had before; 32 may wait. A phone browser opens more than 16
-    /// connections for one page and keeps them open while idle. One flow's
-    /// receive window, and so its download, is at most 256 KiB a round trip:
-    /// about 21 Mbit/s at 100 ms, where 1 MiB allowed about 84.
+    /// 4 MiB in a round trip of 100 ms are 330 Mbit/s for one connection.
     pub const MOBILE: Self = Self {
-        tcp: 64,
+        tcp: 2048,
         tcp_waiting: 32,
-        tcp_buffer: 256 * 1024,
+        udp: 2048,
+        window: 4 * 1024 * 1024,
+        memory: 9 * 1024 * 1024,
     };
-    /// 128 TCP flows of up to 1 MiB each way, 256 MiB at most in all; 256 may
-    /// wait.
     pub const DESKTOP: Self = Self {
-        tcp: 128,
+        tcp: 16 * 1024,
         tcp_waiting: 256,
-        tcp_buffer: 1024 * 1024,
+        udp: 16 * 1024,
+        window: 8 * 1024 * 1024,
+        memory: 64 * 1024 * 1024,
     };
 
-    /// Limits of a host's choosing, within [`Self::MAX_TCP`],
-    /// [`Self::MAX_TCP_WAITING`] and [`Self::MIN_TCP_BUFFER`]..=[`Self::MAX_TCP_BUFFER`].
-    pub fn new(tcp: usize, tcp_waiting: usize, tcp_buffer: usize) -> Result<Self, Error> {
-        if !(1..=Self::MAX_TCP).contains(&tcp)
-            || tcp_waiting > Self::MAX_TCP_WAITING
-            || !(Self::MIN_TCP_BUFFER..=Self::MAX_TCP_BUFFER).contains(&tcp_buffer)
+    /// These limits for `tcp` TCP flows at once and `tcp_waiting` that wait.
+    pub fn with_tcp(self, tcp: usize, tcp_waiting: usize) -> Result<Self, Error> {
+        Self {
+            tcp,
+            tcp_waiting,
+            ..self
+        }
+        .validated()
+    }
+    /// These limits for `udp` UDP flows at once.
+    pub fn with_udp(self, udp: usize) -> Result<Self, Error> {
+        Self { udp, ..self }.validated()
+    }
+    /// These limits with `memory` bytes for all flows, and windows of `window`
+    /// bytes at most. One flow alone gets half of the memory.
+    pub fn with_memory(self, window: usize, memory: usize) -> Result<Self, Error> {
+        Self {
+            window,
+            memory,
+            ..self
+        }
+        .validated()
+    }
+    fn validated(self) -> Result<Self, Error> {
+        if !(1..=Self::MAX_FLOWS).contains(&self.tcp)
+            || !(1..=Self::MAX_FLOWS).contains(&self.udp)
+            || self.tcp_waiting > Self::MAX_TCP_WAITING
+            || !(Self::MIN_WINDOW..=Self::MAX_WINDOW).contains(&self.window)
+            || self.memory < 2 * self.window + Self::BEYOND_WINDOWS
         {
             return Err(Error::Configuration);
         }
-        Ok(Self {
-            tcp,
-            tcp_waiting,
-            tcp_buffer,
-        })
+        Ok(self)
     }
     pub fn tcp(self) -> usize {
         self.tcp
@@ -153,8 +181,23 @@ impl FlowLimits {
     pub fn tcp_waiting(self) -> usize {
         self.tcp_waiting
     }
-    pub fn tcp_buffer(self) -> usize {
-        self.tcp_buffer
+    pub fn udp(self) -> usize {
+        self.udp
+    }
+    pub fn window(self) -> usize {
+        self.window
+    }
+    pub fn memory(self) -> usize {
+        self.memory
+    }
+    /// How many datagrams, or batches of them, are read at once: while they
+    /// come, each has 64 KiB to come to.
+    pub(crate) fn reads(self) -> usize {
+        if self.memory < Self::DESKTOP.memory {
+            8
+        } else {
+            32
+        }
     }
 }
 /// [`FlowLimits::MOBILE`] on Android and Apple's mobile systems,

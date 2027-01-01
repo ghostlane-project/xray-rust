@@ -37,6 +37,10 @@ patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
   < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-windows-build.patch"
 patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
   < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch"
+patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
+  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-amneziawg.patch"
+patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
+  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-in-place.patch"
 python3 "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/prepare_vendor.py" \
   "$SOURCE" "$TEST_ROOT/vendor"
 diff -ruN --exclude XRAY-PATCH.md "$TEST_ROOT/vendor" "$WORKSPACE_ROOT/vendor/gotatun"

@@ -4269,6 +4269,28 @@
       "warningPath": "$.outbounds[0].settings.domainStrategy"
     },
     {
+      "name": "wireguard-amnezia",
+      "base": "wireguard",
+      "set": {
+        "/outbounds/0/settings/amnezia": {
+          "jc": 4,
+          "jmin": 40,
+          "jmax": 70,
+          "s1": 15,
+          "s2": 20,
+          "h1": "100000-200000",
+          "h2": "300000",
+          "h3": "400000",
+          "h4": "500000",
+          "i1": "<b 0xc700000001><r 16>"
+        }
+      },
+      "accepted": true,
+      "objects": {
+        "WIREGUARD_AMNEZIA": "/outbounds/0/settings/amnezia"
+      }
+    },
+    {
       "name": "quic-chrome-parrot-on",
       "base": "udp-hop-mask-261021",
       "set": {
@@ -6552,6 +6574,165 @@
       },
       "objects": {
         "RELAY_MASK": "/outbounds/0/streamSettings/finalmask/udp/0/settings"
+      }
+    },
+    {
+      "name": "anytls-flat",
+      "accepted": true,
+      "config": {
+        "inbounds": [
+          {
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {}
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "anytls",
+            "settings": {
+              "address": "anytls.example",
+              "port": 443,
+              "password": "synthetic-example-anytls-password",
+              "idleSessionCheckInterval": 30,
+              "idleSessionTimeout": 30,
+              "minIdleSession": 0
+            },
+            "streamSettings": {
+              "network": "raw",
+              "security": "tls",
+              "tlsSettings": {
+                "serverName": "anytls.example"
+              }
+            }
+          }
+        ],
+        "dns": {
+          "queryStrategy": "UseIPv4",
+          "fakeIp": {
+            "enabled": true,
+            "ipv4Pool": "198.19.0.0/16",
+            "poolSize": 32768,
+            "ttl": 60
+          }
+        },
+        "routing": {
+          "domainStrategy": "AsIs",
+          "rules": []
+        }
+      },
+      "objects": {
+        "ANYTLS": "/outbounds/0/settings"
+      }
+    },
+    {
+      "name": "anytls-plaintext",
+      "accepted": false,
+      "config": {
+        "inbounds": [
+          {
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {}
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "anytls",
+            "settings": {
+              "address": "anytls.example",
+              "port": 443,
+              "password": "synthetic-example-anytls-password",
+              "idleSessionCheckInterval": 30,
+              "idleSessionTimeout": 30,
+              "minIdleSession": 0
+            },
+            "streamSettings": {
+              "network": "raw",
+              "security": "none"
+            }
+          }
+        ],
+        "dns": {
+          "queryStrategy": "UseIPv4",
+          "fakeIp": {
+            "enabled": true,
+            "ipv4Pool": "198.19.0.0/16",
+            "poolSize": 32768,
+            "ttl": 60
+          }
+        },
+        "routing": {
+          "domainStrategy": "AsIs",
+          "rules": []
+        }
+      }
+    },
+    {
+      "name": "tuic",
+      "accepted": true,
+      "config": {
+        "inbounds": [
+          {
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": "127.0.0.1",
+            "port": 1080,
+            "settings": {
+              "auth": "noauth",
+              "udp": true
+            }
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "tuic",
+            "settings": {
+              "address": "server.example",
+              "port": 443,
+              "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+              "password": "synthetic-example-password",
+              "congestion": "bbr",
+              "udpRelayMode": "native",
+              "zeroRtt": false,
+              "heartbeat": 10
+            },
+            "streamSettings": {
+              "network": "tuic",
+              "security": "tls",
+              "tlsSettings": {
+                "serverName": "server.example",
+                "alpn": [
+                  "h3"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "objects": {
+        "TUIC": "/outbounds/0/settings"
+      }
+    },
+    {
+      "name": "tuic-without-tls",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.security",
+      "base": "tuic",
+      "set": {
+        "/outbounds/0/streamSettings/security": "none"
+      }
+    },
+    {
+      "name": "tuic-over-another-network",
+      "accepted": false,
+      "errorPath": "$.outbounds[0].streamSettings.network",
+      "base": "tuic",
+      "set": {
+        "/outbounds/0/streamSettings/network": "raw"
       }
     }
   ]

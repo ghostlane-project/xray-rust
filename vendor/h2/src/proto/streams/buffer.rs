@@ -99,6 +99,12 @@ impl Deque {
         }
     }
 
+    /// xray-rust: the last value of the sequence.
+    pub fn back_mut<'a, T>(&self, buf: &'a mut Buffer<T>) -> Option<&'a mut T> {
+        let idxs = self.indices.as_ref()?;
+        Some(&mut buf.slab[idxs.tail].value)
+    }
+
     pub fn pop_front<T>(&mut self, buf: &mut Buffer<T>) -> Option<T> {
         match self.indices {
             Some(mut idxs) => {

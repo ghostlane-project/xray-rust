@@ -1,8 +1,13 @@
 //! Bounded ciphertext read-ahead and in-place plaintext storage in one allocation.
+//!
+//! A stream has the allocation only while it holds a part of a record or
+//! plaintext the caller has not taken. One that waits for its next record
+//! holds nothing: its thread keeps the room for the next stream that reads.
 use std::{
+    cell::Cell,
     io,
     pin::Pin,
-    task::{ready, Context, Poll},
+    task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, ReadBuf};
 use zeroize::Zeroizing;
@@ -12,7 +17,13 @@ const MAX_FRAME: usize = 65535 + 16;
 const PREFIX: usize = 18;
 const MAX_BUFFER: usize = MAX_FRAME + PREFIX;
 
+thread_local! {
+    /// The room a stream of this thread gave back last.
+    static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 pub(crate) struct RecordBuffer {
+    /// Empty while the stream has no room.
     bytes: Zeroizing<Vec<u8>>,
     start: usize,
     filled: usize,
@@ -60,6 +71,11 @@ impl RecordBuffer {
         self.needed = needed;
     }
 
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     /// How many bytes [`Self::take_unread`] would hand back.
     pub(crate) fn unread_len(&self) -> usize {
         self.filled - self.start
@@ -86,14 +102,33 @@ impl RecordBuffer {
         self.filled = bytes.len();
     }
 
+    /// Gives the room to the thread unless it holds a part of the stream. All
+    /// else in it is ciphertext, or erased, so it is not wiped. The thread
+    /// keeps the larger of two rooms.
+    pub(crate) fn rest(&mut self) {
+        if self.start != self.filled || self.bytes.is_empty() {
+            return;
+        }
+        self.start = 0;
+        self.filled = 0;
+        let room = std::mem::take(&mut *self.bytes);
+        let _ = SPARE.try_with(|spare| {
+            let kept = spare.take();
+            spare.set(if kept.len() > room.len() { kept } else { room });
+        });
+    }
+
     /// A prefix plus the current body fits in the same allocation. Round
     /// by 64 bytes to avoid repeated growth for VMess's random padding.
-    /// No eager full-record buffer, second plaintext buffer or global pool.
+    /// No eager full-record buffer or second plaintext buffer.
     fn grow(&mut self) {
         let size = (self.needed + self.prefix)
             .next_multiple_of(64)
             .max(self.read_ahead)
             .min(MAX_BUFFER);
+        if self.bytes.is_empty() {
+            *self.bytes = SPARE.try_with(Cell::take).unwrap_or_default();
+        }
         if self.bytes.len() < size {
             let extra = size - self.bytes.len();
             self.bytes.reserve_exact(extra);
@@ -101,7 +136,8 @@ impl RecordBuffer {
         }
     }
 
-    /// false is a clean boundary EOF; a partial frame is always an error.
+    /// false is a clean boundary EOF; a partial frame is always an error. With
+    /// either a wait or an end between two records the room is given back.
     pub(crate) fn poll_frame<S: AsyncRead + Unpin>(
         &mut self,
         inner: &mut S,
@@ -118,10 +154,15 @@ impl RecordBuffer {
         }
         while self.filled - self.start < self.needed {
             let mut read = ReadBuf::new(&mut self.bytes[self.filled..]);
-            ready!(Pin::new(&mut *inner).poll_read(cx, &mut read))?;
+            let Poll::Ready(result) = Pin::new(&mut *inner).poll_read(cx, &mut read) else {
+                self.rest();
+                return Poll::Pending;
+            };
             let n = read.filled().len();
+            result?;
             if n == 0 {
                 return Poll::Ready(if self.filled == self.start {
+                    self.rest();
                     Ok(false)
                 } else {
                     Err(io::ErrorKind::UnexpectedEof.into())
@@ -235,6 +276,74 @@ mod tests {
             assert!(buffer.bytes.len() <= 8192 + PREFIX + 63);
             assert!(buffer.bytes.capacity() <= 8192 + PREFIX + 63);
         }
+    }
+
+    #[test]
+    fn a_stream_has_room_only_while_it_holds_a_part_of_a_record() {
+        let mut source = Source::default();
+        let mut buffer = RecordBuffer::new(18, 18);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_pending());
+        assert_eq!(buffer.capacity(), 0);
+
+        source.bytes.extend([1; 18]);
+        source.bytes.extend([2; 100]);
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_ready());
+        buffer.frame().zeroize();
+        buffer.advance(4096);
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_pending());
+        // It waits for the rest of this one.
+        assert_eq!(buffer.unread_len(), 100);
+        assert!(buffer.capacity() >= 4096);
+        source.bytes.extend([2; 3996]);
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_ready());
+        assert_eq!(buffer.frame(), [2; 4096]);
+        let room = buffer.bytes.as_ptr();
+        buffer.frame().zeroize();
+        buffer.advance(18);
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_pending());
+        assert_eq!(buffer.capacity(), 0);
+
+        // The next stream of the thread has it, and it is as large as it was.
+        let mut other = RecordBuffer::new(18, 18);
+        source.bytes.extend([3; 17]);
+        assert!(other.poll_frame(&mut source, &mut cx).is_pending());
+        assert_eq!(other.bytes.as_ptr(), room);
+        assert!(other.capacity() >= 4096);
+        // One that finds none gets what it needs, and the larger is kept.
+        source.bytes.extend([4; 17]);
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_pending());
+        assert_eq!(buffer.capacity(), 64);
+        for (stream, last) in [(&mut other, 3), (&mut buffer, 4)] {
+            source.bytes.push_back(last);
+            assert!(stream.poll_frame(&mut source, &mut cx).is_ready());
+            assert_eq!(stream.frame(), [last; 18]);
+            stream.frame().zeroize();
+            stream.advance(18);
+            assert!(stream.poll_frame(&mut source, &mut cx).is_pending());
+            assert_eq!(stream.capacity(), 0);
+        }
+        let kept = SPARE.take();
+        assert_eq!(kept.as_ptr(), room);
+    }
+
+    #[test]
+    fn a_stream_at_its_end_has_no_room() {
+        let mut source = Source {
+            bytes: [1; 18].into(),
+            closed: true,
+            ..Source::default()
+        };
+        let mut buffer = RecordBuffer::new(18, 18);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(buffer.poll_frame(&mut source, &mut cx).is_ready());
+        buffer.frame().zeroize();
+        buffer.advance(18);
+        assert!(matches!(
+            buffer.poll_frame(&mut source, &mut cx),
+            Poll::Ready(Ok(false))
+        ));
+        assert_eq!(buffer.capacity(), 0);
     }
 
     #[test]

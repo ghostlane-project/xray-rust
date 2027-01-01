@@ -38,9 +38,9 @@ run xray-transport \
     socket_options::tests::a_refused_datagram_is_the_next_receives_error_until_the_socket_is_told_not_to \
     kcp::tests::a_peer_that_starts_late_is_heard
 run xray-wireguard \
-    io::udp_receive_tests::a_refused_datagram_does_not_end_the_carrier \
-    io::udp_receive_tests::a_datagram_larger_than_the_buffer_does_not_end_the_carrier \
-    io::udp_receive_tests::a_carrier_that_fails_is_read_again_until_the_tunnel_ends
+    line::tests::a_refused_datagram_does_not_end_the_way \
+    line::tests::a_datagram_larger_than_a_slot_does_not_end_the_way \
+    line::tests::sockets_that_failed_are_read_again_later
 run olc-rtc \
     peer::tests::the_reader_goes_past_a_refused_and_an_oversized_datagram
 exit "$bad"

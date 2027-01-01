@@ -277,6 +277,8 @@ typedef enum XrayFfiCapability {
 #define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL
 /* ABI 1.20: xray_core_network_changed. */
 #define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL
+/* ABI 1.22: xray_core_serve_tunnel and xray_core_tunnel_traffic. */
+#define XRAY_FFI_CAPABILITY_TUNNEL 0x200000000ULL
 
 /* ABI 1.9. Outcome written by xray_core_probe_outbound_url through an int32_t.
  * Failure kinds mirror the outbound health snapshot's lastFailureKind. */
@@ -581,6 +583,35 @@ XrayStatus xray_core_set_tun_fd(
     int32_t fd,
     int32_t packet_format,
     int32_t close_policy,
+    XrayError **error);
+/* ABI 1.22, TUNNEL. The config's tun inbound serves the system's tunnel behind
+ * fd: the programs' connections and datagrams are carried like what comes to a
+ * proxy's port, with no proxy in between. Call it with the config loaded, the
+ * first time before start; an fd of -1 says there that a tunnel will come.
+ * Each later call, also while the core runs, puts another tunnel in the place
+ * of the one before, whose connections end. The core works on a duplicate of
+ * fd and closes it when it stops or takes the next tunnel; fd stays the
+ * caller's to close, and is made not to block. packet_format is an
+ * XrayTunFdPacketFormat, mtu the interface's, 1280 to 65535. A callback of
+ * xray_core_set_tun_admission is asked about each connection and each flow of
+ * datagrams. Does not go with xray_core_set_tun_fd. A lifecycle call: not to
+ * race the handle's others. */
+XrayStatus xray_core_serve_tunnel(
+    XrayCoreHandle *handle,
+    int32_t fd,
+    int32_t packet_format,
+    uint32_t mtu,
+    XrayError **error);
+
+/* ABI 1.22, TUNNEL. What the last tunnel of xray_core_serve_tunnel has carried
+ * so far: the packets the programs sent, their bytes with the headers, and the
+ * bytes the programs were sent. 0 when there was no tunnel yet. Any of the
+ * three may be null. Not to race the handle's lifecycle calls. */
+XrayStatus xray_core_tunnel_traffic(
+    XrayCoreHandle *handle,
+    uint64_t *packets,
+    uint64_t *sent,
+    uint64_t *received,
     XrayError **error);
 XrayStatus xray_core_set_tun_collect_tcp_timings(
     XrayCoreHandle *handle,

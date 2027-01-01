@@ -100,23 +100,37 @@ pub(crate) fn parse_reply(values: &[&str]) -> Result<Option<Params>, WsError> {
 }
 
 /// The reading side: one raw-deflate window, kept between messages unless
-/// the server said not to.
+/// the server said not to, and made with the first of them.
 pub(crate) struct Inflater {
-    d: Decompress,
+    d: Option<Decompress>,
     reset: bool,
+}
+
+/// Apart from its callers: it is made on the stack, all 43 KB of it, and
+/// what a function may need there it takes on every call.
+#[cold]
+#[inline(never)]
+fn window() -> Decompress {
+    Decompress::new(false)
 }
 
 impl Inflater {
     pub(crate) fn new(p: Params) -> Self {
         Self {
-            d: Decompress::new(false),
+            d: None,
             reset: p.server_no_context_takeover,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_window(&self) -> bool {
+        self.d.is_some()
     }
 
     /// One message's compressed bytes to its text, at most `limit` bytes of
     /// it.
     pub(crate) fn inflate(&mut self, compressed: &[u8], limit: usize) -> Result<Vec<u8>, WsError> {
+        let d = self.d.get_or_insert_with(window);
         let mut out: Vec<u8> = Vec::new();
         for part in [compressed, &TAIL[..]] {
             let mut pos = 0;
@@ -124,13 +138,12 @@ impl Inflater {
                 let room = STEP.min(limit + 1 - out.len()).max(1);
                 out.reserve_exact(room);
                 let spare = out.capacity() - out.len();
-                let (in0, out0) = (self.d.total_in(), self.d.total_out());
-                let status = self
-                    .d
+                let (in0, out0) = (d.total_in(), d.total_out());
+                let status = d
                     .decompress_vec(&part[pos..], &mut out, FlushDecompress::Sync)
                     .map_err(|_| WsError::Protocol("invalid deflate data"))?;
-                let used = usize::try_from(self.d.total_in() - in0).unwrap_or(usize::MAX);
-                let made = usize::try_from(self.d.total_out() - out0).unwrap_or(usize::MAX);
+                let used = usize::try_from(d.total_in() - in0).unwrap_or(usize::MAX);
+                let made = usize::try_from(d.total_out() - out0).unwrap_or(usize::MAX);
                 pos += used;
                 if out.len() > limit {
                     return Err(WsError::TooLarge);
@@ -147,7 +160,7 @@ impl Inflater {
             }
         }
         if self.reset {
-            self.d.reset(false);
+            d.reset(false);
         }
         Ok(out)
     }

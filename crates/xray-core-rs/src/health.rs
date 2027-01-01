@@ -264,6 +264,9 @@ pub(crate) fn is_dial_failure(error: &CoreError) -> bool {
             error,
             HysteriaError::Timeout | HysteriaError::Authentication
         ),
+        // A server that refuses the password closes the connection after the
+        // open, so only a silent one is seen here.
+        CoreError::Tuic(error) => matches!(error, xray_transport::tuic::TuicError::Timeout),
         CoreError::Masque(error) => matches!(error, MasqueError::Timeout),
         CoreError::Wireguard(error) => matches!(error, xray_wireguard::Error::Timeout),
         _ => false,

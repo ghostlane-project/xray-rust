@@ -398,8 +398,10 @@ the separate bootstrap resolver and protected outer socket, and
 addresses it dials ([details](#domain-strategy-socket-option)).
 
 Destination lookups ask for the families the device has a local `address`
-of, and put IPv6 answers first when it has an IPv6 one, as Xray-core's device
-resolver does. `settings.domainStrategy` is not read, of any value, since
+of, as Xray-core's device resolver does, and put IPv4 answers first, where
+that puts IPv6 ones: a server that gives out an IPv6 address and has no IPv6
+internet accepts a connection to one and closes it without a byte.
+`settings.domainStrategy` is not read, of any value, since
 Xray-core v26.10.31 has no such setting; the parser warns at it. `allowedIPs`
 still bounds DNS-server and destination routing. WireGuard profile import
 preserves explicitly supplied DNS addresses in both the profile DNS
@@ -409,82 +411,43 @@ import. Port-qualified/hostname DNS, DoH and DoT are outside this field's contra
 ## WireGuard flow limits
 
 A WireGuard device, and each MASQUE tunnel, carries its TCP and UDP flows
-through a userspace TCP/IP stack with fixed bounds, where Xray-core's own
-stack (`proxy/tun`, which replaced gVisor in v26.10.21) has none. It takes 512 UDP flows and refuses the next. It takes the
-TCP flows of the core's TUN runtime profile at once, idle ones included, each
-with a receive and a send buffer of its own that may grow this far:
+through a userspace TCP/IP stack of the core's own. What bounds it is the
+memory all of its flows hold together, where Xray-core's own stack
+(`proxy/tun`, which replaced gVisor in v26.10.21) has a fixed amount for each
+flow and no bound for all. The core's TUN runtime profile sets that memory,
+how far a flow's window may grow, and how many flows there may be, idle ones
+included:
 
-| Profile | TCP flows | Waiting | Buffer each way, at most | All buffers, at most |
-| --- | --- | --- | --- | --- |
-| `LowMemory` | 32 | 16 | 256 KiB | 16 MiB |
-| `Mobile` | 64 | 32 | 256 KiB | 32 MiB |
-| `MobilePlus` | 64 | 48 | 256 KiB | 32 MiB |
-| `Desktop` | 128 | 256 | 1 MiB | 256 MiB |
-| `Throughput` | 128 | 512 | 1 MiB | 256 MiB |
+| Profile | Memory | Window, at most | TCP flows | Waiting | UDP flows |
+| --- | --- | --- | --- | --- | --- |
+| `LowMemory` | 9 MiB | 4 MiB | 1,024 | 16 | 1,024 |
+| `Mobile` | 9 MiB | 4 MiB | 2,048 | 32 | 2,048 |
+| `MobilePlus` | 9 MiB | 4 MiB | 2,048 | 48 | 2,048 |
+| `Desktop` | 64 MiB | 8 MiB | 16,384 | 256 | 16,384 |
+| `Throughput` | 64 MiB | 8 MiB | 16,384 | 512 | 16,384 |
 
 `Default` takes `Mobile`'s on Android and Apple's mobile systems and
-`Desktop`'s elsewhere. One flow's receive window, and so its download rate,
-is bounded by its buffer: 256 KiB a round trip on a phone, about 21 Mbit/s
-at 100 ms and 10 Mbit/s at 200 ms, where the 1 MiB buffers before allowed
-about 84 and 42. The send buffer bounds an upload the same way. The stack
-shares 1 MiB of receive and of send credit among its busy flows, as before.
+`Desktop`'s elsewhere.
 
-The table's sizes are bounds, and a flow holds memory only as far as it uses
-them. An open flow that is idle holds no buffer.
+What counts is what lies in memory: bytes that came and the application has
+not read, those that came although something before them was lost, and bytes
+the application wrote that have not arrived. They lie in blocks that are
+there while bytes lie in them, so an open flow that is idle holds little more
+than a kilobyte, and what a transfer needed is gone when it ends (a few free
+blocks stay for the next one, five to ten seconds). No flow holds more than an
+equal part of what is still free: one whose application has stopped reading
+keeps half of the memory at most, and however many of those there are,
+something is left for the others. What comes for a flow that may hold no more
+is dropped, and the other side sends it again. However little is left, every
+flow has one segment.
 
-- The receive buffer has its full size from the start, since the size fixes
-  the window scale the flow offers, but as address space: only the pages
-  data has reached are memory. A flow whose application reads as fast as
-  data arrives touches the first of them over and over; one whose
-  application is slow, or whose path loses packets, touches as much as its
-  window let the peer send. Those pages stay until the flow closes.
-- The send buffer is there from the first bytes the flow sends: 2 KiB,
-  which double each time the application has more to send than the buffer
-  holds, up to the flow's share of the send credit. What makes it grow is
-  the application writing faster than the peer acknowledges, on a loopback
-  as on a slow path, so an upload longer than the buffer fills it on either:
-  one flow reaches its whole buffer, eight together 128 KiB each. Every five
-  seconds the stack looks at the buffers, and one that held a quarter of its
-  size or less since the last look is replaced by one that fits, or by none,
-  as soon as the peer has acknowledged every byte in it. The buffer of a
-  flow that stops sending is gone five to ten seconds later.
-- The two pipes between a flow's application and the stack hold 64 KiB each
-  way at most, 2 KiB for a short exchange, and are given back in the same
-  five to ten seconds.
-
-Memory of 16 KiB and more is a mapping of its own on unix: zero when a flow
-takes it, and gone from the process when the flow gives it up. Less is a
-block of the allocator's.
-
-Through 0.11.0 every flow had both buffers at their full size from its first
-byte until it closed, and each pipe grew to 256 KiB under a transfer and
-stayed. Measured on macOS as `phys_footprint` of the CLI, which is 2.2 MiB
-idle, against Xray-core v26.11.9's WireGuard server on a loopback, eight
-flows of 16 MiB each, two or three runs of each binary:
-
-| Footprint, MiB | 0.11.0 | 0.12.0 |
-| --- | --- | --- |
-| Eight flows open, nothing sent | 2.7 | 2.7 |
-| Uploads, `Desktop` limits: at the highest | 14.4 | 6.1 to 6.2 |
-| 12 s after they end, flows open | 13.6 to 13.7 | 3.6 to 3.8 |
-| 30 s after the flows close | 13.6 to 13.7, once 3.0 | 3.5 to 3.6 |
-| Uploads, `Mobile` limits: at the highest | 8.2 to 8.6 | 6.1 to 6.6 |
-| 12 s after they end, flows open | 7.5 to 7.8 | 3.7 to 3.8 |
-| 30 s after the flows close | 7.8 or 3.0 | 3.5 to 3.7 |
-| Downloads: at the highest | 4.5 | 3.8 to 4.0 |
-| 12 s after they end, flows open | 4.5 | 3.4 to 3.5 |
-| 30 s after the flows close | 4.5, once 3.1 | 3.0 to 3.1 |
-| Downloads read two seconds late: at the highest | 6.3 to 6.6 | 5.3 to 5.4 |
-| 12 s after they end, flows open | 5.8 to 6.2 | 4.4 to 4.5 |
-| 30 s after the flows close | 6.2 or 3.0 | 3.0 |
-
-Two figures in one cell of the 0.11.0 column are the allocator's doing: the
-memory a closed flow freed did or did not leave the footprint. An idle flow
-cost nothing measurable before either, since the pages of a buffer nothing
-was written to are not memory until the allocator hands out one that was
-used. What a download's flows keep while open is the pages of their receive
-buffers, which leave when the flows close: 0.4 MiB here, 1.4 to 1.5 MiB when
-the readers were late.
+A flow's receive window begins at 64 KiB and grows with what its application
+reads in a round trip, up to the table's, and is never taken back. An upload
+has as much on the way as arrives in two round trips, up to the same bound.
+So one flow carries up to 4 MiB a round trip on a phone, 335 Mbit/s at
+100 ms, and 670 Mbit/s with the 8 MiB of a computer. How a flow sends and what
+it does about loss is described with the
+[adapter](v07-wireguard-adapter.md#the-tcp-and-udp-of-a-tunnel).
 
 A TCP flow past the limit waits for an earlier one to close, in arrival
 order, for up to three seconds, and only then tries its addresses; one that
@@ -496,16 +459,11 @@ handshake timeout of three seconds or less, times out as any slow open does.
 A flow is refused at once when the queue is full. A TUN flow holds one of
 the TUN's pending-open permits while it waits, and flows to every outbound
 share those, so a tunnel lets at most half of them wait: the Waiting column.
-A flow's place is free again as soon as the application drops the stream or
-the connection is reset; a connection both sides closed frees it by itself,
-at the latest after the ten seconds of TCP's TIME-WAIT.
-
-The limits were 16 TCP flows of 1 MiB each way, the next refused at once: a
-phone's browser opens more for one page and keeps them open. The larger
-limits are what let it open the page; the wait helps a burst of short flows.
-Nothing closes an idle flow to make room, so once idle keep-alive
-connections hold every place, a new flow waits its three seconds and is
-refused, where before it was refused at once.
+A flow's place is free again as soon as the application drops the stream, the
+connection is reset or both sides have closed it. A connection that was shut
+down before the application dropped it still delivers what was written.
+Nothing closes an idle flow to make room. A UDP flow past the limit is
+refused at once.
 
 ## WireGuard reserved bytes
 
@@ -539,6 +497,97 @@ message type. Cloudflare WARP's profiles carry the client id there.
   non-zero bytes there; Xray-core's WireGuard inbound and WARP take them.
 - [Profile import](v07-profile-import.md) reads a `Reserved` line of a
   wg-quick file into this field.
+
+## AmneziaWG
+
+`settings.amnezia` on a `wireguard` outbound makes its peers AmneziaWG
+servers. Xray-core has no such object. It follows the client side of
+[amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) v3.1.20261221
+(AmneziaWG 1.0 to 3.1),
+and one set of parameters holds for every peer of the outbound.
+
+```json
+"amnezia": {
+  "jc": 4, "jmin": 40, "jmax": 70,
+  "s1": 15, "s2": 20, "s3": 0, "s4": 0,
+  "h1": "100000-200000", "h2": "300000", "h3": "400000", "h4": "500000",
+  "i1": "<b 0xc700000001><r 16>", "i2": "", "i3": "", "i4": "", "i5": ""
+}
+```
+
+Every field may be absent. An object that changes nothing on the wire (empty,
+zeros, `h1`..`h4` of 1, 2, 3 and 4, empty signatures) is plain WireGuard.
+`jc`, `jmin`, `jmax` and `s1`..`s4` are numbers or decimal strings.
+
+| Field | What it does on the wire |
+| --- | --- |
+| `i1`..`i5` | Signature packets, sent in this order before every handshake initiation, retries included. |
+| `jc`, `jmin`, `jmax` | After them, `jc` junk packets of random bytes, each of a length from `jmin` up to and not including `jmax` (`jmin` when they are equal; a length of 0 sends none). |
+| `s1`, `s2`, `s3`, `s4` | Random bytes before an initiation, a response, a cookie reply and a transport message. |
+| `h1`, `h2`, `h3`, `h4` | The message types of those four, in place of 1, 2, 3 and 4: a number or a range `from-to`. A message is sent with a type picked at random within the range and accepted with any type in it. |
+
+- The server must have the same `s1`..`s4` and `h1`..`h4`. `i1`..`i5`, `jc`,
+  `jmin` and `jmax` are the sender's own.
+- Signatures use AmneziaWG's notation: `<b 0xHEX>` bytes, `<t>` the Unix time
+  (4 bytes), `<r N>` random bytes, `<rc N>` random letters, `<rd N>` random
+  digits, `<dz N>` zero bytes, `<d>` and `<ds>` nothing, and `<c>` (8 bytes,
+  the count of packets sent ahead of handshakes so far), which AmneziaWG 1.5
+  had and newer releases no longer read. Text outside tags is not read.
+  AmneziaWG 1.5's `<wt>` is refused.
+- MAC1 and MAC2 of a handshake cover the message with the type it has on the
+  wire, and a cookie reply is read accordingly.
+- A datagram is told by its size and type, in the reference's order:
+  initiation, response and cookie reply by their exact size (the padding plus
+  148, 92 or 64 bytes; with `randomTrailers`, at least that), then a transport
+  message of at least the padding plus 32. A handshake message must also carry
+  this client's MAC1 and a cookie reply an index it sent, or the datagram is
+  read as a later kind: with trailers and wide ranges of `h1`..`h4`, random
+  bytes of a transport message fit another kind's range by chance
+  (amneziawg-go issue 183). Anything else is dropped.
+- Refused: two ranges of `h1`..`h4` that overlap (an absent one is its
+  standard type), `jmin` above `jmax`, `jc` above 128, a padding above 2048,
+  `jmin`, `jmax` or a signature above 65507 bytes. Two kinds of padded
+  messages may have the same length, as the present reference allows: their
+  types tell them apart. AmneziaWG 1.0 refused `s1` + 56 equal to `s2`.
+- With a nonzero `reserved` only `i1`..`i5`, `jc`, `jmin` and `jmax` are
+  allowed: padding and types of their own are written where `reserved` is.
+- `s4` is added to every data datagram. Where the path's MTU leaves no room,
+  lower `mtu` by as much.
+- Signatures and junk go out under [UDP masks](#udp-masks-on-freedom-and-wireguard)
+  like every other datagram.
+- [Profile import](v07-profile-import.md) does not read the AmneziaWG lines of
+  a wg-quick file and refuses them.
+
+### AmneziaWG 3
+
+Each field may be absent. AmneziaVPN and 3x-ui set most of them by default.
+
+```json
+"headerProtectionKey": "<base64 of 32 bytes>",
+"contentPaddingAddition": "10-100",
+"randomTrailers": true, "disableCookies": true,
+"rekeyAfterTime": "100-120", "rekeyTimeout": "3-7", "rejectAfterTime": "150-180",
+"keepaliveTimeout": "5-15", "maxHandshakeAttempts": "15-20"
+```
+
+| Field | What it does |
+| --- | --- |
+| `headerProtectionKey` | A handshake message whole, and a transport message's first 16 bytes (type, receiver index, counter), are XORed with ChaCha20 under this key; the nonce is the first 12 bytes of the message's padding, so `s1`..`s4` must be 12 or more. |
+| `contentPaddingAddition` | Zero bytes, a number of them drawn from the range, inside a transport message's encryption, in place of the padding to 16. It does not take a datagram past the longest one seen on the peer (500 bytes at first). |
+| `randomTrailers` | Random bytes after a handshake message, and zeros inside a transport message where `contentPaddingAddition` is unset, up to that same length. |
+| `disableCookies` | No cookie reply is sent. |
+| `rekeyAfterTime`, `rejectAfterTime` | The age at which a session is replaced and at which its keys are refused; drawn once for each session. |
+| `rekeyTimeout`, `keepaliveTimeout`, `maxHandshakeAttempts` | The retransmission of a handshake, the passive keepalive and the retransmissions before giving up. |
+
+- Numbers, decimal strings or `from-to`; empty, 0 and `(off)` leave
+  WireGuard's own value. At most 65535, and from 1 but for the padding.
+- `headerProtectionKey`, `s1`..`s4`, `h1`..`h4` and `disableCookies` must match
+  the server's. Content padding, trailers and timers are each side's own, but a
+  server without `randomTrailers` refuses a handshake that has one.
+- A peer's `keepAlive` may be a range (`"22-30"`): the interval is drawn anew
+  for each keepalive.
+- A transport message that starts with a zero byte once opened is a padded
+  keepalive.
 
 ## v0.8 TLS ClientHello fragmentation
 
@@ -965,6 +1014,53 @@ The shared Rust importer, protocol capability discovery introduced in C ABI 1.8,
 Swift adapter and Kotlin adapter expose all three formats. Host applications still own secure
 profile persistence. Imports preserve credentials in the returned JSON, while
 Debug/error descriptions redact them.
+
+## AnyTLS outbound
+
+Xray-core has no AnyTLS. The outbound follows the protocol document of
+[anytls-go](https://github.com/anytls/anytls-go/blob/main/docs/protocol.md),
+protocol version 2, which falls back to version 1 with a server that names no
+version. It is a client only, checked against sing-box and mihomo as servers.
+
+```json
+{"tag": "out", "protocol": "anytls",
+ "settings": {"address": "server.example", "port": 443, "password": "secret",
+   "idleSessionCheckInterval": 30, "idleSessionTimeout": 30, "minIdleSession": 0},
+ "streamSettings": {"network": "raw", "security": "tls",
+   "tlsSettings": {"serverName": "server.example", "fingerprint": "chrome"}}}
+```
+
+| Field | Default | Accepted |
+| --- | --- | --- |
+| `address`, `port` | required | a domain or an IP address; 1..65535 |
+| `password` | required | 1..4096 UTF-8 bytes |
+| `idleSessionCheckInterval` | 30 | seconds, at most 86400; 0 is 30 |
+| `idleSessionTimeout` | 30 | seconds, at most 86400; 0 is 30 |
+| `minIdleSession` | 0 | at most 32 |
+
+`security` is `tls` or `reality`, with their usual settings, and `network` is
+`raw`, `tcp` or absent. Plaintext, other carriers, a RAW HTTP header and an
+enabled `mux` are refused. There is no `level`: flows take policy level 0.
+
+- A session is one TLS or REALITY connection, and it carries one stream at a
+  time. A new flow takes the idle session opened last, or a new one when none
+  is idle. At most 32 idle sessions are kept. Every
+  `idleSessionCheckInterval` those idle for `idleSessionTimeout` are closed,
+  all but `minIdleSession` of them. A network change closes the idle ones, and
+  the others after their stream.
+- The sizes of a session's first packets follow the padding scheme. A scheme
+  the server sends shapes the outbound's later sessions.
+- A server of protocol version 2 has five seconds to answer a stream on a
+  session used before, counted anew while data of the stream before still
+  arrives; then the session is taken for dead and the flow fails.
+- AnyTLS closes a stream both ways at once, so the end of an upload is not told
+  to the server: the download goes on until the destination closes or the flow
+  is dropped.
+- UDP goes by sing-box's [UDP over TCP](https://sing-box.sagernet.org/configuration/shared/udp-over-tcp/)
+  version 2, a stream for a flow, each datagram naming its destination. From
+  the TUN, what one app port sends to every destination shares a stream (full
+  cone). DNS queries the core sends through the outbound go the same way.
+- `proxySettings`, `sockopt` and `finalmask` work as they do for Trojan.
 
 ## Minimal loopback example
 
@@ -1531,7 +1627,7 @@ The TLS slice deliberately does not implement the `fromMitm` sentinel, ECH (a
 nonempty `echConfigList`), custom certificate stores, or removed chain/SPKI pin
 fields. They are rejected with a path-aware error instead of being ignored. `allowInsecure: true`, which
 Xray-core v26.7.28 refuses, is kept as an explicit opt-in: on a VLESS, Trojan,
-VMess, Hysteria, MASQUE or DNS outbound it waives the certificate check (chain,
+VMess, Hysteria, TUIC, MASQUE or DNS outbound it waives the certificate check (chain,
 name and dates; the handshake signature is still checked), and the parse warns
 at its path, naming the outbound and its server. It has no effect beside
 `pinnedPeerCertSha256` or `verifyPeerCertByName`, which check the certificate
@@ -3316,13 +3412,11 @@ capsules are queued for the stream, and the stream is read no further while
 128 packets wait for the stack, as in Xray-core.
 
 Each tunnel runs the WireGuard outbound's userspace TCP/IP stack, MTU 1280,
-on the assigned addresses, with its flow limits
-([WireGuard flow limits](#wireguard-flow-limits)): 512 UDP flows, and 32, 64
-or 128 TCP flows at once by runtime profile, a TCP flow past them waiting
-for a place. TCP and UDP flows from SOCKS, HTTP and TUN go to their destination
-through it; a name resolves through the tunnel, with the `remoteDNS`
+on the assigned addresses, with its
+[flow limits](#wireguard-flow-limits). TCP and UDP flows from SOCKS, HTTP and
+TUN go to their destination through it; a name resolves through the tunnel, with the `remoteDNS`
 servers of the families the tunnel has an address of (all of them when none
-matches), for those families, IPv6 first when there is one. A TCP flow tries
+matches), for those families, IPv4 answers first. A TCP flow tries
 up to eight of its addresses, three seconds each and ten for the last, each
 after it has a place; a UDP flow goes to the first. A flow's open deadline
 is the handshake timeout plus the ten seconds a tunnel dial may take, which
@@ -3359,6 +3453,66 @@ frames with Xray-core's own code, rechecks the configuration verdicts with
 `xray run -test` and runs the client against Xray-core's server over HTTP/3
 and HTTP/2, and against a WARP stand-in built from Xray-core's warp tests.
 It never connects to Cloudflare.
+
+### TUIC
+
+`protocol: "tuic"` with `network: "tuic"` is a client of TUIC version 5:
+
+```json
+{"tag": "proxy", "protocol": "tuic",
+ "settings": {"address": "server.example", "port": 443,
+   "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f", "password": "secret",
+   "congestion": "bbr", "udpRelayMode": "native", "zeroRtt": false,
+   "heartbeat": 10},
+ "streamSettings": {"network": "tuic", "security": "tls",
+   "tlsSettings": {"serverName": "server.example", "alpn": ["h3"]}}}
+```
+
+| Setting | Values |
+| --- | --- |
+| `address`, `port` | One server; a domain is resolved through the bootstrap resolver. |
+| `uuid`, `password` | The account. The password is 1 to 4096 bytes. |
+| `congestion` | `bbr` (default), `cubic`, `newreno`: the client's sending side. |
+| `udpRelayMode` | `native` (default): packets in QUIC datagrams, fragmented when large, lost ones staying lost. `quic`: a unidirectional stream per packet. |
+| `zeroRtt` | `false` by default. |
+| `heartbeat` | 3 to 60 seconds, 10 by default, sent while a flow is open. |
+
+`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`, and no
+protocol to a server that turns out to name none, as a sing-box one without
+`alpn`), `pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
+`fingerprint` is ignored with a warning, as on Hysteria: TUIC's handshake is
+rustls's. `finalmask` takes the UDP masks and `quicParams` of Hysteria's
+windows, timeouts, `disablePathMtuDiscovery` and `udpHop`; its congestion and
+bandwidth fields are refused. `sockopt` applies to the UDP socket. An unset
+`maxIdleTimeout` is 30 seconds, or three heartbeats if that is longer.
+Version 4 (`token`), Mux and chaining are refused.
+
+One QUIC connection carries every flow of the outbound. The first flow dials
+it, and the next one after a loss dials it again. A network change moves it to
+a new socket; behind `realm` or `relay`, which cannot move, it is closed.
+Without a flow for the idle timeout it closes too, whatever the server goes on
+sending, unless `quicParams.keepAlivePeriod` is set.
+
+- A TCP flow's `Connect` leaves in one write with its first payload. With none
+  within 100 ms it leaves alone, which is what a protocol where the server
+  speaks first waits.
+- Authentication goes on its own stream beside the flows: nothing waits for
+  it. A refused password is seen only as the server closing the connection.
+- With `zeroRtt` and a session ticket, the first flows leave in early data.
+  The authentication cannot: its token is exported from the finished
+  handshake, so a server that reads no flow before it saves no round trip.
+  What a server refuses of the early data is sent again. Up to 64 KiB of each
+  stream and 64 KiB of packets are kept for that, and a write past it waits
+  for the server's answer. Early data can be replayed by whoever recorded it.
+  It goes only to the server address that answered last, and a connection
+  whose early data has no answer within a dial's 10 seconds closes.
+- UDP is full cone: every packet names its peer. A packet of a session the
+  client does not hold is dropped, unfinished fragments age out after five
+  seconds, and past the session limit the least recently used one closes.
+
+The receive windows and the send ceiling follow the host's memory class as
+[Hysteria's do](#hysteria-windows-on-a-constrained-host), and the host's
+Hysteria stream limits apply to TUIC connections too.
 
 ### XDRIVE
 
@@ -5735,10 +5889,10 @@ What a SOCKS or HTTP connection keeps while it is open is its relay. The
 task that serves it runs what makes the connection (the client's request,
 then sniffing, routing, the outbound's dial and every handshake on its way)
 as two futures of their own, 3 and 6.5 KiB, and frees them when the relay
-starts; the task itself is 1.8 KiB. With the two sockets' registrations and
+starts; the task itself is 1.1 KiB. With the two sockets' registrations and
 the connection's entry in the registry, a connection to a freedom outbound
-that is open and carries nothing holds 3.7 KiB of heap in 17 allocations
-(`crates/xray-core-rs/tests/idle_flow_memory.rs` holds it to 5 KiB). A
+that is open and carries nothing holds 2 KiB of heap
+(`crates/xray-core-rs/tests/idle_flow_memory.rs` holds it to 3 KiB). A
 connection kept alive for plain HTTP requests holds the first of the two
 futures between requests and the second never. An outbound's stream adds its
 own: over VLESS with TLS a connection holds 29 KiB, 20 KiB of which are the

@@ -189,6 +189,29 @@ async fn bypass_asks_the_network_for_russian_names_and_the_line_for_the_rest() {
     assert_eq!(line.seen(), vec![("1.1.1.1:53".to_owned(), "udp")]);
 }
 
+/// A direct outbound that sends its flows elsewhere sends the queries
+/// forwarded through it there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_goes_where_its_outbound_redirects() {
+    let line = LineServer::spawn(Mode::Answer).await;
+    let resolver = DirectResolver::spawn().await;
+    let mut config = global_config(line.addr);
+    config["outbounds"][1]["settings"] = json!({"redirect": resolver.addr.to_string()});
+    config["outbounds"][2]["settings"]["rules"][1]["outboundTag"] = json!("direct");
+    let (mut core, socks) = start(&config, TunRuntimeProfile::Mobile).await;
+
+    let over_udp = udp_dns(socks, &query(1, "example.org", QTYPE_TXT), WAIT).await;
+    let over_tcp = tcp_dns(socks, &query(2, "example.org", QTYPE_TXT), WAIT).await;
+    core.stop().await.unwrap();
+
+    for answer in [over_udp, over_tcp] {
+        let answer = answer.expect("answered");
+        assert_eq!(Answer::parse(&answer).txt(), Some(VIA_DIRECT));
+    }
+    assert_eq!(resolver.asked(), 2);
+    assert!(line.seen().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_line_gives_servfail_at_the_deadline_and_closes_its_flows() {
     let line = LineServer::spawn(Mode::Stall).await;

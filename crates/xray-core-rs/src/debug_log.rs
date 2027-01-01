@@ -22,11 +22,13 @@ pub(crate) fn tcp_outbound_label(outbound: &TcpOutbound) -> &'static str {
         TcpOutbound::Freedom(_) => "freedom",
         TcpOutbound::Vless(_) => "vless",
         TcpOutbound::Trojan(_) => "trojan",
+        TcpOutbound::Anytls(_) => "anytls",
         TcpOutbound::Socks(_) => "socks",
         TcpOutbound::Http(_) => "http",
         TcpOutbound::Vmess(_) => "vmess",
         TcpOutbound::Shadowsocks2022(outbound) => outbound.label(),
         TcpOutbound::Hysteria(_) => "hysteria",
+        TcpOutbound::Tuic(_) => "tuic",
         TcpOutbound::Wireguard(_) => "wireguard",
         TcpOutbound::Masque(_) => "masque",
         TcpOutbound::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
@@ -38,10 +40,12 @@ pub(crate) fn udp_outbound_label(outbound: &UdpOutbound) -> &'static str {
         UdpOutbound::Freedom(_) => "freedom",
         UdpOutbound::Vless(_) => "vless",
         UdpOutbound::Trojan(_) => "trojan",
+        UdpOutbound::Anytls(_) => "anytls",
         UdpOutbound::Socks(_) => "socks",
         UdpOutbound::Vmess(_) => "vmess",
         UdpOutbound::Shadowsocks2022(outbound) => outbound.label(),
         UdpOutbound::Hysteria(_) => "hysteria",
+        UdpOutbound::Tuic(_) => "tuic",
         UdpOutbound::Wireguard(_) => "wireguard",
         UdpOutbound::Masque(_) => "masque",
         UdpOutbound::Chained { outbound, .. } => udp_outbound_label(outbound),
@@ -176,7 +180,7 @@ pub(crate) fn configured_tag_label(tag: Option<&str>) -> &'static str {
 
 fn safe_outbound_label(label: &str) -> &str {
     match label {
-        "freedom" | "vless" | "hysteria" | "wireguard" | "blackhole" | "untagged"
+        "freedom" | "vless" | "hysteria" | "tuic" | "wireguard" | "blackhole" | "untagged"
         | "unselected" | "<configured>" => label,
         _ => "<configured>",
     }

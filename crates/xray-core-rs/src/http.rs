@@ -84,6 +84,7 @@ pub async fn serve_http_listener(
                     }
                 };
                 accept_backoff.reset();
+                crate::policy::accepted(&stream);
                 let accounts = Arc::clone(&accounts);
                 let inbound_tag = inbound_tag.clone();
                 let config = Arc::clone(&config);
@@ -173,7 +174,7 @@ pub(crate) async fn serve_http_proxy_connection(
             // holds this future for as long as it is kept alive, has no room
             // in it for a tunnel it never makes.
             return Box::pin(crate::socks::handle_socks_connect::<false>(
-                inbound,
+                inbound.into(),
                 target,
                 user,
                 inbound_tag,

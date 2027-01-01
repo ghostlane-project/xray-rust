@@ -365,6 +365,9 @@ pub struct Builder {
 
     /// xray-rust: request pseudo-headers in the order of Go's client.
     go_request_pseudo_order: bool,
+
+    /// xray-rust: the most DATA frames one write to the carrier takes.
+    data_frames_a_write: usize,
 }
 
 #[derive(Debug)]
@@ -699,6 +702,7 @@ impl Builder {
             authority_after_method: false,
             go_hpack_choices: false,
             go_request_pseudo_order: false,
+            data_frames_a_write: 1,
         }
     }
 
@@ -1252,6 +1256,23 @@ impl Builder {
         self
     }
 
+    /// Lets one write to the carrier take up to `most` DATA frames of the
+    /// protocol's default maximum size, 16 KiB each, where upstream writes
+    /// every DATA frame by itself.
+    ///
+    /// Nothing waits for company: a write takes the frames that are due when
+    /// it is made. How many it may take starts at one, doubles with every full
+    /// write the carrier takes at once and halves with every one it makes
+    /// wait, so a slow link keeps upstream's order of streams, a frame each.
+    ///
+    /// The frames of one write are copied into the connection's buffer, which
+    /// grows to hold `most` of them and is given back once a few writes in a
+    /// row were small.
+    pub fn gather_data_frames(&mut self, most: usize) -> &mut Self {
+        self.data_frames_a_write = most;
+        self
+    }
+
     /// Sets the first stream ID to something other than 1.
     #[cfg(feature = "unstable")]
     pub fn initial_stream_id(&mut self, stream_id: u32) -> &mut Self {
@@ -1432,6 +1453,7 @@ where
         codec.set_authority_first(builder.authority_after_method);
         codec.set_go_hpack_choices(builder.go_hpack_choices);
         codec.set_go_pseudo_order(builder.go_request_pseudo_order);
+        codec.gather_data_frames(builder.data_frames_a_write);
 
         // Send initial settings frame
         codec

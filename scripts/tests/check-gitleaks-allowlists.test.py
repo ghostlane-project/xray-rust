@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise evidence exceptions with Gitleaks, including positive leak controls."""
 
+import base64
 import json
 import hashlib
 import os
@@ -684,6 +685,20 @@ class EvidenceAllowlists(unittest.TestCase):
             path: '      "password": "' + other + '",\n',
             "unreviewed.json": line,
         }), {(name, "generic-api-key") for name in (path, "unreviewed.json")})
+
+    def test_amneziawg_header_key_exception_is_narrow(self):
+        # The key is the bytes 1 to 32, as the tests spell it.
+        key = base64.b64encode(bytes(range(1, 33))).decode()
+        reviewed = {}
+        for path in ("crates/xray-config/tests/wireguard_tests.rs", "scripts/interop/awg-peer/speed.sh"):
+            reviewed[path] = (ROOT / path).read_text()
+            self.assertIn(key, reviewed[path], path)
+        self.assertEqual(self.scan(reviewed), set())
+        self.assertEqual(self.scan({"unreviewed/" + path: text for path, text in reviewed.items()}),
+                         {("unreviewed/" + path, "generic-api-key") for path in reviewed})
+        other = base64.b64encode(hashlib.sha256(b"another key").digest()).decode()
+        self.assertEqual(self.scan({path: text.replace(key, other) for path, text in reviewed.items()}),
+                         {(path, "generic-api-key") for path in reviewed})
 
     def test_olc_key_parser_vector_exception_is_narrow(self):
         path = "olc/interop/vectors/2d4266af/runtime.json"

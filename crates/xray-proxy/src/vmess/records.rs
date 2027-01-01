@@ -4,6 +4,11 @@ use sha3::{
     Shake128, Shake128Reader,
 };
 
+/// The longest record this writer makes, as Xray's: one of its 8 KiB buffers.
+const MAX_WIRE_RECORD: usize = 8192;
+/// The most records one write seals.
+pub(super) const WRITE_BATCH_RECORDS: usize = crate::write_batch::MAX_BATCH / MAX_WIRE_RECORD;
+
 /// One AEAD and SHAKE state per direction. No counter wraps are permitted.
 pub(super) struct Records {
     body: crypto::Counter,
@@ -28,9 +33,10 @@ impl Records {
             body: crypto::Counter::new(cipher, key, iv),
             length,
             mask: shake.finalize_xof(),
-            // Keep AES on its measured per-record path: batching improved
-            // one flow but regressed eight-flow uploads in repeated controls.
-            batch_padding: cipher == Cipher::ChaCha20Poly1305,
+            // On Apple's systems AES keeps its measured per-record path:
+            // batching improved one flow but regressed eight-flow uploads in
+            // repeated controls. Elsewhere each record would cost a system call.
+            batch_padding: cipher == Cipher::ChaCha20Poly1305 || !cfg!(target_vendor = "apple"),
         }
     }
     pub(super) fn size_bytes(&self) -> usize {
@@ -41,7 +47,7 @@ impl Records {
         }
     }
     pub(super) fn max_payload(&self) -> usize {
-        8192 - 16 - self.size_bytes() - 64
+        MAX_WIRE_RECORD - 16 - self.size_bytes() - 64
     }
     fn next_mask(&mut self) -> u16 {
         let mut bytes = [0; 2];
@@ -70,7 +76,9 @@ impl Records {
         }
         self.append(payload, output)
     }
-    pub(super) fn seal_pair_into(
+    /// Seals what one write brings, up to [`WRITE_BATCH_RECORDS`] records, to
+    /// go out in one piece. Never waits for more input to fill a batch.
+    pub(super) fn seal_batch_into(
         &mut self,
         payload: &[u8],
         output: &mut Vec<u8>,
@@ -79,18 +87,12 @@ impl Records {
             return Err(invalid("VMess pending frames must be drained"));
         }
         let max = self.max_payload();
-        let n = if payload.len() >= 2 * max {
-            2 * max
-        } else {
-            payload.len().min(max)
-        };
-        // Reserve before copying plaintext. At most two 8 KiB wire records;
-        // batch only full pairs, so small transfers retain a single-record
-        // allocation. Never wait for more input to fill a pair.
+        let n = payload.len().min(WRITE_BATCH_RECORDS * max);
+        // Reserve before copying plaintext, each record of 8 KiB at most.
         let records = n.div_ceil(max);
         if records != 0 {
             let bound = n + records * (self.size_bytes() + 16 + 63);
-            output.reserve_exact(bound.next_power_of_two().min(16384));
+            crate::write_batch::reserve(output, bound.next_power_of_two());
         }
         for chunk in payload[..n].chunks(max) {
             self.append(chunk, output)?;
@@ -102,7 +104,11 @@ impl Records {
         let size = payload.len() + 16 + padding;
         // Grow lazily and at most to the existing 8 KiB record limit. Rounding
         // avoids reallocating when the next record's random padding is longer.
-        output.reserve_exact((self.size_bytes() + size).next_power_of_two().min(8192));
+        output.reserve_exact(
+            (self.size_bytes() + size)
+                .next_power_of_two()
+                .min(MAX_WIRE_RECORD),
+        );
         let record_start = output.len();
         if let Some(cipher) = &mut self.length {
             output.extend_from_slice(&((size - 16) as u16).to_be_bytes());

@@ -28,7 +28,7 @@ fn exit_cfg() -> Config {
 
 /// The phone's data session (internal/runtime/runtime.go:46-47; mobile/runtime.go:75-91).
 fn phone_cfg() -> Config {
-    Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true)
+    Config::client_data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true)
 }
 
 fn assert_no_go_errors(server: &GoServer) {
@@ -170,7 +170,7 @@ async fn rust_client_sees_the_go_server_go_away() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn datachannel_frames_fit_one_message() {
     let Some(peer) = go_peer() else { return };
-    let client = Config::client_data(DATACHANNEL_MAX_PAYLOAD, false);
+    let client = Config::client_data(HostClass::Constrained, DATACHANNEL_MAX_PAYLOAD, false);
     assert_eq!(client.max_frame_size, 12236);
     let server = GoServer::start(
         &peer,

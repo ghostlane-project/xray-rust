@@ -163,9 +163,9 @@ impl Config {
         )
     }
 
-    /// The data session of the shipped client: [`Config::data`] with
-    /// [`HostClass::Constrained`], as on every phone, and a UPD for every
-    /// 64 KiB a stream has read. At smux's half of a window of 512 KiB the
+    /// The data session of the shipped client: [`Config::data`] with the
+    /// buffers of the machine it runs on, and a UPD for every 64 KiB a stream
+    /// has read. At smux's half of a phone's window of 512 KiB the
     /// peer's bursts and the updates for them came to wait for one another,
     /// and one download had 256 KiB under way: 4.5 Mbit/s of 28 in a room
     /// 470 ms away, 15 to 16 where the round trip is 190 ms. A download at the
@@ -173,10 +173,13 @@ impl Config {
     /// is held for a reader is what it was, but one that stops leaves nearer to
     /// it, some 470 of its 512 KiB and not 390: nine downloads that stand still
     /// fill the session's 4 MiB, where it took eleven.
-    pub fn client_data(max_wire_payload: usize, control_plane: bool) -> Config {
+    ///
+    /// A computer takes a server's: one download in a phone's window has no
+    /// more than 9 Mbit/s of a room half a second away.
+    pub fn client_data(host: HostClass, max_wire_payload: usize, control_plane: bool) -> Config {
         Config {
             window_updates: WindowUpdates::Every(64 * 1024),
-            ..Config::data(HostClass::Constrained, max_wire_payload, control_plane)
+            ..Config::data(host, max_wire_payload, control_plane)
         }
     }
 
@@ -313,8 +316,8 @@ mod tests {
 
     // internal/runtime/runtime.go:46-47,109-133 as mobile/runtime.go:75-91 uses them.
     #[test]
-    fn client_data_is_the_phone_profile() {
-        let dc = Config::client_data(DATACHANNEL_MAX_PAYLOAD, false);
+    fn client_data_has_the_buffers_of_its_machine() {
+        let dc = Config::client_data(HostClass::Constrained, DATACHANNEL_MAX_PAYLOAD, false);
         assert_eq!(dc.max_receive_buffer, 4 * 1024 * 1024);
         assert_eq!(dc.max_stream_buffer, 512 * 1024);
         assert_eq!(dc.window_updates, WindowUpdates::Every(64 * 1024));
@@ -326,7 +329,7 @@ mod tests {
                 timeout: Duration::from_secs(30)
             })
         );
-        let vp8 = Config::client_data(VP8CHANNEL_MAX_PAYLOAD, true);
+        let vp8 = Config::client_data(HostClass::Constrained, VP8CHANNEL_MAX_PAYLOAD, true);
         assert_eq!(vp8.max_frame_size, 32768);
         assert_eq!(vp8.window_updates, WindowUpdates::Every(64 * 1024));
         assert_eq!(
@@ -339,6 +342,16 @@ mod tests {
         );
         dc.verify().unwrap();
         vp8.verify().unwrap();
+        let computer = Config::client_data(HostClass::Server, VP8CHANNEL_MAX_PAYLOAD, true);
+        assert_eq!(
+            computer,
+            Config {
+                max_receive_buffer: 32 * 1024 * 1024,
+                max_stream_buffer: 4 * 1024 * 1024,
+                ..vp8
+            }
+        );
+        computer.verify().unwrap();
     }
 
     // internal/runtime/runtime.go:34-36: the server and desktop profile.

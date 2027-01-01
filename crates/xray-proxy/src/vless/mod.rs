@@ -14,6 +14,6 @@ pub use vision::{
     DEFAULT_VISION_SEED,
 };
 #[cfg(target_os = "linux")]
-pub use vision_stream::RawRead;
+pub use vision_stream::{RawRead, RawWrite};
 pub use vision_stream::{VisionStream, VisionStreamIo};
 pub use wire::{encode_request_header, VlessCommand, VlessRequest, WireError};

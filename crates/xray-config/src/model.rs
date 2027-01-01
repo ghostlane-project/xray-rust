@@ -1454,6 +1454,7 @@ pub enum OutboundProtocol {
     Dns,
     Vless,
     Trojan,
+    Anytls,
     Vmess,
     Shadowsocks2022,
     Hysteria,
@@ -1463,6 +1464,7 @@ pub enum OutboundProtocol {
     Socks,
     Http,
     Masque,
+    Tuic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1471,6 +1473,7 @@ pub enum OutboundSettings {
     Dns(DnsOutboundSettings),
     Vless(VlessOutboundSettings),
     Trojan(TrojanOutboundSettings),
+    Anytls(AnytlsOutboundSettings),
     Vmess(VmessOutboundSettings),
     Shadowsocks2022(Shadowsocks2022OutboundSettings),
     Hysteria(HysteriaOutboundSettings),
@@ -1480,6 +1483,7 @@ pub enum OutboundSettings {
     Socks(SocksOutboundSettings),
     Http(HttpOutboundSettings),
     Masque(MasqueOutboundSettings),
+    Tuic(TuicOutboundSettings),
 }
 
 impl OutboundSettings {
@@ -1490,6 +1494,7 @@ impl OutboundSettings {
             Self::Vless(_) => OutboundProtocol::Vless,
             Self::Vmess(_) => OutboundProtocol::Vmess,
             Self::Trojan(_) => OutboundProtocol::Trojan,
+            Self::Anytls(_) => OutboundProtocol::Anytls,
             Self::Shadowsocks2022(_) => OutboundProtocol::Shadowsocks2022,
             Self::Hysteria(_) => OutboundProtocol::Hysteria,
             Self::Wireguard(_) => OutboundProtocol::Wireguard,
@@ -1498,6 +1503,7 @@ impl OutboundSettings {
             Self::Socks(_) => OutboundProtocol::Socks,
             Self::Http(_) => OutboundProtocol::Http,
             Self::Masque(_) => OutboundProtocol::Masque,
+            Self::Tuic(_) => OutboundProtocol::Tuic,
         }
     }
 }
@@ -1757,6 +1763,9 @@ pub struct WireguardOutboundSettings {
     /// sent, for every peer. An absent, empty or all-zero value is `None`;
     /// both send the zeros WireGuard puts there.
     pub reserved: Option<[u8; 3]>,
+    /// The `amnezia` object: AmneziaWG's parameters. An absent object, or one
+    /// that changes nothing on the wire, is `None`.
+    pub amnezia: Option<xray_proxy::wireguard::Amnezia>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1767,6 +1776,58 @@ pub struct WireguardPeerSettings {
     pub port: u16,
     pub allowed_ips: Vec<xray_proxy::wireguard::AllowedIp>,
     pub keepalive: u16,
+    /// Where `keepAlive` is a range, its end; `keepalive` is its start. 0
+    /// otherwise.
+    pub keepalive_max: u16,
+}
+
+/// `settings.congestion` of the `tuic` outbound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuicCongestion {
+    #[default]
+    Bbr,
+    Cubic,
+    NewReno,
+}
+
+/// How the `tuic` outbound sends UDP packets to its server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TuicUdpRelayMode {
+    /// In QUIC datagrams.
+    #[default]
+    Native,
+    /// A unidirectional stream per packet.
+    Quic,
+}
+
+/// `settings` of the `tuic` outbound, TUIC version 5.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TuicOutboundSettings {
+    pub server: TargetAddr,
+    pub port: u16,
+    pub uuid: Uuid,
+    pub password: zeroize::Zeroizing<String>,
+    pub congestion: TuicCongestion,
+    pub udp_relay_mode: TuicUdpRelayMode,
+    /// Send the first flows in early data when a session ticket allows it.
+    pub zero_rtt: bool,
+    /// Seconds between heartbeats while a flow is open, 3 to 60.
+    pub heartbeat_secs: u8,
+}
+
+impl fmt::Debug for TuicOutboundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TuicOutboundSettings")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("uuid", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("congestion", &self.congestion)
+            .field("udp_relay_mode", &self.udp_relay_mode)
+            .field("zero_rtt", &self.zero_rtt)
+            .field("heartbeat_secs", &self.heartbeat_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2044,6 +2105,37 @@ impl fmt::Debug for TrojanOutboundSettings {
             .field("port", &self.port)
             .field("password", &"<redacted>")
             .field("level", &self.level)
+            .finish()
+    }
+}
+
+/// `anytls` outbound settings: one AnyTLS server, reached over TLS or
+/// REALITY.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AnytlsOutboundSettings {
+    pub server: TargetAddr,
+    pub port: u16,
+    pub password: zeroize::Zeroizing<String>,
+    /// `idleSessionCheckInterval`, in seconds.
+    pub idle_session_check_interval: u32,
+    /// `idleSessionTimeout`, in seconds.
+    pub idle_session_timeout: u32,
+    /// `minIdleSession`: the newest idle sessions that are never closed.
+    pub min_idle_session: u32,
+}
+
+impl fmt::Debug for AnytlsOutboundSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnytlsOutboundSettings")
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .field(
+                "idle_session_check_interval",
+                &self.idle_session_check_interval,
+            )
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .field("min_idle_session", &self.min_idle_session)
             .finish()
     }
 }
@@ -2746,6 +2838,8 @@ pub enum StreamTransport {
     /// `tcp` / `raw`: nothing layered on top.
     Raw,
     Hysteria(HysteriaSettings),
+    /// `tuic`, for the `tuic` outbound only; it has no settings of its own.
+    Tuic,
     WebSocket(WebSocketSettings),
     HttpUpgrade(HttpUpgradeSettings),
     Grpc(GrpcSettings),

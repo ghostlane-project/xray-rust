@@ -5,9 +5,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use ghostlane_tunnel::{Arrivals, Tunnel};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use xray_config::{
     CoreConfig, DnsHostTarget, DnsIpFilter, DnsQueryStrategy as ConfigDnsQueryStrategy,
@@ -78,6 +79,7 @@ pub use outbound::{
     OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, TcpOutbound,
     UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
 };
+pub use policy::tunnel_options;
 pub use runtime_log::{
     RuntimeLogConfig, RuntimeLogKind, RuntimeLogger, DEFAULT_RUNTIME_LOG_FILE_MAX_BYTES,
 };
@@ -112,7 +114,8 @@ pub struct TunRuntimeOptions {
     pub collect_tcp_timings: bool,
     pub profile: TunRuntimeProfile,
     pub dns_bootstrap: DnsBootstrapMode,
-    /// Host resource limits for each Hysteria outbound, shared by all inbounds.
+    /// Host resource limits for each Hysteria or TUIC outbound, shared by all
+    /// inbounds.
     /// Independent of the TUN profile and never interpreted as Xray JSON fields.
     pub hysteria_stream_limits: HysteriaStreamLimits,
     /// MTU of the host's TUN interface. The host must give the interface the
@@ -302,10 +305,10 @@ impl TunRuntimeProfile {
         }
     }
 
-    /// The TCP flows each WireGuard device and MASQUE tunnel carries at
-    /// once, the queue for more, and each flow's buffers: phones keep the
-    /// 32 MiB that 16 flows of 1 MiB took before, in 64 smaller flows; a
-    /// desktop sizes them for throughput. `Default` follows the target.
+    /// The flows each WireGuard device and MASQUE tunnel carries at once,
+    /// the queue for more TCP flows, and the memory for all of them: small on
+    /// a phone, sized for throughput on a desktop. `Default` follows the
+    /// target.
     fn tunnel_flow_limits(self) -> xray_wireguard::FlowLimits {
         use xray_wireguard::FlowLimits;
         let limits = match self {
@@ -318,7 +321,7 @@ impl TunRuntimeProfile {
         // permits, which flows to every outbound share: one tunnel's queue
         // takes at most half of them.
         let waiting = (tun::tcp_pending_open_limit(self) / 2).min(FlowLimits::MAX_TCP_WAITING);
-        FlowLimits::new(limits.tcp(), waiting, limits.tcp_buffer()).unwrap_or(limits)
+        limits.with_tcp(limits.tcp(), waiting).unwrap_or(limits)
     }
 }
 
@@ -393,11 +396,15 @@ pub enum CoreError {
     #[error(transparent)]
     Trojan(#[from] xray_proxy::trojan::WireError),
     #[error(transparent)]
+    Anytls(#[from] xray_proxy::anytls::WireError),
+    #[error(transparent)]
     Socks(#[from] xray_proxy::outbound::SocksClientError),
     #[error(transparent)]
     Http(#[from] xray_proxy::outbound::HttpClientError),
     #[error(transparent)]
     Hysteria(#[from] xray_transport::hysteria::HysteriaError),
+    #[error(transparent)]
+    Tuic(#[from] xray_transport::tuic::TuicError),
     #[error(transparent)]
     Wireguard(#[from] xray_wireguard::Error),
     #[error(transparent)]
@@ -590,6 +597,8 @@ pub struct Core {
     connection_registry: Arc<ConnectionRegistry>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<TunAdmissionPolicy>,
+    /// The tunnels the TUN inbound serves in place of the packets of `tun`.
+    tunnels: Option<mpsc::UnboundedReceiver<(Tunnel, Arrivals)>>,
     startup_probe: Option<StartupProbeOptions>,
     runtime_logger: RuntimeLogger,
     fake_ip_store: FakeIpStore,
@@ -919,6 +928,7 @@ impl Core {
                         outbound.settings,
                         xray_config::OutboundSettings::Dns(_)
                             | xray_config::OutboundSettings::Hysteria(_)
+                            | xray_config::OutboundSettings::Tuic(_)
                             | xray_config::OutboundSettings::Wireguard(_)
                             | xray_config::OutboundSettings::Blackhole(_)
                             | xray_config::OutboundSettings::Loopback(_)
@@ -942,6 +952,7 @@ impl Core {
                     xray_config::OutboundSettings::Vless(_)
                         | xray_config::OutboundSettings::Vmess(_)
                         | xray_config::OutboundSettings::Trojan(_)
+                        | xray_config::OutboundSettings::Anytls(_)
                         | xray_config::OutboundSettings::Shadowsocks2022(_)
                         | xray_config::OutboundSettings::Socks(_)
                         | xray_config::OutboundSettings::Http(_)
@@ -964,6 +975,14 @@ impl Core {
                 xray_config::StreamTransport::Hysteria(_)
             ) {
                 outbound::HysteriaOutbound::new(outbound)?;
+            }
+            if matches!(outbound.settings, xray_config::OutboundSettings::Tuic(_))
+                || matches!(
+                    outbound.stream.transport,
+                    xray_config::StreamTransport::Tuic
+                )
+            {
+                outbound::TuicOutbound::new(outbound)?;
             }
             // Built for each flow's first use; its refusals belong to the
             // start, as Hysteria's and WireGuard's.
@@ -1026,6 +1045,7 @@ impl Core {
             connection_registry: Arc::new(ConnectionRegistry::new()),
             tun_runtime_options,
             tun_admission: None,
+            tunnels: None,
             startup_probe: None,
             runtime_logger: RuntimeLogger::disabled(),
             fake_ip_store: FakeIpStore::process(),
@@ -1046,6 +1066,22 @@ impl Core {
     pub fn with_fake_ip_store(mut self, store: FakeIpStore) -> Self {
         self.fake_ip_store = store;
         self
+    }
+
+    /// Has the TUN inbound serve the tunnels that are sent here, from its
+    /// start on, in place of the packets given to [`Core::tun`]. A tunnel is
+    /// served until its interface is gone or the next one is sent. `None` when
+    /// the config has no such inbound, and once the core was started.
+    pub fn serve_tunnels(&mut self) -> Option<mpsc::UnboundedSender<(Tunnel, Arrivals)>> {
+        let mut inbounds = self.config.inbounds.iter();
+        if self.state != CoreState::Created
+            || !inbounds.any(|inbound| inbound.protocol == InboundProtocol::Tun)
+        {
+            return None;
+        }
+        let (tunnels, sent) = mpsc::unbounded_channel();
+        self.tunnels = Some(sent);
+        Some(tunnels)
     }
 
     /// Configure admission before start; existing flows cannot be reclassified.
@@ -1170,7 +1206,7 @@ impl Core {
     }
 
     /// Asks the live QUIC connections that are not Hysteria's for a fresh
-    /// protected socket after an OS network change: XHTTP, MASQUE and
+    /// protected socket after an OS network change: XHTTP, TUIC, MASQUE and
     /// XDRIVE's storages over HTTP/3. Streams and tunnels are kept; a
     /// connection behind a `realm`, `xdns` or `xicmp` mask stays as it is.
     /// An mKCP connection on its own UDP socket, plain or behind `realm`,
@@ -1782,7 +1818,26 @@ impl Core {
                 )));
             }
         }
-        if has_tun_inbound {
+        if let Some(tunnels) = self.tunnels.take().filter(|_| has_tun_inbound) {
+            let (inbound_tag, sniffing, policy) = tun_inbounds.swap_remove(0);
+            let context = socks::ListenerContext {
+                inbound_tag,
+                config: Arc::clone(&config),
+                router: Arc::clone(&outbound_router),
+                dns: runtime_dns_resolvers.clone(),
+                dialer: Arc::clone(&self.transport_dialer),
+                sniffing,
+                policy,
+                logger: self.runtime_logger.clone(),
+                registry: Arc::clone(&self.connection_registry),
+            };
+            tasks.push(tokio::spawn(socks::tunnel::serve(
+                tunnels,
+                context,
+                self.tun_admission.clone(),
+                self.shutdown.subscribe(),
+            )));
+        } else if has_tun_inbound {
             let tun_inbound_tag = tun_inbounds.first().and_then(|(tag, _, _)| tag.clone());
             // The timings feed only debug lines, so a log at a higher level
             // does not turn their collection on.
@@ -2824,32 +2879,36 @@ mod tests {
             (
                 TunRuntimeProfile::LowMemory,
                 FlowLimits::LOW_MEMORY,
-                Some((32, 16)),
+                Some((1024, 16)),
             ),
             (
                 TunRuntimeProfile::Mobile,
                 FlowLimits::MOBILE,
-                Some((64, 32)),
+                Some((2048, 32)),
             ),
             (
                 TunRuntimeProfile::MobilePlus,
                 FlowLimits::MOBILE,
-                Some((64, 48)),
+                Some((2048, 48)),
             ),
             (
                 TunRuntimeProfile::Desktop,
                 FlowLimits::DESKTOP,
-                Some((128, 256)),
+                Some((16_384, 256)),
             ),
             (
                 TunRuntimeProfile::Throughput,
                 FlowLimits::DESKTOP,
-                Some((128, 512)),
+                Some((16_384, 512)),
             ),
         ] {
             let limits = profile.tunnel_flow_limits();
             assert_eq!(limits.tcp(), preset.tcp(), "{profile:?}");
-            assert_eq!(limits.tcp_buffer(), preset.tcp_buffer(), "{profile:?}");
+            assert_eq!(
+                (limits.udp(), limits.window(), limits.memory()),
+                (preset.udp(), preset.window(), preset.memory()),
+                "{profile:?}"
+            );
             // Waiting flows leave half of the TUN's pending opens to other
             // outbounds.
             let pending_opens = crate::tun::tcp_pending_open_limit(profile);

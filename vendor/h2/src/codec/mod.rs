@@ -93,6 +93,11 @@ impl<T, B> Codec<T, B> {
         self.framed_write().set_header_table_size_limit(val)
     }
 
+    /// xray-rust: lets one write take up to `most` DATA frames.
+    pub fn gather_data_frames(&mut self, most: usize) {
+        self.framed_write().gather_data_frames(most)
+    }
+
     /// xray-rust: puts `:authority` right after `:method` in header blocks.
     pub fn set_authority_first(&mut self, enabled: bool) {
         self.framed_write().set_authority_first(enabled)

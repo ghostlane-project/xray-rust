@@ -550,12 +550,14 @@ impl RoutedDnsQueryTransport {
                 .await?
             }
             outbound @ (TcpOutbound::Trojan(_)
+            | TcpOutbound::Anytls(_)
             | TcpOutbound::Socks(_)
             | TcpOutbound::Http(_)
             | TcpOutbound::Vmess(_)
             | TcpOutbound::Shadowsocks2022(_)
             | TcpOutbound::Vless(_)
             | TcpOutbound::Hysteria(_)
+            | TcpOutbound::Tuic(_)
             | TcpOutbound::Wireguard(_)
             | TcpOutbound::Masque(_)) => {
                 if server_socket_has_nonzero_scope(server) {
@@ -578,6 +580,7 @@ impl RoutedDnsQueryTransport {
                     outbound.primary(),
                     TcpOutbound::Vless(_)
                         | TcpOutbound::Trojan(_)
+                        | TcpOutbound::Anytls(_)
                         | TcpOutbound::Socks(_)
                         | TcpOutbound::Http(_)
                         | TcpOutbound::Vmess(_)

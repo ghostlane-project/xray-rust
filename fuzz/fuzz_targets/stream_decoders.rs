@@ -151,16 +151,33 @@ fn grpc_hunks(sizes: &[u8], wire: &[u8]) {
 
 fn websocket_frames(sizes: &[u8], wire: &[u8]) {
     let mut decoder = FrameDecoder::new();
+    let mut held = Vec::new();
+    let mut payload_left = 0;
     'chunks: for chunk in Chunks::new(wire, sizes) {
-        decoder.extend(chunk);
+        held.extend_from_slice(chunk);
+        let mut rest = &held[..];
         loop {
-            match decoder.next_event() {
-                Ok(Some(FrameEvent::Payload(payload))) => assert!(!payload.is_empty()),
-                Ok(Some(FrameEvent::Pong(_))) => {}
+            let payload = rest.len().min(payload_left);
+            rest = &rest[payload..];
+            payload_left -= payload;
+            if payload_left > 0 {
+                break;
+            }
+            match decoder.next_event(&mut rest) {
+                Ok(Some(FrameEvent::Payload(length))) => {
+                    assert!(length > 0);
+                    payload_left = usize::try_from(length).unwrap_or(usize::MAX);
+                }
+                Ok(Some(FrameEvent::Pong(payload))) => assert!(payload.len() <= 125),
                 Ok(Some(FrameEvent::Close)) | Err(_) => break 'chunks,
-                Ok(None) => break,
+                Ok(None) => {
+                    assert!(rest.len() < 127, "a head or a control frame is held back");
+                    break;
+                }
             }
         }
+        let left = rest.len();
+        held.drain(..held.len() - left);
     }
 }
 

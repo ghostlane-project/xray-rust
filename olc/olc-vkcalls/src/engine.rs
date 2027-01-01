@@ -370,8 +370,9 @@ pub struct Settings {
     /// every rejoin and for every recruited guest. Without one a rejoin
     /// uses the endpoint it has and a fresh room is not flipped.
     pub issue: Option<Issue>,
-    /// The address the peer's socket binds and its host candidate names.
-    pub host_ip: IpAddr,
+    /// The address the peer's socket binds and its host candidate names;
+    /// none takes the default route's at each join.
+    pub host_ip: Option<IpAddr>,
     /// Relayed candidates only.
     pub relay_only: bool,
     /// The most joins the process may start, rejoins included; 0 is no
@@ -734,7 +735,7 @@ fn take_join(max: u32) -> Result<(), Error> {
 pub struct Session {
     creds: Mutex<Creds>,
     issue: Option<Issue>,
-    host_ip: IpAddr,
+    host_ip: Option<IpAddr>,
     relay_only: bool,
     max_joins: u32,
     headers: Headers,
@@ -967,17 +968,19 @@ impl Session {
     /// The peer connection's settings for an attempt whose provider named
     /// the ICE servers `ice_servers`: the service's `turn:` servers (plan
     /// K9), IPv4 over UDP as Go's engine.
-    fn peer_config(&self, ice_servers: &str) -> PeerConfig {
-        PeerConfig {
+    fn peer_config(&self, ice_servers: &str) -> Result<PeerConfig, NegotiateError> {
+        let host_ip = olc_rtc::ice::host_ipv4(self.host_ip)
+            .map_err(|e| NegotiateError::NewPeer(e.to_string()))?;
+        Ok(PeerConfig {
             name: "vkcalls",
             crypto: olc_rtc::crypto(),
             dtls_version: DtlsVersion::Dtls12,
-            host_ip: self.host_ip,
+            host_ip,
             sctp_max_buffered: SCTP_BUFFERED,
             turn: turn_servers(&ice_servers_of(ice_servers)),
             relay_only: self.relay_only,
             ice_mode: IceMode::Udp,
-        }
+        })
     }
 
     /// Joins the conversation and brings the peer connection up with an
@@ -1063,7 +1066,13 @@ impl Session {
             signal.close().await;
             return Err(Error::Bound("the offer's session id"));
         }
-        let config = self.peer_config(&ice_servers);
+        let config = match self.peer_config(&ice_servers) {
+            Ok(config) => config,
+            Err(e) => {
+                signal.close().await;
+                return Err(e.into());
+            }
+        };
         drop(ice_servers);
         let opened = match Negotiation::open(&offer.description, &config, &self.track) {
             Ok(opened) => opened,
@@ -1927,14 +1936,10 @@ pub async fn join(join: Join<'_>) -> Result<Joined, Error> {
     } else {
         (direct(&join), None)
     };
-    let host_ip = match join.host_ip {
-        Some(ip) => ip,
-        None => olc_rtc::ice::default_ipv4().map_err(|e| NegotiateError::NewPeer(e.to_string()))?,
-    };
     let (session, events) = Session::new(Settings {
         credentials,
         issue,
-        host_ip,
+        host_ip: join.host_ip,
         relay_only: join.relay_only,
         max_joins: join.max_joins,
         headers: Headers::default(),
@@ -2624,7 +2629,7 @@ mod tests {
         Settings {
             credentials: credentials(endpoint),
             issue,
-            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             relay_only: false,
             max_joins: 0,
             headers: Headers::default(),
@@ -4070,6 +4075,42 @@ mod tests {
         .await;
     }
 
+    /// The address of a network that is gone cannot be bound to: a rejoin
+    /// goes by the one there is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_join_takes_the_address_there_is() {
+        let Ok(now) = olc_rtc::ice::default_ipv4() else {
+            return; // A machine without a network.
+        };
+        let named = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for (named, want) in [(None, now), (Some(named), named)] {
+            bounded(async {
+                let room = FakeRoom::start().await;
+                let (session, _news) = Session::new(Settings {
+                    host_ip: named,
+                    ..settings(&room.endpoint(42, "SECRETTOKEN"), None)
+                })
+                .unwrap();
+                let joining = tokio::spawn({
+                    let session = Arc::clone(&session);
+                    async move { session.connect().await }
+                });
+                let local = || {
+                    let media = locked(&session.media);
+                    media
+                        .negotiation
+                        .as_ref()
+                        .map(|n| n.peer().local_addr().ip())
+                };
+                until("the peer connection", || local().is_some()).await;
+                assert_eq!(local(), Some(want));
+                joining.abort();
+                session.close().await;
+            })
+            .await;
+        }
+    }
+
     // ----- What a session is given.
 
     /// Plan K9: the service's `turn:` servers go to the peer connection,
@@ -4084,7 +4125,7 @@ mod tests {
         .unwrap();
         let config = session.peer_config(
             r#"[{"urls":["stun:stun.example:3478"]},{"credential":"turn-secret","urls":["turn:203.0.113.5:19302","turn:203.0.113.6:19302?transport=tcp","turns:203.0.113.7:5349"],"username":"turn-user"}]"#,
-        );
+        ).unwrap();
         let plain: Vec<(&str, u16)> = config
             .turn
             .iter()
@@ -4105,8 +4146,8 @@ mod tests {
         assert_eq!(config.ice_mode, IceMode::Udp);
         assert_eq!(config.host_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
         // No list, or one that does not read: the SFU's own candidates.
-        assert!(session.peer_config("").turn.is_empty());
-        assert!(session.peer_config("{").turn.is_empty());
+        assert!(session.peer_config("").unwrap().turn.is_empty());
+        assert!(session.peer_config("{").unwrap().turn.is_empty());
         let shown = format!("{config:?}");
         assert!(!shown.contains("turn-secret"), "{shown}");
     }

@@ -128,15 +128,18 @@ const SMALLEST_RECORD: isize = KIB as isize;
 /// The most a record takes on the wire: rustls's `MAX_WIRE_SIZE`, 16,384 B
 /// of plaintext, 2,048 B of expansion and a 5-byte header.
 const MAX_WIRE_SIZE: isize = 16_384 + 2_048 + 5;
-/// What rustls's deframer holds while a read is pending: its read size.
-const DEFRAMER_READ: isize = 4_096;
-/// What a TLS session's receive side may hold while a download moves, beyond
-/// what it holds idle, none of it the budget's: 32,778 B. The deframer grows
-/// from `DEFRAMER_READ` straight to `MAX_WIRE_SIZE` once part of a record
-/// waits in it, 14,341 B more. tokio-rustls 0.26 reads TLS only while no
-/// plaintext waits, so the plaintext that waits is what one fill of the
-/// deframer decrypts, less than `MAX_WIRE_SIZE`: 18,437 B.
-const TLS_RECEIVE: isize = (MAX_WIRE_SIZE - DEFRAMER_READ) + MAX_WIRE_SIZE;
+/// What a TLS session on a constrained host receives into: two full records
+/// (xray-transport's `tls_receive`).
+const TLS_BUFFER: isize = 2 * (RECORD_PLAINTEXT as isize + 29);
+/// What the core's workers may keep of such buffers: two each.
+const TLS_KEPT: isize = CORE_WORKERS as isize * 2 * TLS_BUFFER;
+/// What TLS's receive side may hold while `flows` downloads move, beyond
+/// what it holds idle, none of it the budget's. Of each flow that is the part
+/// of a record that has come, less than `MAX_WIRE_SIZE`; and beside it the
+/// workers have their buffers, and so may four sessions between two reads.
+const fn tls_receive(flows: isize) -> isize {
+    flows * MAX_WIRE_SIZE + TLS_KEPT + 4 * TLS_BUFFER
+}
 /// A constrained host's largest relay read, which T4's core makes when it
 /// sets no `bufferSize`.
 const CONSTRAINED_READ: isize = 32 * KIB as isize;
@@ -152,9 +155,10 @@ const STANDARD_FLOWS: usize = 8;
 const CORE_WORKERS: usize = 2;
 /// What the core's `CORE_WORKERS` workers may keep once
 /// `release_relay_buffers` has freed the pool's lists: each the buffer it
-/// got back last, at most one read of `read` bytes.
+/// got back last, at most one read of `read` bytes, and what its TLS
+/// sessions receive into.
 const fn thread_spares(read: isize) -> isize {
-    CORE_WORKERS as isize * read
+    CORE_WORKERS as isize * read + TLS_KEPT
 }
 /// The flows `quiesce` pings, so that each worker relays and its spare from
 /// before the release goes; the rest keep what the run left them.
@@ -397,17 +401,14 @@ fn quiesce(
 /// have gone, and its 128 KiB write for one that takes it whole.
 ///
 /// The downloads are held in permits, to the budget, not in bytes. What
-/// they hold beside the budget is each TLS session's receive side, up to
-/// `TLS_RECEIVE` a flow, which a bound in bytes must allow; and a flow with
-/// no budget holds its `CONSTRAINED_READ` and the deframer's growth,
-/// 47,109 B, less than the 52,499 B that bound gives each of 64 flows. So
-/// no broken budget could fail it: with no limit the downloads held about
-/// 2.9 MB over idle against its 3,359,936 B, with B = 1 MB 2.3 to 2.6 MB.
-/// The bytes are printed.
+/// they hold beside the budget is TLS's receive side, up to `tls_receive`,
+/// which a bound in bytes must allow. For 64 flows that bound is 2,704,720 B,
+/// and with no limit the downloads held 2.6 MB over idle, with B = 1 MB
+/// 1.7 MB: a broken budget need not fail it. The bytes are printed.
 ///
 /// 300 ms after the uploads the flows hold no more than they held idle and
-/// the workers' spares: a frame, a buffer or a queue a flow kept from either
-/// phase would show many times over.
+/// the workers' spares: a frame, a buffer or a queue of 4 KiB that each flow
+/// kept from either phase would show.
 ///
 /// The flows are measured past Vision's padding: pings take each of them
 /// through the packets Vision pads. T10 measures uploads that begin while
@@ -416,7 +417,7 @@ fn quiesce(
 fn sixty_four_vision_flows_hold_the_budget_and_their_floors() {
     const FLOWS: usize = 64;
     let _turn = take_turn();
-    let download_bound = |flows: isize| T4_BUDGET as isize + flows * FLOOR + flows * TLS_RECEIVE;
+    let download_bound = |flows: isize| T4_BUDGET as isize + flows * FLOOR + tls_receive(flows);
     let budget = set_budget;
     budget(usize::MAX / 2);
     let unlimited = vision_flows(FLOWS, None, Uploads::PastPadding);

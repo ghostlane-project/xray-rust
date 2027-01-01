@@ -133,6 +133,11 @@ impl<S: AsyncRead + AsyncWrite> Writer<S> {
         Ok(())
     }
 
+    /// Sends a ping with no payload, as a Go client keeping its socket does.
+    pub async fn ping(&self) -> Result<(), WsError> {
+        send_frame(&self.inner, 0x9, &[]).await
+    }
+
     /// Sends a close frame with status 1000; errors are ignored.
     pub async fn close(&self) {
         let _ = send_frame(&self.inner, 0x8, &1000u16.to_be_bytes()).await;
@@ -1061,6 +1066,23 @@ mod tests {
             let (res, _, _s) = deflating(Some("permessage-deflate"), wire, 1 << 20).await;
             let (mut r, _w) = res.unwrap();
             assert_eq!(r.next().await.unwrap(), Message::Text("Hello".into()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_window_is_made_with_the_first_compressed_message() {
+        within(async {
+            let mut wire = frame(1, true, b"plain", false);
+            let hello = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00];
+            wire.extend(compressed_frame(1, true, &hello));
+            let (res, _, _s) = deflating(Some("permessage-deflate"), wire, 1 << 20).await;
+            let (mut r, _w) = res.unwrap();
+            for (text, window) in [("plain", false), ("Hello", true)] {
+                assert!(!r.inflate.as_ref().unwrap().has_window());
+                assert_eq!(r.next().await.unwrap(), Message::Text(text.into()));
+                assert_eq!(r.inflate.as_ref().unwrap().has_window(), window);
+            }
         })
         .await;
     }

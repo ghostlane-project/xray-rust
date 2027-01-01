@@ -9,22 +9,38 @@
 //! A read takes what the stream has ready: after the first read brings bytes
 //! and leaves room in the buffer, it reads again into the rest of the same
 //! buffer, until the stream has nothing more right now, the buffer is full,
-//! or the stream ends or fails. A TLS session hands over one record's
+//! or the stream ends or fails. A TLS session may hand over one record's
 //! plaintext per socket read however large the buffer is, so without this a
 //! busy download left in pieces of one record each, and the size below never
-//! grew. A read never waits for more: what is ready is returned at once. An
-//! end or an error that follows bytes is kept and returned by the next read,
-//! after those bytes have been written, so no byte is lost and no error is
-//! dropped. Once a reader has given its end or an error, the buffer never
+//! grew. A buffer with less than an eighth of it left is full: what comes
+//! next in bulk is a record or a chunk of 16 KiB, and a piece of one to fill
+//! the last bytes would have its reader keep the rest of it.
+//!
+//! A read does not wait for more: what is ready is returned at once. The one
+//! exception is a direction that moves fast and gets its bytes in small
+//! pieces, as the streams of one QUIC connection do when many of them load at
+//! once. Each piece written by itself is a segment of its own to the program,
+//! which costs more than all else about it, so such a direction gathers
+//! [`GATHER`] bytes first, or [`GATHER_KEPT`] where the writer's system puts
+//! together what it is given ([`super::pieces`]), and the caller bounds the
+//! wait ([`RelayBuffer::time_is_up`]). It holds a buffer meanwhile, and so
+//! does each of its kind at the same moment: one of the size it gathers, and
+//! the larger one its read began in goes back at once.
+//!
+//! An end or an error that follows bytes is kept and returned by the next
+//! read, after those bytes have been written, so no byte is lost and no error
+//! is dropped. Once a reader has given its end or an error, the buffer never
 //! polls it again: that holds for the end it keeps after bytes, and a caller
 //! that wants the end together with the bytes takes it with
 //! [`RelayBuffer::take_end`]. The buffer and its budget are those the first
 //! read planned; filling more of it takes nothing more.
 //!
 //! The size of a read starts small and doubles each time a read fills it,
-//! up to the cap, as a direction that grew its own buffer did; a read that
+//! up to the cap, as a direction that grew its own buffer did; each read that
 //! brings no more than half of what it could take, counting everything it
-//! gathered, sets the next size from what it brought, so a burst's size does not outlive the burst.
+//! gathered, halves the next one, so a burst's size does not outlive the
+//! burst for long. A read that had to wait for its pieces leaves the size at
+//! what it gathers.
 //!
 //! Bytes beyond the flow's floor come out of the process's byte budget
 //! ([`xray_transport::memory_budget`]): a read takes them for its buffer
@@ -50,6 +66,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, ReadBuf};
 use xray_transport::memory_budget::{BudgetPermits, ByteBudget};
 use xray_transport::MemoryClass;
@@ -91,6 +108,11 @@ fn kept_bytes(class: MemoryClass) -> usize {
 
 fn process_keeps() -> usize {
     kept_bytes(xray_transport::memory_class())
+}
+
+/// Whether `len` bytes fill a read of `size`: less than an eighth is left.
+fn fills(len: usize, size: usize) -> bool {
+    size - len < size / 8
 }
 
 /// The class of the buffer a read of `len` bytes takes.
@@ -359,6 +381,8 @@ impl Pool {
     /// A buffer of `class`: the thread's spare, the one of that class given
     /// back last, or a new one.
     fn take(&'static self, class: usize) -> Buffer {
+        #[cfg(test)]
+        tests::HELD.with(|held| held.set(held.get() + class_len(class) as isize));
         if self.thread_spare {
             if let Some(buffer) = self.take_spare(class) {
                 return buffer;
@@ -391,6 +415,8 @@ impl Pool {
 
     fn give_back(&'static self, buffer: Buffer) {
         let len = Buffer::len(&buffer);
+        #[cfg(test)]
+        tests::HELD.with(|held| held.set(held.get() - len as isize));
         if len > LENT_BUFFER_SIZE || !self.reserve(len) {
             return;
         }
@@ -536,40 +562,96 @@ impl Spare {
     }
 }
 
-/// How a stream ended or failed after a read already held bytes: told by the
-/// next read, once those bytes are written.
-enum Ended {
-    /// The stream is at its end.
-    Eof,
-    /// The stream failed.
-    Failed(io::Error),
+/// What a fast direction gathers before it writes, unless its reads take
+/// less: a segment to a program on the same machine.
+const GATHER: usize = 64 * 1024;
+/// What it gathers where the writer's system makes whole segments of what it
+/// is given: enough that a write is worth its call.
+const GATHER_KEPT: usize = 32 * 1024;
+/// How many times in a row a direction has to move
+/// [`super::COPY_FLUSH_THRESHOLD`] within [`super::COPY_FLUSH_INTERVAL`], or to
+/// get [`MANY_PIECES`] in that time, to be a fast one. Less is a page or a
+/// picture, whose last piece should not wait.
+const GATHER_AFTER: u8 = 4;
+/// So many pieces a millisecond cost more by themselves than it does to put
+/// them together, however small they are. Eight streams of a connection that
+/// brings a gigabit a second get a dozen datagrams a millisecond each.
+const MANY_PIECES: u8 = 2;
+/// The most that is counted of how often in a row pieces were held in vain.
+/// From the second time on it takes twice as long each time to be a fast
+/// direction.
+const IN_VAIN: u8 = 6;
+/// The same byte says that pieces were held, and nothing has come since.
+const HELD: u8 = 0x80;
+/// And that the direction moved [`super::COPY_FLUSH_THRESHOLD`] since the time
+/// was up last.
+const BURST: u8 = 0x40;
+
+/// A byte that tells one count of bytes from the next.
+fn mark(count: u64) -> u8 {
+    (count.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8
 }
 
+/// Every open connection holds two of these, so the counts are as small as
+/// what they count allows: a read is at most [`super::MAX_COPY_BUFFER_SIZE`],
+/// and unflushed bytes come out of the budget.
 pub(crate) struct RelayBuffer<'p> {
     pool: &'static Pool,
     permits: BudgetPermits<'p>,
     /// The buffer of the last read, held until its bytes are written.
     borrowed: Option<Buffer>,
     /// The most a read takes at all.
-    cap: usize,
+    cap: u32,
     /// The most the next read takes, budget permitting.
-    limit: usize,
+    limit: u32,
     /// Bytes written since the writer was last flushed, which it may hold.
-    unflushed: usize,
-    /// An end or an error the stream gave after bytes, not yet told.
-    ended: Option<Ended>,
+    unflushed: u32,
+    /// Bytes moved since the direction last waited for its reader or gave
+    /// way to the others of its thread.
+    moved: u32,
+    /// Bytes at the front of `borrowed` that a read of a fast direction has
+    /// so far, less than [`GATHER`], and goes on after; 0 when no read is
+    /// under way.
+    gathered: u16,
+    /// How many times in a row the direction moved enough to be a fast one.
+    fast: u8,
+    /// The pieces that came since the writer was last flushed: reads that
+    /// brought something and left the reader with nothing.
+    pieces: u8,
+    /// How often in a row pieces were held in vain, with [`HELD`] and
+    /// [`BURST`].
+    vain: u8,
+    /// The [`mark`] of what the other direction had delivered when the last
+    /// held pieces were written.
+    other: u8,
+    /// Whether the writer's system puts together what it is given now.
+    pub(super) writer_keeps: bool,
+    /// Whether the stream's end came after bytes and is not yet told: it is
+    /// by the next read, once those bytes are written.
+    at_end: bool,
+    /// The same of an error.
+    failed: Option<io::Error>,
 }
 
 impl<'p> RelayBuffer<'p> {
     pub(crate) fn new(cap: usize, pool: &'static Pool, budget: &'p ByteBudget) -> Self {
+        let cap = cap.min(super::MAX_COPY_BUFFER_SIZE);
         Self {
             pool,
             permits: BudgetPermits::new(budget),
             borrowed: None,
-            limit: cap.min(super::INITIAL_COPY_BUFFER_SIZE),
-            cap,
+            limit: cap.min(super::INITIAL_COPY_BUFFER_SIZE) as u32,
+            cap: cap as u32,
             unflushed: 0,
-            ended: None,
+            moved: 0,
+            gathered: 0,
+            fast: 0,
+            pieces: 0,
+            vain: 0,
+            other: 0,
+            writer_keeps: false,
+            at_end: false,
+            failed: None,
         }
     }
 
@@ -579,10 +661,10 @@ impl<'p> RelayBuffer<'p> {
     fn plan(&mut self) -> Option<usize> {
         let floor = self.permits.budget().floor();
         let smallest = class_len(0);
-        let mut size = self.limit;
+        let mut size = self.limit();
         loop {
             let buffer = class_len(class_of(size));
-            let need = (self.unflushed + buffer).saturating_sub(floor);
+            let need = (self.unflushed() + buffer).saturating_sub(floor);
             if self.permits.try_hold(need) >= need {
                 self.permits.stop_waiting();
                 return Some(size);
@@ -592,14 +674,15 @@ impl<'p> RelayBuffer<'p> {
             }
             size = (buffer / 2).clamp(smallest, size);
         }
-        self.permits.try_hold(self.unflushed.saturating_sub(floor));
+        self.permits
+            .try_hold(self.unflushed().saturating_sub(floor));
         None
     }
 
     /// What the smallest read needs of the budget, beside the floor.
     fn smallest_need(&self) -> usize {
         let floor = self.permits.budget().floor();
-        (self.unflushed + class_len(0)).saturating_sub(floor)
+        (self.unflushed() + class_len(0)).saturating_sub(floor)
     }
 
     /// Whether the writer has to be flushed before the next read: what it
@@ -610,23 +693,127 @@ impl<'p> RelayBuffer<'p> {
 
     /// Bytes written since the writer was last flushed.
     pub(super) fn unflushed(&self) -> usize {
-        self.unflushed
+        self.unflushed as usize
     }
 
-    /// Reads what the stream has ready, in one buffer. The bytes are
-    /// [`Self::filled`] until [`Self::written`].
+    /// The most the next read takes, budget permitting.
+    fn limit(&self) -> usize {
+        self.limit as usize
+    }
+
+    /// The direction moved [`super::COPY_FLUSH_THRESHOLD`] bytes in the time it
+    /// has for them.
+    pub(super) fn moved_much(&mut self) {
+        self.vain |= BURST;
+        self.fast = self.fast.saturating_add(1);
+    }
+
+    /// Whether the direction moves fast enough that its small pieces are
+    /// worth putting together.
+    pub(super) fn is_fast(&self) -> bool {
+        let doubts = self.in_vain().saturating_sub(1);
+        self.fast >= GATHER_AFTER << doubts
+    }
+
+    fn in_vain(&self) -> u8 {
+        self.vain & !(HELD | BURST)
+    }
+
+    /// More came, and `other` is what the other direction delivered so far. A
+    /// download goes on whether the pieces before were held or not. In a
+    /// conversation the other side waits for all of an answer, and has its
+    /// turn before the next one comes.
+    pub(super) fn more_came(&mut self, other: u64) {
+        if self.vain & HELD == 0 {
+            return;
+        }
+        let burst = self.vain & BURST;
+        if mark(other) == self.other {
+            self.vain = burst;
+            return;
+        }
+        self.vain = (self.in_vain() + 1).min(IN_VAIN) | burst;
+        if self.in_vain() > 1 {
+            self.fast = 0;
+        }
+    }
+
+    /// What a read goes on to gather before it returns, 0 for a direction
+    /// that is not fast.
+    fn gathers(&self) -> usize {
+        match (self.is_fast(), self.writer_keeps) {
+            (false, _) => 0,
+            (true, false) => GATHER,
+            (true, true) => GATHER_KEPT,
+        }
+    }
+
+    /// The bytes a read has gathered and not returned. Once there are some,
+    /// the caller sees to it that they do not wait for long.
+    pub(super) fn gathered(&self) -> usize {
+        usize::from(self.gathered)
+    }
+
+    /// The time that bytes may wait is up. Ends the read that is gathering:
+    /// its bytes, the first of [`Self::whole`] until [`Self::written`], are to
+    /// be written now. 0 when none is under way. The pace goes by what came in
+    /// that time, with what the writer's system was given of it. `other` is
+    /// what the other direction delivered so far.
+    pub(super) fn time_is_up(&mut self, other: u64) -> usize {
+        let len = usize::from(std::mem::take(&mut self.gathered));
+        let came = if self.writer_keeps {
+            len + self.unflushed()
+        } else {
+            len
+        };
+        if came > 0 {
+            self.more_came(other);
+        }
+        // One that is not fast yet has had twice the time.
+        let many = if self.is_fast() {
+            if came > 0 {
+                self.vain |= HELD;
+                self.other = mark(other);
+            }
+            MANY_PIECES
+        } else {
+            2 * MANY_PIECES
+        };
+        // What is left when a burst ends is little, and says nothing of the
+        // next one.
+        let burst = self.vain & BURST != 0;
+        self.vain &= !BURST;
+        if came >= GATHER.min(self.cap as usize) / 2 || self.pieces >= many {
+            self.fast = self.fast.saturating_add(1);
+        } else if len + self.unflushed() > 0 && !burst {
+            self.fast = 0;
+        }
+        // What was too little for its buffer is so for the next one too.
+        if len > 0 && len <= self.limit() / 2 && !self.is_fast() {
+            self.adapt(self.limit(), len);
+        }
+        len
+    }
+
+    /// Reads what the stream has ready, in one buffer. The bytes are the first
+    /// of [`Self::whole`] until [`Self::written`].
     pub(crate) fn poll_read<R: AsyncRead + ?Sized>(
         &mut self,
         cx: &mut Context<'_>,
-        mut reader: Pin<&mut R>,
+        reader: Pin<&mut R>,
     ) -> Poll<io::Result<usize>> {
+        if self.gathered > 0 {
+            let buffer = self.borrowed.take();
+            let buffer = buffer.expect("what a read gathered is in its buffer");
+            let size = self.limit().min(buffer.len());
+            let from = usize::from(std::mem::take(&mut self.gathered));
+            return self.fill(cx, reader, buffer, size, from);
+        }
         self.give_back();
         // The end or the error that followed the last read's bytes: those
         // are written now, so it is this read's answer.
-        match self.ended.take() {
-            Some(Ended::Eof) => return Poll::Ready(Ok(0)),
-            Some(Ended::Failed(error)) => return Poll::Ready(Err(error)),
-            None => {}
+        if let Some(end) = self.take_end() {
+            return Poll::Ready(end.map(|()| 0));
         }
         let size = match self.plan() {
             Some(size) => size,
@@ -648,47 +835,71 @@ impl<'p> RelayBuffer<'p> {
                 }
             }
         };
-        let mut buffer = self.pool.take(class_of(size));
+        let buffer = self.pool.take(class_of(size));
+        self.fill(cx, reader, buffer, size, 0)
+    }
+
+    /// Reads into the first `size` bytes of `buffer`, after the `from` bytes
+    /// that are there.
+    fn fill<R: AsyncRead + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut reader: Pin<&mut R>,
+        mut buffer: Buffer,
+        size: usize,
+        from: usize,
+    ) -> Poll<io::Result<usize>> {
         let mut read = ReadBuf::new(&mut buffer[..size]);
-        let mut ended = None;
+        read.set_filled(from);
         let result = loop {
             let before = read.filled().len();
             match reader.as_mut().poll_read(cx, &mut read) {
                 Poll::Ready(Ok(())) if read.filled().len() == before => {
                     // A read that brings nothing into a buffer with room is
                     // the end.
-                    if before > 0 {
-                        ended = Some(Ended::Eof);
-                    }
+                    self.at_end = before > 0;
                     break Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Ok(())) => {
-                    if read.remaining() == 0 {
+                    if fills(read.filled().len(), size) {
                         break Poll::Ready(Ok(()));
                     }
                 }
                 Poll::Ready(Err(error)) => {
                     if before > 0 {
-                        ended = Some(Ended::Failed(error));
+                        self.failed = Some(error);
                         break Poll::Ready(Ok(()));
                     }
                     break Poll::Ready(Err(error));
                 }
                 Poll::Pending => {
                     // The reader holds the waker for what comes next.
-                    if before > 0 {
-                        break Poll::Ready(Ok(()));
+                    self.moved = 0;
+                    if before == 0 {
+                        break Poll::Pending;
                     }
-                    break Poll::Pending;
+                    if before > from {
+                        self.pieces = self.pieces.saturating_add(1);
+                    }
+                    if before < self.gathers() {
+                        self.gather(buffer, before);
+                        return Poll::Pending;
+                    }
+                    break Poll::Ready(Ok(()));
                 }
             }
         };
         match result {
             Poll::Ready(Ok(())) => {
                 let len = read.filled().len();
-                self.ended = ended;
                 self.borrowed = Some(buffer);
-                self.adapt(size, len);
+                // The size of a read that waited for its pieces grows to what
+                // the direction gathers, and no further.
+                if from == 0 {
+                    self.adapt(size, len);
+                } else if fills(len, size) && size < self.gathers() {
+                    self.limit = (2 * size).min(self.gathers()).min(self.cap as usize) as u32;
+                }
                 Poll::Ready(Ok(len))
             }
             Poll::Ready(Err(error)) => {
@@ -704,13 +915,37 @@ impl<'p> RelayBuffer<'p> {
         }
     }
 
+    /// Keeps the first `len` bytes of `buffer` for the read that goes on
+    /// after them, in a buffer of the size it gathers.
+    fn gather(&mut self, buffer: Buffer, len: usize) {
+        self.gathered = len as u16;
+        let size = self.gathers().min(self.limit());
+        self.limit = size as u32;
+        let class = class_of(size);
+        if buffer.class() <= class {
+            self.borrowed = Some(buffer);
+            return;
+        }
+        let mut smaller = self.pool.take(class);
+        smaller[..len].copy_from_slice(&buffer[..len]);
+        self.pool.give_back(buffer);
+        self.borrowed = Some(smaller);
+        let floor = self.permits.budget().floor();
+        self.permits
+            .try_hold((self.unflushed() + class_len(class)).saturating_sub(floor));
+    }
+
     /// The next read's size after a read of `size` brought `len` bytes.
     fn adapt(&mut self, size: usize, len: usize) {
-        if len == size && size == self.limit {
+        if fills(len, size) && size == self.limit() {
             self.limit = (self.limit * 2).min(self.cap);
         } else if len > 0 && len <= size / 2 {
-            let floor = self.cap.min(super::INITIAL_COPY_BUFFER_SIZE);
-            self.limit = class_len(class_of(len)).clamp(floor, self.cap);
+            // By a half at a time: the end of a burst is a small read, and the
+            // next one would begin with four that grow.
+            let cap = self.cap as usize;
+            let floor = cap.min(super::INITIAL_COPY_BUFFER_SIZE);
+            let enough = class_len(class_of(len)).max(size / 2);
+            self.limit = enough.clamp(floor, cap) as u32;
         }
     }
 
@@ -719,44 +954,117 @@ impl<'p> RelayBuffer<'p> {
     /// caller that stops using the buffer while its reader goes on and must
     /// not lose what the reader already said. Taken, it is not told by the
     /// next read; a caller that does not take it gets it from there.
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn take_end(&mut self) -> Option<io::Result<()>> {
-        match self.ended.take()? {
-            Ended::Eof => Some(Ok(())),
-            Ended::Failed(error) => Some(Err(error)),
+        if std::mem::take(&mut self.at_end) {
+            return Some(Ok(()));
         }
+        self.failed.take().map(Err)
     }
 
-    /// The first `len` bytes of the last read.
-    pub(crate) fn filled(&self, len: usize) -> &[u8] {
-        let buffer = self
-            .borrowed
-            .as_ref()
-            .expect("the last read's buffer is held until its bytes are written");
-        &buffer[..len]
+    /// The buffer of the last read, which begins with its bytes. Nobody needs
+    /// them once they are written.
+    pub(crate) fn whole(&mut self) -> &mut [u8] {
+        self.borrowed
+            .as_mut()
+            .expect("the last read's buffer is held until its bytes are written")
     }
 
     /// The last read's `len` bytes were written: its buffer goes back, and
     /// the bytes count as unflushed until [`Self::flushed`].
     pub(crate) fn written(&mut self, len: usize) {
         self.give_back();
-        self.unflushed += len;
+        self.moved = self.moved.saturating_add(len as u32);
+        self.unflushed = self.unflushed.saturating_add(len as u32);
         self.hold_for_unflushed();
+    }
+
+    /// Whether the direction has moved [`super::TURN`] without a wait, and
+    /// its task has to let the others of its thread run. A new turn begins.
+    ///
+    /// One that waits for its reader now and then lets them run each time,
+    /// and gives way for nothing else: the runtime brings back a task that
+    /// does only once it looks for what the system has, which on a busy
+    /// thread is dozens of tasks later. Meanwhile the streams of a QUIC
+    /// connection, which another of those tasks fills, held up to a megabyte
+    /// that nobody read.
+    pub(super) fn turn_is_over(&mut self) -> bool {
+        let over = self.moved as usize >= super::TURN;
+        if over {
+            self.moved = 0;
+        }
+        over
     }
 
     /// The writer was flushed: it holds nothing the direction wrote.
     pub(crate) fn flushed(&mut self) {
         self.unflushed = 0;
+        self.pieces = 0;
         self.hold_for_unflushed();
+    }
+
+    /// Gives the last read's `len` bytes away in the buffer they were read
+    /// into. It comes back to the pool, and its bytes to the budget, once
+    /// whoever has them drops them. What fills less than half of the buffer is
+    /// given in a copy: a few bytes would hold all of it.
+    pub(crate) fn lend(&mut self, len: usize) -> Bytes
+    where
+        'p: 'static,
+    {
+        let buffer = self
+            .borrowed
+            .take()
+            .expect("the last read's buffer is held until its bytes are written");
+        self.moved = self.moved.saturating_add(len as u32);
+        let size = Buffer::len(&buffer);
+        let bytes = if len < size / 2 {
+            let copy = Bytes::copy_from_slice(&buffer[..len]);
+            self.pool.give_back(buffer);
+            copy
+        } else {
+            let floor = self.permits.budget().floor();
+            Bytes::from_owner(Lent {
+                pool: self.pool,
+                buffer: Some(buffer),
+                len,
+                _permits: self.permits.split(size.saturating_sub(floor)),
+            })
+        };
+        self.hold_for_unflushed();
+        bytes
     }
 
     fn hold_for_unflushed(&mut self) {
         let floor = self.permits.budget().floor();
-        self.permits.try_hold(self.unflushed.saturating_sub(floor));
+        self.permits
+            .try_hold(self.unflushed().saturating_sub(floor));
     }
 
     fn give_back(&mut self) {
         if let Some(buffer) = self.borrowed.take() {
+            self.pool.give_back(buffer);
+        }
+    }
+}
+
+/// A read's bytes, given away in the buffer they are in.
+struct Lent {
+    pool: &'static Pool,
+    buffer: Option<Buffer>,
+    len: usize,
+    _permits: BudgetPermits<'static>,
+}
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer
+            .as_ref()
+            .map_or(&[], |buffer| &buffer[..self.len])
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
             self.pool.give_back(buffer);
         }
     }
@@ -769,13 +1077,18 @@ impl Drop for RelayBuffer<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
     use std::task::Waker;
 
     use xray_transport::memory_budget::ByteBudgetSettings;
 
     use super::*;
+
+    thread_local! {
+        /// Bytes of the buffers taken on this thread less those given back.
+        pub(in crate::policy) static HELD: Cell<isize> = const { Cell::new(0) };
+    }
 
     const SMALL: usize = super::super::INITIAL_COPY_BUFFER_SIZE;
     const KIB: usize = 1024;
@@ -911,7 +1224,7 @@ mod tests {
         for _ in 0..6 {
             read(&mut buffer, &mut reader);
         }
-        assert_eq!(buffer.limit, LENT_BUFFER_SIZE);
+        assert_eq!(buffer.limit(), LENT_BUFFER_SIZE);
         buffer
     }
 
@@ -944,9 +1257,16 @@ mod tests {
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
         assert_eq!(read(&mut buffer, &mut reader), Some(128 * KIB));
-        // The burst is over: one that brings less than half shrinks it.
+        // The burst is over: one that brings less than half shrinks it, by a
+        // half each time.
         assert_eq!(read(&mut buffer, &mut reader), Some(10 * KIB));
-        assert_eq!(read(&mut buffer, &mut reader), Some(16 * KIB));
+        assert_eq!(read(&mut buffer, &mut reader), Some(64 * KIB));
+        assert_eq!(buffer.limit(), 128 * KIB);
+        let mut reader = Scripted::new((0..8).map(|_| Step::Bytes(3 * KIB)));
+        for limit in [64, 32, 16, 8, 4, 4] {
+            assert_eq!(read(&mut buffer, &mut reader), Some(3 * KIB));
+            assert_eq!(buffer.limit(), limit * KIB);
+        }
     }
 
     /// A read of `n` KiB pieces, as steps.
@@ -954,8 +1274,8 @@ mod tests {
         (0..count).map(|_| Step::Bytes(kib * KIB)).collect()
     }
 
-    fn checked(buffer: &RelayBuffer<'_>, len: usize, from: u8) {
-        for (at, byte) in buffer.filled(len).iter().enumerate() {
+    fn checked(buffer: &mut RelayBuffer<'_>, len: usize, from: u8) {
+        for (at, byte) in buffer.whole()[..len].iter().enumerate() {
             assert_eq!(*byte, from.wrapping_add(at as u8), "byte {at}");
         }
     }
@@ -971,7 +1291,7 @@ mod tests {
             Step::Nothing,
         ]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(3 * KIB));
-        checked(&buffer, 3 * KIB, 0);
+        checked(&mut buffer, 3 * KIB, 0);
         buffer.written(3 * KIB);
         buffer.flushed();
         assert_eq!(reader.polls, 4);
@@ -981,12 +1301,94 @@ mod tests {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready(pieces(8, 3));
         assert_eq!(read_held(&mut buffer, &mut reader), Some(SMALL));
-        checked(&buffer, SMALL, 0);
+        checked(&mut buffer, SMALL, 0);
         assert_eq!(reader.polls, 2, "3 KiB and 1 KiB of the next piece");
         buffer.written(SMALL);
         buffer.flushed();
         assert_eq!(read_held(&mut buffer, &mut reader), Some(8 * KIB));
-        checked(&buffer, 8 * KIB, (SMALL % 256) as u8);
+        checked(&mut buffer, 8 * KIB, (SMALL % 256) as u8);
+    }
+
+    #[test]
+    fn a_read_given_away_keeps_its_buffer_until_it_is_dropped() {
+        let (pool, budget) = (pool(), plenty());
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool, budget);
+        let mut reader = Scripted::new((0..8).map(|_| FULL));
+        for _ in 0..5 {
+            read(&mut buffer, &mut reader);
+        }
+        // Two reads of the full size, both with the client at once.
+        let mut given = Vec::new();
+        for _ in 0..2 {
+            let from = reader.next;
+            let len = read_held(&mut buffer, &mut reader).unwrap();
+            assert_eq!(len, LENT_BUFFER_SIZE);
+            given.push((from, buffer.lend(len)));
+        }
+        for (from, bytes) in &given {
+            assert_eq!(bytes.len(), LENT_BUFFER_SIZE);
+            let right = |(at, byte): (usize, &u8)| *byte == from.wrapping_add(at as u8);
+            assert!(bytes.iter().enumerate().all(right));
+        }
+        assert_ne!(given[0].1.as_ptr(), given[1].1.as_ptr());
+        assert!(
+            budget.in_use() >= 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
+        // The direction ends, what it gave is still there.
+        drop(buffer);
+        drop(given.remove(0));
+        assert!(
+            budget.in_use() < 2 * (LENT_BUFFER_SIZE - SMALL),
+            "{}",
+            budget.in_use()
+        );
+        let (_, second) = given.remove(0);
+        let part = second.slice(SMALL..2 * SMALL);
+        drop(second);
+        assert_ne!(budget.in_use(), 0, "a part holds all of it");
+        drop(part);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    #[test]
+    fn a_few_bytes_given_away_do_not_hold_a_buffer() {
+        let budget = plenty();
+        let mut buffer = grown(pool(), budget);
+        let mut reader = Scripted::new([Step::Bytes(100)]);
+        let len = read_held(&mut buffer, &mut reader).unwrap();
+        let bytes = buffer.lend(len);
+        assert_eq!(bytes[..], (0..100).collect::<Vec<u8>>());
+        assert_eq!(budget.in_use(), 0);
+        assert!(buffer.borrowed.is_none());
+    }
+
+    #[test]
+    fn a_read_with_less_than_an_eighth_left_is_full() {
+        const LEFT: usize = SMALL / 8;
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let mut reader = Scripted::ready([
+            Step::Bytes(SMALL - LEFT + 1),
+            Step::Bytes(2 * SMALL - 2 * LEFT),
+            Step::Bytes(1),
+            Step::Bytes(5),
+        ]);
+        // Full with the first piece, so the next read takes twice as much.
+        assert_eq!(
+            read(&mut buffer, &mut reader),
+            Some(SMALL - LEFT + 1),
+            "without a piece of the next"
+        );
+        assert_eq!(reader.polls, 1);
+        assert_eq!(buffer.limit(), 2 * SMALL);
+        // An eighth is left, so it goes on, for one byte.
+        assert_eq!(
+            read(&mut buffer, &mut reader),
+            Some(2 * SMALL - 2 * LEFT + 1)
+        );
+        assert_eq!(reader.polls, 3);
+        assert_eq!(buffer.limit(), 4 * SMALL);
     }
 
     #[test]
@@ -1004,7 +1406,7 @@ mod tests {
         buffer.flushed();
         assert_eq!(reader.polls, 3);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 5);
     }
 
@@ -1013,7 +1415,7 @@ mod tests {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready([Step::Bytes(2 * KIB), Step::End, Step::Bytes(5)]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 2);
         buffer.written(2 * KIB);
         buffer.flushed();
@@ -1038,7 +1440,7 @@ mod tests {
             Step::Bytes(5),
         ]);
         assert_eq!(read_held(&mut buffer, &mut reader), Some(2 * KIB));
-        checked(&buffer, 2 * KIB, 0);
+        checked(&mut buffer, 2 * KIB, 0);
         assert_eq!(reader.polls, 2);
         buffer.written(2 * KIB);
         buffer.flushed();
@@ -1082,29 +1484,189 @@ mod tests {
         assert_eq!(budget.in_use(), 0);
     }
 
+    /// A direction whose reads reached the cap and that moves fast.
+    fn fast(pool: &'static Pool, budget: &'static ByteBudget) -> RelayBuffer<'static> {
+        let mut buffer = grown(pool, budget);
+        for _ in 0..GATHER_AFTER {
+            buffer.moved_much();
+        }
+        // A new stretch of time begins.
+        assert_eq!(buffer.time_is_up(0), 0);
+        buffer
+    }
+
+    #[test]
+    fn a_fast_direction_gathers_small_pieces_into_one_read() {
+        let mut buffer = fast(pool(), plenty());
+        let mut reader = Scripted::new((0..16).map(|_| Step::Bytes(8 * KIB)));
+        for round in 0..2 {
+            for piece in 1..8 {
+                assert!(poll(&mut buffer, &mut reader).is_pending());
+                assert_eq!(buffer.gathered(), piece * 8 * KIB);
+            }
+            assert_eq!(read_held(&mut buffer, &mut reader), Some(GATHER));
+            assert_eq!(buffer.gathered(), 0);
+            checked(&mut buffer, GATHER, (round * GATHER) as u8);
+            buffer.written(GATHER);
+            buffer.flushed();
+        }
+    }
+
+    #[test]
+    fn a_direction_that_gathers_holds_no_more_than_it_gathers() {
+        let held = || HELD.with(Cell::get) as usize;
+        for (writer_keeps, gathers) in [(false, GATHER), (true, GATHER_KEPT)] {
+            let budget = budget(1024 * KIB);
+            let mut buffer = fast(pool(), budget);
+            buffer.writer_keeps = writer_keeps;
+            let pieces = gathers / KIB / 8;
+            let mut reader = Scripted::new((0..2 * pieces).map(|_| Step::Bytes(8 * KIB)));
+            for round in 0..2 {
+                // The first read began in a buffer for a whole one.
+                for piece in 1..pieces {
+                    assert!(poll(&mut buffer, &mut reader).is_pending());
+                    assert_eq!(buffer.gathered(), piece * 8 * KIB);
+                    assert_eq!(held(), gathers);
+                    assert_eq!(budget.in_use(), gathers - budget.floor());
+                }
+                assert_eq!(read_held(&mut buffer, &mut reader), Some(gathers));
+                checked(&mut buffer, gathers, (round * gathers) as u8);
+                buffer.written(gathers);
+                buffer.flushed();
+                assert_eq!(buffer.limit(), gathers);
+                assert_eq!((held(), budget.in_use()), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_fast_direction_gathered_is_taken_when_its_time_is_up() {
+        let mut buffer = fast(pool(), plenty());
+        let mut reader = Scripted::new([Step::Bytes(40 * KIB), Step::Bytes(3 * KIB)]);
+        assert!(poll(&mut buffer, &mut reader).is_pending());
+        assert_eq!(buffer.time_is_up(0), 40 * KIB);
+        checked(&mut buffer, 40 * KIB, 0);
+        buffer.written(40 * KIB);
+        buffer.flushed();
+        assert_eq!(buffer.time_is_up(0), 0);
+
+        // That was enough to stay a fast one, and the next piece waits too.
+        assert!(poll(&mut buffer, &mut reader).is_pending());
+        assert_eq!(buffer.time_is_up(0), 3 * KIB);
+        checked(&mut buffer, 3 * KIB, (40 * KIB) as u8);
+        buffer.written(3 * KIB);
+        buffer.flushed();
+
+        // This was not: what comes now is returned at once.
+        let mut reader = Scripted::new([Step::Bytes(3 * KIB)]);
+        assert_eq!(read(&mut buffer, &mut reader), Some(3 * KIB));
+    }
+
+    /// A hundred kilobytes at once and then nothing for a while, as each of
+    /// several downloads has them that one kernel sends: the little that is
+    /// left at the end of a burst says nothing of the next.
+    #[test]
+    fn a_direction_that_moves_much_in_bursts_is_a_fast_one() {
+        let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
+        let burst = |buffer: &mut RelayBuffer<'_>, much: bool| {
+            let mut left = if much { 100 * KIB } else { 9 * KIB };
+            while left > 0 {
+                let mut reader = Scripted::ready([Step::Bytes(left), Step::Nothing]);
+                let (len, due) = match poll(buffer, &mut reader) {
+                    Poll::Ready(read) => (read.unwrap(), false),
+                    Poll::Pending => (buffer.time_is_up(0), true),
+                };
+                buffer.written(len);
+                left -= len;
+                let full = buffer.unflushed() >= super::super::COPY_FLUSH_THRESHOLD;
+                if full {
+                    buffer.moved_much();
+                }
+                if full || due {
+                    buffer.flushed();
+                }
+            }
+            if buffer.unflushed() > 0 {
+                assert_eq!(buffer.time_is_up(0), 0);
+                buffer.flushed();
+            }
+        };
+        for _ in 0..GATHER_AFTER {
+            assert!(!buffer.is_fast());
+            burst(&mut buffer, true);
+        }
+        for _ in 0..8 {
+            assert!(buffer.is_fast());
+            burst(&mut buffer, true);
+            // And its next read is as large.
+            assert_eq!(buffer.limit(), GATHER);
+        }
+        burst(&mut buffer, false);
+        assert!(!buffer.is_fast(), "that was no burst");
+    }
+
+    #[test]
+    fn the_pace_counts_what_the_writers_system_was_given() {
+        // KiB written and gathered by the time that is up, and whether the
+        // direction is still a fast one.
+        for (written, gathered, still) in [(32, 0, true), (29, 3, true), (29, 2, false)] {
+            let mut buffer = fast(pool(), plenty());
+            buffer.writer_keeps = true;
+            let mut reader = Scripted::new([written, gathered].map(|kib| Step::Bytes(kib * KIB)));
+            buffer.limit = GATHER_KEPT as u32;
+            let read = read_held(&mut buffer, &mut reader);
+            assert_eq!(read, Some(written * KIB), "it is as good as full");
+            buffer.written(written * KIB);
+            if gathered > 0 {
+                buffer.limit = GATHER_KEPT as u32;
+                assert!(poll(&mut buffer, &mut reader).is_pending());
+            }
+            assert_eq!(buffer.time_is_up(0), gathered * KIB);
+            assert_eq!(buffer.is_fast(), still, "{written} and {gathered}");
+        }
+    }
+
+    #[test]
+    fn the_end_and_an_error_do_not_wait_behind_what_was_gathered() {
+        for (last, failed) in [(Step::End, false), (Step::Fail(io::ErrorKind::Other), true)] {
+            let mut buffer = fast(pool(), plenty());
+            let mut reader = Scripted::new([Step::Bytes(5 * KIB), last]);
+            assert!(poll(&mut buffer, &mut reader).is_pending());
+            assert_eq!(read_held(&mut buffer, &mut reader), Some(5 * KIB));
+            checked(&mut buffer, 5 * KIB, 0);
+            buffer.written(5 * KIB);
+            let polls = reader.polls;
+            match poll(&mut buffer, &mut reader) {
+                Poll::Ready(Ok(0)) => assert!(!failed),
+                Poll::Ready(Err(_)) => assert!(failed),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(reader.polls, polls, "not polled after its end");
+        }
+    }
+
     #[test]
     fn a_steady_supply_reaches_the_cap_and_a_quiet_flow_stays_small() {
         let mut buffer = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready(pieces(64, 16));
         let mut reads = 0;
-        while buffer.limit < LENT_BUFFER_SIZE {
+        while buffer.limit() < LENT_BUFFER_SIZE {
             let len = read(&mut buffer, &mut reader).expect("always ready");
             assert!(len > 0);
             reads += 1;
             assert!(reads <= 6, "the size doubles at each read");
         }
-        assert_eq!(
-            read(&mut buffer, &mut reader),
-            Some(LENT_BUFFER_SIZE),
-            "and the next read fills it"
-        );
+        // The reader's pieces are 4 KiB off the buffer's by now, and it goes
+        // without the last quarter of one.
+        assert_eq!(read(&mut buffer, &mut reader), Some(116 * KIB));
+        assert_eq!(read(&mut buffer, &mut reader), Some(LENT_BUFFER_SIZE));
 
         // One piece of 1 KiB at each wake: the size stays at the floor.
         let mut quiet = RelayBuffer::new(LENT_BUFFER_SIZE, pool(), plenty());
         let mut reader = Scripted::ready((0..8).flat_map(|_| [Step::Bytes(KIB), Step::Nothing]));
         for _ in 0..8 {
             assert_eq!(read(&mut quiet, &mut reader), Some(KIB));
-            assert_eq!(quiet.limit, SMALL);
+            assert_eq!(quiet.limit(), SMALL);
         }
     }
 
@@ -1208,7 +1770,7 @@ mod tests {
             let Some(len) = read_held(&mut buffer, &mut reader) else {
                 continue;
             };
-            for byte in buffer.filled(len) {
+            for byte in &buffer.whole()[..len] {
                 assert_eq!(*byte, expected);
                 expected = expected.wrapping_add(1);
             }

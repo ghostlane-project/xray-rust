@@ -72,6 +72,8 @@ APPROVED_TEST_CREDENTIAL_DIGESTS = frozenset(
     {
         # Trojan literal synthetic example password.
         "cbf3b9271fd5b4ab5d1a073abf6786022e2f4ca555aeb5a79c937a75ef372f99",
+        # AnyTLS and TUIC literal synthetic example password.
+        "c558f136da60f3aa587e65146f2c6c379ec5a649ca210c19e635e471abd05e6a",
         # SS2022 base64 of sixteen repeated 0x01 bytes.
         "d853bb52c2c2f6631a848e13d2e0ef920973b02dac6b4cdc2bccf8f79b942646",
         # VMess sequential-byte 00112233... test UUID.

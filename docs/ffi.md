@@ -8,7 +8,7 @@ source of truth for declarations and enum values.
 ## ABI version
 
 Call `xray_ffi_version_major()` and `xray_ffi_version_minor()` before creating a
-handle. The current ABI version is `1.21`. The checked-in Swift and JNI adapters
+handle. The current ABI version is `1.22`. The checked-in Swift and JNI adapters
 reject any major other than `1` and require minor `1` or newer. Their selector
 and health methods require the corresponding ABI 1.2 capability bits; their
 connection-management methods require the ABI 1.3 capability bit, and routing
@@ -39,6 +39,8 @@ Reporting a network change with one call requires minor >=20 and
 The network reset requires minor >=21 and `CONNECTION_MANAGEMENT` (bit 14); no
 new bit marks it. The [log callback](#runtime-log-abi-121) requires minor >=21;
 it has no capability bit.
+Serving the system's tunnel with one call requires minor >=22 and `TUNNEL`
+(bit 33); see [the system's tunnel](#the-systems-tunnel).
 
 An incompatible function signature, enum representation, ownership rule, or
 required struct layout requires a major version change. Consumers should
@@ -56,8 +58,9 @@ the same change as its optional API; it does not override major/minor
 compatibility checks. Bits 0 to 30 are constants of the `XrayFfiCapability`
 enum. A C enum constant is an `int`, so bits from 31 on are 64-bit macros
 instead (`#define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL`,
-`#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL`), which Swift
-imports as `UInt64`.
+`#define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL`,
+`#define XRAY_FFI_CAPABILITY_TUNNEL 0x200000000ULL`), which Swift imports as
+`UInt64`.
 
 ## Offline profile import
 
@@ -841,6 +844,44 @@ longer than the MTU is dropped. Packets a host pushes with
 `xray_tun_push_packet` keep the old rule: a full queue drops the packet,
 counts it in `inbound_dropped_packets` and returns `XRAY_STATUS_TUN_ERROR`.
 
+## The system's tunnel
+
+ABI 1.22 adds `xray_core_serve_tunnel(handle, fd, packet_format, mtu, error)`
+and capability bit 33, `TUNNEL`. The config's `tun` inbound then serves the
+system's tunnel behind `fd` with `ghostlane-tunnel`: a program's connection is
+relayed like one that came to a proxy's port, its bytes out of the packets they
+came in, and a download is written out of the buffer it was read into. The
+packet queues, statistics, diagnostic events and runtime profiles of the other
+two TUN paths are not part of it. The admission callback is: see "Optional TUN
+flow admission".
+
+- Load a config with an inbound `{"tag": "in", "protocol": "tun"}`, call it,
+  start the core. A host that gets its tunnel later calls it with an `fd` of -1
+  before the start and with the descriptor when it is there.
+- Each later call puts another tunnel in the place of the one before, also
+  while the core runs. The connections of the one before end.
+- The core works on a close-on-exec duplicate, which it closes when it stops or
+  takes the next tunnel. `fd` stays the caller's: where the system ends a
+  tunnel with its last descriptor, both have to be closed. `O_NONBLOCK` is set
+  on what the two share.
+- `packet_format` is that of `xray_core_set_tun_fd`, and the two calls do not go
+  together. `mtu` is the interface's, 1280 to 65535: `xray_core_set_tun_mtu` is
+  of the other paths.
+- In a process of the memory class of phones all connections together take
+  about 4 MiB before it is read, and one alone 256 KiB; elsewhere it is four
+  times and twice as much. When twice that waits, nothing more is taken but a
+  packet of each connection that has none waiting: the programs send the rest
+  again. There are at most 768 connections on a phone and 16,384 elsewhere: one
+  more ends the one that was not heard from for the longest time. 64 and 512 of
+  them are opened to the server at once, the next ones wait, and one whose
+  program has left is not opened any further.
+- Datagrams that came and are not carried yet take at most 4 MiB on a phone and
+  16 MiB elsewhere, and there are 512 and 1,024 flows of them. What there is no
+  room for is lost.
+- `xray_core_tunnel_traffic(handle, packets, sent, received, error)` reads what
+  the last tunnel has carried so far: the packets the programs sent, their
+  bytes with the headers, and the bytes the programs were sent.
+
 ## Socket protection
 
 Android VPN hosts should register
@@ -890,8 +931,10 @@ always deny. Unsupported IP protocols (including local ICMP), IPv4 fragments
 and IPv6 extension/fragment chains are dropped when this policy is enabled;
 they cannot reach an unchecked local responder or reassembly path.
 
-Four process-wide blocking workers and 64 queued jobs bound host work. A timeout
-cancels the decision, not arbitrary host execution. Stop/free do not wait for a
+Four process-wide blocking workers and 64 queued jobs bound host work. A flow
+that finds no place among these waits for one within the timeout. Without one
+the host was not asked, and the flow is not carried, whatever `fail_open` says.
+A timeout cancels the decision, not arbitrary host execution. Stop/free do not wait for a
 blocked callback: its owned context is retained until that callback returns.
 The mandatory release callback runs exactly once after all references retire,
 on any thread, possibly after core free. Registration failure retains ownership
@@ -905,6 +948,13 @@ flow budget. Overflow drops packets even with fail-open configured. Established
 TCP does not call the policy again; enabled UDP uses a bounded tuple lookup.
 There are no per-packet host/JNI calls. `XrayTunAdmissionOptions` exposes the same
 optional policy in Kotlin and Swift.
+
+The tunnel of `xray_core_serve_tunnel` asks the same callback, once for each
+connection and each flow of datagrams. It puts fragments together first, so it
+asks about the flow they belong to, and answers an echo request by itself, as
+it does without a policy. A refused connection is reset, and a refused flow of
+datagrams forgotten 60 seconds after its last one. A flow the host has said
+nothing of, for the timeout, is not refused: its next datagram is asked about.
 
 ## Runtime log (ABI 1.21)
 

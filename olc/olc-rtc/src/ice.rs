@@ -70,6 +70,16 @@ pub fn default_ipv4() -> io::Result<IpAddr> {
     Ok(ip)
 }
 
+/// The address a join names: `named`, or the default route's as it is now.
+/// To be called at each join and never kept over a rejoin: the computer may
+/// be on another network by then.
+///
+/// # Errors
+/// As [`default_ipv4`], when no address is named.
+pub fn host_ipv4(named: Option<IpAddr>) -> io::Result<IpAddr> {
+    named.map_or_else(default_ipv4, Ok)
+}
+
 /// The ufrag a candidate line or an SDP names (`a=ice-ufrag:` or the
 /// `ufrag` extension of a candidate), as Go's `ufragFromSDP`.
 #[must_use]
@@ -96,6 +106,12 @@ mod tests {
             .chain(a.pass.bytes())
             .all(|c| ICE_CHARS.contains(&c)));
         assert_ne!(a.pass, b.pass);
+    }
+
+    #[test]
+    fn a_named_address_is_the_hosts() {
+        let named = IpAddr::from([192, 0, 2, 7]);
+        assert_eq!(host_ipv4(Some(named)).unwrap(), named);
     }
 
     #[test]

@@ -4,8 +4,8 @@ mod first_payload;
 mod protocol_stream;
 use first_payload::{
     flush_header_alone, FirstPayloadDeadline, HeldHeader, SHADOWSOCKS_2022_FIRST_PAYLOAD_WAIT,
-    SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT, VLESS_FIRST_PAYLOAD_WAIT,
-    VMESS_FIRST_PAYLOAD_WAIT,
+    SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT, TUIC_FIRST_PAYLOAD_WAIT,
+    VLESS_FIRST_PAYLOAD_WAIT, VMESS_FIRST_PAYLOAD_WAIT,
 };
 mod shadowsocks;
 pub use shadowsocks::Shadowsocks2022Outbound;
@@ -16,12 +16,16 @@ pub(crate) use blackhole::{
 mod encryption;
 mod trojan;
 pub use trojan::TrojanOutbound;
+mod anytls;
+pub use anytls::AnytlsOutbound;
 mod socks;
 pub use socks::SocksOutbound;
 mod http;
 pub use http::HttpOutbound;
 pub(crate) mod hysteria;
 pub use hysteria::HysteriaOutbound;
+mod tuic;
+pub use tuic::TuicOutbound;
 pub(crate) mod wireguard;
 pub use wireguard::WireguardOutbound;
 pub(crate) mod masque;
@@ -102,6 +106,15 @@ pub(crate) use proxy_protocol::InboundSource;
 #[cfg(test)]
 use xray_config::RoutingBalancer;
 
+/// Puts the IPv4 addresses of a site ahead of its IPv6 ones, unlike
+/// Xray-core's device. The far end of an IP tunnel takes a connection to any
+/// address before it dials: one that gives out an IPv6 address and has no
+/// IPv6 internet, as with the panels' own settings, takes it and closes it
+/// without a byte, and no other address is tried after that.
+fn ipv4_first(candidates: &mut [SocketAddr]) {
+    candidates.sort_by_key(SocketAddr::is_ipv6);
+}
+
 const VISION_FLOW: &str = "xtls-rprx-vision";
 const VISION_UDP443_FLOW: &str = "xtls-rprx-vision-udp443";
 const DNS_OUTBOUND_HARD_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -179,6 +192,19 @@ impl AsyncWrite for VlessOutboundStream {
 }
 
 impl TransportStream for VlessOutboundStream {
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.get_ref().whole_write(most)
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **self.get_mut().inner.get_mut()).poll_write_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -193,6 +219,19 @@ impl TransportStream for VlessOutboundStream {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         AsyncWrite::poll_write(self, cx, input)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
+        if !self.inner.is_past_header() {
+            return xray_transport::RawRead::NotYet;
+        }
+        self.inner.get_mut().raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.get_mut().raw_write()
     }
 }
 
@@ -265,6 +304,11 @@ impl VisionStreamIo for VisionTransportStream {
         self.inner.raw_read_direct()
     }
 
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.raw_write_direct()
+    }
+
     fn poll_write_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -332,6 +376,11 @@ impl TransportStream for VisionOutboundStream {
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
         self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        self.inner.raw_write()
     }
 
     fn poll_write_direct(
@@ -434,11 +483,13 @@ pub enum TcpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
     Trojan(TrojanOutbound),
+    Anytls(AnytlsOutbound),
     Socks(SocksOutbound),
     Http(HttpOutbound),
     Vmess(VmessOutbound),
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    Tuic(TuicOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
     Chained {
@@ -460,10 +511,12 @@ pub enum UdpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
     Trojan(TrojanOutbound),
+    Anytls(AnytlsOutbound),
     Socks(SocksOutbound),
     Vmess(VmessOutbound),
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    Tuic(TuicOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
     /// An outbound under `dialerProxy`; `UdpOutbound::into_flow` opens it.
@@ -488,6 +541,7 @@ impl UdpOutbound {
         match self {
             Self::Vless(vless) => Some(vless.carrier()),
             Self::Trojan(trojan) => Some(trojan.carrier()),
+            Self::Anytls(anytls) => Some(anytls.carrier()),
             Self::Vmess(vmess) => Some(vmess.carrier()),
             Self::Shadowsocks2022(shadowsocks) => Some(shadowsocks.carrier()),
             Self::Socks(socks) => Some(socks.carrier()),
@@ -566,7 +620,7 @@ impl UdpOutbound {
             Self::Trojan(trojan) => trojan.udp_full_cone(target),
             Self::Vmess(vmess) => vmess.udp_full_cone(target),
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.udp_full_cone(target),
-            Self::Socks(_) | Self::Hysteria(_) => true,
+            Self::Socks(_) | Self::Hysteria(_) | Self::Tuic(_) | Self::Anytls(_) => true,
             // A connected socket in the stack, to one peer.
             Self::Wireguard(_) | Self::Masque(_) => false,
             Self::Chained { outbound, .. } => outbound.full_cone(target),
@@ -1507,6 +1561,8 @@ impl TcpOutbound {
     fn pools_tcp_flows(&self) -> bool {
         match self.primary() {
             Self::Vless(vless) => vless.pools_tcp_flows(),
+            // Its sessions serve one flow after another.
+            Self::Anytls(_) => true,
             Self::Trojan(trojan) => trojan.pools_tcp_flows(),
             Self::Vmess(vmess) => vmess.pools_tcp_flows(),
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.pools_tcp_flows(),
@@ -1521,6 +1577,7 @@ impl TcpOutbound {
         match self.primary() {
             Self::Vless(vless) => Some(vless.carrier()),
             Self::Trojan(trojan) => Some(trojan.carrier()),
+            Self::Anytls(anytls) => Some(anytls.carrier()),
             Self::Vmess(vmess) => Some(vmess.carrier()),
             Self::Shadowsocks2022(shadowsocks) => Some(shadowsocks.carrier()),
             Self::Socks(socks) => Some(socks.carrier()),
@@ -1635,10 +1692,12 @@ impl TcpOutbound {
             Self::Vless(_)
             | Self::Vmess(_)
             | Self::Trojan(_)
+            | Self::Anytls(_)
             | Self::Socks(_)
             | Self::Http(_)
             | Self::Shadowsocks2022(_)
             | Self::Hysteria(_)
+            | Self::Tuic(_)
             | Self::Wireguard(_)
             | Self::Masque(_) => None,
             Self::Chained { .. } => unreachable!("primary outbound is never a chain wrapper"),
@@ -1738,6 +1797,18 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
             TcpOutbound::Hysteria(_) => Err(TransportError::ChainedOutbound(
                 "Hysteria chaining is unsupported".into(),
             )),
+            TcpOutbound::Tuic(_) => Err(TransportError::ChainedOutbound(
+                "TUIC chaining is unsupported".into(),
+            )),
+            TcpOutbound::Anytls(outbound) => outbound
+                .open_resolved(
+                    original_target,
+                    &self.server_candidates,
+                    &self.download,
+                    dialer,
+                )
+                .await
+                .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
             TcpOutbound::Trojan(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1832,6 +1903,11 @@ fn prepare_outbound_proxy_dialer<'a>(
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            TcpOutbound::Anytls(outbound) if requires_local_resolution => outbound
+                .carrier()
+                .resolve_server(dns_resolver, &transport_dialer)
+                .await?
+                .into_boxed_slice(),
             TcpOutbound::Socks(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
@@ -1853,6 +1929,7 @@ fn prepare_outbound_proxy_dialer<'a>(
                 .await?
                 .into_boxed_slice(),
             TcpOutbound::Trojan(_) => Box::default(),
+            TcpOutbound::Anytls(_) => Box::default(),
             TcpOutbound::Socks(_) => Box::default(),
             TcpOutbound::Http(_) => Box::default(),
             TcpOutbound::Vmess(_) => Box::default(),
@@ -1866,6 +1943,7 @@ fn prepare_outbound_proxy_dialer<'a>(
             TcpOutbound::Hysteria(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("Hysteria"))
             }
+            TcpOutbound::Tuic(_) => return Err(CoreError::UnsupportedOutboundProxyNetwork("TUIC")),
             // Ports are filled in per connection, from the next hop's server
             // unless the redirect names one.
             TcpOutbound::Freedom(freedom) => match freedom.redirect_address() {
@@ -1908,11 +1986,13 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
     match proxy.primary() {
         TcpOutbound::Vless(_)
         | TcpOutbound::Trojan(_)
+        | TcpOutbound::Anytls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)
         | TcpOutbound::Shadowsocks2022(_)
         | TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
         | TcpOutbound::Wireguard(_)
         | TcpOutbound::Masque(_) => false,
         TcpOutbound::Freedom(freedom) => match proxy {
@@ -1934,6 +2014,7 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedOutboundError {
     Trojan(xray_proxy::trojan::WireError),
+    Anytls(xray_proxy::anytls::WireError),
     NoSupportedOutbound,
     UnsupportedOutboundNetwork,
     UnsupportedOutboundSecurity,
@@ -1952,6 +2033,7 @@ impl CachedOutboundError {
     fn from_core_error(error: CoreError) -> Self {
         match error {
             CoreError::Trojan(error) => Self::Trojan(error),
+            CoreError::Anytls(error) => Self::Anytls(error),
             CoreError::NoSupportedOutbound => Self::NoSupportedOutbound,
             CoreError::UnsupportedOutboundNetwork => Self::UnsupportedOutboundNetwork,
             CoreError::UnsupportedOutboundSecurity => Self::UnsupportedOutboundSecurity,
@@ -1977,6 +2059,7 @@ impl CachedOutboundError {
     fn into_core_error(self) -> CoreError {
         match self {
             Self::Trojan(error) => CoreError::Trojan(error),
+            Self::Anytls(error) => CoreError::Anytls(error),
             Self::NoSupportedOutbound => CoreError::NoSupportedOutbound,
             Self::UnsupportedOutboundNetwork => CoreError::UnsupportedOutboundNetwork,
             Self::UnsupportedOutboundSecurity => CoreError::UnsupportedOutboundSecurity,
@@ -2006,9 +2089,11 @@ struct CachedOutboundEntry {
     dns: OnceLock<Result<DnsOutbound, CachedOutboundError>>,
     vless: OnceLock<Result<VlessTcpOutbound, CachedOutboundError>>,
     trojan: OnceLock<Result<TrojanOutbound, CachedOutboundError>>,
+    anytls: OnceLock<Result<AnytlsOutbound, CachedOutboundError>>,
     vmess: OnceLock<Result<VmessOutbound, CachedOutboundError>>,
     shadowsocks: OnceLock<Result<Shadowsocks2022Outbound, CachedOutboundError>>,
     hysteria: OnceLock<Result<HysteriaOutbound, CachedOutboundError>>,
+    tuic: OnceLock<Result<TuicOutbound, CachedOutboundError>>,
     wireguard: OnceLock<Result<WireguardOutbound, CachedOutboundError>>,
     masque: OnceLock<Result<MasqueOutbound, CachedOutboundError>>,
 }
@@ -2026,11 +2111,13 @@ pub struct OutboundNodeId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundNodeKind {
     Hysteria,
+    Tuic,
     Wireguard,
     Masque,
     Freedom,
     Vless,
     Trojan,
+    Anytls,
     Vmess,
     Shadowsocks2022,
     Dns,
@@ -2246,9 +2333,11 @@ impl OutboundGraph {
                     OutboundSettings::Freedom(_) => OutboundNodeKind::Freedom,
                     OutboundSettings::Vless(_) => OutboundNodeKind::Vless,
                     OutboundSettings::Trojan(_) => OutboundNodeKind::Trojan,
+                    OutboundSettings::Anytls(_) => OutboundNodeKind::Anytls,
                     OutboundSettings::Vmess(_) => OutboundNodeKind::Vmess,
                     OutboundSettings::Shadowsocks2022(_) => OutboundNodeKind::Shadowsocks2022,
                     OutboundSettings::Hysteria(_) => OutboundNodeKind::Hysteria,
+                    OutboundSettings::Tuic(_) => OutboundNodeKind::Tuic,
                     OutboundSettings::Wireguard(_) => OutboundNodeKind::Wireguard,
                     OutboundSettings::Masque(_) => OutboundNodeKind::Masque,
                     OutboundSettings::Dns(_) => OutboundNodeKind::Dns,
@@ -2544,6 +2633,7 @@ fn link_outbound_proxies(
             (OutboundSettings::Blackhole(_), _) => Some("blackhole outbounds are not TCP carriers"),
             (OutboundSettings::Loopback(_), _) => Some("loopback outbounds are not TCP carriers"),
             (OutboundSettings::Hysteria(_), _) => Some("Hysteria chaining is unsupported"),
+            (OutboundSettings::Tuic(_), _) => Some("TUIC chaining is unsupported"),
             (OutboundSettings::Wireguard(_), _) => Some("WireGuard chaining is unsupported"),
             (
                 _,
@@ -4749,6 +4839,32 @@ impl OutboundFactory {
         }
         result
     }
+    fn cached_anytls_outbound(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<AnytlsOutbound, CachedOutboundError> {
+        if self.sessions_closed.load(Ordering::Acquire) {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        let configured = self
+            .graph
+            .configured_outbound(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        let result = self
+            .entry(node)?
+            .anytls
+            .get_or_init(|| {
+                AnytlsOutbound::new(configured).map_err(CachedOutboundError::from_core_error)
+            })
+            .clone();
+        if self.sessions_closed.load(Ordering::Acquire) {
+            if let Ok(outbound) = &result {
+                outbound.close();
+            }
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        result
+    }
 
     fn cached_vmess_outbound(
         &self,
@@ -4833,6 +4949,34 @@ impl OutboundFactory {
         result
     }
 
+    fn cached_tuic_outbound(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<TuicOutbound, CachedOutboundError> {
+        if self.sessions_closed.load(Ordering::Acquire) {
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        let configured = self
+            .graph
+            .configured_outbound(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        let result = self
+            .entry(node)?
+            .tuic
+            .get_or_init(|| {
+                TuicOutbound::with_stream_limits(configured, self.hysteria_stream_limits)
+                    .map_err(CachedOutboundError::from_core_error)
+            })
+            .clone();
+        if self.sessions_closed.load(Ordering::Acquire) {
+            if let Ok(outbound) = &result {
+                outbound.close();
+            }
+            return Err(CachedOutboundError::NoSupportedOutbound);
+        }
+        result
+    }
+
     fn cached_wireguard_outbound(
         &self,
         node: OutboundNodeId,
@@ -4901,6 +5045,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.trojan.get() {
                 outbound.close();
             }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
+                outbound.close();
+            }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
                 outbound.close();
             }
@@ -4916,6 +5063,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.hysteria.get() {
                 outbound.close();
             }
+            if let Some(Ok(outbound)) = entry.tuic.get() {
+                outbound.close();
+            }
         }
     }
 
@@ -4925,6 +5075,9 @@ impl OutboundFactory {
                 outbound.join().await;
             }
             if let Some(Ok(outbound)) = entry.trojan.get() {
+                outbound.join().await;
+            }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
                 outbound.join().await;
             }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
@@ -4965,6 +5118,9 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.trojan.get() {
                 outbound.network_changed();
             }
+            if let Some(Ok(outbound)) = entry.anytls.get() {
+                outbound.network_changed();
+            }
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
                 outbound.network_changed();
             }
@@ -4972,6 +5128,9 @@ impl OutboundFactory {
                 outbound.network_changed();
             }
             if let Some(Ok(outbound)) = entry.masque.get() {
+                outbound.network_changed();
+            }
+            if let Some(Ok(outbound)) = entry.tuic.get() {
                 outbound.network_changed();
             }
         }
@@ -5020,7 +5179,10 @@ impl OutboundFactory {
         }
 
         if outbound.stream.network != Network::Tcp
-            && !matches!(outbound.settings, OutboundSettings::Hysteria(_))
+            && !matches!(
+                outbound.settings,
+                OutboundSettings::Hysteria(_) | OutboundSettings::Tuic(_)
+            )
         {
             return Err(CachedOutboundError::UnsupportedOutboundNetwork);
         }
@@ -5029,6 +5191,7 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(TcpOutbound::Hysteria),
+            OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(TcpOutbound::Tuic),
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(TcpOutbound::Wireguard),
@@ -5037,6 +5200,9 @@ impl OutboundFactory {
             }
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(TcpOutbound::Trojan)
+            }
+            OutboundSettings::Anytls(_) => {
+                self.cached_anytls_outbound(node).map(TcpOutbound::Anytls)
             }
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(TcpOutbound::Vmess),
             OutboundSettings::Shadowsocks2022(_) => self
@@ -5134,6 +5300,7 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(UdpOutbound::Hysteria),
+            OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(UdpOutbound::Tuic),
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(UdpOutbound::Wireguard),
@@ -5142,6 +5309,9 @@ impl OutboundFactory {
             }
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(UdpOutbound::Trojan)
+            }
+            OutboundSettings::Anytls(_) => {
+                self.cached_anytls_outbound(node).map(UdpOutbound::Anytls)
             }
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(UdpOutbound::Vmess),
             OutboundSettings::Shadowsocks2022(_) => self
@@ -5261,7 +5431,9 @@ impl OutboundFactory {
             OutboundSettings::Freedom(_)
             | OutboundSettings::Vless(_)
             | OutboundSettings::Hysteria(_)
+            | OutboundSettings::Tuic(_)
             | OutboundSettings::Trojan(_)
+            | OutboundSettings::Anytls(_)
             | OutboundSettings::Vmess(_)
             | OutboundSettings::Shadowsocks2022(_)
             | OutboundSettings::Wireguard(_)
@@ -5295,18 +5467,23 @@ fn stream_transport_is_dialable(stream: &StreamSettings) -> bool {
 #[cfg(test)]
 fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreError> {
     if outbound.stream.network != Network::Tcp
-        && !matches!(outbound.settings, OutboundSettings::Hysteria(_))
+        && !matches!(
+            outbound.settings,
+            OutboundSettings::Hysteria(_) | OutboundSettings::Tuic(_)
+        )
     {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
 
     match &outbound.settings {
         OutboundSettings::Hysteria(_) => HysteriaOutbound::new(outbound).map(TcpOutbound::Hysteria),
+        OutboundSettings::Tuic(_) => TuicOutbound::new(outbound).map(TcpOutbound::Tuic),
         OutboundSettings::Wireguard(_) => {
             WireguardOutbound::new(outbound).map(TcpOutbound::Wireguard)
         }
         OutboundSettings::Masque(_) => MasqueOutbound::new(outbound).map(TcpOutbound::Masque),
         OutboundSettings::Trojan(_) => TrojanOutbound::new(outbound).map(TcpOutbound::Trojan),
+        OutboundSettings::Anytls(_) => AnytlsOutbound::new(outbound).map(TcpOutbound::Anytls),
         OutboundSettings::Vmess(_) => VmessOutbound::new(outbound).map(TcpOutbound::Vmess),
         OutboundSettings::Shadowsocks2022(_) => {
             Shadowsocks2022Outbound::new(outbound).map(TcpOutbound::Shadowsocks2022)
@@ -5334,11 +5511,13 @@ fn build_tcp_outbound(outbound: &OutboundConfig) -> Result<TcpOutbound, CoreErro
 fn build_udp_outbound(outbound: &OutboundConfig) -> Result<UdpOutbound, CoreError> {
     match &outbound.settings {
         OutboundSettings::Hysteria(_) => HysteriaOutbound::new(outbound).map(UdpOutbound::Hysteria),
+        OutboundSettings::Tuic(_) => TuicOutbound::new(outbound).map(UdpOutbound::Tuic),
         OutboundSettings::Wireguard(_) => {
             WireguardOutbound::new(outbound).map(UdpOutbound::Wireguard)
         }
         OutboundSettings::Masque(_) => MasqueOutbound::new(outbound).map(UdpOutbound::Masque),
         OutboundSettings::Trojan(_) => TrojanOutbound::new(outbound).map(UdpOutbound::Trojan),
+        OutboundSettings::Anytls(_) => AnytlsOutbound::new(outbound).map(UdpOutbound::Anytls),
         OutboundSettings::Vmess(_) => VmessOutbound::new(outbound).map(UdpOutbound::Vmess),
         OutboundSettings::Shadowsocks2022(_) => {
             Shadowsocks2022Outbound::new(outbound).map(UdpOutbound::Shadowsocks2022)
@@ -5796,6 +5975,13 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
         _ => ResolvedDownload::default(),
     };
     match outbound {
+        TcpOutbound::Anytls(outbound) => {
+            if requires_local_resolution {
+                Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
+            } else {
+                Box::pin(outbound.open_resolved(target, &[], &download, transport_dialer)).await
+            }
+        }
         TcpOutbound::Trojan(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5848,6 +6034,9 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
         TcpOutbound::Hysteria(outbound) => {
+            Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
+        }
+        TcpOutbound::Tuic(outbound) => {
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
         TcpOutbound::Freedom(freedom) => {
@@ -5997,12 +6186,17 @@ fn held_request_stream(
     // Without Vision there is no direct mode, so the transport never needs
     // record-aligned reads.
     stream.release_record_alignment();
+    Ok(plain_stream(stream))
+}
+
+/// A held request without Vision, as a TCP relay reads and writes it.
+fn plain_stream(stream: BoxedTransportStream) -> BoxedTransportStream {
     let stream = VlessResponseStream::new(stream);
-    Ok(Box::new(FirstPayloadDeadline::new(
+    Box::new(FirstPayloadDeadline::new(
         VlessOutboundStream::new(stream),
         VLESS_FIRST_PAYLOAD_WAIT,
         flush_header_alone,
-    )))
+    ))
 }
 
 /// What a Vision stream writes its frames through: the reader of the VLESS
@@ -6025,6 +6219,15 @@ fn vision_stream(
         VLESS_FIRST_PAYLOAD_WAIT,
         |stream| stream.inner.queue_empty_padding_frame(),
     ))
+}
+
+/// The stream a request without Vision gets over `carrier`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn plain_vless_for_tests(
+    carrier: BoxedTransportStream,
+    header: &[u8],
+) -> BoxedTransportStream {
+    plain_stream(Box::new(HeldHeader::new(carrier, header)))
 }
 
 /// The stream a Vision request gets over `carrier`, with no request header.
@@ -6491,8 +6694,8 @@ pub async fn open_vless_tcp_stream(
 }
 
 /// UDP masks, noise, `header-custom`, `sudoku`, `xdns`, `realm` and
-/// `xicmp`, need a UDP carrier: Hysteria, mKCP or XHTTP with exact `h3`
-/// ALPN.
+/// `xicmp`, need a UDP carrier: Hysteria, TUIC, mKCP or XHTTP with exact
+/// `h3` ALPN.
 /// The fragment mask the stream sets, as its carriers apply it.
 pub(crate) fn tcp_fragment_config(
     stream: &StreamSettings,
@@ -6503,7 +6706,7 @@ pub(crate) fn tcp_fragment_config(
 pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreError> {
     let udp_carrier = matches!(
         stream.transport,
-        StreamTransport::Hysteria(_) | StreamTransport::Kcp(_)
+        StreamTransport::Hysteria(_) | StreamTransport::Tuic | StreamTransport::Kcp(_)
     ) || matches!(stream.transport, StreamTransport::Xhttp(_))
         && matches!(&stream.security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"])
         || matches!(stream.transport, StreamTransport::Masque(_))
@@ -6518,7 +6721,11 @@ pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreErro
         || stream.udp_relay.is_some()
         || stream.udp_salamander.is_some())
         && !udp_carrier
-        || stream.udp_relay.is_some() && !matches!(stream.transport, StreamTransport::Hysteria(_))
+        || stream.udp_relay.is_some()
+            && !matches!(
+                stream.transport,
+                StreamTransport::Hysteria(_) | StreamTransport::Tuic
+            )
     {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
@@ -14896,6 +15103,19 @@ mod chain_udp_tests {
             );
         }
 
+        let tuic = |tag: &str| {
+            json!({"tag": tag, "protocol": "tuic",
+                "settings": {"address": "server.example", "port": 443,
+                    "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f", "password": "p"},
+                "streamSettings": {"network": "tuic", "security": "tls",
+                    "tlsSettings": {"serverName": "server.example"}}})
+        };
+        let error = parse(vec![through(tuic("entry"), "hop"), hop.clone()]).unwrap_err();
+        assert!(error
+            .diagnostics
+            .iter()
+            .any(|d| d.message == "TUIC outbound chaining is unsupported"));
+
         // The graph.
         let mut h3 = vless("entry", "127.0.0.1");
         h3["streamSettings"] = json!({"network": "xhttp", "security": "tls",
@@ -14911,6 +15131,10 @@ mod chain_udp_tests {
             (
                 vec![entry.clone(), hysteria("target")],
                 "Hysteria chaining is unsupported",
+            ),
+            (
+                vec![entry.clone(), tuic("target")],
+                "TUIC chaining is unsupported",
             ),
             (
                 vec![through(h3, "hop"), hop.clone()],

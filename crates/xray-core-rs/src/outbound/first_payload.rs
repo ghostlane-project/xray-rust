@@ -24,6 +24,9 @@ const HELD_GATHER: usize = 31;
 pub(super) const VLESS_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(500);
 /// Xray-core's Trojan wait (`buf.CopyOnceTimeout(..., time.Millisecond*100)`).
 pub(super) const TROJAN_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(100);
+/// The wait for a TUIC stream's first payload, Trojan's: Xray-core has no
+/// TUIC outbound to take it from.
+pub(super) const TUIC_FIRST_PAYLOAD_WAIT: Duration = TROJAN_FIRST_PAYLOAD_WAIT;
 /// Xray-core's VMess wait, the same for every command
 /// (`buf.CopyOnceTimeout(input, bodyWriter, time.Millisecond*100)`).
 pub(super) const VMESS_FIRST_PAYLOAD_WAIT: Duration = Duration::from_millis(100);
@@ -76,6 +79,12 @@ impl HeldHeader {
             capture: true,
             ..Self::new(inner, &[])
         }
+    }
+
+    /// Whether the header, or a part of it, still waits here.
+    #[cfg(target_os = "linux")]
+    fn holds(&self) -> bool {
+        self.capture || self.pending_pos < self.pending.len()
     }
 
     /// The header is handed over: its copy goes, and writes pass through.
@@ -228,6 +237,25 @@ impl TransportStream for HeldHeader {
         self.inner.release_record_alignment();
     }
 
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.whole_write(most)
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.capture || !this.merged {
+            // What goes with the header is copied behind it.
+            return Pin::new(this).poll_write(cx, &buffer[..len]);
+        }
+        ready!(this.poll_drain(cx))?;
+        Pin::new(&mut *this.inner).poll_write_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -237,8 +265,29 @@ impl TransportStream for HeldHeader {
     }
 
     #[cfg(target_os = "linux")]
+    fn raw_read(&mut self) -> xray_transport::RawRead<'_> {
+        self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
     fn raw_read_direct(&mut self) -> xray_transport::RawRead<'_> {
         self.inner.raw_read_direct()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        if self.holds() {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> xray_transport::RawWrite<'_> {
+        if self.holds() {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write_direct()
     }
 
     fn poll_write_direct(
@@ -354,6 +403,23 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
         self.inner.release_record_alignment();
     }
 
+    fn whole_write(&self, most: usize) -> usize {
+        self.inner.whole_write(most)
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if len > 0 {
+            this.disarm();
+        }
+        Pin::new(&mut this.inner).poll_write_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -371,6 +437,16 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
             return xray_transport::RawRead::NotYet;
         }
         self.inner.raw_read()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> xray_transport::RawWrite<'_> {
+        // The first write disarms the wait for a payload; a flush of what it
+        // sent on its own may still be under way.
+        if self.deadline.is_some() || self.flushing {
+            return xray_transport::RawWrite::NotYet;
+        }
+        self.inner.raw_write()
     }
 
     fn poll_write_direct(
@@ -446,6 +522,9 @@ mod tests {
     }
 
     impl TransportStream for Recorder {
+        fn whole_write(&self, most: usize) -> usize {
+            most - 1
+        }
         fn poll_read_direct(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -473,6 +552,16 @@ mod tests {
             flush_header_alone,
         );
         (stream, writes)
+    }
+
+    /// The relay above asks the carrier through both of them, and through
+    /// VLESS, how much to write at a time.
+    #[tokio::test]
+    async fn a_whole_write_is_the_carriers() {
+        let (stream, _) = held(TROJAN_FIRST_PAYLOAD_WAIT);
+        assert_eq!(stream.whole_write(128 * 1024), 128 * 1024 - 1);
+        let stream = VlessOutboundStream::new(VlessResponseStream::new(Box::new(stream)));
+        assert_eq!(stream.whole_write(128 * 1024), 128 * 1024 - 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -686,6 +775,18 @@ mod tests {
     }
 
     impl TransportStream for Gatherer {
+        /// As TLS does, it leaves nothing of what it took in the buffer.
+        fn poll_write_in_place(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut [u8],
+            len: usize,
+        ) -> Poll<io::Result<usize>> {
+            let taken = std::task::ready!(self.accept(cx, &[&buffer[..len]]))?;
+            buffer[..taken].fill(0xee);
+            Poll::Ready(Ok(taken))
+        }
+
         fn poll_read_direct(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -700,6 +801,39 @@ mod tests {
         ) -> Poll<io::Result<usize>> {
             self.poll_write(cx, input)
         }
+    }
+
+    /// The first payload leaves in a copy with the header, and the writes
+    /// after it are the carrier's to encrypt where they are.
+    #[tokio::test(start_paused = true)]
+    async fn writes_behind_the_header_are_the_carriers_where_they_are() {
+        let gatherer = Gatherer::default();
+        let writes = gatherer.writes.clone();
+        gatherer.state.lock().unwrap().cap = Some(9);
+        let stream = FirstPayloadDeadline::new(
+            HeldHeader::new(Box::new(gatherer), HEADER),
+            VLESS_FIRST_PAYLOAD_WAIT,
+            flush_header_alone,
+        );
+        let mut stream = VlessOutboundStream::new(VlessResponseStream::new(Box::new(stream)));
+        for (data, in_place) in [(b"first payload ", false), (b"second payload", true)] {
+            let mut buffer = data.to_vec();
+            buffer.push(1);
+            let mut at = 0;
+            while at < data.len() {
+                at += std::future::poll_fn(|cx| {
+                    let stream = Pin::new(&mut stream);
+                    stream.poll_write_in_place(cx, &mut buffer[at..], data.len() - at)
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(buffer[data.len()..], [1]);
+            assert_eq!(buffer[0] == 0xee, in_place);
+        }
+        let mut all = HEADER.to_vec();
+        all.extend(b"first payload second payload");
+        assert_eq!(writes.lock().unwrap().concat(), all);
     }
 
     /// A first payload written vectored to a carrier that gathers waits

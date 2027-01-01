@@ -1,7 +1,7 @@
 //! VMess KDF composition and record counters; AEAD uses the shared provider.
 use super::*;
+use crate::aead::Algorithm;
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
-use aws_lc_rs::aead::{AES_128_GCM, CHACHA20_POLY1305};
 use sha2::{Digest, Sha256};
 
 pub(super) fn md5(data: &[u8]) -> Zeroizing<[u8; 16]> {
@@ -48,14 +48,17 @@ pub(super) struct Aead(crate::aead::Key);
 impl Aead {
     pub(super) fn new(cipher: Cipher, key: &[u8; 16]) -> Self {
         match cipher {
-            Cipher::Aes128Gcm => Self(crate::aead::Key::new(&AES_128_GCM, key)),
+            Cipher::Aes128Gcm => Self(crate::aead::Key::new(Algorithm::Aes128Gcm, key)),
             Cipher::ChaCha20Poly1305 => {
                 let first = md5(key);
                 let second = md5(&*first);
                 let mut derived = Zeroizing::new([0; 32]);
                 derived[..16].copy_from_slice(&*first);
                 derived[16..].copy_from_slice(&*second);
-                Self(crate::aead::Key::new(&CHACHA20_POLY1305, &*derived))
+                Self(crate::aead::Key::new(
+                    Algorithm::ChaCha20Poly1305,
+                    &*derived,
+                ))
             }
         }
     }

@@ -14,10 +14,12 @@ pub const USAGE: &str = "usage: ghostlane-engine run --session <file>
        ghostlane-engine probe --session <file> --url <url> [--timeout-ms <n>] [--outbound <tag>]
        ghostlane-engine olc-check --session <file> [--timeout-ms <n>]
        ghostlane-engine olc-ping --session <file> --url <url> [--timeout-ms <n>]
+       ghostlane-engine interface --session <file>
        ghostlane-engine version
 
-run serves the session until SIGTERM or until its stdin closes; the other
-commands answer once. Every answer is a JSON line on the standard output.";
+run serves the session, and interface keeps the interface that its file
+describes, until SIGTERM or until its stdin closes; the other commands answer
+once. Every answer is a JSON line on the standard output.";
 
 /// The commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum Command {
     OlcCheck,
     /// One join of the session's room and three requests through it.
     OlcPing,
+    /// Make the interface of a tunnel, and keep it until told to stop.
+    Interface,
     /// Say what this build is.
     Version,
 }
@@ -44,6 +48,7 @@ impl Command {
             "probe" => Self::Probe,
             "olc-check" => Self::OlcCheck,
             "olc-ping" => Self::OlcPing,
+            "interface" => Self::Interface,
             "version" => Self::Version,
             _ => return None,
         })
@@ -52,7 +57,7 @@ impl Command {
     /// The flags the command takes besides `--session`.
     fn flags(self) -> &'static [&'static str] {
         match self {
-            Self::Run | Self::CheckConfig | Self::Version => &[],
+            Self::Run | Self::CheckConfig | Self::Interface | Self::Version => &[],
             Self::Probe => probe::PROBE_FLAGS,
             Self::OlcCheck => probe::OLC_CHECK_FLAGS,
             Self::OlcPing => probe::OLC_PING_FLAGS,

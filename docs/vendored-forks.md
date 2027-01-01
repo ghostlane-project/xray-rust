@@ -12,13 +12,13 @@ a crates.io package itself. All seven are, and the root manifest has no
 
 | Directory | Package | Version | Upstream release | On crates.io |
 | --- | --- | --- | --- | --- |
-| `vendor/h2` | `xray-h2` | 0.4.2001 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857` |
+| `vendor/h2` | `xray-h2` | 0.4.2002 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857`; 0.4.2002 not yet |
 | `vendor/h3` | `xray-h3` | 0.0.800 | h3 0.0.8 | 2026-11-23, from `06ad5e23` |
 | `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1000 | h3-quinn 0.0.10 | 2026-11-23, from `06ad5e23` |
 | `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23`; 0.11.1901 not yet |
-| `vendor/quinn` | `xray-quinn` | 0.11.1200 | quinn 0.11.12 | 2026-11-23, from `06ad5e23` |
+| `vendor/quinn` | `xray-quinn` | 0.11.1201 | quinn 0.11.12 | 0.11.1200 on 2026-11-23, from `06ad5e23`; 0.11.1201 not yet |
 | `vendor/smoltcp` | `xray-smoltcp` | 0.14.3 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857` |
-| `vendor/gotatun` | `xray-gotatun` | 0.9.101 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857` |
+| `vendor/gotatun` | `xray-gotatun` | 0.9.102 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857`; 0.9.102 not yet |
 
 The last column is the day of the upload and the commit of this repository it
 was made from: `06ad5e23e60da92c7c5e1b12a40baa71de5a05fa` for the first release
@@ -30,18 +30,28 @@ commit in `.cargo_vcs_info.json`.
 
 `xray-h2` 0.4.2001 differs from 0.4.2000 in one added
 method, `FlowControl::grant_capacity`, which raises one stream's receive
-window (`vendor/h2/XRAY-PATCH.md`).
+window, and 0.4.2002 from 0.4.2001 in another,
+`client::Builder::gather_data_frames`, which lets one write take several DATA
+frames, and in what it does with DATA that arrives: a payload has an
+allocation of its own size, and small frames that wait are put together
+(`vendor/h2/XRAY-PATCH.md`).
 
 `xray-quinn-proto` 0.11.1901 differs from 0.11.1900 in how a stream merges the
 chunks it holds behind a gap: into blocks of 64 KiB while those fit its chunk
 limit, not always into one buffer
 (`vendor/quinn-proto/XRAY-PATCH.md`).
 
+`xray-quinn` 0.11.1201 differs from 0.11.1200 in how much one transmit takes:
+up to 40 datagrams in place of 10, and 64,000 bytes at most
+(`vendor/quinn/XRAY-PATCH.md`).
+
 `xray-gotatun` 0.9.101 differs from 0.9.100 in two patches. These are
 upstream's fix for RUSTSEC-2026-0663 (Windows only) and the TAI64N base of
 handshake timestamps, wireguard-go's 2^62 + 10 in place of boringtun's
-2^62 + 37 (`tools/wireguard-adapter-prototype/patches/README.md`). The SHA-256
-of each archive is in `scripts/check-vendored-published.sh`, which holds the
+2^62 + 37 (`tools/wireguard-adapter-prototype/patches/README.md`). 0.9.102
+differs from 0.9.101 in two more: what AmneziaWG 3 asks of transport messages
+and timers, and sealing and opening messages in a buffer of the caller's. The
+SHA-256 of each archive is in `scripts/check-vendored-published.sh`, which holds the
 copy in `vendor/` to it.
 
 Two more forks are not in this table. The rustls fork is not in `vendor/`:
@@ -53,7 +63,7 @@ by path, and it is not published.
 ## How the workspace takes a fork
 
 ```toml
-h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2001" }
+h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2002" }
 ```
 
 The path is what this workspace builds. The version is what a published crate

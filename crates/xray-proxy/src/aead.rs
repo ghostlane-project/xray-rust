@@ -1,18 +1,16 @@
-//! Shared record AEAD using the workspace's existing accelerated provider.
+//! Shared record AEAD on the faster of the process's two providers.
 //! Protocol owners retain nonce allocation, exhaustion and replay checks.
-use aws_lc_rs::aead::{Aad, Algorithm, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+pub(crate) use ghostlane_aead::Cipher as Algorithm;
 use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) struct Key(LessSafeKey);
+pub(crate) struct Key(ghostlane_aead::Key);
 
 impl Key {
-    /// All callers supply fixed-size, protocol-derived keys. AWS-LC owns and
-    /// cleans up its key schedule; callers zeroize the temporary key material.
-    pub(crate) fn new(algorithm: &'static Algorithm, key: &[u8]) -> Self {
-        Self(LessSafeKey::new(
-            UnboundKey::new(algorithm, key).expect("fixed-size AEAD key"),
-        ))
+    /// All callers supply fixed-size, protocol-derived keys. The key wipes its
+    /// own schedule; callers zeroize the temporary key material.
+    pub(crate) fn new(algorithm: Algorithm, key: &[u8]) -> Self {
+        Self(ghostlane_aead::Key::new(algorithm, key).expect("fixed-size AEAD key"))
     }
 
     pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut Vec<u8>) -> io::Result<()> {
@@ -29,13 +27,9 @@ impl Key {
     ) -> io::Result<()> {
         // Protocol writers reserve the full frame before copying plaintext.
         // Other callers may grow here only after encryption has succeeded.
-        match self.0.seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(*nonce),
-            Aad::from(aad),
-            &mut bytes[start..],
-        ) {
+        match self.0.seal(nonce, aad, &mut bytes[start..]) {
             Ok(tag) => {
-                bytes.extend_from_slice(tag.as_ref());
+                bytes.extend_from_slice(&tag);
                 Ok(())
             }
             Err(_) => {
@@ -60,11 +54,8 @@ impl Key {
         aad: &[u8],
         bytes: &mut [u8],
     ) -> io::Result<usize> {
-        match self
-            .0
-            .open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), bytes)
-        {
-            Ok(plain) => Ok(plain.len()),
+        match self.0.open(nonce, aad, bytes) {
+            Ok(len) => Ok(len),
             Err(_) => {
                 // A provider may modify the input before rejecting its tag.
                 // Never leave unauthenticated plaintext available to a caller.
@@ -99,7 +90,7 @@ impl XChaChaKey {
         let input = (&nonce[..16]).try_into().unwrap();
         let mut subkey: Zeroizing<[u8; 32]> =
             Zeroizing::new(chacha20::hchacha::<chacha20::R20>(key, input).into());
-        let ietf = Key::new(&CHACHA20_POLY1305, &subkey[..]);
+        let ietf = Key::new(Algorithm::ChaCha20Poly1305, &subkey[..]);
         subkey.zeroize();
         let mut ietf_nonce = [0; 12];
         ietf_nonce[4..].copy_from_slice(&nonce[16..]);
@@ -142,10 +133,9 @@ impl XChaChaKey {
 mod tests {
     use super::*;
     use aes_gcm::{aead::AeadInOut, Aes128Gcm, Aes256Gcm, KeyInit};
-    use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM};
     use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 
-    fn compare<C: AeadInOut + KeyInit>(algorithm: &'static Algorithm, key: &[u8]) {
+    fn compare<C: AeadInOut + KeyInit>(algorithm: Algorithm, key: &[u8]) {
         let candidate = Key::new(algorithm, key);
         let reference = C::new_from_slice(key).unwrap();
         for size in [0, 2, 16, 1200, 8192, 65535] {
@@ -185,9 +175,9 @@ mod tests {
 
     #[test]
     fn providers_agree_on_wire_bytes_and_reject_modified_inputs() {
-        compare::<Aes128Gcm>(&AES_128_GCM, &[7; 16]);
-        compare::<Aes256Gcm>(&AES_256_GCM, &[7; 32]);
-        compare::<ChaCha20Poly1305>(&CHACHA20_POLY1305, &[7; 32]);
+        compare::<Aes128Gcm>(Algorithm::Aes128Gcm, &[7; 16]);
+        compare::<Aes256Gcm>(Algorithm::Aes256Gcm, &[7; 32]);
+        compare::<ChaCha20Poly1305>(Algorithm::ChaCha20Poly1305, &[7; 32]);
     }
 
     /// draft-irtf-cfrg-xchacha-03 A.3.1, the AEAD_XChaCha20_Poly1305 vector.

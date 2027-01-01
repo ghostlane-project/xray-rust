@@ -53,10 +53,12 @@ async fn setup(ip: IpAddr, keepalive: u16) -> (support::Reference, Relay, Client
                 endpoint: relay.address(),
                 allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
                 keepalive,
+                keepalive_max: 0,
             }],
             addresses: vec!["10.44.0.2".parse().unwrap(), "fd44::2".parse().unwrap()],
             mtu: 1420,
             reserved: None,
+            amnezia: None,
         },
         Some(protector.clone()),
     )
@@ -76,7 +78,10 @@ async fn shutdown(client: &Client, protector: &Protector) {
         client.available_tcp_slots(),
         xray_wireguard::FlowLimits::default().tcp()
     );
-    assert_eq!(client.available_udp_slots(), 512);
+    assert_eq!(
+        client.available_udp_slots(),
+        xray_wireguard::FlowLimits::default().udp()
+    );
 }
 
 #[tokio::test]

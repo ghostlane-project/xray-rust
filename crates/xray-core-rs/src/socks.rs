@@ -1,6 +1,8 @@
+mod client;
 mod datagram;
 pub(crate) mod forward;
 pub(crate) mod tproxy;
+pub(crate) mod tunnel;
 mod udp_scratch;
 
 use std::collections::HashMap;
@@ -37,7 +39,7 @@ use crate::outbound::{
     DomainStrategyResolver, FreedomOutbound, InboundSource, TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
-    connection::{wait_for_connection_close, ConnectionLease},
+    connection::{wait_for_connection_close, CloseSignal, ConnectionLease},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
     open_vless_udp_stream_with_resolver_and_dialer,
@@ -46,16 +48,20 @@ use crate::{
         tcp_outbound_policy, AcceptBackoff, EffectivePolicy, RelayTimeouts,
     },
     runtime_log::{monotonic_millis, LogThrottle},
+    tun_admission::Verdict,
     udp_ingress::{sniff_udp_flow, UdpIngress},
     ConnectionRegistry, OutboundRouter, RuntimeLogger, TcpOutbound, UdpOutbound, VlessTcpOutbound,
     VlessUdpFraming,
 };
 
-// On Linux the download of a TCP relay leaves user space where it can.
+use crate::policy::copy_bidirectional_with_tunnel as relay_tunnel;
+// On Linux the bytes of a TCP relay stay out of user space where they can.
 #[cfg(not(target_os = "linux"))]
 use crate::policy::copy_bidirectional_with_idle_timeout_and_traffic as relay_tcp;
 #[cfg(target_os = "linux")]
 use crate::policy::copy_bidirectional_with_splice as relay_tcp;
+
+use client::Client;
 
 const SOCKS_DNS_UDP_PATH_PAYLOAD_CAP: usize = 65_245;
 const SOCKS_UDP_FLOW_QUEUE: usize = 32;
@@ -63,6 +69,10 @@ const SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION: usize = 128;
 const SOCKS_UDP_MAX_FLOWS_GLOBAL: usize = 1024;
 const SOCKS_UDP_MAX_PENDING_OPENS_GLOBAL: usize = 64;
 const SOCKS_UDP_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The same for questions to a DNS outbound. A system asks each from a port of
+/// its own and does not come back to it, so that hundreds of them would wait
+/// for nothing.
+const SOCKS_UDP_DNS_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKS_UDP_BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const SOCKS_VLESS_UDP_FLUSH_BATCH: usize = 16;
 const SOCKS_VLESS_UDP_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
@@ -83,7 +93,7 @@ type BoxedSocksDnsStreamFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result
 
 fn serve_boxed_socks_dns_stream<'a>(
     runtime: Arc<DnsOutboundRuntime>,
-    inbound: &'a mut TcpStream,
+    inbound: &'a mut Client,
     initial_payload: Bytes,
     outbound: DnsOutbound,
     original_target: Target,
@@ -125,6 +135,8 @@ impl SocksUdpBudgetExhaustionLog {
 #[derive(Clone)]
 struct SocksUdpFlowContext {
     reply: UdpReply,
+    /// Asked before anything of the flow is carried.
+    admission: Option<Admission>,
     /// Where a SOCKS or transparent reply goes. A reverse session's client
     /// is read through [`SocksUdpFlowContext::source`] instead.
     client_addr: SocketAddr,
@@ -143,6 +155,13 @@ struct SocksUdpFlowContext {
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
 }
+
+/// The host's say over a flow of the system's tunnel, and the flow.
+type Admission = Box<(crate::TunAdmissionPolicy, crate::TunFlow)>;
+
+/// How long a refused flow is remembered after its last datagram, for which
+/// the host is not asked again.
+const REFUSED_FLOW_IDLE: Duration = Duration::from_secs(60);
 
 /// The shared relay keeps routing, DNS/FakeDNS and protocol framing identical.
 #[derive(Clone)]
@@ -165,6 +184,11 @@ enum UdpReply {
         frames: mpsc::Sender<Vec<u8>>,
         client_target: Target,
     },
+    /// The system's tunnel, and what the flow's client addressed in it.
+    Tunnel {
+        tunnel: ghostlane_tunnel::Tunnel,
+        destination: SocketAddr,
+    },
 }
 impl SocksUdpFlowContext {
     async fn deliver(&self, source: &Target, payload: &[u8]) -> std::io::Result<()> {
@@ -182,6 +206,22 @@ impl SocksUdpFlowContext {
                 socket.send_to(payload, self.client_addr).await.map(|_| ())
             }
             UdpReply::Reverse { session, .. } => session.send_datagram(source, payload).await,
+            UdpReply::Tunnel {
+                tunnel,
+                destination,
+            } => {
+                let source = match source.addr {
+                    TargetAddr::Ip(ip) if ip.is_ipv4() == destination.is_ipv4() => {
+                        SocketAddr::new(ip, source.port)
+                    }
+                    _ => *destination,
+                };
+                match tunnel.send_datagram(source, self.client_addr, payload) {
+                    // Lost, as on any link that is full.
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+                    sent => sent,
+                }
+            }
             UdpReply::Stream {
                 frames,
                 client_target,
@@ -257,6 +297,7 @@ pub(crate) struct ListenerContext {
 
 #[derive(Clone)]
 struct SocksUdpBudgets {
+    flows_per_association: usize,
     global_flows: Arc<Semaphore>,
     pending_opens: Arc<Semaphore>,
     exhaustion_log: Arc<SocksUdpBudgetExhaustionLog>,
@@ -265,6 +306,7 @@ struct SocksUdpBudgets {
 impl Default for SocksUdpBudgets {
     fn default() -> Self {
         Self {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::clone(
                 SOCKS_UDP_GLOBAL_FLOWS
                     .get_or_init(|| Arc::new(Semaphore::new(SOCKS_UDP_MAX_FLOWS_GLOBAL))),
@@ -353,6 +395,7 @@ pub async fn serve_socks_listener(
                     }
                 };
                 accept_backoff.reset();
+                crate::policy::accepted(&stream);
                 let settings = Arc::clone(&settings);
                 let inbound_tag = inbound_tag.clone();
                 let config = Arc::clone(&config);
@@ -555,7 +598,7 @@ async fn handle_socks_connection(
             // is kept alive, and has no room in it for a tunnel it never
             // makes.
             Box::pin(handle_socks_connect::<true>(
-                inbound,
+                inbound.into(),
                 target,
                 user,
                 inbound_tag,
@@ -655,7 +698,7 @@ async fn handle_socks4_connection(
         return None;
     }
     Box::pin(handle_socks_connect::<false>(
-        inbound,
+        inbound.into(),
         target,
         None,
         inbound_tag,
@@ -731,10 +774,9 @@ pub(crate) struct TcpRelay {
     /// leaves the registry before its sockets close, and whoever sees them
     /// close finds the registry without it.
     connection: ConnectionLease,
-    close: watch::Receiver<bool>,
     /// The outbound's stream closes before the client's, as it did.
     outbound: xray_transport::BoxedTransportStream,
-    inbound: TcpStream,
+    inbound: Client,
     timeouts: RelayTimeouts,
     buffer_size: usize,
 }
@@ -743,16 +785,25 @@ impl TcpRelay {
     /// Relays until either side ends it, an inactivity bound runs out, or the
     /// host closes the connection.
     async fn run(&mut self) {
-        let traffic = self.connection.traffic();
-        tokio::select! {
-            _ = relay_tcp(
-                &mut self.inbound,
-                &mut self.outbound,
-                self.timeouts,
-                self.buffer_size,
-                traffic.as_ref(),
-            ) => {}
-            () = wait_for_connection_close(&mut self.close) => {}
+        // One future around both kinds would keep what it hands to either for
+        // as long as the connection is open.
+        macro_rules! run {
+            ($relay:ident, $inbound:ident) => {
+                tokio::select! {
+                    _ = $relay(
+                        $inbound,
+                        &mut self.outbound,
+                        &self.timeouts,
+                        self.buffer_size,
+                        self.connection.counted(),
+                    ) => {}
+                    () = wait_for_connection_close(self.connection.close_signal()) => {}
+                }
+            };
+        }
+        match &mut self.inbound {
+            Client::Tcp(inbound) => run!(relay_tcp, inbound),
+            Client::Tunnel(inbound) => run!(relay_tunnel, inbound),
         }
     }
 }
@@ -789,7 +840,7 @@ where
     reason = "connection tasks receive shared runtime dependencies explicitly"
 )]
 pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
-    mut inbound: TcpStream,
+    mut inbound: Client,
     target: Target,
     user: Option<InboundUser>,
     inbound_tag: Option<String>,
@@ -900,7 +951,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
 
     if runtime_logger.debug_enabled() {
@@ -947,7 +998,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                         dial_target,
                         idle_timeout,
                     ) => Some(result),
-                    () = wait_for_connection_close(&mut connection_close) => None,
+                    () = wait_for_connection_close(&connection_close) => None,
                 };
                 let _ = served;
                 connection.finish();
@@ -969,7 +1020,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             }
             tokio::select! {
                 () = blackhole.finish_stream(&mut inbound) => {}
-                () = wait_for_connection_close(&mut connection_close) => {}
+                () = wait_for_connection_close(&connection_close) => {}
             }
             connection.finish();
             return None;
@@ -995,7 +1046,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 client.as_ref(),
             ),
         ) => Some(result),
-        () = wait_for_connection_close(&mut connection_close) => None,
+        () = wait_for_connection_close(&connection_close) => None,
     };
     let mut outbound_stream = match opened {
         None => return None,
@@ -1053,7 +1104,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 connection_traffic.record_uplink(initial_payload.len() as u64);
                 outbound_stream.flush().await
             }) => result,
-            () = wait_for_connection_close(&mut connection_close) => return None,
+            () = wait_for_connection_close(&connection_close) => return None,
         };
         if !matches!(sent, Ok(Ok(()))) {
             return None;
@@ -1065,25 +1116,32 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         if let Some(halves) = outbound_stream.take_parallel_halves() {
             drop(outbound_stream);
             let budget = outbound_router.factory().parallel_vmess_budget();
-            return Some(Established::Other(Box::pin(async move {
-                let _ = crate::policy::copy_split_with_idle_timeout(
-                    budget,
-                    inbound.into_split(),
-                    halves,
-                    relay_timeouts,
-                    relay_buffer_size,
-                    connection_traffic,
-                    wait_for_connection_close(&mut connection_close),
-                )
-                .await;
-                connection.finish();
-            })));
+            macro_rules! relay_halves {
+                ($inbound:expr) => {
+                    Box::pin(async move {
+                        let _ = crate::policy::copy_split_with_idle_timeout(
+                            budget,
+                            $inbound.into_split(),
+                            halves,
+                            relay_timeouts,
+                            relay_buffer_size,
+                            connection_traffic,
+                            wait_for_connection_close(&connection_close),
+                        )
+                        .await;
+                        connection.finish();
+                    })
+                };
+            }
+            return Some(Established::Other(match inbound {
+                Client::Tcp(inbound) => relay_halves!(inbound),
+                Client::Tunnel(inbound) => relay_halves!(inbound),
+            }));
         }
     }
 
     Some(Established::Relay(TcpRelay {
         connection,
-        close: connection_close,
         inbound,
         outbound: outbound_stream,
         timeouts: relay_timeouts,
@@ -1292,6 +1350,7 @@ async fn handle_socks_udp_associate(
                     (client_addr, datagram.target),
                     datagram.payload,
                     || SocksUdpFlowContext {
+                        admission: None,
                         reply: UdpReply::Socks(Arc::clone(&socket)),
                         client_addr,
                         local_addr: Some(bind),
@@ -1414,6 +1473,7 @@ async fn handle_socks_udp_in_tcp(
                         (client_addr, datagram.target),
                         datagram.payload,
                         || SocksUdpFlowContext {
+                            admission: None,
                             reply: UdpReply::Stream {
                                 frames: frames.clone(),
                                 client_target,
@@ -1637,6 +1697,7 @@ pub(crate) async fn relay_reverse_udp_session(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let context = SocksUdpFlowContext {
+        admission: None,
         reply: UdpReply::Reverse {
             session: session.clone(),
             source,
@@ -1796,7 +1857,7 @@ fn admit_socks_udp_flow(
         }
     };
 
-    let reclaimed = if flows.len() >= SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION {
+    let reclaimed = if flows.len() >= budgets.flows_per_association {
         evict_oldest_socks_udp_flow(flows)
     } else {
         None
@@ -1902,6 +1963,21 @@ async fn bridge_socks_udp_flow(
     else {
         return;
     };
+    if let Some(admission) = context.admission.take() {
+        match admission.0.ask(admission.1, shutdown.clone()).await {
+            Verdict::Carried => {}
+            Verdict::Refused => {
+                drop(pending_open_permit);
+                while let Ok(Some(_)) =
+                    tokio::time::timeout(REFUSED_FLOW_IDLE, from_client.recv()).await
+                {
+                }
+                return;
+            }
+            // The next datagram of the flow is asked about again.
+            Verdict::Unanswered => return,
+        }
+    }
     let restored_target = context
         .dns_resolvers
         .outbound
@@ -1994,7 +2070,7 @@ async fn bridge_socks_udp_flow(
         selected.tag.clone(),
         dial_target.clone(),
     );
-    let connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
 
     let outbound = match selected.outbound {
         UdpSessionOutbound::Transport(outbound) => outbound,
@@ -2209,20 +2285,20 @@ async fn absorb_socks_udp_blackhole_flow(
     mut shutdown: watch::Receiver<bool>,
     connection: ConnectionLease,
 ) {
-    let mut connection_close = connection.close_receiver();
+    let connection_close = connection.close_signal().clone();
     connection.mark_active();
     let response = blackhole.response_bytes();
     if !response.is_empty() {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => {}
+            () = wait_for_connection_close(&connection_close) => {}
             _ = context.deliver(client_target, &response) => {}
         }
     }
     absorb_udp_datagrams(
         &mut from_client,
         &mut shutdown,
-        &mut connection_close,
+        &connection_close,
         SOCKS_UDP_FLOW_IDLE_TIMEOUT,
     )
     .await;
@@ -2242,7 +2318,7 @@ async fn bridge_socks_udp_dns_flow(
     mut shutdown: watch::Receiver<bool>,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let mut pending_payload = Some(first_payload);
     let traffic = connection.traffic();
@@ -2253,14 +2329,14 @@ async fn bridge_socks_udp_dns_flow(
             None => {
                 tokio::select! {
                     biased;
-                    () = wait_for_connection_close(&mut connection_close) => break,
+                    () = wait_for_connection_close(&connection_close) => break,
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
                         }
                         continue;
                     }
-                    _ = tokio::time::sleep(SOCKS_UDP_FLOW_IDLE_TIMEOUT) => break,
+                    _ = tokio::time::sleep(SOCKS_UDP_DNS_FLOW_IDLE_TIMEOUT) => break,
                     payload = from_client.recv() => {
                         let Some(payload) = payload else {
                             break;
@@ -2274,7 +2350,7 @@ async fn bridge_socks_udp_dns_flow(
         let payload_len = payload.len();
         let outcome = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -2297,7 +2373,7 @@ async fn bridge_socks_udp_dns_flow(
         traffic.record_downlink(response.len() as u64);
         let sent = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => false,
+            () = wait_for_connection_close(&connection_close) => false,
             changed = shutdown.changed() => {
                 changed.is_ok() && !*shutdown.borrow()
             }
@@ -2436,14 +2512,14 @@ async fn bridge_socks_udp_freedom_flow(
     first_payload: Bytes,
     pending_open_permit: OwnedSemaphorePermit,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let resolver =
         DomainStrategyResolver::new(context.dns_resolvers.destination.as_ref(), domain_strategy);
     let rules = freedom.final_rules();
     let resolved = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = final_rules::resolve_udp_destination(&target, &resolver, rules) => result,
     };
     let Ok((target_addr, addresses)) = resolved else {
@@ -2463,7 +2539,7 @@ async fn bridge_socks_udp_freedom_flow(
         absorb_udp_datagrams_until(
             &mut from_client,
             &mut shutdown,
-            &mut connection_close,
+            &connection_close,
             SOCKS_UDP_FLOW_IDLE_TIMEOUT,
             Some(deadline),
         )
@@ -2477,7 +2553,7 @@ async fn bridge_socks_udp_freedom_flow(
     };
     let bound = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = UdpSocket::bind(bind_addr) => result,
     };
     let Ok(remote_socket) = bound else {
@@ -2492,7 +2568,7 @@ async fn bridge_socks_udp_freedom_flow(
     // and the noises included, goes through the masks.
     let masked = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.udp_socket(remote_socket, target_addr, dialer.socket_protector_arc()) => result,
     };
     let Ok(remote_socket) = masked else {
@@ -2510,7 +2586,7 @@ async fn bridge_socks_udp_freedom_flow(
         );
         let sent = tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => return,
+            () = wait_for_connection_close(&connection_close) => return,
             result = remote_socket.send_to(&header, target_addr) => result,
         };
         if sent.is_err() {
@@ -2520,7 +2596,7 @@ async fn bridge_socks_udp_freedom_flow(
     // Xray-core's noise writer goes after the header, before the payload.
     let noise_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = freedom.send_udp_noises(&remote_socket, target_addr) => result,
     };
     let Ok(noise_len) = noise_sent else {
@@ -2530,7 +2606,7 @@ async fn bridge_socks_udp_freedom_flow(
     let first_payload_len = first_payload.len();
     let first_sent = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = remote_socket.send_to(&first_payload, target_addr) => result,
     };
     if first_sent.is_err() {
@@ -2543,7 +2619,7 @@ async fn bridge_socks_udp_freedom_flow(
     loop {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -2605,13 +2681,13 @@ async fn bridge_socks_udp_vless_flow(
     first_payload: Bytes,
     pending_open_permit: OwnedSemaphorePermit,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     let open_timeout =
         effective_policy_for_level(&context.config, Some(outbound.user().level)).handshake;
     let opened = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         // Boxed so the open does not stay in the flow's task once it relays.
         result = crate::outbound::datagram::within_handshake(
             open_timeout,
@@ -2645,7 +2721,7 @@ async fn bridge_socks_udp_vless_flow(
     let first_len = first_payload.len();
     let first_write = tokio::select! {
         biased;
-        () = wait_for_connection_close(&mut connection_close) => return,
+        () = wait_for_connection_close(&connection_close) => return,
         result = write_socks_vless_udp_payload(
             &mut remote_writer,
             framing,
@@ -2671,7 +2747,7 @@ async fn bridge_socks_udp_vless_flow(
     loop {
         tokio::select! {
             biased;
-            () = wait_for_connection_close(&mut connection_close) => break,
+            () = wait_for_connection_close(&connection_close) => break,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -3091,16 +3167,13 @@ mod tests {
 
     /// The most the future of a connection's task may take: what the task
     /// holds for as long as the connection is open, whatever made it. It is
-    /// the relay: 1,600 bytes where a download is copied (1,608 in a debug
-    /// build) and 1,936 on Linux, where it is spliced. It was 9,152 while
-    /// the task ran the handshake too. With the task's header of 192 bytes,
-    /// 1,600 is the most that fits the allocation of 1,792 bytes macOS and
-    /// iOS make for it; past that the allocation is 2,048 bytes.
-    const CONNECTION_TASK_LIMIT: usize = if cfg!(target_os = "linux") {
-        2048
-    } else {
-        1664
-    };
+    /// the relay, 1,024 bytes on Linux, where a direction may be spliced, and
+    /// 952 where both are copied. It was 9,152 while the task ran the
+    /// handshake too, and twice as much as now while the relay's futures kept
+    /// their arguments beside the variables they moved them to. The runtime
+    /// adds 104 bytes and fills the task up to a multiple of 128: past this
+    /// limit it is larger by another 128.
+    const CONNECTION_TASK_LIMIT: usize = 1152 - 104;
 
     #[test]
     fn a_connection_task_is_no_larger_than_its_relay() {
@@ -3168,6 +3241,7 @@ mod tests {
     #[test]
     fn socks_udp_global_flow_budget_rejects_excess_flow() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3184,6 +3258,7 @@ mod tests {
     #[test]
     fn socks_udp_pending_open_budget_rejects_excess_open() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3420,6 +3495,7 @@ mod tests {
     #[tokio::test]
     async fn socks_udp_admission_at_association_cap_evicts_to_admit() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3450,6 +3526,7 @@ mod tests {
     #[tokio::test]
     async fn socks_udp_admission_evicts_association_oldest_when_global_budget_exhausted() {
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(2)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3477,6 +3554,7 @@ mod tests {
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3502,6 +3580,7 @@ mod tests {
         let logger = RuntimeLogger::new(RuntimeLogConfig::directory(&dir))
             .expect("logger should open files");
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(2)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
@@ -3569,6 +3648,7 @@ mod tests {
         );
         let key = (client_addr, target);
         let budgets = SocksUdpBudgets {
+            flows_per_association: SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
             global_flows: Arc::new(Semaphore::new(1)),
             pending_opens: Arc::new(Semaphore::new(1)),
             exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),

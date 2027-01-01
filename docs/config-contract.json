@@ -49,6 +49,42 @@
   "coreVersion": "0.12.0",
   "documentation": "docs/config-tooling.md",
   "examples": {
+    "anytls": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 1080,
+          "protocol": "socks",
+          "settings": {
+            "auth": "noauth",
+            "udp": true
+          },
+          "tag": "socks-in"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "anytls",
+          "settings": {
+            "address": "server.example",
+            "idleSessionCheckInterval": 30,
+            "idleSessionTimeout": 30,
+            "minIdleSession": 0,
+            "password": "synthetic-example-password",
+            "port": 443
+          },
+          "streamSettings": {
+            "network": "raw",
+            "security": "tls",
+            "tlsSettings": {
+              "fingerprint": "chrome",
+              "serverName": "server.example"
+            }
+          },
+          "tag": "proxy"
+        }
+      ]
+    },
     "dns-routing": {
       "dns": {
         "hosts": {
@@ -249,6 +285,46 @@
         "domainStrategy": "AsIs",
         "rules": []
       }
+    },
+    "tuic": {
+      "inbounds": [
+        {
+          "listen": "127.0.0.1",
+          "port": 1080,
+          "protocol": "socks",
+          "settings": {
+            "auth": "noauth",
+            "udp": true
+          },
+          "tag": "socks-in"
+        }
+      ],
+      "outbounds": [
+        {
+          "protocol": "tuic",
+          "settings": {
+            "address": "server.example",
+            "congestion": "bbr",
+            "heartbeat": 10,
+            "password": "synthetic-example-password",
+            "port": 443,
+            "udpRelayMode": "native",
+            "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+            "zeroRtt": false
+          },
+          "streamSettings": {
+            "network": "tuic",
+            "security": "tls",
+            "tlsSettings": {
+              "alpn": [
+                "h3"
+              ],
+              "serverName": "server.example"
+            }
+          },
+          "tag": "proxy"
+        }
+      ]
     },
     "vless-tls": {
       "inbounds": [
@@ -1363,7 +1439,7 @@
         "brutalDisableLossCompensation"
       ],
       "id": "QUIC_PARAMS",
-      "notes": "Hysteria and XHTTP H3. congestion brutal (Hysteria only: Brutal at the lower of brutalUp and the server's announced rate, else BBR), force-brutal, bbr and reno; bbrProfile conservative and aggressive run a port of Xray's BBR sender, standard runs Quinn's BBR. Hysteria announces brutalDown as its receive rate. Hysteria and XHTTP H3 shape the handshake like Xray's ChromeParrot (quic-go's Chrome Initial packets, transport parameters and uTLS's Chrome QUIC ClientHello) unless disableChromeParrot is true; MASQUE never does. disableStatelessReset only affects Xray servers; maxIncomingStreams has no effect on Hysteria. Carrier compilation checks additional bounds."
+      "notes": "Hysteria and XHTTP H3. congestion brutal (Hysteria only: Brutal at the lower of brutalUp and the server's announced rate, else BBR), force-brutal, bbr and reno; bbrProfile conservative and aggressive run a port of Xray's BBR sender, standard runs Quinn's BBR. Hysteria announces brutalDown as its receive rate. Hysteria and XHTTP H3 shape the handshake like Xray's ChromeParrot (quic-go's Chrome Initial packets, transport parameters and uTLS's Chrome QUIC ClientHello) unless disableChromeParrot is true; MASQUE never does. disableStatelessReset only affects Xray servers; maxIncomingStreams has no effect on Hysteria. TUIC reads the windows, the timeouts, disablePathMtuDiscovery and udpHop, and refuses the congestion and bandwidth fields. Carrier compilation checks additional bounds."
     },
     {
       "context": "streamSettings.tcpSettings; streamSettings.rawSettings",
@@ -1509,7 +1585,7 @@
         "tcpNoDelay"
       ],
       "id": "SOCKOPT",
-      "notes": "tcpNoDelay, which Xray-core v26.10.31 does not read, is accepted with a warning: every TCP socket has TCP_NODELAY. Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP and Hysteria resolve a domain server with it through the bootstrap resolver (not beside dialerProxy or proxySettings); other outbounds accept only AsIs."
+      "notes": "tcpNoDelay, which Xray-core v26.10.31 does not read, is accepted with a warning: every TCP socket has TCP_NODELAY. Read and applied as Xray-core v26.10.31 does, to every socket the outbound opens, on Linux and Android or on Apple platforms. Every outbound TCP socket keeps alive after 45 seconds idle and every 45 seconds, unless tcpKeepAliveIdle or tcpKeepAliveInterval sets another number of seconds or a negative value turns keepalive off; a positive value with a negative one fails each TCP dial. On Linux and Android: mark, interface, tcpFastOpen, tcpCongestion, tcpWindowClamp, tcpUserTimeout, tcpMaxSeg, customSockopt and tproxy, in that order; tcpMptcp asks for Multipath TCP and falls back to TCP. On Apple platforms: tcpFastOpen, which their kernels refuse on a client socket, the keepalive settings, interface and customSockopt. The first option that fails stops the rest and is only logged, except interface, whose failure fails the dial. penetrate gives an XHTTP downloadSettings these options instead of its own. acceptProxyProtocol, v6only and trustedXForwardedFor are inbound options, type-checked and ignored. addressPortStrategy takes Xray-core's names, ignoring case: before a domain server is dialed, the first usable SRV or TXT record of its name, looked up as Go's resolver does from /etc/resolv.conf, replaces its address, its port or both; freedom and chained outbounds refuse it, and WireGuard's endpoint does not read it, as in Xray-core. dialerProxy selects transport-layer chaining; conflicts with proxySettings and missing/self/ambiguous targets are rejected. A dedicated freedom fragment handler is inlined before TLS/REALITY. happyEyeballs bounds and activation rules are enforced by the parser. domainStrategy takes Xray-core's eleven names, ignoring case; freedom, WireGuard and MASQUE read it, and VLESS, VMess, Trojan, Shadowsocks, SOCKS, HTTP, Hysteria and TUIC resolve a domain server with it through the bootstrap resolver (not beside dialerProxy or proxySettings); other outbounds accept only AsIs."
     },
     {
       "context": "streamSettings.sockopt.customSockopt[]",
@@ -1609,7 +1685,7 @@
         "sockopt"
       ],
       "id": "STREAM",
-      "notes": "method takes priority over network. raw/tcp, ws/websocket, httpupgrade, http/h2, grpc, xhttp/splithttp, kcp/mkcp, hysteria, masque, xdrive; security none/tls/reality. address and port are XDRIVE's: where its storage connections go instead of the URL's host, the port only when nonzero; other transports refuse them. Carrier/security combinations and inactive block handling require the validator."
+      "notes": "method takes priority over network. raw/tcp, ws/websocket, httpupgrade, http/h2, grpc, xhttp/splithttp, kcp/mkcp, hysteria, tuic, masque, xdrive; security none/tls/reality. address and port are XDRIVE's: where its storage connections go instead of the URL's host, the port only when nonzero; other transports refuse them. Carrier/security combinations and inactive block handling require the validator."
     },
     {
       "context": "streamSettings.tlsSettings",
@@ -1631,7 +1707,7 @@
         "echConfigList"
       ],
       "id": "TLS",
-      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
+      "notes": "allowInsecure=true, which Xray-core removed, waives the certificate check (chain, name and dates; the handshake signature is still checked) of a VLESS, Trojan, VMess, Hysteria, TUIC, MASQUE or DNS outbound, and the parser warns naming the outbound and its server. It has no effect beside pinnedPeerCertSha256 or verifyPeerCertByName, which check the certificate instead, and it is refused on Shadowsocks, SOCKS and HTTP outbounds, in an XHTTP downloadSettings and in a realm mask's tlsConfig. The server name and ALPN a hello offers are the same with it or without it. minVersion, maxVersion, cipherSuites and curvePreferences are type-checked and ignored with a warning: a uTLS fingerprint's hello decides them, as in Xray-core. With fingerprint unsafe, where Xray-core applies them and rustls would not, a nonempty one is refused. useSystemCA and show are ignored with a warning. echConfigList is refused unless empty or null: there is no ECH, and connecting without it would send serverName in the clear, where Xray-core fails the connection. disableSystemRoot true is ignored with a warning beside pinnedPeerCertSha256 and refused without it. fromMitm is unsupported. Fingerprints, certificate pins and name constraints use parser validation. enableSessionResumption is a boolean with no effect on a uTLS-shaped handshake, which never resumes here or in Xray-core; with fingerprint unsafe, and on QUIC, rustls resumes sessions whatever its value."
     },
     {
       "context": "$.outbounds[].settings (wireguard)",
@@ -1643,10 +1719,43 @@
         "reserved",
         "domainStrategy",
         "noKernelTun",
-        "remoteDNS"
+        "remoteDNS",
+        "amnezia"
       ],
       "id": "WIREGUARD",
-      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. Chaining is unsupported."
+      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. amnezia makes the peers AmneziaWG servers (see its own entry); it is not Xray-core's. Chaining is unsupported."
+    },
+    {
+      "context": "$.outbounds[].settings.amnezia (wireguard)",
+      "fields": [
+        "jc",
+        "jmin",
+        "jmax",
+        "s1",
+        "s2",
+        "s3",
+        "s4",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5",
+        "headerProtectionKey",
+        "contentPaddingAddition",
+        "randomTrailers",
+        "disableCookies",
+        "rekeyAfterTime",
+        "rekeyTimeout",
+        "rejectAfterTime",
+        "keepaliveTimeout",
+        "maxHandshakeAttempts"
+      ],
+      "id": "WIREGUARD_AMNEZIA",
+      "notes": "AmneziaWG's client side, one set for every peer; not in Xray-core. Every field may be absent or null, and an object that changes nothing on the wire is plain WireGuard. jc, jmin, jmax and s1..s4 are numbers or decimal strings: jc junk packets, at most 128, of random bytes and a length from jmin up to and not including jmax (jmin when they are equal; at most 65507, jmin not above jmax), go ahead of every handshake initiation; s1..s4, at most 2048 each, are random bytes before an initiation, a response, a cookie reply and a transport message. h1..h4 are the message types of those four: a number, a decimal string, or from-to as a string, sent at random within and accepted anywhere in it; absent means 1..4, and no two may overlap. i1..i5 are signature packets sent in order before the junk, in AmneziaWG's notation: <b 0xHEX>, <c> (8-byte count of packets sent ahead), <t> (4-byte Unix time), <r N>, <rc N> (letters), <rd N> (digits), <dz N> (N zero bytes), <d> and <ds> (nothing); text outside tags is not read, and a packet is at most 65507 bytes. AmneziaWG 3: headerProtectionKey is 32 bytes in base64 (empty or all zeros is none) and needs s1..s4 of 12 or more; randomTrailers and disableCookies are booleans; contentPaddingAddition (bytes), rekeyAfterTime, rekeyTimeout, rejectAfterTime, keepaliveTimeout (seconds) and maxHandshakeAttempts are a number, a decimal string or from-to as a string, at most 65535, from 1 but for the padding, and empty, 0 or (off) leaves WireGuard's own. With a nonzero reserved, s1..s4, h1..h4, headerProtectionKey and randomTrailers are refused."
     },
     {
       "context": "$.outbounds[].settings.peers[] (wireguard)",
@@ -1658,7 +1767,7 @@
         "allowedIPs"
       ],
       "id": "WIREGUARD_PEER",
-      "notes": "A nonzero IP/domain endpoint is required. Nonempty allowedIPs; at most 256 prefixes across all peers. Default allows both families. Longest prefix wins; identical normalized prefixes belong to the last configured peer. PSK accepts key encodings; absent, empty or all-zero means unset. Inbound user settings are unsupported."
+      "notes": "A nonzero IP/domain endpoint is required. keepAlive is a number of seconds, or from-to as a string (from 1), an interval drawn anew for each keepalive as AmneziaWG 3 does. Nonempty allowedIPs; at most 256 prefixes across all peers. Default allows both families. Longest prefix wins; identical normalized prefixes belong to the last configured peer. PSK accepts key encodings; absent, empty or all-zero means unset. Inbound user settings are unsupported."
     },
     {
       "context": "$.outbounds[].settings (masque)",
@@ -1668,7 +1777,7 @@
         "remoteDNS"
       ],
       "id": "MASQUE",
-      "notes": "A nonempty address and a nonzero port, as Xray-core requires. remoteDNS takes up to 8 IP addresses, scoped IPv6 ones refused; absent, null or empty means Cloudflare's 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111 and 2606:4700:4700::1001. Destination domains resolve through the tunnel with the servers of the families the tunnel has an address of, IPv6 first when it has one. Requires network masque, security tls and no chaining or Mux; every TCP and UDP flow rides a CONNECT-IP tunnel through a userspace TCP/IP stack of MTU 1280: per tunnel 512 UDP flows and the runtime profile's TCP flows (32 LowMemory, 64 Mobile, 128 Desktop), a TCP flow past them waiting up to three seconds for a place."
+      "notes": "A nonempty address and a nonzero port, as Xray-core requires. remoteDNS takes up to 8 IP addresses, scoped IPv6 ones refused; absent, null or empty means Cloudflare's 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111 and 2606:4700:4700::1001. Destination domains resolve through the tunnel with the servers of the families the tunnel has an address of, IPv6 first when it has one. Requires network masque, security tls and no chaining or Mux; every TCP and UDP flow rides a CONNECT-IP tunnel through a userspace TCP/IP stack of MTU 1280: its flows share the runtime profile's memory (9 MiB on a phone, 64 MiB on a computer), and there may be 1024 (LowMemory), 2048 (Mobile) or 16384 (Desktop) of each kind, a TCP flow past them waiting up to three seconds for a place."
     },
     {
       "context": "streamSettings.masqueSettings",
@@ -1693,6 +1802,21 @@
       ],
       "id": "MASQUE_WARP",
       "notes": "Cloudflare WARP, as Xray-core v26.10.31 reads it; no user or pass beside it. privateKey is the device's ECDSA P-256 key, PKCS #8 or SEC 1, in PEM or standard base64; publicKey is the endpoint's SubjectPublicKeyInfo in the same forms, any key Go's x509.ParsePKIXPublicKey takes; address takes prefixes or addresses, at most one per family, read and written as Go's netip does. host defaults to cloudflareaccess.com and path to /."
+    },
+    {
+      "context": "$.outbounds[].settings (tuic)",
+      "fields": [
+        "address",
+        "port",
+        "uuid",
+        "password",
+        "congestion",
+        "udpRelayMode",
+        "zeroRtt",
+        "heartbeat"
+      ],
+      "id": "TUIC",
+      "notes": "TUIC version 5, one server: a nonempty address, a nonzero port, a UUID and a password. congestion is bbr (the default), cubic or newreno; udpRelayMode native (QUIC datagrams, the default) or quic (a stream per packet); zeroRtt false by default; heartbeat 3 to 60 seconds, 10 by default, sent while a flow is open. Requires network tuic and security tls; tlsSettings.alpn absent or empty offers h3. No chaining, Mux or version 4."
     },
     {
       "context": "$.outbounds[].settings (hysteria)",
@@ -1821,6 +1945,19 @@
       ],
       "id": "VMESS_USER",
       "notes": "UUID; security and alterId as in the simplified form; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
+    },
+    {
+      "context": "$.outbounds[].settings (anytls)",
+      "fields": [
+        "address",
+        "port",
+        "password",
+        "idleSessionCheckInterval",
+        "idleSessionTimeout",
+        "minIdleSession"
+      ],
+      "id": "ANYTLS",
+      "notes": "One AnyTLS server, protocol version 2. Password 1..4096 UTF-8 bytes. The idle fields are seconds, seconds and a count of sessions, 30, 30 and 0 when absent; a zero time means 30 seconds; times are at most 86400 and minIdleSession at most 32. streamSettings security must be tls or reality and network raw, tcp or absent, without a header. Mux is refused: sessions are reused instead."
     },
     {
       "context": "$.outbounds[].settings (trojan)",

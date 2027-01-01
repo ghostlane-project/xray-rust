@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use ghostlane_aead::Library;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -16,7 +17,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use xray_routing::{Target, TargetAddr};
 
 use crate::{
-    connect_tcp_happy_eyeballs, connect_tcp_stream,
+    connect_tcp_happy_eyeballs, connect_tcp_stream, server_socket,
     utls_profiles::UtlsClientHelloProfile,
     utls_shaping::profile_offers_tls13,
     utls_tls::{unshaped_alpn_protocols, TlsAlpnPolicy},
@@ -212,7 +213,7 @@ impl TlsConnector {
 
         let mut client_config = match &*self.source {
             ConfigSource::Cached(_) => client_config_with_provider(
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(with_fastest_suites(crypto::ring::default_provider())),
                 config.allow_insecure,
                 &config.pinned_peer_cert_sha256,
                 &config.verify_peer_cert_by_name,
@@ -226,6 +227,29 @@ impl TlsConnector {
         let client_config = Arc::new(client_config);
         configs.insert(key, Arc::clone(&client_config));
         Ok(client_config)
+    }
+
+    /// A TUIC dial's configuration: the unshaped QUIC one with the whole
+    /// ALPN list of `config`, and early data when asked. Without a list it
+    /// offers `h3`, or nothing to a server that names none (`unnamed`).
+    /// Its session tickets are those of the cached configuration it is cut
+    /// from, so they outlive the connection.
+    pub(crate) fn tuic_client_config_for(
+        &self,
+        config: &TlsClientConfig,
+        unnamed: bool,
+        early_data: bool,
+    ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+        let mut tls = (*self.quic_client_config_for(config, b"h3")?).clone();
+        if unnamed || !config.alpn.is_empty() {
+            tls.alpn_protocols = config
+                .alpn
+                .iter()
+                .map(|alpn| alpn.clone().into_bytes())
+                .collect();
+        }
+        tls.enable_early_data = early_data;
+        Ok(Arc::new(tls))
     }
 
     /// The QUIC TLS configuration of a Hysteria or HTTP/3 dial: Xray's
@@ -471,7 +495,7 @@ impl TlsConnector {
 
         let stream = connect_tcp_stream(addr, self.socket_protector.as_deref()).await?;
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,
@@ -488,7 +512,7 @@ impl TlsConnector {
         let server_name = tls_server_name(config)?;
         let stream = connect_tcp_stream(addr, self.socket_protector.as_deref()).await?;
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,
@@ -514,7 +538,7 @@ impl TlsConnector {
         .await?;
 
         self.connect_stream_with_server_name(
-            Box::new(stream),
+            Box::new(server_socket(stream)),
             config,
             server_name,
             TlsAlpnPolicy::Raw,
@@ -1065,14 +1089,15 @@ fn reject_unnegotiable_fingerprint(
 /// Builds the client config for a handshake that sends rustls' own
 /// ClientHello, on the *ring* provider plain TLS has always used. Keeping this
 /// branch on *ring* is what makes "no shaping" reproduce the pre-shaping
-/// ClientHello exactly.
+/// ClientHello exactly. Where aws-lc-rs has the faster AES, the same suites
+/// come from there.
 fn unshaped_client_config(
     allow_insecure: bool,
     pinned_peer_cert_sha256: &[[u8; 32]],
     verify_peer_cert_by_name: &[String],
 ) -> Result<rustls::ClientConfig, TransportError> {
     client_config_with_provider(
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(with_fastest_suites(crypto::ring::default_provider())),
         allow_insecure,
         pinned_peer_cert_sha256,
         verify_peer_cert_by_name,
@@ -1207,7 +1232,30 @@ fn shaping_crypto_provider() -> crypto::CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP256R1,
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
-    without_ml_dsa(provider)
+    with_fastest_suites(without_ml_dsa(provider))
+}
+
+/// `provider` with the cipher suites of the library whose AES-GCM is the
+/// faster one on this processor. They stay the same suites in the same order,
+/// which is what a ClientHello shows of them.
+pub(crate) fn with_fastest_suites(provider: crypto::CryptoProvider) -> crypto::CryptoProvider {
+    with_suites_of(Library::fastest(), provider)
+}
+
+fn with_suites_of(
+    library: Library,
+    mut provider: crypto::CryptoProvider,
+) -> crypto::CryptoProvider {
+    let theirs = match library {
+        Library::AwsLc => crypto::aws_lc_rs::ALL_CIPHER_SUITES,
+        Library::Ring => crypto::ring::ALL_CIPHER_SUITES,
+    };
+    for suite in &mut provider.cipher_suites {
+        if let Some(same) = theirs.iter().find(|same| same.suite() == suite.suite()) {
+            *suite = *same;
+        }
+    }
+    provider
 }
 
 /// Takes the ML-DSA signature schemes and algorithms out of what a provider
@@ -1351,6 +1399,120 @@ mod ml_dsa_tests {
                     .starts_with(&[6, 9, 96, 134, 72, 1, 101, 3, 4, 3])));
         }
     }
+    /// The suite as one library made it.
+    fn made(suite: &rustls::SupportedCipherSuite) -> *const () {
+        match suite {
+            rustls::SupportedCipherSuite::Tls12(suite) => std::ptr::from_ref(*suite).cast(),
+            rustls::SupportedCipherSuite::Tls13(suite) => std::ptr::from_ref(*suite).cast(),
+        }
+    }
+
+    #[test]
+    fn a_provider_keeps_its_suites_whichever_library_they_come_from() {
+        for provider in [crypto::ring::default_provider(), shaping_crypto_provider()] {
+            for (library, theirs) in [
+                (Library::AwsLc, crypto::aws_lc_rs::ALL_CIPHER_SUITES),
+                (Library::Ring, crypto::ring::ALL_CIPHER_SUITES),
+            ] {
+                let chosen = with_suites_of(library, provider.clone());
+                assert_eq!(chosen.cipher_suites, provider.cipher_suites, "{library:?}");
+                for suite in &chosen.cipher_suites {
+                    assert!(
+                        theirs.iter().any(|one| made(one) == made(suite)),
+                        "{suite:?}"
+                    );
+                }
+                for suite in chosen.cipher_suites {
+                    let only = |provider: &crypto::CryptoProvider| crypto::CryptoProvider {
+                        cipher_suites: provider
+                            .cipher_suites
+                            .iter()
+                            .filter(|one| one.suite() == suite.suite())
+                            .copied()
+                            .collect(),
+                        ..provider.clone()
+                    };
+                    let mut client = only(&provider);
+                    client.cipher_suites = vec![suite];
+                    for server in [Library::AwsLc, Library::Ring] {
+                        exchange(
+                            client.clone(),
+                            only(&with_suites_of(server, provider.clone())),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A handshake, and three records each way.
+    fn exchange(client: crypto::CryptoProvider, server: crypto::CryptoProvider) {
+        use std::io::{Read as _, Write as _};
+
+        let suite = client.cipher_suites[0];
+        let by_rsa = |suite: &rustls::SupportedCipherSuite| {
+            matches!(suite, rustls::SupportedCipherSuite::Tls12(suite)
+                if !suite.sign.contains(&SignatureScheme::ECDSA_NISTP256_SHA256))
+        };
+        if by_rsa(&suite) {
+            return; // The certificate below is not an RSA one.
+        }
+        let made = rcgen::generate_simple_self_signed(vec!["server.test".to_owned()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(made.cert.der().clone()).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let client = rustls_client_config(Arc::new(client), roots, rustls::DEFAULT_VERSIONS);
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(server))
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.into())
+            .unwrap();
+        let name = ServerName::try_from("server.test").unwrap();
+        let mut ends: [rustls::Connection; 2] = [
+            ClientConnection::new(Arc::new(client.unwrap()), name)
+                .unwrap()
+                .into(),
+            rustls::ServerConnection::new(Arc::new(server))
+                .unwrap()
+                .into(),
+        ];
+
+        /// What `to` reads of all that `from` has to send.
+        fn deliver(from: &mut rustls::Connection, to: &mut rustls::Connection) -> Vec<u8> {
+            let (mut wire, mut read) = (Vec::new(), Vec::new());
+            while from.wants_write() {
+                from.write_tls(&mut wire).unwrap();
+            }
+            let mut wire = wire.as_slice();
+            while !wire.is_empty() {
+                to.read_tls(&mut wire).unwrap();
+                let state = to.process_new_packets().unwrap();
+                let at = read.len();
+                read.resize(at + state.plaintext_bytes_to_read(), 0);
+                to.reader().read_exact(&mut read[at..]).unwrap();
+            }
+            read
+        }
+
+        while ends.iter().any(|end| end.is_handshaking()) {
+            let [client, server] = &mut ends;
+            deliver(client, server);
+            deliver(server, client);
+        }
+        let bytes: Vec<u8> = (0..40_000).map(|at| (at % 251) as u8).collect();
+        for _ in 0..2 {
+            let [from, to] = &mut ends;
+            assert_eq!(
+                from.negotiated_cipher_suite().map(|used| used.suite()),
+                Some(suite.suite())
+            );
+            from.writer().write_all(&bytes).unwrap();
+            assert!(deliver(from, to) == bytes, "{suite:?}");
+            ends.swap(0, 1);
+        }
+    }
+
     #[test]
     fn the_filter_is_made_per_provider() {
         let schemes = |provider: &crypto::CryptoProvider| {

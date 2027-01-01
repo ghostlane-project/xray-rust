@@ -8,10 +8,8 @@ mod udp;
 pub use stream::ClientStream;
 pub use udp::UdpSession;
 
-use aws_lc_rs::{
-    aead::{AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305},
-    hkdf::{KeyType, Salt, HKDF_SHA1_FOR_LEGACY_USE_ONLY},
-};
+use crate::aead::Algorithm;
+use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA1_FOR_LEGACY_USE_ONLY};
 use md5::{Digest, Md5};
 use std::{fmt, io};
 use zeroize::{Zeroize, Zeroizing};
@@ -161,10 +159,10 @@ impl Records {
         let key = subkey(method, salt);
         let key = &key[..method.cipher.key_len()];
         let engine = match method.cipher {
-            Cipher::Aes128Gcm => Engine::Ietf(crate::aead::Key::new(&AES_128_GCM, key)),
-            Cipher::Aes256Gcm => Engine::Ietf(crate::aead::Key::new(&AES_256_GCM, key)),
+            Cipher::Aes128Gcm => Engine::Ietf(crate::aead::Key::new(Algorithm::Aes128Gcm, key)),
+            Cipher::Aes256Gcm => Engine::Ietf(crate::aead::Key::new(Algorithm::Aes256Gcm, key)),
             Cipher::ChaCha20Poly1305 => {
-                Engine::Ietf(crate::aead::Key::new(&CHACHA20_POLY1305, key))
+                Engine::Ietf(crate::aead::Key::new(Algorithm::ChaCha20Poly1305, key))
             }
             Cipher::XChaCha20Poly1305 => Engine::X(crate::aead::XChaChaKey::new(key)),
         };

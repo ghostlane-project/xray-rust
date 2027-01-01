@@ -52,6 +52,31 @@ struct Encoder<B> {
 
     /// Min buffer required to attempt to write a frame
     min_buffer_capacity: usize,
+
+    /// xray-rust: DATA frames gathered into one write, or upstream's one a
+    /// write.
+    gather: Option<Gather>,
+}
+
+/// xray-rust: how many DATA frames go out in one write.
+///
+/// It starts at one and doubles with every full write the carrier takes at
+/// once. A carrier that makes a write wait has a queue of its own already, and
+/// what is gathered behind it would only be further ahead of the next stream's
+/// frame: that halves it. So do [`SMALL_WRITES`] in a row, for the buffer's
+/// sake.
+#[derive(Debug)]
+struct Gather {
+    /// The most full frames a write may take.
+    most: usize,
+    /// How many the next one may take.
+    now: usize,
+    /// The write under way took in all it might.
+    full: bool,
+    /// The carrier made the write under way wait.
+    waited: bool,
+    /// The writes of a frame or less since the last larger one.
+    small: u8,
 }
 
 #[derive(Debug)]
@@ -76,6 +101,17 @@ const CHAIN_THRESHOLD: usize = 256;
 /// fragmented data being sent, and hereby improve the throughput.
 const CHAIN_THRESHOLD_WITHOUT_VECTORED_IO: usize = 1024;
 
+/// xray-rust: a DATA frame of the default maximum size, with its head.
+const FULL_FRAME: usize = frame::HEADER_LEN + frame::DEFAULT_MAX_FRAME_SIZE as usize;
+
+/// xray-rust: room beside the gathered DATA frames for the others that go out
+/// with them: a request's head, window updates, pings.
+const OTHER_FRAMES: usize = 4 * 1_024;
+
+/// xray-rust: after this many writes of a frame or less, the next ones may
+/// gather half of what they might.
+const SMALL_WRITES: u8 = 4;
+
 // TODO: Make generic
 impl<T, B> FramedWrite<T, B>
 where
@@ -99,6 +135,7 @@ where
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
                 chain_threshold,
                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
+                gather: None,
             },
         }
     }
@@ -109,6 +146,9 @@ where
     /// to be flushed to `T`.
     pub fn poll_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         if !self.encoder.has_capacity() {
+            if let Some(gather) = &mut self.encoder.gather {
+                gather.full = true;
+            }
             // Try flushing
             ready!(self.flush(cx))?;
 
@@ -136,6 +176,22 @@ where
 
     /// Flush buffered data to the wire
     pub fn flush(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        let due = self.encoder.buf.get_ref().len();
+        let flushed = self.flush_buffered(cx);
+        match flushed {
+            Poll::Pending => {
+                if let Some(gather) = &mut self.encoder.gather {
+                    gather.waited = true;
+                }
+            }
+            Poll::Ready(Ok(())) => self.encoder.gathered(due),
+            // What was not written is still in the buffer.
+            Poll::Ready(Err(_)) => {}
+        }
+        flushed
+    }
+
+    fn flush_buffered(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         let span = tracing::trace_span!("FramedWrite::flush");
         let _e = span.enter();
 
@@ -237,7 +293,11 @@ where
                     return Err(PayloadTooBig);
                 }
 
-                if len >= self.chain_threshold {
+                // xray-rust: a frame of no more than the default size is
+                // gathered whole.
+                let gathered = self.gather.is_some() && len + frame::HEADER_LEN <= FULL_FRAME;
+
+                if len >= self.chain_threshold && !gathered {
                     let head = v.head();
 
                     // Encode the frame head to the buffer
@@ -307,9 +367,13 @@ where
     }
 
     fn has_capacity(&self) -> bool {
+        let buf = self.buf.get_ref();
         self.next.is_none()
-            && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
-                >= self.min_buffer_capacity)
+            && buf.capacity() - buf.len() >= self.min_buffer_capacity
+            && match &self.gather {
+                Some(gather) => buf.len() < gather.now * frame::DEFAULT_MAX_FRAME_SIZE as usize,
+                None => true,
+            }
     }
 
     fn is_empty(&self) -> bool {
@@ -323,6 +387,36 @@ where
 impl<B> Encoder<B> {
     fn max_frame_size(&self) -> usize {
         self.max_frame_size as usize
+    }
+
+    /// xray-rust: settles what the next write may take, from how the last one
+    /// went: `due` bytes were buffered for it.
+    fn gathered(&mut self, due: usize) {
+        let Some(gather) = &mut self.gather else {
+            return;
+        };
+        match due {
+            0 => {}
+            1..=FULL_FRAME => gather.small += 1,
+            _ => gather.small = 0,
+        }
+        let was = gather.now;
+        if gather.waited || gather.small >= SMALL_WRITES {
+            gather.now = (was / 2).max(1);
+            gather.small = 0;
+        } else if gather.full {
+            gather.now = (was * 2).min(gather.most);
+        }
+        gather.waited = false;
+        gather.full = false;
+
+        // The buffer is empty here, so it is replaced and not grown.
+        let room = gather.now * FULL_FRAME + OTHER_FRAMES;
+        let kept = self.buf.get_ref().capacity();
+        if kept < room || (gather.now == 1 && was > 1) {
+            debug_assert!(self.buf.get_ref().is_empty());
+            self.buf = Cursor::new(BytesMut::with_capacity(room));
+        }
     }
 }
 
@@ -341,6 +435,25 @@ impl<T, B> FramedWrite<T, B> {
     /// Set the peer's header table size.
     pub fn set_header_table_size(&mut self, val: usize) {
         self.encoder.hpack.update_max_size(val);
+    }
+
+    /// xray-rust: lets one write take up to `most` DATA frames of the default
+    /// maximum size, with whatever other frames are due.
+    ///
+    /// Before the first frame: it replaces the buffer.
+    pub fn gather_data_frames(&mut self, most: usize) {
+        if most <= 1 {
+            return;
+        }
+        self.encoder.gather = Some(Gather {
+            most,
+            now: 1,
+            full: false,
+            waited: false,
+            small: 0,
+        });
+        self.encoder.min_buffer_capacity = FULL_FRAME;
+        self.encoder.gathered(0);
     }
 
     /// xray-rust: caps the HPACK encoder's dynamic table at `val` bytes.
@@ -394,5 +507,206 @@ mod unstable {
         pub fn get_ref(&self) -> &T {
             &self.inner
         }
+    }
+}
+
+// xray-rust: DATA frames gathered into one write.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{Data, StreamId, WindowUpdate};
+    use bytes::Bytes;
+    use std::io::IoSlice;
+    use std::task::Waker;
+
+    const FRAME: usize = frame::DEFAULT_MAX_FRAME_SIZE as usize;
+
+    /// Takes every write whole and keeps it, or makes it wait, or is gone.
+    #[derive(Debug, Default)]
+    struct Carrier {
+        writes: Vec<Vec<u8>>,
+        waits: bool,
+        gone: bool,
+    }
+
+    impl AsyncWrite for Carrier {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[IoSlice::new(input)])
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            inputs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            if self.gone {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if self.waits {
+                return Poll::Pending;
+            }
+            let taken: Vec<u8> = inputs.iter().flat_map(|input| input.to_vec()).collect();
+            let len = taken.len();
+            self.writes.push(taken);
+            Poll::Ready(Ok(len))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn writer(gathers: usize) -> FramedWrite<Carrier, Bytes> {
+        let mut writer = FramedWrite::new(Carrier::default());
+        writer.gather_data_frames(gathers);
+        writer
+    }
+
+    /// Sends `frames` as a connection does: as many as there is room for, then
+    /// a flush, and one more flush at the end.
+    fn send(writer: &mut FramedWrite<Carrier, Bytes>, frames: Vec<Frame<Bytes>>) {
+        let cx = &mut Context::from_waker(Waker::noop());
+        for frame in frames {
+            assert!(writer.poll_ready(cx).is_ready());
+            writer.buffer(frame).unwrap();
+            writer.take_last_data_frame();
+        }
+        assert!(writer.flush(cx).is_ready());
+    }
+
+    fn data(len: usize, count: usize) -> Vec<Frame<Bytes>> {
+        (0..count)
+            .map(|n| Data::new(StreamId::from(1), Bytes::from(vec![n as u8; len])).into())
+            .collect()
+    }
+
+    /// The full frames each write took.
+    fn frames_a_write(writer: &FramedWrite<Carrier, Bytes>) -> Vec<usize> {
+        let writes = &writer.inner.writes;
+        writes.iter().map(|w| w.len() / FULL_FRAME).collect()
+    }
+
+    #[test]
+    fn a_data_frame_is_a_write_of_its_own_unless_told_otherwise() {
+        let mut writer = writer(1);
+        send(&mut writer, data(FRAME, 5));
+        assert_eq!(frames_a_write(&writer), [1; 5]);
+        assert_eq!(writer.encoder.buf.get_ref().capacity(), DEFAULT_BUFFER_CAPACITY);
+    }
+
+    #[test]
+    fn the_frames_a_write_takes_double_while_the_carrier_takes_them_at_once() {
+        let mut whole = writer(8);
+        send(&mut whole, data(FRAME, 40));
+        assert_eq!(frames_a_write(&whole), [1, 2, 4, 8, 8, 8, 8, 1]);
+        // Frames that are a TLS record each with their heads.
+        let mut records = writer(8);
+        send(&mut records, data(FRAME - frame::HEADER_LEN, 31));
+        let lens: Vec<_> = records.inner.writes.iter().map(Vec::len).collect();
+        assert_eq!(lens, [1, 2, 4, 8, 8, 8].map(|frames| frames * FRAME));
+    }
+
+    #[test]
+    fn what_is_gathered_is_what_goes_out_frame_by_frame() {
+        let frames = || {
+            let mut frames = data(FRAME, 9);
+            frames.insert(4, WindowUpdate::new(StreamId::from(0), 77).into());
+            frames.extend(data(100, 3));
+            frames
+        };
+        let (mut one, mut gathered) = (writer(1), writer(8));
+        send(&mut one, frames());
+        send(&mut gathered, frames());
+        assert!(gathered.inner.writes.len() < one.inner.writes.len());
+        assert!(gathered.inner.writes.concat() == one.inner.writes.concat());
+    }
+
+    #[test]
+    fn a_small_frame_goes_with_the_data_behind_it() {
+        let mut writer = writer(8);
+        let mut frames = vec![WindowUpdate::new(StreamId::from(0), 77).into()];
+        frames.extend(data(FRAME, 1));
+        send(&mut writer, frames);
+        assert_eq!(writer.inner.writes.len(), 1);
+    }
+
+    #[test]
+    fn a_carrier_that_makes_writes_wait_gets_a_frame_a_write_and_the_buffer_back() {
+        let mut writer = writer(8);
+        send(&mut writer, data(FRAME, 15));
+        assert!(writer.encoder.buf.get_ref().capacity() >= 8 * FULL_FRAME);
+
+        let cx = &mut Context::from_waker(Waker::noop());
+        for left in [4, 2, 1, 1] {
+            writer.buffer(data(FRAME, 1).remove(0)).unwrap();
+            writer.take_last_data_frame();
+            writer.inner.waits = true;
+            assert!(writer.flush(cx).is_pending());
+            assert!(writer.flush(cx).is_pending());
+            writer.inner.waits = false;
+            assert!(writer.flush(cx).is_ready());
+            assert_eq!(writer.encoder.gather.as_ref().unwrap().now, left);
+        }
+        assert_eq!(
+            writer.encoder.buf.get_ref().capacity(),
+            FULL_FRAME + OTHER_FRAMES
+        );
+    }
+
+    #[test]
+    fn a_carrier_that_is_gone_is_an_error_and_what_it_did_not_take_stays() {
+        let mut writer = writer(8);
+        let cx = &mut Context::from_waker(Waker::noop());
+        writer.buffer(data(FRAME, 1).remove(0)).unwrap();
+        writer.inner.gone = true;
+        for _ in 0..2 {
+            let Poll::Ready(Err(error)) = writer.poll_ready(cx) else {
+                panic!("the carrier is gone");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(writer.encoder.buf.get_ref().len(), FULL_FRAME);
+        }
+    }
+
+    #[test]
+    fn small_writes_in_a_row_give_the_buffer_back_and_one_between_large_ones_does_not() {
+        let mut writer = writer(8);
+        send(&mut writer, data(FRAME, 15));
+        for _ in 0..8 {
+            send(&mut writer, data(FRAME, 8));
+            send(&mut writer, data(10, 1));
+        }
+        assert_eq!(writer.encoder.gather.as_ref().unwrap().now, 8);
+
+        for _ in 0..3 * SMALL_WRITES {
+            send(&mut writer, data(10, 1));
+        }
+        assert_eq!(writer.encoder.gather.as_ref().unwrap().now, 1);
+        assert_eq!(
+            writer.encoder.buf.get_ref().capacity(),
+            FULL_FRAME + OTHER_FRAMES
+        );
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_default_is_not_copied() {
+        let mut writer = writer(8);
+        writer.set_max_frame_size(1 << 20);
+        send(&mut writer, data(1 << 20, 2));
+        let lens: Vec<_> = writer.inner.writes.iter().map(Vec::len).collect();
+        assert_eq!(lens, [frame::HEADER_LEN + (1 << 20); 2]);
+        assert!(writer.encoder.buf.get_ref().capacity() < FRAME * 3);
     }
 }

@@ -176,7 +176,7 @@ pub(crate) async fn connect_with(
     );
     let session = Session::connect(SessionConfig {
         join: join_config(f),
-        host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         relay_only: false,
         require_targeted_peer: targeted,
         on_data: Arc::new(move |b| {
@@ -319,7 +319,7 @@ pub(crate) async fn connect_plain(f: &Fake, times: RejoinTimes) -> Session {
     join.ws_url = Some(format!("ws://{}/xmpp-websocket", f.addr));
     Session::connect(SessionConfig {
         join,
-        host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         relay_only: false,
         require_targeted_peer: false,
         on_data: Arc::new(|_| {}),
@@ -742,7 +742,7 @@ mod tests {
         .await;
         let e = Session::connect(SessionConfig {
             join: join_config(&f),
-            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             relay_only: false,
             require_targeted_peer: false,
             on_data: Arc::new(|_| {}),

@@ -24,6 +24,25 @@ use crate::{SocketHandle, SocketProtector};
 /// Go's `Dialer.KeepAliveConfig` defaults in Xray-core's system dialer.
 pub const DEFAULT_TCP_KEEPALIVE_SECS: i32 = 45;
 
+/// As much of `most` bytes as fills the segments that `socket` sends, or
+/// `most` where the system does not say how long those are. What is behind the
+/// last full one leaves in a packet of its own after every write, and the
+/// server acknowledges that too: three packets for 128 KiB and not two, as the
+/// system hands them over 64 KiB at a time.
+pub(crate) fn whole_segments(socket: &tokio::net::TcpStream, most: usize) -> usize {
+    #[cfg(unix)]
+    let segment = socket2::SockRef::from(socket).tcp_mss();
+    #[cfg(not(unix))]
+    let segment = {
+        let _ = socket;
+        io::Result::Ok(0)
+    };
+    match most.checked_rem(segment.map_or(0, |segment: u32| segment as usize)) {
+        Some(rest) if rest < most => most - rest,
+        _ => most,
+    }
+}
+
 /// The socket-level part of one outbound's `sockopt`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SocketOptions {
@@ -551,6 +570,48 @@ pub(crate) mod sys {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// The shortest round trip of late to the other side of a connected TCP
+    /// socket, by the kernel's own count.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn shortest_round_trip(fd: RawFd) -> io::Result<std::time::Duration> {
+        // `tcpi_min_rtt`.
+        let micros = tcp_info_at::<152>(fd)?;
+        Ok(std::time::Duration::from_micros(micros.into()))
+    }
+
+    /// How many segments with data a connected TCP socket has sent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn data_segments_sent(fd: RawFd) -> io::Result<u32> {
+        // `tcpi_data_segs_out`.
+        tcp_info_at::<160>(fd)
+    }
+
+    /// The number that ends at byte `END` of the kernel's `struct tcp_info`,
+    /// which grows at its end alone. The libc crate's ends before these.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn tcp_info_at<const END: usize>(fd: RawFd) -> io::Result<u32> {
+        let mut info = [0u8; END];
+        let mut length = info.len() as socklen_t;
+        // SAFETY: `fd` is a live socket, and `info` and `length` are local and
+        // describe writable bytes.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                info.as_mut_ptr().cast::<c_void>(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Kernels before 4.6 tell less.
+        let last = info.last_chunk().filter(|_| length as usize == info.len());
+        last.map(|number| u32::from_ne_bytes(*number))
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 
     /// Whether `fd` is a TCP socket or a datagram one, and of which family.
@@ -1252,6 +1313,26 @@ mod socket_tests {
             assert_eq!(get(&tcp, libc::IPPROTO_TCP, TCP_USER_TIMEOUT), 0);
             assert_eq!(reports.taken().len(), 1);
         }
+    }
+
+    // macOS has no such size for a socket that is not connected.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_whole_write_fills_segments() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // What a way of 1500 bytes leaves, and not loopback's 64 KiB.
+        socket2::SockRef::from(&listener).set_tcp_mss(1460).unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let client = client.await.unwrap();
+        let segment = socket2::SockRef::from(&client).tcp_mss().unwrap() as usize;
+        assert!((1400..=1460).contains(&segment), "{segment}");
+
+        for most in [128 * 1024, 32 * 1024, 16 * 1024 + 22, segment] {
+            let whole = whole_segments(&client, most);
+            assert_eq!(whole % segment, 0, "of {most}");
+            assert!(whole <= most && whole + segment > most, "of {most}");
+        }
+        assert_eq!(whole_segments(&client, segment - 1), segment - 1);
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

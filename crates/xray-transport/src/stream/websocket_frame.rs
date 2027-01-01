@@ -1,20 +1,24 @@
-//! RFC 6455 client framing, sized to match gorilla/websocket.
+//! RFC 6455 client framing: a write is one message in one frame.
 //!
-//! Xray writes through gorilla with `WriteBufferSize: 4*1024`, so a message
-//! larger than 4096 payload bytes is split into continuation frames at exactly
-//! that boundary. The boundary is observable on the wire, so it is part of the
-//! shape rather than an implementation detail.
+//! A server reads frame by frame, and hands on what it read the same way: with
+//! small frames an upload is made of small writes on the server's side, and
+//! goes at the speed of those. Xray's own client cuts at 4096 bytes, the buffer
+//! it gives gorilla/websocket; that boundary is not kept here. Inside TLS
+//! nobody on the way sees a frame, and browsers put a message into one as well.
 //!
 //! On the read side message boundaries carry no meaning: the layer above is
 //! VLESS, which wants a byte stream, so text, binary and continuation payloads
 //! are concatenated and empty messages disappear.
 
+use std::mem::MaybeUninit;
+
 use rand::RngCore;
 
 use crate::TransportError;
 
-/// Gorilla's write buffer, and therefore Xray's fragment size.
-pub const MAX_FRAME_PAYLOAD: usize = 4096;
+/// The longest head of a client's frame: the opcode, the length in nine bytes
+/// and the mask's key.
+const MAX_HEAD: usize = 1 + 9 + 4;
 
 pub(crate) const OPCODE_CONTINUATION: u8 = 0x0;
 pub(crate) const OPCODE_TEXT: u8 = 0x1;
@@ -29,40 +33,40 @@ const OPCODE_MASK: u8 = 0x0f;
 const MASKED: u8 = 0x80;
 const LENGTH_MASK: u8 = 0x7f;
 
-/// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5), and a
-/// data frame longer than this is a peer we do not want to allocate for.
+/// A control frame's payload may not exceed 125 bytes (RFC 6455 §5.5).
 const MAX_CONTROL_PAYLOAD: usize = 125;
-const MAX_INBOUND_PAYLOAD: u64 = 64 * 1024 * 1024;
 
-/// Encodes one write as a masked binary message, fragmenting at 4096 bytes.
+/// The payload whose frame, with its head, is a write of `whole` bytes, which
+/// is what the carrier sends in whole records. `whole` itself where it is less
+/// than one of those.
+pub(crate) fn payload_of(whole: usize) -> usize {
+    const RECORD: usize = 16 * 1024;
+
+    if whole < RECORD {
+        return whole;
+    }
+    match whole - MAX_HEAD {
+        // The head is six bytes shorter with a length of two bytes.
+        payload if payload + 6 <= usize::from(u16::MAX) => payload + 6,
+        payload => payload,
+    }
+}
+
+/// Encodes one write as a masked binary message in a frame of its own.
 ///
 /// An empty payload still produces one empty frame, matching gorilla's
 /// `WriteMessage`.
-pub fn encode_client_frames(payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 16);
-
-    if payload.is_empty() {
-        encode_frame(&mut out, OPCODE_BINARY, true, &[]);
-        return out;
-    }
-
-    let mut chunks = payload.chunks(MAX_FRAME_PAYLOAD).peekable();
-    let mut first = true;
-    while let Some(chunk) = chunks.next() {
-        let opcode = if first {
-            OPCODE_BINARY
-        } else {
-            OPCODE_CONTINUATION
-        };
-        encode_frame(&mut out, opcode, chunks.peek().is_none(), chunk);
-        first = false;
-    }
-
+pub fn encode_client_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame(&mut out, OPCODE_BINARY, payload);
     out
 }
 
-pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, fin: bool, payload: &[u8]) {
-    out.push(if fin { FIN | opcode } else { opcode });
+/// Appends a whole message, whatever its length: no write is split.
+pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
+    // One more for a carrier that seals the frame where it is.
+    out.reserve_exact(MAX_HEAD + payload.len() + 1);
+    out.push(FIN | opcode);
 
     let length = payload.len();
     if length < 126 {
@@ -78,39 +82,60 @@ pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, fin: bool, payload: &[
     // A fresh key per frame. Reusing one would be a distinguishing signal.
     // RFC 6455 asks for an unpredictable key from a strong entropy source:
     // the thread-local ChaCha CSPRNG is seeded and reseeded from the OS, and
-    // avoids a getentropy system call for every 4 KiB frame.
+    // avoids a getentropy system call for every frame.
     let mut key = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut key);
     out.extend_from_slice(&key);
 
-    let start = out.len();
-    out.extend_from_slice(payload);
-    apply_mask(&mut out[start..], key);
+    let room = &mut out.spare_capacity_mut()[..payload.len()];
+    copy_masked(room, payload, key);
+    // SAFETY: all of `room`, which is so many bytes behind the last one, was
+    // written.
+    unsafe { out.set_len(out.len() + payload.len()) };
 }
 
-/// XORs `payload` with the repeating 4-byte `key`, starting at key offset 0.
-///
+/// Writes `from` to `to`, XORed with the repeating 4-byte `key` from its first
+/// byte on. Both are of one length. Copied first and masked where it lies, an
+/// upload went through the processor twice.
+fn copy_masked(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        return unsafe { copy_masked_avx2(to, from, key) };
+    }
+    copy_masked_by_words(to, from, key);
+}
+
+/// [`copy_masked_by_words`], which the compiler does here 32 bytes at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn copy_masked_avx2(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    copy_masked_by_words(to, from, key);
+}
+
 /// Eight bytes at a time: a word of the key repeated twice keeps the key
 /// phase, since eight is a multiple of four, and the compiler vectorizes it.
-fn apply_mask(payload: &mut [u8], key: [u8; 4]) {
-    let word = u64::from_ne_bytes([
-        key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
-    ]);
-    let mut words = payload.chunks_exact_mut(8);
-    for chunk in &mut words {
-        let value = u64::from_ne_bytes((&*chunk).try_into().expect("eight-byte chunk")) ^ word;
-        chunk.copy_from_slice(&value.to_ne_bytes());
+#[inline(always)]
+fn copy_masked_by_words(to: &mut [MaybeUninit<u8>], from: &[u8], key: [u8; 4]) {
+    assert_eq!(to.len(), from.len());
+    let [a, b, c, d] = key;
+    let word = u64::from_ne_bytes([a, b, c, d, a, b, c, d]);
+    let (to, to_rest) = to.as_chunks_mut::<8>();
+    let (from, from_rest) = from.as_chunks::<8>();
+    for (to, from) in to.iter_mut().zip(from) {
+        let masked = u64::from_ne_bytes(*from) ^ word;
+        *to = masked.to_ne_bytes().map(MaybeUninit::new);
     }
-    for (index, byte) in words.into_remainder().iter_mut().enumerate() {
-        *byte ^= key[index % 4];
+    for ((to, from), key) in to_rest.iter_mut().zip(from_rest).zip(key.iter().cycle()) {
+        to.write(from ^ key);
     }
 }
 
-/// What one decoded frame asks the connection to do.
-#[derive(Debug)]
+/// What a frame asks the connection to do.
+#[derive(Debug, PartialEq, Eq)]
 pub enum FrameEvent {
-    /// Data for the layer above.
-    Payload(Vec<u8>),
+    /// So many bytes for the layer above come next, one at least.
+    Payload(u64),
     /// A ping arrived; echo this payload back in a pong.
     Pong(Vec<u8>),
     /// A graceful close: status 1000, or a body with no status. Any other
@@ -124,11 +149,11 @@ enum CloseEnd {
     Rejected(String),
 }
 
-/// Accumulates bytes from the socket and yields one event per complete frame.
+/// Reads the frames a server sends: a control frame whole, of a data frame its
+/// head alone. The payload behind it is the caller's to take, so that it goes
+/// where it belongs as it arrives and is never held here.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
-    buffer: Vec<u8>,
-    consumed: usize,
     /// Set by the first close frame. Later bytes are not events.
     close_end: Option<CloseEnd>,
 }
@@ -156,40 +181,55 @@ impl FrameDecoder {
         Self::default()
     }
 
-    pub fn extend(&mut self, bytes: &[u8]) {
-        if self.close_end.is_none() {
-            self.buffer.extend_from_slice(bytes);
-        }
-    }
-
-    /// Decodes the next complete frame, or `None` when more bytes are needed.
+    /// Takes frames off the front of `bytes` up to the next event. `None` when
+    /// what is left there is not a whole head or control frame yet: at most
+    /// 126 bytes.
     ///
     /// Empty data messages are skipped rather than surfaced: an empty
-    /// `Payload` would read as end-of-stream to a caller filling a `ReadBuf`.
-    pub fn next_event(&mut self) -> Result<Option<FrameEvent>, TransportError> {
-        if let Some(end) = &self.close_end {
-            return match end {
-                CloseEnd::Graceful => Ok(None),
-                CloseEnd::Rejected(reason) => {
-                    Err(TransportError::WebSocketProtocol(reason.clone()))
-                }
-            };
+    /// payload would read as end-of-stream to a caller filling a `ReadBuf`.
+    pub fn next_event(&mut self, bytes: &mut &[u8]) -> Result<Option<FrameEvent>, TransportError> {
+        match &self.close_end {
+            Some(CloseEnd::Graceful) => {
+                *bytes = &[];
+                return Ok(None);
+            }
+            Some(CloseEnd::Rejected(reason)) => {
+                return Err(TransportError::WebSocketProtocol(reason.clone()))
+            }
+            None => {}
         }
         loop {
-            let Some((frame, length)) = self.parse_frame()? else {
-                self.compact();
+            let Some(head) = FrameHead::parse(bytes)? else {
                 return Ok(None);
             };
-            self.consumed += length;
+            if !head.is_control() {
+                if !matches!(
+                    head.opcode,
+                    OPCODE_TEXT | OPCODE_BINARY | OPCODE_CONTINUATION
+                ) {
+                    return Err(unknown_opcode(head.opcode));
+                }
+                *bytes = &bytes[head.length..];
+                if head.payload_length == 0 {
+                    continue;
+                }
+                return Ok(Some(FrameEvent::Payload(head.payload_length)));
+            }
 
-            match frame.opcode {
+            // Its length was checked: it is at most 125.
+            let total = head.length + head.payload_length as usize;
+            let Some(payload) = bytes.get(head.length..total) else {
+                return Ok(None);
+            };
+            *bytes = &bytes[total..];
+            match head.opcode {
                 // RFC 6455 §5.5.1: a close body is absent, or a 2-byte status
                 // plus an optional UTF-8 reason. Xray turns 1000 and a missing
                 // status into EOF. A one-byte body, any other status, or a
                 // reserved code on the wire (1005, 1006, 1015) is an error.
                 // Bytes framed ahead of this close are already returned.
                 OPCODE_CLOSE => {
-                    let outcome = permitted_close(&frame.payload);
+                    let outcome = permitted_close(payload);
                     self.close_end = Some(match &outcome {
                         Ok(()) => CloseEnd::Graceful,
                         Err(reason) => CloseEnd::Rejected(reason.clone()),
@@ -198,109 +238,85 @@ impl FrameDecoder {
                         .map(|()| Some(FrameEvent::Close))
                         .map_err(TransportError::WebSocketProtocol);
                 }
-                OPCODE_PING => return Ok(Some(FrameEvent::Pong(frame.payload))),
+                OPCODE_PING => return Ok(Some(FrameEvent::Pong(payload.to_vec()))),
                 OPCODE_PONG => continue,
-                OPCODE_TEXT | OPCODE_BINARY | OPCODE_CONTINUATION => {
-                    if frame.payload.is_empty() {
-                        continue;
-                    }
-                    return Ok(Some(FrameEvent::Payload(frame.payload)));
-                }
-                opcode => {
-                    return Err(TransportError::WebSocketProtocol(format!(
-                        "unknown opcode 0x{opcode:x}"
-                    )))
-                }
+                opcode => return Err(unknown_opcode(opcode)),
             }
         }
     }
+}
 
-    /// Drops the bytes already handed out, so a long-lived connection does not
-    /// grow its buffer without bound.
-    fn compact(&mut self) {
-        if self.consumed == 0 {
-            return;
-        }
-        self.buffer.drain(..self.consumed);
-        self.consumed = 0;
+fn unknown_opcode(opcode: u8) -> TransportError {
+    TransportError::WebSocketProtocol(format!("unknown opcode 0x{opcode:x}"))
+}
+
+/// The head of a server's frame.
+struct FrameHead {
+    opcode: u8,
+    /// Of the head itself.
+    length: usize,
+    payload_length: u64,
+}
+
+impl FrameHead {
+    fn is_control(&self) -> bool {
+        self.opcode & 0x8 != 0
     }
 
-    fn parse_frame(&self) -> Result<Option<(DecodedFrame, usize)>, TransportError> {
-        let bytes = &self.buffer[self.consumed..];
-        if bytes.len() < 2 {
+    /// `None` while the head is not whole.
+    fn parse(bytes: &[u8]) -> Result<Option<Self>, TransportError> {
+        let &[first, second, ref rest @ ..] = bytes else {
             return Ok(None);
-        }
-
-        if bytes[0] & RSV_MASK != 0 {
+        };
+        if first & RSV_MASK != 0 {
             return Err(TransportError::WebSocketProtocol(
                 "reserved bit set with no extension negotiated".to_owned(),
             ));
         }
         // RFC 6455 §5.1: a server must not mask. Accepting one would mean
         // unmasking payload the server never masked.
-        if bytes[1] & MASKED != 0 {
+        if second & MASKED != 0 {
             return Err(TransportError::WebSocketProtocol(
                 "server frames must not be masked".to_owned(),
             ));
         }
 
-        let opcode = bytes[0] & OPCODE_MASK;
-        let is_control = opcode & 0x8 != 0;
-        let short_length = (bytes[1] & LENGTH_MASK) as usize;
-        let (payload_length, header) = match short_length {
-            126 => {
-                if bytes.len() < 4 {
-                    return Ok(None);
-                }
-                (u64::from(u16::from_be_bytes([bytes[2], bytes[3]])), 4)
-            }
-            127 => {
-                if bytes.len() < 10 {
-                    return Ok(None);
-                }
-                let mut length = [0u8; 8];
-                length.copy_from_slice(&bytes[2..10]);
-                (u64::from_be_bytes(length), 10)
-            }
-            length => (length as u64, 2),
+        let (length, payload_length) = match second & LENGTH_MASK {
+            126 => match rest.first_chunk() {
+                Some(length) => (4, u64::from(u16::from_be_bytes(*length))),
+                None => return Ok(None),
+            },
+            127 => match rest.first_chunk() {
+                Some(length) => (10, u64::from_be_bytes(*length)),
+                None => return Ok(None),
+            },
+            length => (2, u64::from(length)),
+        };
+        let head = Self {
+            opcode: first & OPCODE_MASK,
+            length,
+            payload_length,
         };
 
-        if is_control {
-            if payload_length as usize > MAX_CONTROL_PAYLOAD {
+        if head.is_control() {
+            if payload_length > MAX_CONTROL_PAYLOAD as u64 {
                 return Err(TransportError::WebSocketProtocol(
                     "control frame payload exceeds 125 bytes".to_owned(),
                 ));
             }
-            if bytes[0] & FIN == 0 {
+            if first & FIN == 0 {
                 return Err(TransportError::WebSocketProtocol(
                     "control frames must not be fragmented".to_owned(),
                 ));
             }
-        } else if payload_length > MAX_INBOUND_PAYLOAD {
-            return Err(TransportError::WebSocketProtocol(format!(
-                "frame payload of {payload_length} bytes exceeds the 64 MiB limit"
-            )));
+        } else if payload_length > i64::MAX as u64 {
+            // RFC 6455 §5.2: the most significant bit must be 0.
+            return Err(TransportError::WebSocketProtocol(
+                "a frame's length has its highest bit set".to_owned(),
+            ));
         }
-
-        let payload_length = payload_length as usize;
-        let total = header + payload_length;
-        if bytes.len() < total {
-            return Ok(None);
-        }
-
-        Ok(Some((
-            DecodedFrame {
-                opcode,
-                payload: bytes[header..total].to_vec(),
-            },
-            total,
-        )))
+        Ok(Some(head))
     }
-}
-
-struct DecodedFrame {
-    opcode: u8,
-    payload: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -315,50 +331,80 @@ mod tests {
             .collect()
     }
 
+    /// The frame of what a relay is told to write is as long as the write the
+    /// carrier asks for, whether that fills records or segments.
     #[test]
-    fn word_masking_matches_the_rfc_bytewise_definition() {
-        let mut rng = rand::thread_rng();
-        let source: Vec<u8> = (0..MAX_FRAME_PAYLOAD + 13)
-            .map(|i| (i * 31 % 251) as u8)
-            .collect();
-        for len in (0..=40).chain([255, 4095, MAX_FRAME_PAYLOAD, MAX_FRAME_PAYLOAD + 13]) {
-            let mut key = [0u8; 4];
-            rng.fill_bytes(&mut key);
-            let mut masked = source[..len].to_vec();
-            apply_mask(&mut masked, key);
-            assert_eq!(masked, bytewise_mask(&source[..len], key), "length {len}");
+    fn a_whole_write_is_one_frame_of_its_length() {
+        for whole in [16_384, 65_536, 65_540, 130_144, 131_072, 1 << 20] {
+            let payload = payload_of(whole);
+            assert_eq!(encode_client_frame(&vec![0; payload]).len(), whole);
         }
+        // Six bytes less where the longer head has room for no more.
+        assert_eq!(
+            encode_client_frame(&vec![0; payload_of(65_545)]).len(),
+            65_539
+        );
+        assert_eq!(payload_of(8 * 1024), 8 * 1024, "less than a record");
     }
 
     #[test]
-    fn every_fragment_unmasks_with_its_own_key() {
-        let payload: Vec<u8> = (0..3 * MAX_FRAME_PAYLOAD + 7).map(|i| i as u8).collect();
-        let frames = encode_client_frames(&payload);
-        let mut offset = 0;
-        let mut recovered = Vec::new();
-        let mut keys = Vec::new();
-        while offset < frames.len() {
-            let length = match frames[offset + 1] & LENGTH_MASK {
-                126 => {
-                    let length = u16::from_be_bytes([frames[offset + 2], frames[offset + 3]]);
-                    offset += 4;
-                    usize::from(length)
-                }
-                length => {
-                    offset += 2;
-                    usize::from(length)
-                }
-            };
-            let key: [u8; 4] = frames[offset..offset + 4].try_into().unwrap();
-            offset += 4;
-            recovered.extend(bytewise_mask(&frames[offset..offset + length], key));
-            keys.push(key);
-            offset += length;
+    fn word_masking_matches_the_rfc_bytewise_definition() {
+        let mut rng = rand::thread_rng();
+        let source: Vec<u8> = (0..70_000).map(|i| (i * 31 % 251) as u8).collect();
+        for len in (0..=140).chain([255, 4095, 65_535, 69_000]) {
+            let mut key = [0u8; 4];
+            rng.fill_bytes(&mut key);
+            // Wherever the bytes lie, and with whatever the processor has.
+            for (at, copy) in [
+                (0, copy_masked as fn(&mut [_], &[_], _)),
+                (len % 64, copy_masked),
+            ]
+            .into_iter()
+            .chain([(1, copy_masked_by_words as fn(&mut [_], &[_], _))])
+            {
+                let from = &source[at..at + len];
+                let mut to = vec![MaybeUninit::new(0xa5); at + len + 1];
+                copy(&mut to[at..at + len], from, key);
+                // SAFETY: every byte had a value from the beginning.
+                let to: Vec<u8> = to
+                    .iter()
+                    .map(|byte| unsafe { byte.assume_init() })
+                    .collect();
+                assert_eq!(to[at..at + len], bytewise_mask(from, key), "length {len}");
+                assert!(to[..at]
+                    .iter()
+                    .chain(&to[at + len..])
+                    .all(|&byte| byte == 0xa5));
+            }
         }
-        assert_eq!(recovered, payload);
-        assert_eq!(keys.len(), 4);
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.len(), 4, "each fragment needs a fresh key");
+    }
+
+    /// Every form of the length, and the room taken for the longest.
+    #[test]
+    fn a_write_of_any_length_is_one_frame() {
+        for (length, head) in [
+            (0, 6),
+            (125, 6),
+            (126, 8),
+            (65_535, 8),
+            (65_536, 14),
+            (300_001, 14),
+        ] {
+            let payload: Vec<u8> = (0..length).map(|i| (i * 31 % 251) as u8).collect();
+            let frame = encode_client_frame(&payload);
+            assert_eq!(frame.len(), head + length);
+            assert!(head <= MAX_HEAD);
+            assert_eq!(frame[0], FIN | OPCODE_BINARY);
+            assert_eq!(frame[1] & MASKED, MASKED);
+            let said = match (frame[1] & LENGTH_MASK, head) {
+                (127, 14) => u64::from_be_bytes(frame[2..10].try_into().unwrap()),
+                (126, 8) => u64::from(u16::from_be_bytes([frame[2], frame[3]])),
+                (said @ 0..=125, 6) => u64::from(said),
+                other => panic!("{length} bytes: {other:?}"),
+            };
+            assert_eq!(said, length as u64);
+            let key = frame[head - 4..head].try_into().unwrap();
+            assert_eq!(bytewise_mask(&frame[head..], key), payload);
+        }
     }
 }

@@ -23,9 +23,9 @@ pub use model::ProcessImage;
 pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     legacy_mux_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
-    ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption, DnsConfig,
-    DnsFakeIpConfig, DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter,
-    DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings,
+    AnytlsOutboundSettings, ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption,
+    DnsConfig, DnsFakeIpConfig, DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget,
+    DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings,
     DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint, DnsServerTransport,
     DomainHostIndex, DomainMatcher, DomainMatcherSet, DomainNameMode, DomainStrategy,
     FragmentPackets, FragmentRange, FreedomBlockDelay, FreedomFinalReply, FreedomFinalRule,
@@ -68,6 +68,7 @@ pub use model::{
     MIN_BURST_OBSERVATORY_INTERVAL,
 };
 pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQUE_DEFAULT_XMUX};
+pub use model::{TuicCongestion, TuicOutboundSettings, TuicUdpRelayMode};
 pub use parser::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
     parse_xray_json_with_geodata_dirs, ConfigParseError, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,

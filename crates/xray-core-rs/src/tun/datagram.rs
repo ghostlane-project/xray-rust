@@ -15,7 +15,7 @@ pub(super) async fn bridge(
     mut shutdown: watch::Receiver<bool>,
     first_payload: Bytes,
     connection: ConnectionLease,
-    mut connection_close: watch::Receiver<bool>,
+    connection_close: CloseSignal,
 ) {
     // A full-cone flow shares its client port's session on this outbound,
     // or opens it.
@@ -111,10 +111,10 @@ pub(super) async fn bridge(
             )
             .await
         };
-        if !*shutdown.borrow() && !*connection_close.borrow() {
+        if !*shutdown.borrow() && !connection_close.is_asked() {
             tokio::select! {
                 biased;
-                () = wait_for_connection_close(&mut connection_close) => {},
+                () = wait_for_connection_close(&connection_close) => {},
                 _ = shutdown.changed() => {},
                 result = flow => {
                     let _ = result;

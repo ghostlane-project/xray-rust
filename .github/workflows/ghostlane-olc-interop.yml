@@ -57,6 +57,7 @@ jobs:
           bash olc/interop/dion.sh --dry
           bash olc/interop/ktalk.sh --dry
           bash olc/interop/bitrix24.sh --dry
+          bash olc/interop/telemost.sh --dry
 
   engine-client:
     name: fakes with ghostlane-engine as the Rust client
@@ -166,6 +167,16 @@ jobs:
           set -o pipefail
           bash olc/interop/bitrix24.sh "$PWD/target/release/olc-client" rust 2>&1 | tee bitrix24-rust.log
 
+      - name: Telemost fake SFU, S0-S5
+        run: |
+          set -o pipefail
+          bash olc/interop/telemost.sh "$RUNNER_TEMP/olc-engine-client" gate 2>&1 | tee telemost.log
+
+      - name: Telemost, the Rust client against the fake's connection API
+        run: |
+          set -o pipefail
+          bash olc/interop/telemost.sh "$PWD/target/release/olc-client" rust 2>&1 | tee telemost-rust.log
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -181,6 +192,8 @@ jobs:
             ktalk.log
             bitrix24-rust.log
             bitrix24.log
+            telemost-rust.log
+            telemost.log
             olc/interop/.work/gate-artifacts
           retention-days: 7
           if-no-files-found: warn

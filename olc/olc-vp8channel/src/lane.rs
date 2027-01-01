@@ -267,6 +267,11 @@ impl DataLane {
         true
     }
 
+    /// The delay the line's window takes for the relay's own, ns.
+    pub(crate) fn set_line_slack(&mut self, slack: i64) {
+        self.line.slack = slack;
+    }
+
     /// `watch`: whether pushes have gone unanswered for the blackout.
     fn watch(&mut self, plane: &mut Plane, p: &LaneParams, now: i64) -> bool {
         let id = plane.rt.as_ref().map(|c| c.id);
@@ -276,7 +281,7 @@ impl DataLane {
             self.dark_since = 0;
             self.pace = Pace::default();
             self.frames = FrameCap::default();
-            self.line = LineWindow::default();
+            self.line = self.line.anew();
             // A session starts at KCP's own until its peer has named one.
             self.peer_window = 0;
         }

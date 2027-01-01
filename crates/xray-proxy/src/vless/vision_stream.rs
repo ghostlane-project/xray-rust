@@ -47,6 +47,26 @@ pub enum RawRead<'a> {
     Socket(&'a tokio::net::TcpStream),
 }
 
+/// Whether the bytes a stream is given from now on reach a TCP socket
+/// unchanged: [`RawRead`] for the other direction.
+///
+/// A relay asks before it writes. Once a stream answers [`RawWrite::Socket`]
+/// the relay may stop writing to the stream and move its bytes into the
+/// socket itself, in the kernel on Linux. The answer is therefore a promise:
+/// what the stream took before has all reached the socket, and every later
+/// write would have done nothing but hand its bytes to it. Ending the
+/// direction stays the stream's part.
+#[cfg(target_os = "linux")]
+pub enum RawWrite<'a> {
+    /// The stream encodes what it is given, and always will.
+    Never,
+    /// Bytes are still on their way to the socket, or the stream has not
+    /// switched to it yet. Write once more, then ask again.
+    NotYet,
+    /// Everything given from now on belongs in this socket.
+    Socket(&'a tokio::net::TcpStream),
+}
+
 pub trait VisionStreamIo: AsyncRead + AsyncWrite + Unpin {
     /// Notify the transport that direct mode can never engage on this stream,
     /// so any record-boundary read alignment kept for a lossless direct-mode
@@ -72,6 +92,13 @@ pub trait VisionStreamIo: AsyncRead + AsyncWrite + Unpin {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>>;
+
+    /// What [`poll_write_direct`](Self::poll_write_direct) writes to, when
+    /// that is a bare TCP socket.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> RawWrite<'_> {
+        RawWrite::Never
+    }
 
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         AsyncWrite::poll_flush(self, cx)
@@ -502,6 +529,25 @@ where
         }
     }
 
+    /// Whether the rest of the upload is the carrier's socket: true once the
+    /// frame that said `Direct` went and the session that carried it was
+    /// flushed.
+    #[cfg(target_os = "linux")]
+    pub fn raw_write(&mut self) -> RawWrite<'_> {
+        if self.frame.is_some() || self.pending_direct_write_mode || self.pending_end_write_mode {
+            return RawWrite::NotYet;
+        }
+        if self.direct_write_mode {
+            return self.inner.raw_write_direct();
+        }
+        if self.padding_write_mode {
+            RawWrite::NotYet
+        } else {
+            // `End`: the carrier's own session keeps encoding to the last byte.
+            RawWrite::Never
+        }
+    }
+
     /// Writes the frame with the writer's `input` as its payload: the rest
     /// of its head, as much of `input` as the frame takes and, with the
     /// payload's last byte, its padding. Returns the bytes of `input` the
@@ -810,7 +856,7 @@ mod wire_tests;
 mod tests {
     use super::*;
     use crate::vless::DEFAULT_VISION_SEED as DEFAULT_SEED;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const USER_ID: [u8; USER_ID_LEN] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
@@ -1192,5 +1238,114 @@ mod tests {
         assert_eq!(&output, b"paddedraw");
         // A cursor is no socket, and says so as any carrier does by default.
         assert!(matches!(stream.raw_read(), RawRead::Never));
+    }
+
+    /// A carrier that is its socket, and holds a flush back while `held`.
+    #[cfg(target_os = "linux")]
+    struct SocketCarrier {
+        socket: tokio::net::TcpStream,
+        held: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsyncRead for SocketCarrier {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_read(cx, output)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsyncWrite for SocketCarrier {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.socket).poll_write(cx, input)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.held {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_shutdown(cx)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl VisionStreamIo for SocketCarrier {
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_read(cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write(cx, input)
+        }
+
+        fn raw_write_direct(&mut self) -> RawWrite<'_> {
+            RawWrite::Socket(&self.socket)
+        }
+    }
+
+    /// A stream over a socket whose upload is TLS 1.3 by what its filter saw.
+    #[cfg(target_os = "linux")]
+    async fn tls_upload(tls13: bool) -> (VisionStream<SocketCarrier>, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, server) = tokio::join!(connect, listener.accept());
+        let carrier = SocketCarrier {
+            socket: client.unwrap(),
+            held: false,
+        };
+        let mut stream = VisionStream::new(carrier, USER_ID, [0, 0, 0, 0]);
+        stream.is_tls = true;
+        stream.is_tls12_or_above = true;
+        stream.enable_xtls = tls13;
+        (stream, server.unwrap().0)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_write_is_the_socket_once_the_frame_that_said_direct_is_flushed() {
+        let record = [0x17, 3, 3, 0, 2, 9, 9];
+        let (mut stream, _server) = tls_upload(true).await;
+        // Padding, and no word yet of what follows it.
+        assert!(matches!(stream.raw_write(), RawWrite::NotYet));
+
+        // The frame goes, the session's flush waits: its bytes may still be
+        // above the socket.
+        stream.inner.held = true;
+        stream.write_all(&record).await.unwrap();
+        assert!(matches!(stream.raw_write(), RawWrite::NotYet));
+
+        stream.inner.held = false;
+        stream.flush().await.unwrap();
+        assert!(matches!(stream.raw_write(), RawWrite::Socket(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_write_never_follows_end() {
+        let record = [0x17, 3, 3, 0, 2, 9, 9];
+        let (mut stream, _server) = tls_upload(false).await;
+        stream.write_all(&record).await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(matches!(stream.raw_write(), RawWrite::Never));
     }
 }

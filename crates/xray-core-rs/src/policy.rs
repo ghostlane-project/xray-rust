@@ -1,23 +1,34 @@
+use std::future::{poll_fn, Future};
 use std::io;
+use std::pin::{pin, Pin};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::io::{ReadHalf, WriteHalf};
+use tokio::time::{Instant, Sleep};
 use xray_config::CoreConfig;
 
+use self::pieces::KeepPieces;
+use self::shared::Delivered;
 use crate::connection::ConnectionTraffic;
 use crate::outbound::TcpOutbound;
 
+mod pieces;
 mod relay_buffer;
+mod shared;
 #[cfg(test)]
 mod size_tests;
 #[cfg(target_os = "linux")]
 mod splice;
 mod split_relay;
+mod tunnel;
 #[cfg(target_os = "linux")]
 pub(crate) use splice::copy_bidirectional_with_splice;
 pub(crate) use split_relay::copy_split_with_idle_timeout;
+pub(crate) use tunnel::copy_bidirectional_with_tunnel;
+pub use tunnel::tunnel_options;
 
 pub(crate) fn release_kept_buffers() -> usize {
     relay_buffer::relieve()
@@ -55,6 +66,24 @@ const MIN_COPY_BUFFER_SIZE: usize = 1024;
 const MAX_COPY_BUFFER_SIZE: usize = 1024 * 1024;
 const COPY_FLUSH_THRESHOLD: usize = 64 * 1024;
 const COPY_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
+/// How long a direction that moves fast gathers small pieces for one write.
+const COPY_GATHER_INTERVAL: Duration = Duration::from_millis(1);
+/// Takes a program's connection as it was accepted. What is written to it
+/// leaves at once: Nagle's algorithm would hold a small piece back until the
+/// program's system acknowledges the one before, and that waits 40 ms on Linux
+/// and up to 200 ms elsewhere for something to send along.
+pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
+    // Refused when the program has gone already, which the first read says.
+    let _ = stream.set_nodelay(true);
+}
+
+/// What a direction moves without having to wait for more before its task lets
+/// the others of its thread run ([`relay_buffer::RelayBuffer::turn_is_over`]).
+/// A fast sender has more ready by the time this much is moved: without a
+/// bound one download would hold the thread until the runtime's own budget is
+/// spent, megabytes later, and with a few of them at once whatever is asked
+/// for beside them would wait for all of that at every step.
+const TURN: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectivePolicy {
@@ -205,8 +234,12 @@ pub(crate) fn tcp_outbound_policy(
     let outbound = outbound.primary();
     let level = match outbound {
         TcpOutbound::Freedom(_) => return (Some(inbound.handshake), inbound),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) | TcpOutbound::Masque(_) => 0,
+        TcpOutbound::Hysteria(_)
+        | TcpOutbound::Tuic(_)
+        | TcpOutbound::Wireguard(_)
+        | TcpOutbound::Masque(_) => 0,
         TcpOutbound::Trojan(outbound) => outbound.level(),
+        TcpOutbound::Anytls(outbound) => outbound.level(),
         TcpOutbound::Socks(outbound) => outbound.level(),
         TcpOutbound::Http(outbound) => outbound.level(),
         TcpOutbound::Vmess(outbound) => outbound.level(),
@@ -220,7 +253,7 @@ pub(crate) fn tcp_outbound_policy(
         TcpOutbound::Masque(_) => {
             (!handshake.is_zero()).then(|| crate::outbound::masque::open_timeout(handshake))
         }
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_) => {
+        TcpOutbound::Hysteria(_) | TcpOutbound::Tuic(_) | TcpOutbound::Wireguard(_) => {
             (!handshake.is_zero()).then_some(handshake)
         }
         _ => Some(handshake),
@@ -254,65 +287,76 @@ fn seconds(value: u32) -> Duration {
     Duration::from_secs(u64::from(value))
 }
 
+/// A relay whose traffic nobody counts.
 #[cfg(test)]
-pub(crate) async fn copy_bidirectional_with_idle_timeout<A, B>(
-    a: &mut A,
-    b: &mut B,
+pub(crate) async fn copy_bidirectional_with_idle_timeout<A>(
+    client: &mut A,
+    mut outbound: xray_transport::BoxedTransportStream,
     timeouts: RelayTimeouts,
     buffer_size: usize,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, None).await
+    let traffic = ConnectionTraffic::default();
+    copy_bidirectional_with_idle_timeout_and_traffic(
+        client,
+        &mut outbound,
+        &timeouts,
+        buffer_size,
+        &traffic,
+    )
+    .await
 }
 
+/// Relays between a client and the outbound's stream, which says how much of
+/// an upload it is given at a time.
+///
 /// The relay itself, not a future around it: a second one would hold the
-/// arguments again for as long as the connection lives.
-pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A, B>(
-    a: &'a mut A,
-    b: &'a mut B,
-    timeouts: RelayTimeouts,
+/// arguments again for as long as the connection lives. Like every future
+/// here that lives that long, it is a block that uses its arguments where they
+/// are. An `async fn` moves them into variables of its own and keeps the room
+/// of both, and with a relay inside a relay's task inside a connection's that
+/// was half of what a quiet connection held.
+pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A>(
+    client: &'a mut A,
+    outbound: &'a mut xray_transport::BoxedTransportStream,
+    timeouts: &'a RelayTimeouts,
     buffer_size: usize,
     traffic: &'a ConnectionTraffic,
-) -> impl std::future::Future<Output = io::Result<(u64, u64)>> + 'a
+) -> impl Future<Output = io::Result<(u64, u64)>> + 'a
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, Some(traffic))
-}
-
-async fn copy_bidirectional_with_idle_timeout_inner<A, B>(
-    a: &mut A,
-    b: &mut B,
-    timeouts: RelayTimeouts,
-    buffer_size: usize,
-    traffic: Option<&ConnectionTraffic>,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut a_read, mut a_write) = split(a);
-    let (mut b_read, mut b_write) = split(b);
-    let activity = RelayActivity::default();
-    let a_to_b = std::pin::pin!(copy_direction_with_counter(
-        &mut a_read,
-        &mut b_write,
-        &activity,
-        buffer_size,
-        traffic.map(|traffic| &traffic.uplink_bytes),
-    ));
-    let b_to_a = std::pin::pin!(copy_direction_with_counter(
-        &mut b_read,
-        &mut a_write,
-        &activity,
-        buffer_size,
-        traffic.map(|traffic| &traffic.downlink_bytes),
-    ));
-    relay_until_done_or_idle(a_to_b, b_to_a, &activity, timeouts).await
+    let upload_size = outbound.whole_write(buffer_size);
+    let (mut client_read, mut client_write) = split(client);
+    // Its write side is asked to encrypt an upload where that is, which half
+    // of any stream cannot be.
+    let outbound = shared::SharedStream::new(outbound);
+    async move {
+        let activity = RelayActivity::default();
+        let (up, down) = (&traffic.uplink_bytes, &traffic.downlink_bytes);
+        let mut write = shared::WriteSide(&outbound);
+        let mut uplink = Delivered::new(up, &activity).beside(down);
+        let upload = pin!(copy_direction_with_counter(
+            &mut client_read,
+            &mut write,
+            &mut uplink,
+            upload_size,
+            to_the_end,
+        ));
+        let mut read = shared::ReadSide(&outbound);
+        let mut downlink = Delivered::new(down, &activity).beside(up);
+        let download = pin!(copy_direction_with_counter(
+            &mut read,
+            &mut client_write,
+            &mut downlink,
+            buffer_size,
+            to_the_end,
+        ));
+        let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
+        relay_until_done_or_idle(upload, download, idle, &activity, timeouts).await
+    }
 }
 
 /// Whether a direction of a relay has moved bytes since the relay's idle
@@ -324,94 +368,118 @@ where
 /// between the directions and the timer cost every connection its own
 /// allocations and woke the task once more for every burst it relayed.
 #[derive(Default)]
-struct RelayActivity(std::sync::atomic::AtomicBool);
+struct RelayActivity {
+    moved: std::sync::atomic::AtomicBool,
+    /// Whether the client takes no more of the download for now.
+    client_waits: std::sync::atomic::AtomicBool,
+}
 
 impl RelayActivity {
     /// Whether a direction recorded bytes since the last call.
     fn take(&self) -> bool {
         // One task polls the directions and asks: nothing runs between the
         // load and the store.
-        let moved = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let moved = self.moved.load(std::sync::atomic::Ordering::Relaxed);
         if moved {
-            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.moved
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         moved
+    }
+
+    /// Says whether the download waits for the client, which has not read
+    /// what it was sent.
+    fn wait_for_client(&self, waits: bool) {
+        self.client_waits
+            .store(waits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn client_waits(&self) -> bool {
+        self.client_waits.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 /// Runs the two directions of a relay to their ends under its inactivity
-/// bounds. Each direction marks what it moved on `activity`.
+/// bounds. Each direction marks what it moved on `activity`, and `idle` is
+/// the timer of the first bound, set.
 ///
-/// The directions are pinned where their relay made them. Taken by value they
-/// would be held twice for as long as the relay runs, once as this function
-/// received them and once where it pinned them: two more of the largest
+/// The directions and the timer are pinned where their relay made them. Taken
+/// by value they would be held twice for as long as the relay runs, once as
+/// this function received them and once where it pinned them: the largest
 /// things a connection that carries nothing keeps.
-async fn relay_until_done_or_idle(
-    mut a_to_b: std::pin::Pin<&mut impl std::future::Future<Output = io::Result<u64>>>,
-    mut b_to_a: std::pin::Pin<&mut impl std::future::Future<Output = io::Result<u64>>>,
-    activity: &RelayActivity,
-    timeouts: RelayTimeouts,
-) -> io::Result<(u64, u64)> {
-    use std::future::Future;
-    use std::task::Poll;
-
-    let mut a_to_b_result = None;
-    let mut b_to_a_result = None;
-    let mut idle = timeouts.conn_idle;
-    let idle_sleep = tokio::time::sleep(idle);
-    tokio::pin!(idle_sleep);
+fn relay_until_done_or_idle<'a>(
+    mut a_to_b: Pin<&'a mut impl Future<Output = io::Result<u64>>>,
+    mut b_to_a: Pin<&'a mut impl Future<Output = io::Result<u64>>>,
+    mut idle: Pin<&'a mut Sleep>,
+    activity: &'a RelayActivity,
+    timeouts: &'a RelayTimeouts,
+) -> impl Future<Output = io::Result<(u64, u64)>> + 'a {
+    // The direction that has ended, whether it was `a`'s, with its bytes.
+    let mut ended: Option<(bool, u64)> = None;
+    let mut client_waits = false;
     // The direction polled first changes with every poll. A direction with
     // bytes always at hand could otherwise spend the whole of the task's
     // budget on each of them and leave the other none.
     let mut a_first = false;
 
-    std::future::poll_fn(|cx| {
+    poll_fn(move |cx| {
         a_first = !a_first;
         // A direction that ends changes which bound applies, and the bound
         // counts from that moment, as it does from any byte moved.
         let mut restart = false;
         for a_turn in [a_first, !a_first] {
-            if a_turn && a_to_b_result.is_none() {
-                match a_to_b.as_mut().poll(cx) {
-                    Poll::Ready(Ok(total)) => {
-                        a_to_b_result = Some(total);
-                        idle = timeouts.downlink_only;
-                        restart = true;
-                    }
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => {}
-                }
+            let other = match ended {
+                Some((a, _)) if a == a_turn => continue,
+                Some((_, total)) => Some(total),
+                None => None,
+            };
+            let polled = if a_turn {
+                a_to_b.as_mut().poll(cx)
+            } else {
+                b_to_a.as_mut().poll(cx)
+            };
+            let Poll::Ready(total) = polled else {
+                continue;
+            };
+            let total = total?;
+            if let Some(other) = other {
+                return Poll::Ready(Ok(if a_turn {
+                    (total, other)
+                } else {
+                    (other, total)
+                }));
             }
-            if !a_turn && b_to_a_result.is_none() {
-                match b_to_a.as_mut().poll(cx) {
-                    Poll::Ready(Ok(total)) => {
-                        b_to_a_result = Some(total);
-                        idle = timeouts.uplink_only;
-                        restart = true;
-                    }
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Pending => {}
-                }
-            }
+            ended = Some((a_turn, total));
+            restart = true;
         }
-        if let (Some(a_to_b), Some(b_to_a)) = (a_to_b_result, b_to_a_result) {
-            return Poll::Ready(Ok((a_to_b, b_to_a)));
+        let bound = match ended {
+            Some((true, _)) => timeouts.downlink_only,
+            Some((false, _)) => timeouts.uplink_only,
+            None => timeouts.conn_idle,
+        };
+        // A client that has ended its upload may still read slowly. What is
+        // left of the download is held for it as long as anything is.
+        if client_waits != activity.client_waits() {
+            client_waits = !client_waits;
+            restart = true;
         }
+        let bound = if client_waits {
+            timeouts.conn_idle
+        } else {
+            bound
+        };
         // Asked before the timer is, so bytes moved in this poll keep a
         // timer that came due during it from ending the relay.
         if activity.take() || restart {
-            idle_sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + idle);
+            idle.as_mut().reset(Instant::now() + bound);
         }
-        idle_sleep.as_mut().poll(cx).map(|()| {
+        idle.as_mut().poll(cx).map(|()| {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "connection idle timeout",
             ))
         })
     })
-    .await
 }
 
 #[cfg(test)]
@@ -425,7 +493,9 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    copy_direction_with_counter(reader, writer, activity, buffer_size, None).await
+    let counter = ghostlane_atomic64::AtomicU64::new(0);
+    let mut delivered = Delivered::new(&counter, activity);
+    copy_direction_with_counter(reader, writer, &mut delivered, buffer_size, to_the_end).await
 }
 
 trait CopyActivity {
@@ -434,22 +504,80 @@ trait CopyActivity {
 impl CopyActivity for &RelayActivity {
     #[inline]
     fn record(&mut self, _: usize) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.moved.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-async fn copy_direction_with_counter<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    mut activity: impl CopyActivity,
+/// A direction nobody takes over: it is copied until its reader ends.
+fn to_the_end() -> bool {
+    false
+}
+
+/// The timer of a direction with bytes that wait: those its writer, or the
+/// writer's system, may still hold, or those that a read of a fast direction
+/// gathers. It is made when the first of them comes and gone once it has run
+/// out, so a direction that waits for its reader has none: a timer in every
+/// direction's future was a quarter of what a quiet connection's relay took.
+#[derive(Default)]
+struct Deadline(Option<Pin<Box<Sleep>>>);
+
+impl Deadline {
+    /// Begins to count, unless it counts for bytes that came before.
+    fn start(&mut self, after: Duration) {
+        if self.0.is_none() {
+            self.set(after);
+        }
+    }
+
+    /// Begins to count from now.
+    fn set(&mut self, after: Duration) {
+        let at = Instant::now() + after;
+        match &mut self.0 {
+            Some(timer) => timer.as_mut().reset(at),
+            None => self.0 = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+    }
+
+    /// Whether the time is up. It is told once.
+    fn poll_passed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(timer) = &mut self.0 else {
+            return Poll::Pending;
+        };
+        ready!(timer.as_mut().poll(cx));
+        self.0 = None;
+        Poll::Ready(())
+    }
+}
+
+/// What a direction goes on with.
+enum Next {
+    /// A read brought this many bytes; none is the reader's end.
+    Read(usize),
+    /// Bytes have waited for as long as they may.
+    Due,
+}
+
+/// Copies `reader` to `writer` until the reader ends, then ends the writer.
+/// Returns all that was `delivered`.
+///
+/// `taken_over` is asked before each read. Once it says so the copying stops
+/// between two reads: what the writer took is flushed, the reader and the
+/// writer stay open, and the caller moves the rest. An end that the last read
+/// met behind its bytes is not told then, so the caller's reader has to be
+/// one that tells its end again, as a socket does.
+fn copy_direction_with_counter<'a, 'c, R, W, A, T>(
+    reader: &'a mut R,
+    writer: &'a mut W,
+    delivered: &'a mut Delivered<'c, A>,
     buffer_size: usize,
-    counter: Option<&ghostlane_atomic64::AtomicU64>,
-) -> io::Result<u64>
+    mut taken_over: T,
+) -> impl Future<Output = io::Result<u64>> + use<'a, 'c, R, W, A, T>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + KeepPieces + Unpin,
+    A: CopyActivity,
+    T: FnMut() -> bool,
 {
-    let mut total = 0u64;
     // A read borrows a buffer sized for it from the process's pool and gives
     // it back once its bytes are written (`relay_buffer`): reads start small
     // so idle and chatty connections stay cheap, and double toward the cap
@@ -462,59 +590,158 @@ where
         &relay_buffer::PROCESS_POOL,
         xray_transport::memory_budget::ByteBudget::process(),
     );
-    let flush_deadline = tokio::time::sleep(COPY_FLUSH_INTERVAL);
-    tokio::pin!(flush_deadline);
-
-    loop {
-        // What the writer may still hold leaves no room within the budget
-        // for even the smallest read: it gives those bytes up first.
-        if buffer.must_flush() {
-            writer.flush().await?;
-            buffer.flushed();
-        }
-        tokio::select! {
-            read = std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader))) => {
-                let len = read?;
-                if len == 0 {
-                    if buffer.unflushed() > 0 {
-                        writer.flush().await?;
-                        buffer.flushed();
-                    }
-                    writer.shutdown().await?;
-                    return Ok(total);
-                }
-
-                writer.write_all(buffer.filled(len)).await?;
-                total = total.saturating_add(len as u64);
-                if let Some(counter) = counter {
-                    counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                let was_clean = buffer.unflushed() == 0;
-                buffer.written(len);
-                activity.record(len);
-
-                if buffer.unflushed() >= COPY_FLUSH_THRESHOLD {
+    async move {
+        let mut deadline = Deadline::default();
+        loop {
+            let taken = taken_over();
+            // Whether nothing may wait any longer: neither what the reads
+            // gathered nor what the writer or its system may still hold.
+            let mut due = taken;
+            let len = if taken {
+                0
+            } else {
+                // What the writer may still hold leaves no room within the
+                // budget for even the smallest read: it gives those bytes up
+                // first.
+                if buffer.must_flush() {
                     writer.flush().await?;
                     buffer.flushed();
-                } else if was_clean {
-                    flush_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
+                }
+                // Known before the read, which goes by it: the system that
+                // puts together what it is given is given it sooner.
+                if buffer.is_fast() && !buffer.writer_keeps {
+                    buffer.writer_keeps = writer.keep_pieces(true);
+                }
+                match poll_fn(|cx| poll_next(cx, reader, &mut buffer, &mut deadline)).await? {
+                    Next::Read(0) => {
+                        if buffer.unflushed() > 0 {
+                            writer.flush().await?;
+                            buffer.flushed();
+                        }
+                        writer.shutdown().await?;
+                        return Ok(delivered.total);
+                    }
+                    Next::Read(len) => {
+                        buffer.more_came(delivered.by_the_other());
+                        len
+                    }
+                    Next::Due => {
+                        due = true;
+                        buffer.time_is_up(delivered.by_the_other())
+                    }
+                }
+            };
+
+            let mut full = false;
+            if len > 0 {
+                write_out(writer, &mut buffer, len).await?;
+                let was_clean = buffer.unflushed() == 0;
+                buffer.written(len);
+                delivered.add(len);
+                full = buffer.unflushed() >= COPY_FLUSH_THRESHOLD;
+                if full {
+                    buffer.moved_much();
+                }
+                if due {
+                    // None of it stays behind.
+                } else if !buffer.writer_keeps {
+                    if was_clean && !full {
+                        deadline.set(COPY_FLUSH_INTERVAL);
+                    }
+                } else if full {
+                    // All has left but the end, which fills no segment.
+                    deadline.set(COPY_GATHER_INTERVAL);
+                } else {
+                    deadline.start(COPY_GATHER_INTERVAL);
                 }
             }
-            () = &mut flush_deadline, if buffer.unflushed() > 0 => {
+            if (due || full) && buffer.unflushed() > 0 {
                 writer.flush().await?;
                 buffer.flushed();
+            }
+            if due && buffer.writer_keeps {
+                buffer.writer_keeps = writer.keep_pieces(false);
+            }
+            if taken {
+                return match buffer.take_end() {
+                    Some(Err(error)) => Err(error),
+                    _ => Ok(delivered.total),
+                };
+            }
+            if buffer.turn_is_over() {
+                tokio::task::yield_now().await;
             }
         }
     }
 }
 
+/// Writes the `len` bytes of the last read. The writer may have done something
+/// else with them where they are.
+fn write_out<'a, 'p, W>(
+    writer: &'a mut W,
+    buffer: &'a mut relay_buffer::RelayBuffer<'p>,
+    len: usize,
+) -> impl Future<Output = io::Result<()>> + use<'a, 'p, W>
+where
+    W: AsyncWrite + KeepPieces + Unpin,
+{
+    // A relay's task keeps the room of this for as long as it lives.
+    let (mut written, len) = (0, len as u32);
+    poll_fn(move |cx| {
+        while written < len {
+            let rest = &mut buffer.whole()[written as usize..];
+            let left = (len - written) as usize;
+            match ready!(Pin::new(&mut *writer).poll_write_in_place(cx, rest, left))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                took => written += took as u32,
+            }
+        }
+        Poll::Ready(Ok(()))
+    })
+}
+
+/// The next read of a direction, or the end of the time that what it read
+/// before may wait.
+fn poll_next<R>(
+    cx: &mut Context<'_>,
+    reader: &mut R,
+    buffer: &mut relay_buffer::RelayBuffer<'_>,
+    deadline: &mut Deadline,
+) -> Poll<io::Result<Next>>
+where
+    R: AsyncRead + Unpin,
+{
+    let gathered = buffer.gathered();
+    let waits = gathered + buffer.unflushed() > 0 || buffer.writer_keeps;
+    // Asked first: a reader that always has a few bytes more does not keep
+    // the ones before them.
+    if deadline.poll_passed(cx).is_ready() && waits {
+        return Poll::Ready(Ok(Next::Due));
+    }
+    let read = buffer.poll_read(cx, Pin::new(reader));
+    if read.is_pending() && gathered == 0 && buffer.gathered() > 0 {
+        // The read began to gather, and its time runs from here, or from the
+        // bytes before it that the writer's system still has.
+        if buffer.writer_keeps {
+            deadline.start(COPY_GATHER_INTERVAL);
+        } else {
+            deadline.set(COPY_GATHER_INTERVAL);
+        }
+        ready!(deadline.poll_passed(cx));
+        return Poll::Ready(Ok(Next::Due));
+    }
+    read.map_ok(Next::Read)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::future::Future;
     use std::pin::Pin;
-    use std::sync::{atomic::Ordering, Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -526,7 +753,7 @@ mod tests {
 
     use super::{
         copy_bidirectional_with_idle_timeout, copy_direction, effective_policy_for_level,
-        AcceptBackoff, RelayActivity, RelayTimeouts,
+        AcceptBackoff, RelayActivity, RelayTimeouts, TURN,
     };
 
     #[derive(Default)]
@@ -794,10 +1021,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_uses_downlink_only_after_client_finishes_sending() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            copy_bidirectional_with_idle_timeout(&mut left, &mut right, half_close_timeouts(), 4096)
-                .await
+            copy_bidirectional_with_idle_timeout(
+                &mut left,
+                Box::new(right),
+                half_close_timeouts(),
+                4096,
+            )
+            .await
         });
         client.write_all(b"request").await.unwrap();
         client.shutdown().await.unwrap();
@@ -827,10 +1059,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_uses_uplink_only_after_server_finishes_sending() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            copy_bidirectional_with_idle_timeout(&mut left, &mut right, half_close_timeouts(), 4096)
-                .await
+            copy_bidirectional_with_idle_timeout(
+                &mut left,
+                Box::new(right),
+                half_close_timeouts(),
+                4096,
+            )
+            .await
         });
         server.write_all(b"banner").await.unwrap();
         server.shutdown().await.unwrap();
@@ -859,11 +1096,11 @@ mod tests {
     #[tokio::test]
     async fn copy_bidirectional_returns_idle_timeout() {
         let (mut left, _right_peer) = tokio::io::duplex(64);
-        let (mut right, _left_peer) = tokio::io::duplex(64);
+        let (right, _left_peer) = tokio::io::duplex(64);
 
         let error = copy_bidirectional_with_idle_timeout(
             &mut left,
-            &mut right,
+            Box::new(right),
             RelayTimeouts::uniform(Duration::from_millis(1)),
             8 * 1024,
         )
@@ -876,11 +1113,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_activity_in_either_direction_extends_idle_deadline() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
             copy_bidirectional_with_idle_timeout(
                 &mut left,
-                &mut right,
+                Box::new(right),
                 RelayTimeouts::uniform(Duration::from_secs(10)),
                 4096,
             )
@@ -913,14 +1150,15 @@ mod tests {
     #[tokio::test]
     async fn relay_preserves_half_close_backpressure_and_traffic_counts() {
         let (mut left, mut client) = tokio::io::duplex(16);
-        let (mut right, mut server) = tokio::io::duplex(16);
+        let (right, mut server) = tokio::io::duplex(16);
+        let mut right: xray_transport::BoxedTransportStream = Box::new(right);
         let traffic = Arc::new(crate::connection::ConnectionTraffic::default());
         let relay_traffic = traffic.clone();
         let relay = tokio::spawn(async move {
             super::copy_bidirectional_with_idle_timeout_and_traffic(
                 &mut left,
                 &mut right,
-                RelayTimeouts::uniform(Duration::from_secs(10)),
+                &RelayTimeouts::uniform(Duration::from_secs(10)),
                 4096,
                 &relay_traffic,
             )
@@ -946,14 +1184,123 @@ mod tests {
         assert_eq!(traffic.downlink_bytes.load(Ordering::Relaxed), 2048);
     }
 
+    /// A stream that encrypts where the bytes are: it leaves none of what it
+    /// took in the buffer, and takes no more than `most` at once.
+    struct InPlace {
+        took: Arc<Mutex<Vec<u8>>>,
+        most: usize,
+        roomy: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for InPlace {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for InPlace {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            panic!("an upload is written in place");
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl xray_transport::TransportStream for InPlace {
+        fn whole_write(&self, most: usize) -> usize {
+            most - 100
+        }
+
+        fn poll_write_in_place(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut [u8],
+            len: usize,
+        ) -> Poll<std::io::Result<usize>> {
+            let taken = len.min(self.most);
+            self.took
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buffer[..taken]);
+            buffer[..taken].fill(0xee);
+            if buffer.len() > len {
+                self.roomy.fetch_add(taken, Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(taken))
+        }
+
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.poll_read(cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.poll_write(cx, input)
+        }
+    }
+
+    /// The outbound's stream has the relay's own buffer of an upload, with
+    /// room behind the bytes once the reads are as long as it takes them.
+    #[tokio::test]
+    async fn an_upload_is_the_streams_to_encrypt_where_it_is() {
+        for most in [70_000, usize::MAX] {
+            let (mut left, mut client) = tokio::io::duplex(1 << 20);
+            let (took, roomy) = <(Arc<Mutex<Vec<u8>>>, Arc<AtomicUsize>)>::default();
+            let stream = InPlace {
+                took: took.clone(),
+                most,
+                roomy: roomy.clone(),
+            };
+            let relay = tokio::spawn(async move {
+                let mut stream: xray_transport::BoxedTransportStream = Box::new(stream);
+                super::copy_bidirectional_with_idle_timeout_and_traffic(
+                    &mut left,
+                    &mut stream,
+                    &RelayTimeouts::uniform(Duration::from_secs(10)),
+                    128 * 1024,
+                    &crate::connection::ConnectionTraffic::default(),
+                )
+                .await
+            });
+            let data: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(relay.await.unwrap().unwrap().0, data.len() as u64);
+            assert!(*took.lock().unwrap() == data);
+            let roomy = roomy.load(Ordering::Relaxed);
+            assert!(roomy > 3_000_000, "{roomy} bytes had room behind them");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn relay_blocked_write_allows_reverse_traffic_then_times_out() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(1);
+        let (right, mut server) = tokio::io::duplex(1);
         let relay = tokio::spawn(async move {
             copy_bidirectional_with_idle_timeout(
                 &mut left,
-                &mut right,
+                Box::new(right),
                 RelayTimeouts::uniform(Duration::from_secs(10)),
                 4096,
             )
@@ -996,15 +1343,12 @@ mod tests {
         let up = std::pin::pin!(direction('u'));
         let down = std::pin::pin!(direction('d'));
         let activity = RelayActivity::default();
+        let timeouts = RelayTimeouts::uniform(Duration::from_secs(10));
+        let idle = std::pin::pin!(tokio::time::sleep(timeouts.conn_idle));
 
-        let relayed = super::relay_until_done_or_idle(
-            up,
-            down,
-            &activity,
-            RelayTimeouts::uniform(Duration::from_secs(10)),
-        )
-        .await
-        .unwrap();
+        let relayed = super::relay_until_done_or_idle(up, down, idle, &activity, &timeouts)
+            .await
+            .unwrap();
 
         assert_eq!(relayed, (u64::from('u'), u64::from('d')));
         assert_eq!(
@@ -1026,12 +1370,9 @@ mod tests {
             }
             Poll::<std::io::Result<u64>>::Pending
         }));
-        let relay = super::relay_until_done_or_idle(
-            up,
-            down,
-            &activity,
-            RelayTimeouts::uniform(Duration::from_secs(10)),
-        );
+        let timeouts = RelayTimeouts::uniform(Duration::from_secs(10));
+        let idle = std::pin::pin!(tokio::time::sleep(timeouts.conn_idle));
+        let relay = super::relay_until_done_or_idle(up, down, idle, &activity, &timeouts);
         let mut relay = std::pin::pin!(relay);
         // Whether one poll of the relay ended it.
         let mut ended = |cx: &mut Context<'_>| {
@@ -1103,6 +1444,304 @@ mod tests {
         assert_eq!(state.lock().unwrap().flushes, 2);
         assert!(activity.take());
         assert!(!activity.take(), "asking clears the mark");
+    }
+
+    /// What fills every read of a direction with the cap of 128 KiB: 4, 8,
+    /// 16, 32 and 64 KiB, and then the cap seven times.
+    const WHOLE_READS: usize = (124 + 7 * 128) * 1024;
+
+    /// A download that has moved a megabyte at once goes on in pieces of
+    /// 8 KiB, one at each step of its sender.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_gathers_the_small_pieces_of_a_fast_download() {
+        const PIECE: usize = 8 * 1024;
+        let (mut sender, source) = tokio::io::duplex(4 * 1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let written = || state.lock().unwrap().bytes_written;
+        let feed = async {
+            sender.write_all(&[1; WHOLE_READS]).await.unwrap();
+            while written() < WHOLE_READS {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let writes = state.lock().unwrap().write_lengths.len();
+            for _ in 0..37 {
+                sender.write_all(&[2; PIECE]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            // A write for each 64 KiB, or for a piece more.
+            let together = state.lock().unwrap().write_lengths[writes..].to_vec();
+            assert_eq!(together.len(), 4, "{together:?}");
+            assert!(together.iter().all(|len| (8..=9).contains(&(len / PIECE))));
+
+            // What is left is less, and does not wait for the rest.
+            assert!(written() < WHOLE_READS + 37 * PIECE);
+            let waited = tokio::time::Instant::now();
+            while written() < WHOLE_READS + 37 * PIECE {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(waited.elapsed() <= Duration::from_millis(3));
+
+            // Nor does a piece that comes alone, and soon none waits at all.
+            for piece in 38..44 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let sent = tokio::time::Instant::now();
+                sender.write_all(&[3; PIECE]).await.unwrap();
+                while written() < WHOLE_READS + piece * PIECE {
+                    if piece == 38 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                let most = if piece == 38 { 3 } else { 0 };
+                assert!(sent.elapsed() <= Duration::from_millis(most), "{piece}");
+            }
+            drop(sender);
+        };
+        let (copied, ()) = tokio::join!(
+            copy_direction(&mut reader, &mut writer, &activity, 128 * 1024),
+            feed,
+        );
+        assert_eq!(copied.unwrap() as usize, WHOLE_READS + 43 * PIECE);
+        assert_eq!(state.lock().unwrap().shutdowns, 1);
+    }
+
+    /// One of the streams that a QUIC connection brings at once: far from
+    /// [`super::COPY_FLUSH_THRESHOLD`], and three pieces every millisecond.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_gathers_the_many_pieces_of_a_slower_download() {
+        const PIECE: usize = 1300;
+        let (mut sender, source) = tokio::io::duplex(1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let writes = || state.lock().unwrap().write_lengths.clone();
+        let feed = async {
+            for _ in 0..40 {
+                for _ in 0..3 {
+                    sender.write_all(&[1; PIECE]).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            let lengths = writes();
+            assert_eq!(lengths.iter().sum::<usize>(), 120 * PIECE);
+            // Each by itself in the first ten milliseconds, and three to a
+            // write from there on.
+            assert!(lengths.len() <= 30 + 30 + 2, "{lengths:?}");
+
+            // One a millisecond is not many: none of them waits.
+            for _ in 0..8 {
+                sender.write_all(&[2; PIECE]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+            let before = writes().len();
+            for piece in 1..=20 {
+                sender.write_all(&[3; PIECE]).await.unwrap();
+                tokio::task::yield_now().await;
+                assert_eq!(writes().len(), before + piece);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(sender);
+        };
+        let (copied, ()) = tokio::join!(
+            copy_direction(&mut reader, &mut writer, &activity, 128 * 1024),
+            feed,
+        );
+        assert_eq!(copied.unwrap() as usize, 148 * PIECE);
+    }
+
+    /// Questions one after another, each answered in a few pieces: whoever asks
+    /// waits for the last of them, so what is held is held in vain, every time.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_does_not_hold_the_answers_of_a_conversation() {
+        const QUESTIONS: usize = 1000;
+        for (pieces, size) in [(2, 600), (4, 1300), (3, 14_000)] {
+            let (mut client, mut left) = tokio::io::duplex(1024 * 1024);
+            let (mut server, right) = tokio::io::duplex(1024 * 1024);
+            let relay = tokio::spawn(async move {
+                let timeouts = RelayTimeouts::uniform(Duration::from_secs(60));
+                copy_bidirectional_with_idle_timeout(
+                    &mut left,
+                    Box::new(right),
+                    timeouts,
+                    128 * 1024,
+                )
+                .await
+            });
+            let answers = tokio::spawn(async move {
+                let answer = vec![1; size];
+                for _ in 0..QUESTIONS {
+                    server.read_u8().await.unwrap();
+                    // As far away as that.
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    for _ in 0..pieces {
+                        server.write_all(&answer).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let began = tokio::time::Instant::now();
+            let mut answer = vec![0; pieces * size];
+            for _ in 0..QUESTIONS {
+                client.write_all(b"?").await.unwrap();
+                client.read_exact(&mut answer).await.unwrap();
+            }
+            let waited = began.elapsed() - Duration::from_millis(QUESTIONS as u64);
+            assert!(waited < Duration::from_millis(50), "{waited:?}, {pieces}");
+            drop(client);
+            answers.await.unwrap();
+            let moved = relay.await.unwrap().unwrap();
+            assert_eq!(moved, (1000, (QUESTIONS * pieces * size) as u64));
+        }
+    }
+
+    /// A copy is taken over between two reads, and a read that gathers ends
+    /// with a write.
+    #[tokio::test(start_paused = true)]
+    async fn copy_direction_loses_nothing_gathered_when_it_is_taken_over() {
+        let (mut sender, source) = tokio::io::duplex(4 * 1024 * 1024);
+        let (mut reader, _source) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let counter = ghostlane_atomic64::AtomicU64::new(0);
+        sender.write_all(&[1; WHOLE_READS]).await.unwrap();
+        // The next read is asked for with 5000 bytes there, and gathers.
+        let mut sent = 0;
+        let copied = super::copy_direction_with_counter(
+            &mut reader,
+            &mut writer,
+            &mut super::Delivered::new(&counter, &activity),
+            128 * 1024,
+            || {
+                if sent == 0 && state.lock().unwrap().bytes_written == WHOLE_READS {
+                    sent = sender.try_write_now(&[2; 5000]);
+                    return false;
+                }
+                sent > 0
+            },
+        )
+        .await;
+        assert_eq!(copied.unwrap() as usize, WHOLE_READS + 5000);
+        let state = state.lock().unwrap();
+        assert_eq!(state.bytes_written, WHOLE_READS + 5000);
+        assert!(state.flushes > 0);
+        assert_eq!(state.shutdowns, 0, "the writer goes on");
+    }
+
+    /// Writes to a pipe that has room, from where nothing can wait.
+    trait TryWriteNow {
+        fn try_write_now(&mut self, bytes: &[u8]) -> usize;
+    }
+
+    impl TryWriteNow for tokio::io::DuplexStream {
+        fn try_write_now(&mut self, bytes: &[u8]) -> usize {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            match Pin::new(self).poll_write(&mut cx, bytes) {
+                Poll::Ready(sent) => sent.unwrap(),
+                Poll::Pending => 0,
+            }
+        }
+    }
+
+    /// A reader with so many pieces of 16 KiB for this run of its task.
+    struct PiecesARun {
+        left: usize,
+        pieces: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for PiecesARun {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let len = self.left.min(16 * 1024).min(buf.remaining());
+            if len > 0 {
+                let pieces = self.pieces.load(Ordering::Relaxed);
+                if pieces == 0 {
+                    return Poll::Pending;
+                }
+                self.pieces.store(pieces - 1, Ordering::Relaxed);
+            }
+            buf.initialize_unfilled_to(len).fill(0);
+            buf.advance(len);
+            self.left -= len;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A copy that waits for its reader lets the other tasks run each time.
+    /// It gives way for nothing else: the runtime would bring it back late,
+    /// and what came for it meanwhile would be held.
+    #[tokio::test]
+    async fn copy_direction_that_waits_for_its_reader_takes_no_turns() {
+        let pieces = Arc::new(AtomicUsize::new(0));
+        let source = PiecesARun {
+            left: 8 * TURN,
+            pieces: pieces.clone(),
+        };
+        let (mut reader, _source) = tokio::io::split(tokio::io::join(source, tokio::io::sink()));
+        let (_sink, mut writer) = tokio::io::split(RecordingIo {
+            state: Arc::default(),
+        });
+        let activity = RelayActivity::default();
+        let copy = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024);
+        let mut copy = std::pin::pin!(copy);
+        let copied = std::future::poll_fn(|cx| {
+            let polled = copy.as_mut().poll(cx);
+            if polled.is_pending() {
+                // Three a run, so that no turn's end falls on the end of one.
+                let left = pieces.swap(3, Ordering::Relaxed);
+                assert_eq!(left, 0, "it gave way with more to read");
+                cx.waker().wake_by_ref();
+            }
+            polled
+        });
+        assert_eq!(copied.await.unwrap() as usize, 8 * TURN);
+    }
+
+    /// Neither side of this copy ever waits, so nothing but the turn's end
+    /// lets another task run.
+    #[tokio::test]
+    async fn copy_direction_lets_the_other_tasks_run_after_every_turn() {
+        const TURNS: usize = 16;
+        let source = ChunkedReadIo {
+            remaining: TURNS * TURN,
+            chunk_size: usize::MAX,
+        };
+        let (mut reader, _source) = tokio::io::split(source);
+        let sink = RecordingIo {
+            state: Arc::default(),
+        };
+        let (_sink, mut writer) = tokio::io::split(sink);
+        let activity = RelayActivity::default();
+        let mut others = 0;
+        tokio::select! {
+            biased;
+            copied = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024) => {
+                assert_eq!(copied.unwrap(), (TURNS * TURN) as u64);
+            }
+            () = async {
+                loop {
+                    others += 1;
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!((TURNS - 1..=TURNS).contains(&others), "{others}");
     }
 
     #[tokio::test]

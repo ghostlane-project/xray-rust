@@ -9,7 +9,8 @@
 //! release.
 //!
 //! What a session holds to send is one write, whatever its size: `tls_send`
-//! says why, and has the tests.
+//! says why, and has the tests. What it receives into is a buffer it borrows
+//! for the read: `tls_receive`.
 
 use std::future::poll_fn;
 use std::io::{self, BufRead as _, IoSlice, Read, Write};
@@ -20,9 +21,10 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use rustls::{ClientConfig, ClientConnection, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::tls_receive::{self, Hold, Room, RECORD_OVERHEAD, RECORD_PLAINTEXT, WORTH_HOLDING};
 use crate::TransportStream;
 
 const TLS_RECORD_HEADER_LEN: usize = 5;
@@ -46,9 +48,13 @@ pub(crate) struct ClientTlsStream<IO> {
     /// Present while carrier reads stop at TLS record boundaries.
     records: Option<RecordMeter>,
     server_read_log: Option<ServerReadLog>,
-    /// What a carrier read met after plaintext that a read returned first;
-    /// the next read that finds no plaintext reports it.
+    /// What a read met after plaintext that it returned first. The next read
+    /// reports it: the session has nothing before it.
     read_error: Option<io::Error>,
+    /// The session receives into a buffer of `tls_receive`'s.
+    borrowed: bool,
+    /// The session may have that buffer until the next poll.
+    hold: Option<Hold>,
 }
 
 impl<IO> ClientTlsStream<IO>
@@ -157,10 +163,22 @@ where
             records,
             server_read_log,
             read_error: None,
+            borrowed: false,
+            hold: None,
         })
     }
 
     fn poll_handshake(
+        &mut self,
+        cx: &mut Context<'_>,
+        need_flush: &mut bool,
+    ) -> Poll<io::Result<()>> {
+        let result = self.poll_handshake_messages(cx, need_flush);
+        self.give_receive_buffer_back();
+        result
+    }
+
+    fn poll_handshake_messages(
         &mut self,
         cx: &mut Context<'_>,
         need_flush: &mut bool,
@@ -196,9 +214,15 @@ where
 
             let mut eof = false;
             while !eof && self.session.wants_read() {
-                match self.read_io(cx) {
-                    Poll::Ready(Ok(0)) => eof = true,
-                    Poll::Ready(Ok(_)) => progressed = true,
+                self.borrow_receive_buffer();
+                match self.read_io(cx, usize::MAX) {
+                    Poll::Ready(Ok(read)) => {
+                        eof = read == 0;
+                        progressed |= !eof;
+                        if let Err(error) = self.session.process_new_packets() {
+                            return Poll::Ready(Err(self.refused(cx, error)));
+                        }
+                    }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Pending => {
                         blocked = true;
@@ -227,30 +251,49 @@ where
         Pin::new(&mut self.io).poll_flush(cx)
     }
 
-    /// Reads carrier bytes into the session once and has it process them.
-    /// `Ok(0)` is the carrier's end of file, or a session that already saw
-    /// the peer's `close_notify` and reads nothing more.
-    fn read_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    /// Has the session read into a buffer of this thread's, if it has none
+    /// from an earlier read.
+    fn borrow_receive_buffer(&mut self) {
+        if !std::mem::replace(&mut self.borrowed, true) {
+            if let Err(buffer) = self.session.lend_receive_buffer(tls_receive::borrow()) {
+                // The session holds more than this one has room for, and
+                // goes on in a buffer of its own.
+                tls_receive::give_back(buffer);
+            }
+        }
+    }
+
+    /// Whether the session may have the buffer until the next poll.
+    fn may_hold_receive_buffer(&mut self) -> bool {
+        if self.hold.is_none() {
+            self.hold = Hold::take();
+        }
+        self.hold.is_some()
+    }
+
+    /// Reads carrier bytes into the session once, at most `len`. `Ok(0)` is
+    /// the carrier's end of file, or a session that already saw the peer's
+    /// `close_notify` and reads nothing more.
+    fn read_io(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<usize>> {
         let mut reader = CarrierReader {
             io: &mut self.io,
             cx,
+            len,
             records: self.records.as_mut(),
             server_read_log: &mut self.server_read_log,
         };
-        let read = match self.session.read_tls(&mut reader) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
-            Err(error) => return Poll::Ready(Err(error)),
-        };
-
-        if let Err(error) = self.session.process_new_packets() {
-            // The session queued the alert that describes the failure: try
-            // to send it, without letting that outrank the failure itself.
-            let _ = self.write_io(cx);
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, error)));
+        match self.session.read_tls(&mut reader) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
+            result => Poll::Ready(result),
         }
+    }
 
-        Poll::Ready(Ok(read))
+    /// The failure of a session that refused what it received. It queued
+    /// the alert that describes it: this tries to send that, without letting
+    /// it outrank the failure itself.
+    fn refused(&mut self, cx: &mut Context<'_>, error: rustls::Error) -> io::Error {
+        let _ = self.write_io(cx);
+        io::Error::new(io::ErrorKind::InvalidData, error)
     }
 
     /// Hands the carrier the records the session has queued, as one vectored
@@ -292,9 +335,47 @@ where
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(written)),
         }
     }
+
+    /// `poll_write` of `buffer[..len]`, which is encrypted where it is. Its
+    /// records are the same, and one write for the carrier too: what that
+    /// does not take the session keeps, in a copy.
+    fn poll_write_sealed_in_place(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        // The parts of a record are apart: a carrier that takes one at a time
+        // would be written a header of five bytes by itself.
+        if self.io.is_write_vectored() {
+            ready!(self.poll_write_queued(cx))?;
+            let mut carrier = CarrierWriter {
+                io: &mut self.io,
+                cx,
+            };
+            let taken = self.session.write_in_place(buffer, len, &mut carrier)?;
+            if taken > 0 {
+                return match self.poll_write_queued(cx) {
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(taken)),
+                };
+            }
+        }
+        Pin::new(self).poll_write(cx, &buffer[..len])
+    }
 }
 
 impl<IO> ClientTlsStream<IO> {
+    /// Ends what `borrow_receive_buffer` began, before the poll returns.
+    fn give_receive_buffer_back(&mut self) {
+        self.hold = None;
+        if std::mem::take(&mut self.borrowed) {
+            if let Some(buffer) = self.session.reclaim_receive_buffer() {
+                tls_receive::give_back(buffer);
+            }
+        }
+    }
+
     /// The carrier under the session.
     pub(crate) fn carrier_mut(&mut self) -> &mut IO {
         &mut self.io
@@ -322,8 +403,10 @@ impl<IO> ClientTlsStream<IO> {
     }
 
     /// Moves the plaintext the session has decrypted and not yet returned
-    /// into `output`.
+    /// into `output`, and leaves the session no buffer: there may be no other
+    /// read of it to give that back.
     pub(crate) fn take_decrypted(&mut self, output: &mut BytesMut) -> io::Result<()> {
+        self.give_receive_buffer_back();
         loop {
             let chunk = match self.session.reader().into_first_chunk() {
                 Ok(chunk) => chunk,
@@ -347,7 +430,7 @@ where
     /// Returns the plaintext the session has, reading the carrier while it
     /// has none. A record-aligned read stops there, so it never goes past the
     /// record that satisfied it. Otherwise the read goes on with the records
-    /// already in the carrier, up to the room in `output` or
+    /// already in the carrier while `output` has room for a full one, up to
     /// [`MAX_READ_LEN`], and stops as soon as the carrier has nothing more;
     /// an error or end of file met on the way is the next read's result.
     fn poll_read(
@@ -356,69 +439,32 @@ where
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.read_closed {
+        if this.read_closed || output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
 
-        let stop = output.filled().len() + output.remaining().min(MAX_READ_LEN);
-        let mut io_pending = false;
-        while this.session.wants_read() {
-            let read = match this.read_error.take() {
-                Some(error) => Poll::Ready(Err(error)),
-                None => this.read_io(cx),
-            };
-            match read {
-                Poll::Ready(Ok(0)) => break,
-                Poll::Ready(Ok(_)) => {}
-                // The records before the one that failed go out first.
-                Poll::Ready(Err(error)) if !this.session.wants_read() => {
-                    this.read_error = Some(error);
-                    break;
-                }
-                Poll::Ready(Err(error)) => {
-                    if error.kind() == io::ErrorKind::ConnectionAborted {
-                        this.read_closed = true;
-                    }
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Pending => {
-                    io_pending = true;
-                    break;
-                }
-            }
+        let before = output.filled().len();
+        let stop = before + output.remaining().min(MAX_READ_LEN);
+        let result = this.poll_read_records(cx, output, stop);
+        // One who got something may come back for the rest at once.
+        let holds = output.filled().len() > before
+            && this.borrowed
+            && this.session.received_len() >= WORTH_HOLDING
+            && this.may_hold_receive_buffer();
+        if !holds {
+            this.give_receive_buffer_back();
         }
-
-        let taken = match this.session.reader().into_first_chunk() {
-            // The peer's `close_notify`, with nothing left to return.
-            Ok([]) => {
-                this.read_closed = true;
-                return Poll::Ready(Ok(()));
+        if output.filled().len() > before {
+            // The plaintext goes out first.
+            if let Poll::Ready(Err(error)) = result {
+                this.read_error = Some(error);
             }
-            Ok(chunk) => {
-                let len = chunk.len().min(output.remaining());
-                output.put_slice(&chunk[..len]);
-                len
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if !io_pending {
-                    // The session wants no read and has no plaintext, so no
-                    // carrier registered the waker.
-                    cx.waker().wake_by_ref();
-                }
-                return Poll::Pending;
-            }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::ConnectionAborted {
-                    this.read_closed = true;
-                }
-                return Poll::Ready(Err(error));
-            }
-        };
-        this.session.reader().consume(taken);
-        if this.records.is_none() {
-            this.read_ready_records(cx, output, stop);
+            return Poll::Ready(Ok(()));
         }
-        Poll::Ready(Ok(()))
+        if let Poll::Ready(Err(error)) = &result {
+            this.read_closed = error.kind() == io::ErrorKind::ConnectionAborted;
+        }
+        result
     }
 }
 
@@ -426,39 +472,63 @@ impl<IO> ClientTlsStream<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    /// Fills `output` up to `stop` with the plaintext of the records that are
-    /// already in the carrier. Only for a session whose reads no longer stop
-    /// at record boundaries: nothing can ask for the carrier's raw bytes.
-    fn read_ready_records(&mut self, cx: &mut Context<'_>, output: &mut ReadBuf<'_>, stop: usize) {
-        while output.filled().len() < stop {
+    /// Fills `output` up to `stop`. `Pending` is a carrier with nothing more
+    /// right now, whether or not anything was read before it; an error comes
+    /// after the plaintext that `output` took.
+    fn poll_read_records(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+        stop: usize,
+    ) -> Poll<io::Result<()>> {
+        if let Some(error) = self.read_error.take() {
+            return Poll::Ready(Err(error));
+        }
+
+        let before = output.filled().len();
+        loop {
+            // What the session has received, and then what follows in the
+            // carrier. Only a session whose reads no longer stop at record
+            // boundaries reads on: nothing can ask for the raw bytes behind
+            // its record.
+            let mut room = Room::new(output, stop);
+            let stopped = match self.session.process_new_packets_into(&mut room) {
+                Ok(stopped) => stopped,
+                Err(error) => return Poll::Ready(Err(self.refused(cx, error))),
+            };
+            let read = output.filled().len() - before;
+            let left = stop - output.filled().len();
+            if read > 0 && (stopped || self.records.is_some() || left < RECORD_PLAINTEXT) {
+                return Poll::Ready(Ok(()));
+            }
             match self.session.reader().into_first_chunk() {
-                // The peer's `close_notify`: the session wants no more
-                // reads, and the next one reports the end.
-                Ok([]) => return,
-                Ok(chunk) => {
-                    let len = chunk.len().min(stop - output.filled().len());
-                    output.put_slice(&chunk[..len]);
-                    self.session.reader().consume(len);
-                    continue;
+                // The peer's `close_notify`, with nothing left to return.
+                Ok([]) => {
+                    self.read_closed = read == 0;
+                    return Poll::Ready(Ok(()));
                 }
+                // What the session put there itself is the next to go.
+                Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                // A carrier that ended without `close_notify`: the next read
-                // reports it without reading the carrier again.
-                Err(error) => {
-                    self.read_error.get_or_insert(error);
-                    return;
-                }
+                // A carrier that ended without `close_notify`.
+                Err(error) => return Poll::Ready(Err(error)),
             }
-            if self.read_error.is_some() || !self.session.wants_read() {
-                return;
+            if !self.session.wants_read() {
+                // The session wants no read and has no plaintext, so no
+                // carrier registered the waker.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
-            match self.read_io(cx) {
-                Poll::Pending => return,
-                // At the carrier's end the session's verdict is the next chunk.
-                Poll::Ready(Ok(_)) => {}
-                // Take what the records before it held, then stop.
-                Poll::Ready(Err(error)) => self.read_error = Some(error),
-            }
+            self.borrow_receive_buffer();
+            // Without room for a record there is something to come back for,
+            // so the read brings what it can (see `tls_receive`).
+            let len = if left < RECORD_PLAINTEXT && self.may_hold_receive_buffer() {
+                usize::MAX
+            } else {
+                self.session.read_len_for(left)
+            };
+            // At the carrier's end the session's verdict is what follows.
+            ready!(self.read_io(cx, len))?;
         }
     }
 }
@@ -526,8 +596,40 @@ where
 /// TLS, which Vision does unwrap, is a `PenetratingTlsStream`.
 impl<IO> TransportStream for ClientTlsStream<IO>
 where
-    IO: AsyncRead + AsyncWrite + Send + Unpin,
+    IO: crate::Carrier,
 {
+    fn expect_small_pieces(&mut self) {
+        self.carrier_mut().expect_small_pieces();
+    }
+
+    /// Full records, or as many bytes as end with a segment of the carrier's
+    /// where that knows its segments.
+    fn whole_write(&self, most: usize) -> usize {
+        let more = match self.session.protocol_version() {
+            Some(ProtocolVersion::TLSv1_3) => TLS_RECORD_HEADER_LEN + 1 + 16,
+            _ => RECORD_OVERHEAD,
+        };
+        let sealed = most + most.div_ceil(RECORD_PLAINTEXT) * more;
+        let whole = self.io.whole_write(sealed);
+        if whole < sealed {
+            return whole - whole.div_ceil(RECORD_PLAINTEXT + more) * more;
+        }
+        match most / RECORD_PLAINTEXT {
+            // Too little to fill one is taken as it is.
+            0 => most,
+            records => records * RECORD_PLAINTEXT,
+        }
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_sealed_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -614,6 +716,8 @@ impl RecordMeter {
 struct CarrierReader<'a, 'b, IO> {
     io: &'a mut IO,
     cx: &'a mut Context<'b>,
+    /// The most a read may take.
+    len: usize,
     records: Option<&'a mut RecordMeter>,
     server_read_log: &'a mut Option<ServerReadLog>,
 }
@@ -623,9 +727,10 @@ where
     IO: AsyncRead + Unpin,
 {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let limit = output.len().min(self.len);
         let limit = match &self.records {
-            Some(records) => records.next_limit(output.len()),
-            None => output.len(),
+            Some(records) => records.next_limit(limit),
+            None => limit,
         };
         // The session's buffer is initialized, so the carrier reads straight
         // into it: a record-bounded read costs no copy.
@@ -702,6 +807,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rcgen::{generate_simple_self_signed, CertifiedKey};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{RootCertStore, ServerConfig, SupportedProtocolVersion};
@@ -793,6 +900,175 @@ mod tests {
             .expect("server task")
             .expect("server handshake");
         (client, server)
+    }
+
+    /// A carrier that counts what is written to it and sends it in segments of
+    /// `segment` bytes, or knows of none.
+    struct Segmented {
+        io: DuplexStream,
+        segment: Option<usize>,
+        written: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Segmented {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_read(cx, output)
+        }
+    }
+
+    impl AsyncWrite for Segmented {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let written = ready!(Pin::new(&mut this.io).poll_write(cx, input))?;
+            this.written.fetch_add(written, Ordering::Relaxed);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::Carrier for Segmented {
+        #[cfg(target_os = "linux")]
+        fn raw_read(&mut self) -> crate::RawRead<'_> {
+            crate::RawRead::Never
+        }
+
+        #[cfg(target_os = "linux")]
+        fn raw_write(&mut self) -> crate::RawWrite<'_> {
+            crate::RawWrite::Never
+        }
+
+        fn whole_write(&self, most: usize) -> usize {
+            match self.segment {
+                Some(segment) if segment <= most => most - most % segment,
+                _ => most,
+            }
+        }
+    }
+
+    /// What a relay is told to write at a time ends with a segment of the
+    /// socket whatever the records add to it, or else with a record, and is
+    /// as much of what the relay has as that allows.
+    #[tokio::test]
+    async fn a_whole_write_ends_with_a_segment_or_a_record() {
+        const SEGMENT: usize = 1448;
+        let versions = [&rustls::version::TLS13, &rustls::version::TLS12];
+        for (version, segment) in [
+            (versions[0], Some(SEGMENT)),
+            (versions[1], Some(SEGMENT)),
+            (versions[0], None),
+        ] {
+            let (client, server) = configs(&[version]);
+            let (client_io, server_io) = duplex(1 << 20);
+            let written = Arc::new(AtomicUsize::new(0));
+            let carrier = Segmented {
+                io: client_io,
+                segment,
+                written: written.clone(),
+            };
+            let server = tokio::spawn(TlsAcceptor::from(server).accept(server_io));
+            let mut client = ClientTlsStream::connect(client, server_name(), carrier)
+                .await
+                .expect("client handshake");
+            let _server = server.await.expect("task").expect("server handshake");
+
+            for records in [1, 2, 8] {
+                let most = records * RECORD_PLAINTEXT;
+                let whole = client.whole_write(most);
+                let before = written.load(Ordering::Relaxed);
+                for _ in 0..2 {
+                    client.write_all(&vec![7; whole]).await.expect("write");
+                }
+                client.flush().await.expect("flush");
+                let sent = written.load(Ordering::Relaxed) - before;
+                match segment {
+                    Some(segment) => {
+                        assert_eq!(sent % (2 * segment), 0, "{records} records");
+                        assert!(whole + segment > most && whole <= most);
+                    }
+                    None => assert_eq!(whole, most),
+                }
+            }
+            // Too little to fill one is taken as it is.
+            assert_eq!(client.whole_write(1_000), 1_000);
+            if segment.is_none() {
+                assert_eq!(client.whole_write(40_000), 2 * RECORD_PLAINTEXT);
+            }
+        }
+    }
+
+    /// What a relay uploads is encrypted in the relay's own buffer, and the
+    /// server reads the same as of any other write, whatever the carrier
+    /// takes of it at a time.
+    #[tokio::test]
+    async fn an_upload_is_encrypted_where_it_is() {
+        for (versions, pipe) in [
+            (TLS12_AND_TLS13, 1 << 20),
+            (TLS12_AND_TLS13, 10_000),
+            (TLS12, 1 << 20),
+        ] {
+            let (mut client, mut server) = connect_pair(versions, pipe).await;
+            for len in [1, 5_000, RECORD_PLAINTEXT, RECORD_PLAINTEXT + 1, 130_144] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut buffer = data.clone();
+                buffer.extend([7; 2]);
+                let mut came = vec![0; len];
+                let upload = async {
+                    let mut at = 0;
+                    while at < len {
+                        let rest = &mut buffer[at..];
+                        at += poll_fn(|cx| client.poll_write_sealed_in_place(cx, rest, len - at))
+                            .await
+                            .expect("write");
+                    }
+                    client.flush().await.expect("flush");
+                };
+                let download = server.read_exact(&mut came);
+                tokio::join!(upload, async { download.await.expect("read") });
+                assert!(came == data, "{len} bytes through a pipe of {pipe}");
+                assert_eq!(buffer[len..], [7; 2], "what is behind the data");
+                // Only TLS 1.3 does it there. One byte may come out the same.
+                if len > 1 {
+                    assert_eq!(buffer[..len] == data, versions.len() == 1, "{len}");
+                }
+            }
+        }
+    }
+
+    /// A carrier that takes one buffer a write is not given the parts of a
+    /// record one by one.
+    #[tokio::test]
+    async fn a_carrier_that_does_not_gather_gets_whole_records() {
+        let (client, server) = configs(TLS12_AND_TLS13);
+        let (client_io, server_io) = duplex(1 << 20);
+        let carrier = Segmented {
+            io: client_io,
+            segment: None,
+            written: Arc::default(),
+        };
+        let server = tokio::spawn(TlsAcceptor::from(server).accept(server_io));
+        let mut client = ClientTlsStream::connect(client, server_name(), carrier)
+            .await
+            .expect("client handshake");
+        let _server = server.await.expect("task").expect("server handshake");
+        let mut buffer = vec![9; 101];
+        let written = poll_fn(|cx| client.poll_write_sealed_in_place(cx, &mut buffer, 100));
+        assert_eq!(written.await.expect("write"), 100);
+        assert_eq!(buffer, [9; 101]);
     }
 
     /// A carrier that remembers what every read asked for and got.
@@ -1133,7 +1409,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_returns_every_record_already_there_up_to_its_room() {
+    async fn a_read_returns_every_record_already_there_that_it_has_room_for() {
         let (mut client, mut server) = connect_pair(TLS12_AND_TLS13, 64 * 1024).await;
 
         // Three records, all in the pipe before the client reads.
@@ -1145,16 +1421,260 @@ mod tests {
         let read = client.read(&mut output).await.expect("read");
         assert_eq!(&output[..read], b"onetwothree");
 
-        // A read takes no more than its room; the rest is the next read's.
-        for part in [&b"aaaa"[..], b"bbbb"] {
+        // A record that has no room behind others is the next read's. One
+        // that has no room at all comes in pieces, and nothing before its
+        // end.
+        for part in [&b"aaaa"[..], b"bbbb", b"ccccccccc", b"dd"] {
             server.write_all(part).await.expect("write");
             server.flush().await.expect("flush");
         }
         let mut output = [0; 6];
-        let read = client.read(&mut output).await.expect("read");
-        assert_eq!(&output[..read], b"aaaabb");
-        let read = client.read(&mut output).await.expect("read");
-        assert_eq!(&output[..read], b"bb");
+        for expected in [&b"aaaa"[..], b"bbbb", b"cccccc", b"cccdd"] {
+            let read = client.read(&mut output).await.expect("read");
+            assert_eq!(&output[..read], expected);
+        }
+    }
+
+    /// A client whose reads are free of the alignment, over a traced
+    /// carrier with `payload` waiting in it, written `piece` bytes at a time.
+    async fn connect_with_records_waiting(
+        payload: &[u8],
+        piece: usize,
+    ) -> (
+        ClientTlsStream<TracedCarrier>,
+        ServerTlsStream,
+        Arc<Mutex<Vec<TracedRead>>>,
+    ) {
+        let (mut client, mut server, reads) = connect_traced(None).await;
+        // The session tickets go first.
+        server.write_all(b"first").await.expect("write");
+        server.flush().await.expect("flush");
+        client.read_exact(&mut [0; 5]).await.expect("read");
+        client.release_record_alignment();
+        for piece in payload.chunks(piece) {
+            server.write_all(piece).await.expect("write");
+            server.flush().await.expect("flush");
+        }
+        reads.lock().unwrap().clear();
+        (client, server, reads)
+    }
+
+    /// One read of the carrier for every four full records, and nothing
+    /// behind them: a read that asked for more would leave the beginning of
+    /// a record to be copied out of the buffer and in again, one that asked
+    /// for less would have to ask again.
+    #[tokio::test]
+    async fn a_read_of_the_carrier_brings_the_full_records_there_is_room_for() {
+        const ON_THE_WIRE: usize = RECORD_PLAINTEXT + 22;
+        let payload = pattern(3 * MAX_READ_LEN);
+        let (mut client, _server, reads) =
+            connect_with_records_waiting(&payload, payload.len()).await;
+
+        let mut output = vec![0; payload.len()];
+        let mut at = 0;
+        for room in [
+            MAX_READ_LEN,
+            payload.len(),
+            2 * RECORD_PLAINTEXT,
+            usize::MAX,
+        ] {
+            let end = at + room.min(payload.len() - at);
+            let read = client.read(&mut output[at..end]).await.expect("read");
+            assert_eq!(read, room.min(MAX_READ_LEN).min(payload.len() - at));
+            at += read;
+        }
+        assert_eq!(at, payload.len());
+        assert!(output == payload);
+        let reads = reads.lock().unwrap();
+        let sizes: Vec<_> = reads.iter().map(|read| read.bytes.len()).collect();
+        assert_eq!(
+            sizes,
+            [4, 4, 2, 2].map(|records| records * ON_THE_WIRE),
+            "the carrier's reads"
+        );
+    }
+
+    /// Records that a small read left behind are the session's, and come
+    /// without the carrier being asked again.
+    #[tokio::test]
+    async fn small_records_come_in_order_from_few_reads_of_the_carrier() {
+        let payload = pattern(100_000);
+        let (mut client, _server, reads) = connect_with_records_waiting(&payload, 1_000).await;
+
+        let mut received = Vec::new();
+        let mut output = [0; 4_096];
+        while received.len() < payload.len() {
+            let read = client.read(&mut output).await.expect("read");
+            assert!(read > 0);
+            received.extend_from_slice(&output[..read]);
+        }
+        assert!(received == payload);
+        // 102,200 bytes on the wire, 65,652 a read at most.
+        assert_eq!(reads.lock().unwrap().len(), 2, "the carrier's reads");
+        assert!(!client.borrowed && client.hold.is_none());
+    }
+
+    /// Reads the frames of `connect_with_frames_waiting`: the header, and
+    /// then the payload, in a buffer of just its size. `each` sees the
+    /// client after every read.
+    async fn read_frames(
+        client: &mut ClientTlsStream<TracedCarrier>,
+        payload: &[u8],
+        mut each: impl FnMut(&ClientTlsStream<TracedCarrier>),
+    ) {
+        for frame in payload.chunks(FRAME) {
+            for part in [&frame[..9], &frame[9..]] {
+                let mut output = vec![0; part.len()];
+                let mut at = 0;
+                while at < part.len() {
+                    let read = client.read(&mut output[at..]).await.expect("read");
+                    assert!(read > 0);
+                    at += read;
+                    each(client);
+                }
+                assert!(output == part);
+            }
+        }
+    }
+
+    /// An HTTP/2 DATA frame of the size most peers send.
+    const FRAME: usize = 9 + 16 * 1024;
+
+    /// The frames of a download, as Go's server writes them: each with a
+    /// write of its own, which is one full record and one of 9 bytes.
+    async fn connect_with_frames_waiting(
+        frames: usize,
+    ) -> (
+        Vec<u8>,
+        ClientTlsStream<TracedCarrier>,
+        ServerTlsStream,
+        Arc<Mutex<Vec<TracedRead>>>,
+    ) {
+        let payload = pattern(frames * FRAME);
+        let (client, server, reads) = connect_with_records_waiting(&payload, FRAME).await;
+        (payload, client, server, reads)
+    }
+
+    /// Whoever reads frames asks for nine bytes, and then for less than a
+    /// record holds. A read of the carrier brings the next frames with them,
+    /// and they wait where they are, in the buffer it was made into.
+    #[tokio::test]
+    async fn frames_are_read_from_few_reads_of_the_carrier() {
+        let (payload, mut client, _server, reads) = connect_with_frames_waiting(12).await;
+        let mut waited = 0;
+        read_frames(&mut client, &payload, |client| {
+            if client.session.received_len() >= WORTH_HOLDING {
+                assert!(client.borrowed && client.hold.is_some());
+                waited += 1;
+            }
+        })
+        .await;
+        assert!(waited > 12, "something waited after {waited} reads");
+        // 12 frames of 16,437 bytes on the wire, 65,652 a read at most.
+        let sizes: Vec<_> = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|read| read.bytes.len())
+            .collect();
+        assert!(sizes.len() <= 4, "the carrier's reads: {sizes:?}");
+        // Through with it, the session has no buffer.
+        assert!(!client.borrowed && client.hold.is_none());
+        assert_eq!(client.session.received_len(), 0);
+    }
+
+    /// While others have all the places, a session gives the buffer back at
+    /// the end of every read, and what was in it comes all the same.
+    #[tokio::test]
+    async fn frames_come_in_order_with_no_place_to_hold_a_buffer() {
+        let (payload, mut client, _server, _reads) = connect_with_frames_waiting(12).await;
+        let others: Vec<_> = std::iter::from_fn(Hold::take).collect();
+        assert!(!others.is_empty());
+        read_frames(&mut client, &payload, |client| {
+            assert!(!client.borrowed && client.hold.is_none());
+            // What a read brings besides a record is the beginning of one.
+            assert!(client.session.received_len() < RECORD_PLAINTEXT + 22);
+        })
+        .await;
+    }
+
+    /// A session that has to wait for its carrier has no buffer meanwhile,
+    /// however much of a record it has, nor has one that is gone.
+    #[tokio::test]
+    async fn a_session_that_waits_or_ends_has_no_buffer() {
+        let (payload, mut client, server, _reads) = connect_with_frames_waiting(2).await;
+        let holders = tls_receive::holders();
+        read_frames(&mut client, &payload, |_| {}).await;
+
+        // All but the end of a record.
+        let (mut raw_server, mut session) = server.into_inner();
+        session.writer().write_all(&payload[..FRAME]).unwrap();
+        let mut wire = Vec::new();
+        while session.wants_write() {
+            session.write_tls(&mut wire).unwrap();
+        }
+        let (most, rest) = wire.split_at(16_000);
+        raw_server.write_all(most).await.expect("write");
+        let mut output = [0; 9];
+        assert!(poll_once(&mut client, &mut output).is_pending());
+        assert!(!client.borrowed && client.hold.is_none());
+        assert_eq!(client.session.received_len(), most.len());
+
+        raw_server.write_all(rest).await.expect("write");
+        client.read_exact(&mut output).await.expect("read");
+        assert_eq!(output, payload[..9]);
+        assert!(client.borrowed && client.hold.is_some());
+        assert_eq!(holders.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(client);
+        assert_eq!(holders.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    fn poll_once<IO: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut ClientTlsStream<IO>,
+        output: &mut [u8],
+    ) -> Poll<io::Result<()>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(client).poll_read(&mut cx, &mut ReadBuf::new(output))
+    }
+
+    /// The buffers of the two sessions are not the same one, though they are
+    /// borrowed in the same poll.
+    #[tokio::test]
+    async fn frames_come_through_a_session_inside_a_session() {
+        let (outer_client, mut outer_server) = connect_pair(TLS12_AND_TLS13, 256 * 1024).await;
+        let (client, server) = configs(TLS12_AND_TLS13);
+        let payload = pattern(12 * FRAME);
+        let served = tokio::spawn({
+            let payload = payload.clone();
+            async move {
+                let mut inner = TlsAcceptor::from(server)
+                    .accept(&mut outer_server)
+                    .await
+                    .expect("server handshake");
+                for frame in payload.chunks(FRAME) {
+                    inner.write_all(frame).await.expect("write");
+                    inner.flush().await.expect("flush");
+                }
+                inner.shutdown().await.expect("shutdown");
+                outer_server
+            }
+        });
+        let mut client = ClientTlsStream::connect(client, server_name(), outer_client)
+            .await
+            .expect("client handshake");
+        assert!(!client.borrowed && !client.io.borrowed);
+        let mut received = Vec::new();
+        for room in [9, 16 * 1024, 700, 40_000].into_iter().cycle() {
+            let at = received.len();
+            received.resize(at + room, 0);
+            let read = client.read(&mut received[at..]).await.expect("read");
+            received.truncate(at + read);
+            if read == 0 {
+                break;
+            }
+        }
+        assert!(received == payload);
+        served.await.expect("server task");
     }
 
     #[tokio::test]

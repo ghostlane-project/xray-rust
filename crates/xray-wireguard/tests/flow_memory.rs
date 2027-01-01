@@ -1,19 +1,16 @@
 //! What a TCP flow that carried bulk leaves charged to the process while it
 //! stays open, and after it has closed.
 //!
-//! A flow through the stack has a receive ring and a send ring of up to
-//! [`FlowLimits::tcp_buffer`] bytes, and two pipes between its application
-//! and the stack. Sized at their largest from the first byte and kept until
-//! the flow closed, as they once were, they are what one upload costs a
-//! long-lived connection for the rest of its life: 4.8 MiB of this test's
-//! burst stayed charged for as long as its flows were open, where 0.3 MiB
-//! does now. The test uploads through
-//! one flow in each of [`STACKS`] stacks with the desktop limits, to a far
-//! end that reads nothing until every upload has stopped, so that each send
-//! ring holds all it may: 1 MiB. Then the far end reads, the flows stay open
-//! and say nothing, and the test waits for the process to hold no more than
-//! [`MAY_STAY`] beyond what it held before them. It closes them and looks
-//! once more.
+//! A flow through the stack holds what was written and has not arrived, and
+//! what came and was not read, in blocks of memory that are there while bytes
+//! lie in them. Were they kept until the flow closes they would be what one
+//! upload costs a long-lived connection for the rest of its life. The test
+//! uploads through one flow in each of [`STACKS`] stacks with the desktop
+//! limits, to a far end that reads nothing until every upload has stopped, so
+//! that each flow holds all it takes from an application that is ahead of the
+//! line. Then the far end reads, the flows stay open and say nothing, and the
+//! test waits for the process to hold no more than [`MAY_STAY`] beyond what it
+//! held before them. It closes them and looks once more.
 //!
 //! What it measures is the memory the system charges the process for, not
 //! what an allocator reports: `phys_footprint` on macOS, which is the figure
@@ -45,16 +42,14 @@ use std::{
 use tokio::{io::AsyncWriteExt, time::sleep};
 use xray_wireguard::{FlowLimits, Netstack, NetstackPackets, TcpStream};
 
-/// Stacks, each with one flow that uploads. Flows of one stack share its
-/// send budget, so their rings together are no larger than one flow's.
-const STACKS: usize = 4;
-/// What each flow uploads: more than its send ring, the far end's window and
-/// its pipe hold together, so that it cannot finish before the far end
-/// reads.
-const BYTES: usize = 3 * 1024 * 1024;
+/// Stacks, each with one flow that uploads.
+const STACKS: usize = 24;
+/// What each flow uploads: more than it and the far end's window hold
+/// together, so that it cannot finish before the far end reads.
+const BYTES: usize = 1024 * 1024;
 /// What the process may hold once the flows are quiet beyond what it held
 /// before them: what the allocator keeps of the packets that crossed. The
-/// send rings of the burst are 4 MiB.
+/// burst is more than twice that.
 const MAY_STAY: u64 = 1536 * 1024;
 /// How long the memory has to go. It goes within ten seconds.
 const WAIT_FOR_RETURN: Duration = Duration::from_secs(25);
@@ -141,7 +136,7 @@ impl TxToken for WireTx<'_> {
 #[derive(Default)]
 struct Far {
     /// Whether they read what arrives. While they do not, a flow fills
-    /// their window and then its own send ring.
+    /// their window and then what it may hold itself.
     reading: AtomicBool,
     /// The bytes they have read.
     received: AtomicU64,
@@ -293,8 +288,8 @@ async fn flows_that_carried_bulk_do_not_stay_in_the_footprint() {
     far.reading.store(false, Ordering::Relaxed);
     let before = charged_memory().expect("measured above");
 
-    // The burst: every flow writes until nothing moves any more, its send
-    // ring full, and only then do the far ends read.
+    // The burst: every flow writes until nothing moves any more, and only
+    // then do the far ends read.
     let sent = Arc::new(AtomicU64::new(0));
     let mut uploads = tokio::task::JoinSet::new();
     for stack in &stacks {
@@ -324,7 +319,7 @@ async fn flows_that_carried_bulk_do_not_stay_in_the_footprint() {
         .saturating_sub(before);
     assert!(
         burst > 2 * MAY_STAY,
-        "the burst took {} KiB, which is not {STACKS} full send rings",
+        "the burst took {} KiB, which is not what {STACKS} flows hold",
         burst / 1024,
     );
     far.reading.store(true, Ordering::Relaxed);
@@ -342,7 +337,7 @@ async fn flows_that_carried_bulk_do_not_stay_in_the_footprint() {
 
     // The flows stay open and say nothing.
     let (open, waited_open) = settled(before).await;
-    // They are whole: each sends once more, from a ring it did not have a
+    // They are whole: each sends once more, from memory it did not have a
     // moment ago.
     far.received.store(0, Ordering::Relaxed);
     for flow in &mut flows {

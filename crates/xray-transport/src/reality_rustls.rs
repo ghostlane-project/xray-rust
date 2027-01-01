@@ -30,6 +30,7 @@ use crate::{
     },
     reality_connector::{RealityClientHelloRequest, RealityTlsSession, RealityTlsSessionProvider},
     reality_spider::{spider, RealitySpider},
+    server_socket,
     utls_profiles::{reality_profile_for_fingerprint, UtlsClientHelloProfile},
     utls_shaping::{apply_utls_profile, retain_profile_certificate_decompressors, HelloDraws},
     BoxedTransportStream, ClientTlsStream, PenetratingTlsStream, ServerReadLog, TransportError,
@@ -525,7 +526,7 @@ impl RealityTlsSession for RustlsRealityTlsSession {
         prepared: crate::reality::RealityPreparedHandshake,
         mldsa65_verify: Option<Vec<u8>>,
     ) -> Result<BoxedTransportStream, TransportError> {
-        self.complete_over(tcp_stream, prepared, mldsa65_verify)
+        self.complete_over(server_socket(tcp_stream), prepared, mldsa65_verify)
             .await
     }
     async fn complete_fragmented(
@@ -535,7 +536,8 @@ impl RealityTlsSession for RustlsRealityTlsSession {
         mldsa65_verify: Option<Vec<u8>>,
         fragment: Arc<crate::TcpFragmentConfig>,
     ) -> Result<BoxedTransportStream, TransportError> {
-        let stream = crate::fragment::FragmentStream::new(Box::new(tcp_stream), fragment);
+        let stream = Box::new(server_socket(tcp_stream));
+        let stream = crate::fragment::FragmentStream::new(stream, fragment);
         self.complete_over(stream, prepared, mldsa65_verify).await
     }
     async fn complete_over_stream(
@@ -686,7 +688,7 @@ fn reality_crypto_provider() -> CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP256R1,
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
-    crate::tls::without_ml_dsa(provider)
+    crate::tls::with_fastest_suites(crate::tls::without_ml_dsa(provider))
 }
 
 /// Exercises the ServerHello capture without exposing it in normal builds.

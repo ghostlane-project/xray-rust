@@ -46,6 +46,7 @@ async fn overlapping_peers_route_and_reject_authenticated_source_spoofing_in_bot
                 addresses: vec!["10.44.0.2".parse().unwrap(), "fd44::2".parse().unwrap()],
                 mtu: 1420,
                 reserved: None,
+                amnezia: None,
             },
             Some(protector.clone()),
         )
@@ -118,7 +119,10 @@ async fn overlapping_peers_route_and_reject_authenticated_source_spoofing_in_bot
             client.available_tcp_slots(),
             xray_wireguard::FlowLimits::default().tcp()
         );
-        assert_eq!(client.available_udp_slots(), 512);
+        assert_eq!(
+            client.available_udp_slots(),
+            xray_wireguard::FlowLimits::default().udp()
+        );
         for peer in &mut peers {
             peer.shutdown().await;
         }
@@ -144,16 +148,20 @@ async fn unavailable_specific_peer_never_falls_back_to_broader_peer_and_budgets_
                     allowed_ips: vec![format!("198.51.100.{}/32", 7 + i).parse().unwrap()],
                     preshared_key: None,
                     keepalive: 0,
+                    keepalive_max: 0,
                 });
             }
-            let client = Client::start(
+            let client = Client::start_with_limits(
                 Config {
                     secret_key: key(&[0x42; 32]),
                     peers,
                     addresses: vec!["10.44.0.2".parse().unwrap()],
                     mtu: 1420,
                     reserved: None,
+                    amnezia: None,
                 },
+                None,
+                xray_wireguard::FlowLimits::default().with_udp(512).unwrap(),
                 None,
             )
             .await
@@ -400,6 +408,7 @@ async fn tcp_client(peer: &RawPeer) -> Client {
             addresses: vec!["10.44.0.2".parse().unwrap()],
             mtu: 1420,
             reserved: None,
+            amnezia: None,
         },
         None,
     )
@@ -503,6 +512,7 @@ async fn a_client_without_a_session_stops_without_a_handshake() {
                 addresses: vec!["10.44.0.2".parse().unwrap()],
                 mtu: 1420,
                 reserved: None,
+                amnezia: None,
             },
             None,
         )

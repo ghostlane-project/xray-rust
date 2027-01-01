@@ -215,7 +215,7 @@ async fn serve_tcp(
                 if connections.len()>=MAX_TCP_CONNECTIONS || !intercepted(destination,addr) {continue;}
                 if stream.set_nodelay(true).is_err() { continue; }
                 let ctx=context.clone();
-                connections.spawn(serve_connection(handle_socks_connect::<false>(stream,target(destination,Network::Tcp),None,ctx.inbound_tag,ctx.config,
+                connections.spawn(serve_connection(handle_socks_connect::<false>(stream.into(),target(destination,Network::Tcp),None,ctx.inbound_tag,ctx.config,
                         ctx.router,ctx.dns,ctx.dialer,ctx.sniffing,ctx.policy,ctx.logger,ctx.registry)));
             }
         }
@@ -285,6 +285,7 @@ fn udp_flow_context(
     reply: Arc<UdpSocket>,
 ) -> SocksUdpFlowContext {
     SocksUdpFlowContext {
+        admission: None,
         reply: UdpReply::Transparent(reply),
         client_addr,
         local_addr: Some(listener_addr),

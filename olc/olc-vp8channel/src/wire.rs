@@ -38,6 +38,9 @@ pub const CONTROL_EPOCH_FLAG: u32 = 0x8000_0000;
 pub const KCP_BATCH_MAGIC: [u8; 4] = *b"OLKB";
 /// `datagramMagic`.
 pub const DATAGRAM_MAGIC: [u8; 4] = *b"OLUD";
+/// Bit 0 of a VP8 frame's first byte (`vp8Interframe`): clear says the
+/// frame is a keyframe. [`VP8_KEEPALIVE`] has it clear.
+pub const VP8_INTERFRAME: u8 = 0x01;
 /// `datagramBatchMagic`.
 pub const DATAGRAM_BATCH_MAGIC: [u8; 4] = *b"OLUB";
 /// `batchLenLen`: the length in front of each packet of a batch.

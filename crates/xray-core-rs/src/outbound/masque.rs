@@ -690,11 +690,7 @@ impl MasqueOutbound {
             },
         };
         candidates.retain(|addr| if addr.is_ipv4() { has_ipv4 } else { has_ipv6 });
-        // The stack's lookup puts IPv6 answers first when it has an IPv6
-        // address, as the WireGuard client's does.
-        if has_ipv6 {
-            candidates.sort_by_key(SocketAddr::is_ipv4);
-        }
+        super::ipv4_first(&mut candidates);
         candidates.truncate(8);
         if candidates.is_empty() {
             return Err(stack_error(xray_wireguard::Error::NoRoute).into());

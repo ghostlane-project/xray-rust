@@ -1,36 +1,32 @@
-use crate::bridge::Bridge;
-use crate::{io as transport, stack};
-use crate::{Config, FlowLimits};
+use crate::{
+    carrier::{Carrier, Masks},
+    line::{In, Line, Out},
+    stack, Config, FlowLimits,
+};
 use bytes::Bytes;
-use ghostlane_atomic64::AtomicU64;
 use std::{
     fmt,
-    future::Future,
+    future::{poll_fn, Future},
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{watch, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use xray_transport::{SocketProtector, TransportStream};
 
-// Match the normal mobile TUN UDP budget. A TUN cannot observe a caller closing
-// a UDP socket, so one-shot requests retain slots until the 60-second idle
-// timeout. Sixteen slots caused ordinary source-port churn to reject new flows.
-// The semaphore allocates no per-slot packet storage: sockets and their bounded
-// queues are allocated only on open, and lower TUN profile budgets still apply.
-pub(crate) const UDP_LIMIT: usize = 512;
+/// Datagrams of one UDP flow that wait for room in the way out.
 pub(crate) const PACKET_QUEUE: usize = 8;
+/// Packets between a stack and what carries them, each way.
 pub(crate) const IP_PACKET_QUEUE: usize = 32;
-pub(crate) const COMMAND_QUEUE: usize = 32;
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a TCP flow waits for a place when every one is taken. It ends
 /// well inside the deadlines around an open, the outbound's ten seconds and
@@ -43,12 +39,12 @@ pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const TCP_SLOT_WAIT: Duration = Duration::from_secs(3);
 const _: () = assert!(TCP_SLOT_WAIT.as_millis() < OPEN_TIMEOUT.as_millis());
 /// How long a stopping client gives its TCP flows' resets at most, from the
-/// stop to the last of them on the carrier, before the device stops. Reading
-/// the sessions and encrypting and sending one RST per flow takes well under
-/// a millisecond for 64 flows on a laptop; the rest is room for a slow phone
-/// and a busy runtime. It is short beside the seconds a mobile platform
-/// gives a tunnel to stop, and nothing in it waits for the network: a reset
-/// that is not out by then is dropped.
+/// stop to the last of them on the carrier, before its sockets close. Sealing
+/// and sending one RST per flow takes well under a millisecond for 64 flows
+/// on a laptop; the rest is room for a slow phone and a busy runtime. It is
+/// short beside the seconds a mobile platform gives a tunnel to stop, and
+/// nothing in it waits for the network: a reset that is not out by then is
+/// dropped.
 pub(crate) const RESET_GRACE: Duration = Duration::from_millis(250);
 /// A session older than this may expire before its resets are encrypted, and
 /// a packet with no session starts a handshake: WireGuard's keys are good for
@@ -125,23 +121,20 @@ pub(crate) enum Routes {
 }
 
 /// The front of a userspace stack, shared by a WireGuard client and a bare
-/// [`crate::Netstack`]: route checks, flow slots and opens through the actor.
+/// [`crate::Netstack`]: route checks, flow slots and opens.
 pub(crate) struct Flows {
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) mtu: u16,
     pub(crate) routes: Routes,
-    pub(crate) commands: mpsc::Sender<Command>,
+    pub(crate) stack: Arc<stack::Stack>,
     pub(crate) stop: Stop,
-    pub(crate) wake: Arc<Notify>,
     /// Places for open TCP flows. Tokio hands a released place to the
     /// longest waiter, and an abandoned wait leaves the queue.
     pub(crate) tcp: Arc<Semaphore>,
     /// Places in the queue for `tcp`, its hard bound.
     pub(crate) tcp_waiting: Arc<Semaphore>,
-    pub(crate) tcp_waiting_limit: usize,
-    pub(crate) tcp_limit: usize,
     pub(crate) udp: Arc<Semaphore>,
-    pub(crate) next: AtomicU64,
+    pub(crate) limits: FlowLimits,
 }
 
 struct Owner {
@@ -156,27 +149,23 @@ struct RebindRequest {
     wake: Notify,
 }
 
-/// Runs the stack and the device until either fails or the client is
-/// stopped. A stop hands the stack back, to reset its flows while the device
-/// still runs.
-async fn run_client<F: Future<Output = io::Result<()>>>(
-    stack: stack::Stack,
-    device: impl Future<Output = ()>,
+/// Runs the stack until it fails or the client is stopped. A stop hands the
+/// stack back, to reset its flows while the line still has its sockets.
+async fn run_client<S: stack::Source, F: Future<Output = Result<(), Error>>>(
+    stack: stack::Runner<S>,
     stop: &Stop,
     requests: &RebindRequest,
     rebind: impl Fn() -> F,
-) -> Option<stack::Stack> {
+) -> Option<stack::Runner<S>> {
     let mut stack_task = Box::pin(stack.run(stop.clone()));
-    tokio::pin!(device);
     // `None` until the stack ends; it hands itself back only on the stop,
     // which it may see before this loop does.
     let ended = loop {
         tokio::select! { biased;
             _ = stop.cancelled() => break None,
             stack = &mut stack_task => break Some(stack),
-            _ = &mut device => break Some(None),
             // Opening a masked carrier can wait on the network. Keep polling
-            // the same stack and device until the replacement finishes.
+            // the same stack until the replacement finishes.
             result = async {
                 requests.wake.notified().await;
                 requests.pending.store(false, Ordering::Release);
@@ -192,66 +181,21 @@ async fn run_client<F: Future<Output = io::Result<()>>>(
     }
 }
 
-/// The peers' allowed IPs, by public key: where cryptokey routing sends an
-/// inner packet.
-type PeerRoutes = Vec<([u8; 32], Vec<xray_proxy::wireguard::AllowedIp>)>;
-
-/// Whether the peer that cryptokey routing picks for `ip`, the one with the
-/// longest prefix that holds it, is among `live`.
-fn routed_to_live_peer(routes: &PeerRoutes, live: &[[u8; 32]], ip: IpAddr) -> bool {
-    routes
-        .iter()
-        .flat_map(|(key, allowed)| {
-            allowed
-                .iter()
-                .filter(move |prefix| prefix.contains(ip))
-                .map(move |prefix| (prefix.prefix_length(), key))
-        })
-        .max_by_key(|(length, _)| *length)
-        .is_some_and(|(_, key)| live.contains(key))
-}
-
-/// Resets the TCP flows of a stopping client through the device, which still
-/// runs: one RST each to a peer it has a session with, encrypted and sent
-/// within [`RESET_GRACE`] of the stop. A peer without a session gets none, as
-/// a packet to it would start a handshake. WireGuard has no close of its
-/// own, and without this the remote end of each flow learns nothing.
-///
-/// The resets queue behind what the stack and the device already hold, so
-/// the wait is for the device's whole outgoing path to be empty: the stack
-/// goes, which closes its channel, and the wait ends once every packet the
-/// device took has left as a datagram, or at the deadline.
-async fn reset_flows<T: gotatun::device::DeviceTransports>(
-    mut stack: stack::Stack,
-    device: &gotatun::device::Device<T>,
-    routes: &PeerRoutes,
-    outgoing: &transport::Outgoing,
-) {
+/// Resets the TCP flows of a stopping client: one RST each to a peer it has a
+/// session with, sealed and sent within [`RESET_GRACE`] of the stop. A peer
+/// without a session gets none, as a packet to it would start a handshake.
+/// WireGuard has no close of its own, and without this the remote end of each
+/// flow learns nothing.
+async fn reset_flows(mut stack: stack::Runner<In>, line: &Line, session_age: Duration) {
     let deadline = tokio::time::Instant::now() + RESET_GRACE;
-    let Ok(peers) =
-        tokio::time::timeout_at(deadline, device.read(async |device| device.peers().await)).await
-    else {
-        return;
-    };
-    let live: Vec<[u8; 32]> = peers
-        .iter()
-        .filter(|peer| {
-            peer.stats
-                .last_handshake
-                .is_some_and(|age| age < RESET_SESSION_AGE)
-        })
-        .map(|peer| *peer.peer.public_key.as_bytes())
-        .collect();
-    if live.is_empty() {
-        return;
-    }
     let resets = stack
-        .reset_flows(|ip| routed_to_live_peer(routes, &live, ip), deadline)
+        .reset_flows(|ip| line.has_session(ip, session_age), deadline)
         .await;
-    // The stack holds the only sender of its channel to the device.
-    let _incoming = stack.into_incoming();
+    drop(stack);
     if resets != 0 {
-        let _ = tokio::time::timeout_at(deadline, outgoing.flushed()).await;
+        if let Some(sockets) = line.carrier.sockets() {
+            let _ = tokio::time::timeout_at(deadline, sockets.finish()).await;
+        }
     }
 }
 
@@ -307,114 +251,57 @@ impl Client {
         // `stop` for as long as the flows' resets take.
         let stop = Stop::new();
         let wire = Stop::new();
-        let outgoing = Arc::new(transport::Outgoing::default());
         // If creation is cancelled or fails, every injected I/O boundary is cancelled.
         let mut guard = StartGuard(Some(stop.clone()), Some(wire.clone()));
-        let wake = Arc::new(Notify::new());
-        let (to_engine, ip_rx) = mpsc::channel(IP_PACKET_QUEUE);
-        let (ip_tx, from_engine) = mpsc::channel(IP_PACKET_QUEUE);
-        let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
-        let stack = stack::Stack::new(
-            &config.addresses,
-            config.mtu,
-            limits.tcp_buffer(),
-            to_engine,
-            from_engine,
-            requests,
-            wake.clone(),
-        );
-        let protection_failed = Arc::new(AtomicBool::new(false));
-        let peers = config.peers.iter().map(|settings| {
-            let mut peer = gotatun::device::Peer::new(x25519_dalek::PublicKey::from(
-                *settings.public_key.expose_bytes(),
-            ))
-            .with_endpoint(settings.endpoint)
-            .with_allowed_ips(settings.allowed_ips.iter().map(|p| {
-                format!("{}/{}", p.network(), p.prefix_length())
-                    .parse()
-                    .expect("validated prefix")
-            }));
-            peer.preshared_key = settings
-                .preshared_key
-                .as_ref()
-                .map(|key| gotatun::PresharedKey::new(key.expose_bytes()));
-            peer.keepalive = (settings.keepalive != 0).then_some(settings.keepalive);
-            peer
-        });
-        let carrier = transport::Factory {
+        let carrier = Carrier {
             ipv4: config.peers.iter().any(|p| p.endpoint.is_ipv4()),
             ipv6: config.peers.iter().any(|p| p.endpoint.is_ipv6()),
             protector,
-            stop: wire.clone(),
-            protection_failed: protection_failed.clone(),
-            carrier: watch::channel(None).0,
-            masks: masks.map(|config_masks| transport::Masks {
+            masks: masks.map(|config_masks| Masks {
                 config: config_masks,
                 peer: config.peers[0].endpoint,
             }),
-            reserved: config.reserved,
-            outgoing: outgoing.clone(),
+            stop: wire.clone(),
+            current: Mutex::default(),
         };
-        let mut device_limits = gotatun::device::DeviceLimits::mobile();
-        // Keep queue storage bounded while allowing larger batches to cross
-        // the TCP/encryption boundary without waking the actor for each 8 KiB.
-        // 248 data reservations cover five sixteen-packet engine queues, both
-        // 32-packet inner queues, one IP batch, the handshake backlog and I/O.
-        device_limits.packet_reservations = 256;
-        device_limits.io_queue_packets = 16;
-        // Let one peer retain all 16 SYNs, while reserving an equal share for
-        // every configured peer. An unreachable peer must not consume the
-        // entire global handshake backlog and starve healthy peers' first UDP.
-        device_limits.pending_packets_per_peer = device_limits.pending_packets / config.peers.len();
-        let mut device = gotatun::device::DeviceBuilder::new()
-            .with_limits(device_limits)
-            .with_private_key(x25519_dalek::StaticSecret::from(
-                *config.secret_key.expose_bytes(),
-            ))
-            .with_peers(peers)
-            .with_udp(carrier.clone())
-            .with_ip_pair(
-                transport::IpTx {
-                    tx: ip_tx,
-                    stop: wire.clone(),
-                },
-                transport::IpRx {
-                    batch: Vec::with_capacity(IP_PACKET_QUEUE),
-                    rx: ip_rx,
-                    mtu: config.mtu,
-                    stop: wire.clone(),
-                    wake: wake.clone(),
-                    outgoing: outgoing.clone(),
-                },
-            )
-            .build()
-            .await
-            .map_err(|_| {
-                if protection_failed.load(Ordering::Acquire) {
-                    Error::SocketProtection
-                } else {
-                    Error::Connect
-                }
-            })?;
+        let line = Line::new(&config, carrier)?;
+        line.open().await.map_err(|error| match error {
+            Error::SocketProtection => error,
+            _ => Error::Connect,
+        })?;
+        let stack = stack::Stack::new(
+            &config.addresses,
+            config.mtu,
+            limits,
+            stack::Egress::Line(Box::new(Out::new(line.clone()))),
+        );
+        let runner = stack::Runner::new(stack.clone(), In::new(line.clone(), limits.reads()));
         let (finished, done) = watch::channel(false);
         let task_stop = stop.clone();
         let rebind = Arc::new(RebindRequest::default());
         let rebind_request = rebind.clone();
-        let peer_routes: PeerRoutes = config
-            .peers
-            .iter()
-            .map(|peer| (*peer.public_key.expose_bytes(), peer.allowed_ips.clone()))
-            .collect();
+        let task_stack = stack.clone();
+        // Resets go only where the server still takes the session.
+        let session_age = config
+            .amnezia
+            .as_ref()
+            .and_then(|parameters| parameters.timers().reject_after)
+            .map_or(RESET_SESSION_AGE, |reject| {
+                let seconds = u64::from(reject.bounds().0).saturating_sub(10);
+                RESET_SESSION_AGE.min(Duration::from_secs(seconds))
+            });
         tokio::spawn(async move {
-            let stopped = run_client(stack, device.wait(), &task_stop, &rebind_request, || {
-                carrier.rebind()
-            })
-            .await;
+            let rebind = || async {
+                line.open().await?;
+                task_stack.way_changed();
+                Ok(())
+            };
+            let stopped = run_client(runner, &task_stop, &rebind_request, rebind).await;
             if let Some(stack) = stopped {
-                reset_flows(stack, &device, &peer_routes, &outgoing).await;
+                reset_flows(stack, &line, session_age).await;
             }
             wire.close();
-            device.stop().await;
+            line.carrier.close();
             finished.send_replace(true);
         });
         // Drop must no longer cancel after the owner has taken responsibility.
@@ -428,15 +315,7 @@ impl Client {
                 .collect(),
         );
         Ok(Self(Arc::new(Owner {
-            flows: Flows::new(
-                config.addresses,
-                config.mtu,
-                routes,
-                commands,
-                stop,
-                wake,
-                limits,
-            ),
+            flows: Flows::new(config.addresses, config.mtu, routes, stack, stop, limits),
             finished: done,
             rebind,
         })))
@@ -520,35 +399,31 @@ impl Flows {
         addresses: Vec<IpAddr>,
         mtu: u16,
         routes: Routes,
-        commands: mpsc::Sender<Command>,
+        stack: Arc<stack::Stack>,
         stop: Stop,
-        wake: Arc<Notify>,
         limits: FlowLimits,
     ) -> Self {
         Self {
             addresses,
             mtu,
             routes,
-            commands,
+            stack,
             stop,
-            wake,
             tcp: Arc::new(Semaphore::new(limits.tcp())),
             tcp_waiting: Arc::new(Semaphore::new(limits.tcp_waiting())),
-            tcp_waiting_limit: limits.tcp_waiting(),
-            tcp_limit: limits.tcp(),
-            udp: Arc::new(Semaphore::new(UDP_LIMIT)),
-            next: AtomicU64::new(1),
+            udp: Arc::new(Semaphore::new(limits.udp())),
+            limits,
         }
     }
     pub(crate) fn waiting_tcp_flows(&self) -> usize {
-        self.tcp_waiting_limit - self.tcp_waiting.available_permits()
+        self.limits.tcp_waiting() - self.tcp_waiting.available_permits()
     }
     /// Flows holding or waiting for a place: open TCP and UDP flows, a
     /// [`TcpSlot`] not yet spent, and TCP flows queued for a place.
     pub(crate) fn open_flows(&self) -> usize {
-        (self.tcp_limit - self.tcp.available_permits())
+        (self.limits.tcp() - self.tcp.available_permits())
             + self.waiting_tcp_flows()
-            + (UDP_LIMIT - self.udp.available_permits())
+            + (self.limits.udp() - self.udp.available_permits())
     }
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_closed()
@@ -570,14 +445,6 @@ impl Flows {
             .copied()
             .find(|ip| ip.is_ipv4() == remote.is_ipv4())
             .ok_or(Error::NoRoute)
-    }
-    fn flow(&self) -> Arc<Flow> {
-        Arc::new(Flow {
-            id: self.next.fetch_add(1, Ordering::Relaxed),
-            closed: AtomicBool::new(false),
-            reset: AtomicBool::new(false),
-            wake: self.wake.clone(),
-        })
     }
     /// A place for a TCP flow: a free one, or the next one freed, waited for
     /// behind earlier waiters for up to [`TCP_SLOT_WAIT`]. A full queue, or
@@ -606,25 +473,6 @@ impl Flows {
             },
         }
     }
-    /// Hands an open to the actor and waits for its reply. The command queue
-    /// is shared with UDP sends, so a full queue is waited out within the open
-    /// deadline rather than failing as `Busy`, which means an exhausted flow
-    /// budget.
-    async fn open(
-        &self,
-        command: Command,
-        ready: oneshot::Receiver<Result<(), Error>>,
-    ) -> Result<(), Error> {
-        let open = async {
-            let slot = self.commands.reserve().await.map_err(|_| Error::Closed)?;
-            slot.send(command);
-            ready.await.map_err(|_| Error::Closed)?
-        };
-        tokio::select! { biased;
-            _ = self.stop.cancelled() => Err(Error::Closed),
-            result = tokio::time::timeout(OPEN_TIMEOUT, open) => result.map_err(|_| Error::Timeout)?,
-        }
-    }
     pub(crate) async fn connect(&self, remote: SocketAddr) -> Result<TcpStream, Error> {
         // An unroutable flow is refused before it takes or waits for a place.
         self.local_for(remote)?;
@@ -644,26 +492,13 @@ impl Flows {
             return Err(Error::Closed);
         }
         let local = self.local_for(remote)?;
-        let flow = self.flow();
-        let guard = FlowGuard(flow.clone());
-        let (reply, ready) = oneshot::channel();
-        let (stream, bridge) = crate::bridge::bridge();
-        self.open(
-            Command::Tcp {
-                local,
-                remote,
-                bridge,
-                reply,
-                flow: flow.clone(),
-                permit,
-            },
-            ready,
-        )
-        .await?;
-        Ok(TcpStream {
-            stream,
-            _guard: guard,
-        })
+        let flow = self.stack.connect(local, remote, permit)?;
+        let open = tokio::time::timeout(OPEN_TIMEOUT, poll_fn(|cx| flow.poll_open(cx)));
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(Error::Closed),
+            opened = open => opened.map_err(|_| Error::Timeout)?,
+        }?;
+        Ok(TcpStream(flow))
     }
     pub(crate) async fn open_udp(&self, remote: SocketAddr) -> Result<UdpSession, Error> {
         let local = self.local_for(remote)?;
@@ -675,28 +510,9 @@ impl Flows {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
-        let flow = self.flow();
-        let guard = FlowGuard(flow.clone());
-        let (reply, ready) = oneshot::channel();
-        let (incoming, packets) = mpsc::channel(PACKET_QUEUE);
-        self.open(
-            Command::Udp {
-                local,
-                remote,
-                incoming,
-                reply,
-                flow: flow.clone(),
-                permit,
-            },
-            ready,
-        )
-        .await?;
         Ok(UdpSession {
             remote,
-            flow,
-            _guard: guard,
-            commands: self.commands.clone(),
-            incoming: Mutex::new(packets),
+            flow: self.stack.open_udp(local, remote, permit)?,
             stop: self.stop.clone(),
             max_payload: usize::from(self.mtu) - if remote.is_ipv4() { 28 } else { 48 },
         })
@@ -711,82 +527,33 @@ impl Drop for StartGuard {
     }
 }
 
-pub(crate) struct Flow {
-    pub(crate) id: u64,
-    pub(crate) closed: AtomicBool,
-    pub(crate) reset: AtomicBool,
-    pub(crate) wake: Arc<Notify>,
-}
-pub(crate) struct FlowGuard(Arc<Flow>);
-impl Drop for FlowGuard {
-    fn drop(&mut self) {
-        self.0.closed.store(true, Ordering::Release);
-        self.0.wake.notify_one();
-    }
-}
-pub(crate) enum Command {
-    Tcp {
-        local: IpAddr,
-        remote: SocketAddr,
-        bridge: Bridge,
-        reply: oneshot::Sender<Result<(), Error>>,
-        flow: Arc<Flow>,
-        permit: OwnedSemaphorePermit,
-    },
-    Udp {
-        local: IpAddr,
-        remote: SocketAddr,
-        incoming: mpsc::Sender<Bytes>,
-        reply: oneshot::Sender<Result<(), Error>>,
-        flow: Arc<Flow>,
-        permit: OwnedSemaphorePermit,
-    },
-    Send {
-        id: u64,
-        payload: Bytes,
-        reply: oneshot::Sender<Result<UdpSendOutcome, Error>>,
-    },
-}
-
-pub struct TcpStream {
-    stream: Bridge,
-    _guard: FlowGuard,
-}
+/// A TCP connection through the tunnel. Dropping it breaks it off, unless it
+/// was shut down before: then what was written still arrives.
+pub struct TcpStream(stack::Tcp);
 impl AsyncRead for TcpStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let remaining = buf.remaining();
-        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(())))
-            && remaining != 0
-            && buf.filled().len() == before
-            && self._guard.0.reset.load(Ordering::Acquire)
-        {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
-        }
-        result
+        self.0.poll_read(cx, buf)
     }
 }
 impl AsyncWrite for TcpStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self._guard.0.reset.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
-        }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        self.0.poll_write(cx, buf)
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+    /// What was written is on its way, or goes as soon as it may.
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.finish();
+        Poll::Ready(Ok(()))
     }
 }
 impl TransportStream for TcpStream {
@@ -817,10 +584,7 @@ pub enum UdpSendOutcome {
 
 pub struct UdpSession {
     remote: SocketAddr,
-    flow: Arc<Flow>,
-    _guard: FlowGuard,
-    commands: mpsc::Sender<Command>,
-    incoming: Mutex<mpsc::Receiver<Bytes>>,
+    flow: stack::Udp,
     stop: Stop,
     max_payload: usize,
 }
@@ -847,20 +611,14 @@ impl UdpSession {
         if self.stop.is_closed() {
             return Err(Error::Closed);
         }
-        tokio::select! { biased;
-            _ = self.stop.cancelled() => Err(Error::Closed),
-            result = tokio::time::timeout(OPEN_TIMEOUT, async {
-                let permit = self.commands.reserve().await.map_err(|_| Error::Closed)?;
-                let (reply, ready) = oneshot::channel();
-                permit.send(Command::Send { id: self.flow.id, payload: Bytes::copy_from_slice(payload), reply });
-                ready.await.map_err(|_| Error::Closed)?
-            }) => result.map_err(|_| Error::Timeout)?,
-        }
+        // A sender that never waits still lets others have their turn.
+        tokio::task::consume_budget().await;
+        self.flow.send(payload)
     }
     pub async fn recv(&self) -> Result<Bytes, Error> {
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(Error::Closed),
-            packet = async { self.incoming.lock().await.recv().await } => packet.ok_or(Error::Closed),
+            payload = self.flow.receive() => payload,
         }
     }
 }
@@ -871,28 +629,6 @@ mod tests;
 #[cfg(test)]
 mod stop_tests {
     use super::*;
-    #[test]
-    fn resets_go_only_where_cryptokey_routing_finds_a_live_peer() {
-        let routes: PeerRoutes = vec![
-            ([1; 32], vec!["0.0.0.0/0".parse().unwrap()]),
-            ([2; 32], vec!["10.0.0.0/8".parse().unwrap()]),
-            ([3; 32], vec!["fd00::/8".parse().unwrap()]),
-        ];
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        // The longest prefix decides, whether or not a broader peer is live.
-        assert!(!routed_to_live_peer(&routes, &[[1; 32]], ip("10.1.2.3")));
-        assert!(routed_to_live_peer(&routes, &[[1; 32]], ip("192.0.2.1")));
-        assert!(routed_to_live_peer(&routes, &[[2; 32]], ip("10.1.2.3")));
-        assert!(!routed_to_live_peer(&routes, &[[2; 32]], ip("192.0.2.1")));
-        // No peer holds the address, or none is live.
-        assert!(!routed_to_live_peer(
-            &routes,
-            &[[1; 32], [2; 32]],
-            ip("2001:db8::1")
-        ));
-        assert!(!routed_to_live_peer(&routes, &[], ip("fd00::1")));
-        assert!(routed_to_live_peer(&routes, &[[3; 32]], ip("fd00::1")));
-    }
     #[tokio::test]
     async fn close_wakes_all_live_waiters_and_is_sticky_for_late_waiters() {
         tokio::time::timeout(Duration::from_secs(2), async {

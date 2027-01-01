@@ -15,12 +15,33 @@ pub(crate) trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {
     /// Whether the carrier's reads are a bare TCP socket's.
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_>;
+
+    /// Whether the carrier's writes are a bare TCP socket's.
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_>;
+
+    /// [`TransportStream::expect_small_pieces`] of the carrier.
+    fn expect_small_pieces(&mut self) {}
+
+    /// [`TransportStream::whole_write`] of the carrier.
+    fn whole_write(&self, most: usize) -> usize {
+        most
+    }
 }
 
 impl Carrier for TcpStream {
+    fn whole_write(&self, most: usize) -> usize {
+        TransportStream::whole_write(self, most)
+    }
+
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         crate::RawRead::Socket(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        crate::RawWrite::Socket(self)
     }
 }
 
@@ -29,6 +50,19 @@ impl Carrier for crate::BoxedTransportStream {
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         TransportStream::raw_read(&mut **self)
     }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        TransportStream::raw_write(&mut **self)
+    }
+
+    fn expect_small_pieces(&mut self) {
+        TransportStream::expect_small_pieces(&mut **self);
+    }
+
+    fn whole_write(&self, most: usize) -> usize {
+        TransportStream::whole_write(&**self, most)
+    }
 }
 
 impl Carrier for crate::fragment::FragmentStream {
@@ -36,6 +70,11 @@ impl Carrier for crate::fragment::FragmentStream {
     #[cfg(target_os = "linux")]
     fn raw_read(&mut self) -> crate::RawRead<'_> {
         crate::RawRead::Never
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_write(&mut self) -> crate::RawWrite<'_> {
+        crate::RawWrite::Never
     }
 }
 
@@ -215,6 +254,22 @@ where
         }
     }
 
+    fn whole_write(&self, most: usize) -> usize {
+        match &self.state {
+            PenetratingTlsState::Tls(Some(stream)) => stream.whole_write(most),
+            _ => most,
+        }
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.get_mut().stream_mut()?).poll_write_in_place(cx, buffer, len)
+    }
+
     /// The carrier's socket, once the plaintext the session had already
     /// decrypted when the read side went direct has been read. The session
     /// stays for the write side, which Vision switches on its own.
@@ -257,6 +312,17 @@ where
         Pin::new(self.get_mut().stream_mut()?.carrier_mut()).poll_write(cx, input)
     }
 
+    /// The carrier's socket, past the session, as the direct writes go. The
+    /// session may still decrypt the read side.
+    #[cfg(target_os = "linux")]
+    fn raw_write_direct(&mut self) -> crate::RawWrite<'_> {
+        match self.stream_mut() {
+            Ok(stream) => stream.carrier_mut().raw_write(),
+            // The next direct write reports the failure.
+            Err(_) => crate::RawWrite::NotYet,
+        }
+    }
+
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(self.get_mut().stream_mut()?.carrier_mut()).poll_flush(cx)
     }
@@ -269,6 +335,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     use rcgen::{generate_simple_self_signed, CertifiedKey};
@@ -503,6 +570,30 @@ mod tests {
         assert_eq!(&direct, b"bufferedraw");
     }
 
+    /// Nothing reads the session after that, so nothing else would give back
+    /// the buffer it holds the rest of the record in.
+    #[tokio::test]
+    async fn a_direct_read_takes_the_receive_buffer_from_the_session() {
+        let (mut client, mut server) = connect_test_stream().await;
+        let sent: Vec<u8> = (0..8 * 1024).map(|at| (at % 251) as u8).collect();
+        server.write_all(&sent).await.expect("write TLS plaintext");
+        server.flush().await.expect("flush TLS plaintext");
+        let mut prefix = [0; 100];
+        client
+            .read_exact(&mut prefix)
+            .await
+            .expect("read TLS prefix");
+        let holders = || crate::tls_receive::holders().load(Ordering::Relaxed);
+        assert_eq!(holders(), 1);
+
+        let mut rest = vec![0; sent.len() - prefix.len()];
+        read_direct_exact(&mut client, &mut rest)
+            .await
+            .expect("read buffered plaintext");
+        assert!(rest == sent[prefix.len()..]);
+        assert_eq!(holders(), 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn raw_read_direct_offers_the_socket_once_decrypted_plaintext_is_read() {
@@ -546,6 +637,53 @@ mod tests {
                 Err(error) => panic!("read raw bytes: {error}"),
             }
         }
+        assert_eq!(&raw, b"raw");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn raw_write_direct_is_the_socket_while_the_session_still_reads() {
+        let (mut client, mut server) = connect_test_stream().await;
+        assert!(matches!(client.raw_write(), crate::RawWrite::Never));
+        client.write_all(b"tls").await.expect("write TLS plaintext");
+        client.flush().await.expect("flush TLS plaintext");
+        let mut plaintext = [0; 3];
+        server
+            .read_exact(&mut plaintext)
+            .await
+            .expect("read TLS plaintext");
+        assert_eq!(&plaintext, b"tls");
+
+        let crate::RawWrite::Socket(socket) = client.raw_write_direct() else {
+            panic!("a flushed session's direct write is the carrier's socket");
+        };
+        let mut sent = 0;
+        while sent < 3 {
+            socket.writable().await.expect("socket writable");
+            match socket.try_write(&b"raw"[sent..]) {
+                Ok(len) => sent += len,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("write raw bytes: {error}"),
+            }
+        }
+        // The server's half still speaks TLS, and is read as such.
+        server
+            .write_all(b"down")
+            .await
+            .expect("write TLS plaintext");
+        server.flush().await.expect("flush TLS plaintext");
+        let mut plaintext = [0; 4];
+        client
+            .read_exact(&mut plaintext)
+            .await
+            .expect("read TLS plaintext beside a direct upload");
+        assert_eq!(&plaintext, b"down");
+        let (mut raw_server, _) = server.into_inner();
+        let mut raw = [0; 3];
+        raw_server
+            .read_exact(&mut raw)
+            .await
+            .expect("read raw bytes");
         assert_eq!(&raw, b"raw");
     }
 

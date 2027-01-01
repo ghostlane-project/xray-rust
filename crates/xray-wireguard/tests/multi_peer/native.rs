@@ -28,6 +28,7 @@ pub(super) async fn start(seed: u8, ipv6: bool, prefixes: &[&str]) -> RawPeer {
         endpoint: reference.address,
         allowed_ips: prefixes.iter().map(|p| p.parse().unwrap()).collect(),
         keepalive: 0,
+        keepalive_max: 0,
     };
     let socket = UnixDatagram::bind(reference.directory.join("client.sock")).unwrap();
     socket

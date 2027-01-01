@@ -8,16 +8,14 @@
 //! scoped to that stream and returns reserved capacity to the connection.
 
 use ghostlane_atomic64::AtomicU64;
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{ready, Context, Poll, Waker};
+use std::task::{ready, Context, Poll};
 
 use bytes::{Buf, Bytes};
-use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{Ping, PingPong, Reason, RecvStream, SendStream};
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -29,7 +27,9 @@ use tokio::time::{Duration, Instant};
 use crate::memory_budget::ByteBudget;
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::stream::h2_budget::{AdaptiveWindow, SharedGate};
-use crate::{BoxedTransportStream, MemoryClass};
+use crate::stream::h2_reads::ReadTurn;
+use crate::stream::h2_writes::data_frames_a_write;
+use crate::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::config::{
     h2_stream_receive_window, XhttpConfig, XhttpConfigError, DEFAULT_H2_STREAM_RECEIVE_WINDOW,
@@ -48,15 +48,18 @@ const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 /// this is not an RSS bound (TLS, framing and application buffers add to it).
 const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 
-/// A desktop returns stream credit once 4 KiB of it has been read, x/net/http2's
-/// `inflowMinRefresh`: a sender that hears from its reader often sleeps and
-/// wakes less, so it spends less CPU on the same download.
+/// A desktop returns stream credit once 64 KiB of it has been read, so the
+/// sender keeps all but a sixty-fourth of the window. x/net/http2 returns it
+/// for every 4 KiB. That is a segment for every record or two of a download,
+/// and each wakes the server's reader: from a server nearby the same download
+/// took two to three times the CPU and was a third slower.
 ///
 /// A constrained host returns it a sixteenth of the opening window at a time,
-/// never less than those 4 KiB, so the sender keeps at least 15/16 of the
+/// never less than x/net/http2 does, so the sender keeps at least 15/16 of the
 /// window and the phone sends fewer WINDOW_UPDATEs. h2 alone waits for half the
 /// remaining window, about 1.4 MB of a 4 MiB one, and at 113 ms that left our
 /// downloads 28% behind Go's (`docs/issue28-client-comparison.md`).
+const DESKTOP_STREAM_WINDOW_UPDATE: u32 = 64 * 1024;
 const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
 const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
 
@@ -87,7 +90,8 @@ impl H2ReceiveWindow {
     pub fn fixed(window: u32, class: MemoryClass) -> Self {
         let update = match class {
             MemoryClass::Constrained => sixteenth_of(window),
-            MemoryClass::Standard => MIN_STREAM_WINDOW_UPDATE,
+            // A small window has more of it on its way at a time.
+            MemoryClass::Standard => DESKTOP_STREAM_WINDOW_UPDATE.min(sixteenth_of(window)),
         };
         Self::Fixed { window, update }
     }
@@ -399,7 +403,8 @@ pub async fn connect_h2_with_window(
         .initial_window_size(window.initial())
         .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
         .stream_window_update_threshold(window.update_threshold())
-        .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
+        .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS)
+        .gather_data_frames(data_frames_a_write(memory_class()));
     let (send_request, mut connection) = builder
         .handshake::<_, Bytes>(io)
         .await
@@ -502,6 +507,7 @@ impl LastRead {
 struct WatchedIo {
     io: BoxedTransportStream,
     last_read: Option<Arc<LastRead>>,
+    turn: ReadTurn,
 }
 
 impl WatchedIo {
@@ -511,6 +517,7 @@ impl WatchedIo {
             Self {
                 io,
                 last_read: last_read.clone(),
+                turn: ReadTurn::new(memory_class()),
             },
             last_read,
         )
@@ -523,8 +530,10 @@ impl AsyncRead for WatchedIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        ready!(self.turn.poll(cx));
         let before = output.filled().len();
         let polled = Pin::new(&mut self.io).poll_read(cx, output);
+        self.turn.took(&polled, output.filled().len() - before);
         if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
             if let Some(last_read) = &self.last_read {
                 last_read.mark();
@@ -944,9 +953,10 @@ impl Drop for H2PendingResponse {
 #[derive(Debug)]
 pub struct H2ResponseBody {
     headers: HeaderMap,
-    /// Absent for a response that ended with its HEADERS.
-    received: Option<Arc<Mutex<ReceivedBody>>>,
-    drain: Option<JoinHandle<()>>,
+    /// Absent once the response ended, and for one that ended with its
+    /// HEADERS.
+    recv: Option<RecvStream>,
+    /// What is left of the frame being read.
     pending: Bytes,
     trailers: Option<HeaderMap>,
     eof: bool,
@@ -956,88 +966,6 @@ pub struct H2ResponseBody {
     /// The response's queue within the client's byte budget, and the
     /// credit its reads free, with the stream's flow control.
     window: Arc<SharedGate>,
-}
-
-/// DATA received for one response and not yet read, filled by
-/// [`drain_response`].
-#[derive(Debug, Default)]
-struct ReceivedBody {
-    chunks: VecDeque<Bytes>,
-    end: Option<ReceivedEnd>,
-    reader: Option<Waker>,
-}
-
-#[derive(Debug)]
-enum ReceivedEnd {
-    Trailers(Option<HeaderMap>),
-    Failed(String),
-}
-
-fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody> {
-    received
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Moves response DATA out of h2 as it arrives.
-///
-/// A frame the reader takes at once is passed through. A frame that has to
-/// wait is copied into a buffer of exactly its payload, so a queue behind a
-/// slow or paused reader holds its payload and nothing the frame was read
-/// with. Upstream h2 hands a frame out as a slice of the connection's shared
-/// read buffer: eight stalled streams held about 60 MiB for 32 MiB of window.
-/// A reader that reads each frame into an allocation of its own holds 9 bytes
-/// of frame header with each payload, in an allocation the allocator rounds
-/// up from an odd size; the copy costs one allocation and one copy of the
-/// payload per waiting frame. Flow control is unchanged: credit returns to the
-/// peer only as the reader consumes bytes.
-async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>) {
-    let end = loop {
-        let Some(first) = recv.data().await else {
-            break match recv.trailers().await {
-                Ok(trailers) => ReceivedEnd::Trailers(trailers),
-                Err(source) => {
-                    ReceivedEnd::Failed(format!("HTTP/2 response trailers failed: {source}"))
-                }
-            };
-        };
-        let mut next = Some(first);
-        let mut failure = None;
-        let mut guard = lock_received(&received);
-        while let Some(data) = next.take() {
-            match data {
-                Ok(chunk) if chunk.is_empty() => {}
-                Ok(chunk) => {
-                    let chunk = if guard.chunks.is_empty() {
-                        chunk
-                    } else {
-                        Bytes::copy_from_slice(&chunk)
-                    };
-                    guard.chunks.push_back(chunk);
-                }
-                Err(source) => {
-                    failure = Some(format!("HTTP/2 response DATA failed: {source}"));
-                    break;
-                }
-            }
-            // Take frames that are already buffered without yielding, so the
-            // reader is woken once per burst. A Pending result here leaves a
-            // no-op waker that the next real poll replaces before it waits.
-            next = recv.data().now_or_never().flatten();
-        }
-        if let Some(reader) = guard.reader.take() {
-            reader.wake();
-        }
-        drop(guard);
-        if let Some(failure) = failure {
-            break ReceivedEnd::Failed(failure);
-        }
-    };
-    let mut guard = lock_received(&received);
-    guard.end = Some(end);
-    if let Some(reader) = guard.reader.take() {
-        reader.wake();
-    }
 }
 
 impl H2ResponseBody {
@@ -1051,8 +979,7 @@ impl H2ResponseBody {
         let Some(mut recv) = recv else {
             return Self {
                 headers,
-                received: None,
-                drain: None,
+                recv: None,
                 pending: Bytes::new(),
                 trailers: None,
                 eof: true,
@@ -1063,12 +990,9 @@ impl H2ResponseBody {
             };
         };
         let flow = recv.flow_control().clone();
-        let received = Arc::new(Mutex::new(ReceivedBody::default()));
-        let drain = tokio::spawn(drain_response(recv, Arc::clone(&received)));
         Self {
             headers,
-            received: Some(received),
-            drain: Some(drain),
+            recv: Some(recv),
             pending: Bytes::new(),
             trailers: None,
             eof: false,
@@ -1109,6 +1033,14 @@ impl H2ResponseBody {
         self.trailers.as_ref()
     }
 
+    /// Nothing is queued: credit held back goes out now.
+    fn wait(&mut self) -> Poll<io::Result<()>> {
+        match self.hand_back(0) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     fn fail(&mut self, message: String) -> io::Error {
         self.failure = Some(message.clone());
         self.shared.cancel();
@@ -1121,12 +1053,9 @@ impl Drop for H2ResponseBody {
         if !self.eof {
             self.shared.cancel();
         }
-        self.close_window();
         // Dropping the receive stream with the flow-control handle returns
         // any unread credit to the connection.
-        if let Some(drain) = self.drain.take() {
-            drain.abort();
-        }
+        self.close_window();
     }
 }
 
@@ -1148,52 +1077,40 @@ impl AsyncRead for H2ResponseBody {
         }
 
         let mut copied = 0;
-        loop {
+        while output.remaining() > 0 {
             if !this.pending.is_empty() {
                 let take = this.pending.len().min(output.remaining());
-                output.put_slice(&this.pending[..take]);
-                this.pending = this.pending.slice(take..);
+                output.put_slice(&this.pending.split_to(take));
                 copied += take;
-                if output.remaining() == 0 {
-                    break;
-                }
                 continue;
             }
-            let Some(received) = this.received.as_ref() else {
-                this.eof = true;
+            let Some(recv) = &mut this.recv else {
                 break;
             };
-            let mut guard = lock_received(received);
-            if let Some(chunk) = guard.chunks.pop_front() {
-                drop(guard);
-                this.pending = chunk;
-                continue;
-            }
-            if copied > 0 {
-                break;
-            }
-            match guard.end.take() {
-                Some(ReceivedEnd::Trailers(trailers)) => {
-                    drop(guard);
-                    this.trailers = trailers;
-                    this.received = None;
-                    this.close_window();
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
+            match recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(frame))) => this.pending = frame,
+                // An end stays where it is: with bytes in hand it is for the
+                // next read to find.
+                _ if copied > 0 => break,
+                Poll::Ready(Some(Err(source))) => {
+                    let failure = format!("HTTP/2 response DATA failed: {source}");
+                    return Poll::Ready(Err(this.fail(failure)));
                 }
-                Some(ReceivedEnd::Failed(message)) => {
-                    drop(guard);
-                    return Poll::Ready(Err(this.fail(message)));
-                }
-                None => {
-                    guard.reader = Some(cx.waker().clone());
-                    drop(guard);
-                    // Nothing is queued: credit held back goes out now.
-                    if let Err(error) = this.hand_back(0) {
-                        return Poll::Ready(Err(error));
+                Poll::Ready(None) => match recv.poll_trailers(cx) {
+                    Poll::Ready(Ok(trailers)) => {
+                        this.trailers = trailers;
+                        this.eof = true;
+                        this.close_window();
+                        this.recv = None;
+                        return Poll::Ready(Ok(()));
                     }
-                    return Poll::Pending;
-                }
+                    Poll::Ready(Err(source)) => {
+                        let failure = format!("HTTP/2 response trailers failed: {source}");
+                        return Poll::Ready(Err(this.fail(failure)));
+                    }
+                    Poll::Pending => return this.wait(),
+                },
+                Poll::Pending => return this.wait(),
             }
         }
 
@@ -1241,13 +1158,19 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn the_streams_are_read_between_two_turns_of_the_connection() {
+        let watch = |io| WatchedIo::new(io, false).0;
+        crate::stream::h2_reads::tests::reads_in_turns(watch).await;
+    }
+
     #[test]
     fn a_standard_host_keeps_gos_fixed_window() {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
             H2ReceiveWindow::Fixed {
                 window: 4 << 20,
-                update: 4 << 10
+                update: 64 << 10
             }
         );
     }
@@ -1276,7 +1199,7 @@ mod tests {
     #[test]
     fn a_configured_window_stays_fixed_on_every_host() {
         for (class, update) in [
-            (MemoryClass::Standard, 4 << 10),
+            (MemoryClass::Standard, 64 << 10),
             (MemoryClass::Constrained, 512 << 10),
         ] {
             assert_eq!(
@@ -1287,6 +1210,15 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A desktop's step is no larger a part of a small window than a phone's.
+    #[test]
+    fn a_small_window_returns_its_credit_in_sixteenths() {
+        let window = H2ReceiveWindow::fixed(65_535, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 4 << 10);
+        let window = H2ReceiveWindow::fixed(512 << 10, MemoryClass::Standard);
+        assert_eq!(window.update_threshold(), 32 << 10);
     }
 
     /// The upload loop against a real HTTP/2 peer whose windows run out: the

@@ -1,4 +1,4 @@
-# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client, Go's request headers, stream window grants and the read side's memory
+# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client, Go's request headers, stream window grants, the read side's memory and writes of several frames
 
 Source: the complete unchanged-version crates.io `h2` **0.4.20** archive,
 SHA256 `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118`.
@@ -10,8 +10,8 @@ and the library tests from an isolated copy.
 
 ## Package
 
-The copy is the package `xray-h2` 0.4.2001: h2 0.4.20, fork
-release 1 (`docs/vendored-forks.md`). The library is still named `h2`.
+The copy is the package `xray-h2` 0.4.2002: h2 0.4.20, fork
+release 2 (`docs/vendored-forks.md`). The library is still named `h2`.
 `XRAY-PATCH.diff` carries that in three more files: the manifest, the root
 entry of `Cargo.lock`, and a notice above upstream's README. The manifest
 changes the name, version, description, `documentation` and `repository`, and
@@ -127,11 +127,13 @@ the undocumented bridge. Behavior is unchanged.
 inline array, then the frame into a `Vec` sized from the length the header
 gives, handed to the decoder whole. A frame up to 16,384 B of payload (the
 protocol's default maximum) is one allocation of exactly its size; a larger one
-starts at 16,393 B and doubles each time it is full of bytes that have arrived,
+starts at 16,384 B and doubles each time it is full of bytes that have arrived,
 ending at exactly its size, so while it is read it holds at most
-max(16,393 B, 2 × the bytes arrived). Nothing is allocated before the header is
+max(16,384 B, 2 × the bytes arrived). Nothing is allocated before the header is
 in and its length checked. Between frames the reader holds no heap. A DATA
-frame's payload is that allocation, shared with nothing.
+frame's payload is that allocation, shared with nothing: it leaves its header
+behind, since 16,384 B is a size allocators have and 16,393 B is rounded up to
+as much as 20 KiB. Any other frame has its header in front.
 
 The cost is reads. The reader never reads past the frame it is reading (at most
 the header, then at most the rest of the frame), so a frame with a payload
@@ -168,6 +170,26 @@ frame and a HEADERS + CONTINUATION block cut at every byte, the largest frame
 the protocol allows (16,777,215 B), a read error inside a frame, a change of
 SETTINGS_MAX_FRAME_SIZE between frames, and the allocation sizes.
 
+## Small DATA frames that wait are put together
+
+Each DATA frame a stream's reader has not taken yet is a slot of the
+connection's buffer, whatever it carries. Upstream therefore charges a frame of
+under 256 B what it lacks to that against a budget, half the connection's
+window, and ends the connection with ENHANCE_YOUR_CALM once the budget is
+spent: about 39,000 waiting frames of 40 B, 1.5 MB, on a window of 16 MiB. An
+application that stops reading while its server goes on sending small messages
+gets there, and every other stream on the connection ends with its own.
+
+`Recv::recv_data` puts such a frame into the one before it while that one waits
+too and is itself under 256 B, and the two are charged as the one they become.
+What waits is then never more than one frame under 256 B at the end of each
+queue. Frames of 256 B and more, a response's last frame and everything a
+reader takes in time are as upstream has them. Unit tests in
+`proto/streams/recv.rs` and `proto/streams/counts.rs` cover what is put
+together and what it is charged; `small_frames_wait_for_a_reader_that_stopped`
+in `crates/xray-transport/tests/stream_xhttp_h2_tests/receive_window.rs` lets
+45,000 of them wait.
+
 ## Drained frame buffers give their slots back
 
 `proto::streams::buffer::Buffer`, the slab that queues frames for every stream
@@ -176,3 +198,26 @@ to be sent), kept every slot it had grown to: one per frame queued at once, 512
 for a 4 MiB window of 8 KiB frames. Once it is empty it now keeps at most 4 KiB
 of slots, and gives the rest back. A unit test in `buffer.rs` covers both
 sides of that bound.
+
+## Several DATA frames in one write
+
+Upstream writes every DATA frame by itself, its head from the codec's buffer
+and its payload from where it lies. An upload then costs a call of the carrier
+every 16 KiB, and over TLS a record of its own for what a frame's 9-byte head
+pushes out of the first.
+
+`client::Builder::gather_data_frames(most)` copies frames of up to 16 KiB into
+the buffer until one write holds `most` of them, or everything that is due:
+nothing waits for company. How many a write may take starts at one. It doubles
+with every full write the carrier takes at once, halves with every one it makes
+wait, since what is gathered behind a queue is only further ahead of the next
+stream's frame, and halves after four writes of a frame or less in a row. The
+buffer grows with it and is given back once it is down to one. A larger frame
+goes out as upstream sends it.
+
+gRPC and XHTTP over HTTP/2 set nine, a relay's 128 KiB in frames of 16 KiB with
+the short one its end leaves, and three on a memory-constrained host, whose
+relay reads 32 KiB. Callers that leave it unset, and every server, keep
+upstream behavior. Unit tests in `codec/framed_write.rs` cover how a write
+grows, the bytes on the wire, a carrier that waits, the buffer's return, a
+frame larger than the default and the unset option.

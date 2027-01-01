@@ -45,6 +45,7 @@ use crate::lane::{Lane, DATACHANNEL};
 use crate::link::Link;
 use crate::pipe::{LinkEvent, EVENT_QUEUE};
 use crate::plane::{PlaneLane, SessLane};
+use crate::sizes::host_class;
 use crate::spoken::Spoken;
 use crate::udp::Flows;
 
@@ -599,7 +600,8 @@ impl Inner {
             self.link.set_planes(Some(data), Some(control));
             let max = features.max_payload_size;
             let (session, driver) =
-                Session::client(dio, olc_smux::Config::client_data(max, true)).map_err(smux_err)?;
+                Session::client(dio, olc_smux::Config::client_data(host_class(), max, true))
+                    .map_err(smux_err)?;
             tokio::spawn(async move {
                 let _ = driver.await;
             });
@@ -622,7 +624,7 @@ impl Inner {
             old.close();
         }
         self.link.set_data(Some(lane.clone()));
-        let cfg = olc_smux::Config::client_data(DATACHANNEL.max_payload_size, false);
+        let cfg = olc_smux::Config::client_data(host_class(), DATACHANNEL.max_payload_size, false);
         let (session, driver) = Session::client(io, cfg).map_err(smux_err)?;
         tokio::spawn(async move {
             let _ = driver.await;
@@ -1382,6 +1384,72 @@ mod tests {
             let lines = lines.lock().unwrap().clone();
             let named = lines.iter().filter(|l| l.contains(&to)).count();
             assert_eq!(named, 5, "of 12 connections: {lines:?}");
+            stop.cancel();
+            serving.await.unwrap();
+            let _ = run.await;
+            site.abort();
+        })
+        .await;
+    }
+
+    /// Once a system has seen questions and answers it puts its
+    /// acknowledgments off, by 40 ms at least.
+    #[tokio::test]
+    async fn a_small_piece_does_not_wait_for_the_one_before_to_be_acknowledged() {
+        use crate::socks::cmd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        bounded(async {
+            let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = site.local_addr().unwrap().port();
+            let site = tokio::spawn(async move {
+                let (mut conn, _) = site.accept().await.unwrap();
+                conn.set_nodelay(true).unwrap();
+                while conn.read_u8().await.is_ok() {
+                    conn.write_all(b"a").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    conn.write_all(b"b").await.unwrap();
+                }
+            });
+            let (hub, url) = TestHub::start("small-pieces").await;
+            let stop = CancellationToken::new();
+            let mut cfg = testhub::config(&url);
+            cfg.direct = vec!["127.0.0.0/8".into()];
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let run = tokio::spawn(Client::run_inner(
+                cfg,
+                stop.clone(),
+                |_| {},
+                None,
+                move |inner| {
+                    let _ = tx.send(inner.clone());
+                },
+            ));
+            let _m = hub.accept().await;
+            let inner = rx.await.unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = listener.local_addr().unwrap();
+            let serving = tokio::spawn(inner.clone().accept_loop(listener));
+
+            let mut conn = TcpStream::connect(front).await.unwrap();
+            conn.write_all(&[5, 1, 0]).await.unwrap();
+            conn.read_exact(&mut [0; 2]).await.unwrap();
+            let [high, low] = port.to_be_bytes();
+            conn.write_all(&[5, cmd::CONNECT, 0, 1, 127, 0, 0, 1, high, low])
+                .await
+                .unwrap();
+            conn.read_exact(&mut [0; 10]).await.unwrap();
+            let mut took = Vec::new();
+            for _ in 0..40 {
+                let asked = std::time::Instant::now();
+                conn.write_all(b"?").await.unwrap();
+                conn.read_exact(&mut [0; 2]).await.unwrap();
+                took.push(asked.elapsed());
+            }
+            let quickest = took[20..].iter().min().unwrap();
+            assert!(*quickest < Duration::from_millis(30), "{took:?}");
+            drop(conn);
             stop.cancel();
             serving.await.unwrap();
             let _ = run.await;

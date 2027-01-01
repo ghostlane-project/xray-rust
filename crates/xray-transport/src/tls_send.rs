@@ -17,7 +17,8 @@
 //! writes before it have all gone to the carrier, and takes it whole
 //! (`ClientTlsStream`'s `poll_write_with`, in `tls_stream`; both kinds of
 //! session the core makes are one, and none is a `TransportStream` without
-//! the rule). The rule keeps the queue to one write, so the session's own
+//! the rule). What it encrypts where the writer has it, it takes 256 KiB at a
+//! time. The rule keeps the queue to one write, so the session's own
 //! limit is lifted: it only cut a write larger than 64 KiB in two,
 //! and the first 64 KiB then sat in both places while the rest waited. A
 //! relay writes up to 128 KiB at once by default on a desktop, and on a
@@ -38,22 +39,25 @@
 //! once the whole Hunk is h2's under gRPC (`stream/grpc/stream.rs`). h2's
 //! connection writes them into the session later. Until then h2 queues at
 //! most what it grants a stream: the peer's window, and 400 KiB
-//! (`max_send_buffer_size`). The session holds one of h2's writes: its
-//! frame buffer, 16 KiB, and one DATA frame, a piece the transport handed
-//! h2 cut to the peer's largest frame. XHTTP hands h2 16 KiB at a time, so
-//! a write is 32 KiB and its framing; gRPC hands it what it grants, so a
-//! write is 32 KiB against grpc-go's 16 KiB frames and up to 416 KiB
-//! through a peer that advertises larger ones. XHTTP over HTTP/1.1 writes a
-//! request 16 KiB at a time (`stream/xhttp/h1.rs`), so the session holds
+//! (`max_send_buffer_size`). The session holds one of h2's writes: the
+//! frames it gathered, at most nine full DATA frames of 16 KiB and three on
+//! a phone (`stream/h2_writes.rs`), with 4 KiB of others. Neither transport
+//! makes a larger frame, whatever the peer allows: XHTTP hands h2 16 KiB at
+//! a time and gRPC a Hunk of that size. A carrier that makes the session
+//! wait takes those writes down to a frame each. XHTTP over HTTP/1.1 writes
+//! a request 16 KiB at a time (`stream/xhttp/h1.rs`), so the session holds
 //! 16,406 B of it at most; a packet-up body, 1,000,000 B by default, waits
 //! in its uploader for the response, not also sealed in the session.
 //!
-//! Inside the write call, the session seals the write's records while the
-//! writer's buffer still holds the same bytes, which the budget counts once,
-//! as the buffer until the call returns. A worker thread makes one such call
-//! at a time, so a process holds at most one write that way per worker, for
-//! the length of the call: on a phone (one worker), its relay's largest
-//! write and their framing, 32,812 B.
+//! A relay's write is sealed in the relay's own buffer
+//! (`poll_write_in_place`): the session copies only what the carrier does not
+//! take of its records, and the last record of a write that fills its buffer.
+//! Any other write, and all of TLS 1.2, it seals in
+//! buffers of its own while the writer's still holds the same bytes, which
+//! the budget counts once, as that buffer until the call returns. A worker
+//! thread makes one such call at a time, so a process holds at most one write
+//! that way per worker, for the length of the call: on a phone (one worker),
+//! its relay's largest write and their framing, 32,812 B.
 //!
 //! Records: a write that meets an empty queue is cut as rustls always cut
 //! one, into 16 KiB records and the rest, whatever its size (the old limit,
@@ -104,8 +108,9 @@ mod tests {
         /// What the carrier took since `record_wire`.
         wire: Option<Vec<u8>>,
         /// The length of each write the carrier took. The session hands
-        /// it a record a write, as the carrier does not gather.
+        /// it a record a write while the carrier does not gather.
         writes: Vec<usize>,
+        gathers: bool,
     }
 
     impl Gate {
@@ -149,6 +154,10 @@ mod tests {
             if let Some(waker) = waiting {
                 waker.wake();
             }
+        }
+
+        fn gather(&self) {
+            self.0.lock().unwrap().gathers = true;
         }
 
         fn taken(&self) -> usize {
@@ -209,6 +218,23 @@ mod tests {
                 wire.extend_from_slice(&buf[..written]);
             }
             Poll::Ready(Ok(written))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            if self.is_write_vectored() {
+                let all: Vec<u8> = bufs.iter().flat_map(|buf| buf.iter().copied()).collect();
+                return self.poll_write(cx, &all);
+            }
+            let first = bufs.iter().find(|buf| !buf.is_empty());
+            self.poll_write(cx, first.map_or(&[], |buf| buf))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.gate.0.lock().unwrap().gathers
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -316,8 +342,11 @@ mod tests {
     /// How a write reaches the session.
     #[derive(Clone, Copy, Debug)]
     enum Call {
-        /// `poll_write`, as a relay writes.
+        /// `poll_write`, as a relay writes that has to keep its buffer.
         Write,
+        /// `poll_write_in_place` of a buffer that is filled, as a relay
+        /// writes.
+        InPlace,
         /// `poll_write_vectored` over two slices, as h2 writes.
         Vectored,
     }
@@ -332,6 +361,11 @@ mod tests {
     ) -> Poll<io::Result<usize>> {
         match call {
             Call::Write => Pin::new(&mut *stream).poll_write(cx, &bytes[offset..]),
+            Call::InPlace => {
+                let mut buffer = bytes[offset..].to_vec();
+                let len = buffer.len();
+                Pin::new(&mut **stream).poll_write_in_place(cx, &mut buffer, len)
+            }
             Call::Vectored => {
                 let middle = bytes.len() / 2;
                 if offset < middle {
@@ -384,10 +418,13 @@ mod tests {
     async fn a_session_takes_a_write_once_its_records_have_gone() {
         for path in [Path::Plain, Path::Penetrating] {
             for write in WRITES {
-                for call in [Call::Write, Call::Vectored] {
+                for call in [Call::Write, Call::Vectored, Call::InPlace] {
                     let case = format!("{path:?}, a {write} B write, {call:?}");
                     let (mut client, mut server, gate) = connected(path).await;
                     let bytes: Vec<u8> = (0..write).map(|i| i as u8).collect();
+                    if matches!(call, Call::InPlace) {
+                        gate.gather();
+                    }
                     gate.close();
                     let (took, waiting) = write_until_one_waits(&mut client, &bytes, call);
                     assert!(
@@ -427,6 +464,24 @@ mod tests {
                         .collect();
                     assert!(arrived == expected, "{case}: the bytes arrived changed");
                 }
+            }
+        }
+    }
+
+    /// What a relay writes leaves in one write, also when it fills the relay's
+    /// buffer.
+    #[tokio::test]
+    async fn a_write_in_place_is_one_of_the_carriers() {
+        for path in [Path::Plain, Path::Penetrating] {
+            for write in WRITES {
+                let (mut client, _server, gate) = connected(path).await;
+                gate.gather();
+                let before = gate.writes().len();
+                let mut cx = Context::from_waker(Waker::noop());
+                let wrote =
+                    poll_write_from(&mut client, &mut cx, &vec![7; write], 0, Call::InPlace);
+                assert!(matches!(wrote, Poll::Ready(Ok(len)) if len == write));
+                assert_eq!(gate.writes()[before..], [records_len(write)], "{path:?}");
             }
         }
     }

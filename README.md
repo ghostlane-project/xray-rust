@@ -32,8 +32,9 @@ core its apps run on: one Rust library, `ghostlane-core`, with two engines
 inside.
 
 - **A proxy core** for the ordinary protocols: VLESS with REALITY, Vision,
-  XHTTP and Mux, VMess AEAD, Trojan, Shadowsocks, Hysteria 2, WireGuard, MASQUE
-  and more. [What it carries](#what-it-carries) is the whole list.
+  XHTTP and Mux, VMess AEAD, Trojan, AnyTLS, Shadowsocks, Hysteria 2, TUIC,
+  WireGuard, AmneziaWG, MASQUE and more. [What it carries](#what-it-carries) is
+  the whole list.
 - **An olcRTC client.** olcRTC is the project's transport, a tunnel inside a
   WebRTC video call. Its engine in Go is
   [ghostlane-project/olcrtc](https://github.com/ghostlane-project/olcrtc).
@@ -45,8 +46,8 @@ gets about 50 MB.
 ## What it carries
 
 All of it is the client's side. "In the apps" is what a person connects with in
-Ghostlane today; the rest works here, from a configuration, and no screen of the
-apps opens it yet.
+the release of Ghostlane made from this branch; the rest works here, from a
+configuration, and no screen of the apps opens it yet.
 
 | Protocol | In the apps | Whose work |
 | --- | --- | --- |
@@ -54,9 +55,11 @@ apps opens it yet.
 | VMess AEAD, Trojan, Shadowsocks (AEAD and 2022), SOCKS5 | yes | upstream |
 | Hysteria 2, with Salamander, Gecko and port hopping | yes | upstream |
 | Hysteria 2 through a TURN relay of a meeting service | yes | **Ghostlane** |
-| olcRTC: a tunnel inside a video call, in eight meeting services | yes | **Ghostlane** |
-| WireGuard | not yet | upstream |
-| MASQUE: CONNECT-IP over HTTP/3 and HTTP/2 | not yet | upstream |
+| olcRTC: a tunnel inside a video call, in nine meeting services | yes | **Ghostlane** |
+| TUIC version 5, and AnyTLS over TLS or REALITY | yes | **Ghostlane** |
+| WireGuard | yes | upstream, on a TCP and UDP stack by **Ghostlane** |
+| AmneziaWG, up to version 3.1 | yes | **Ghostlane** |
+| MASQUE: CONNECT-IP over HTTP/3 and HTTP/2 | yes | upstream, on the same stack |
 | XDRIVE: VLESS through files in a cloud storage | not yet | upstream |
 | HTTP proxy, and the bridge side of VLESS reverse proxy | not yet | upstream |
 
@@ -73,7 +76,9 @@ apps opens it yet.
 | DNS queries (`xdns`), pings (`xicmp`), a Minecraft login (`xmc`) | not yet | upstream |
 | a meeting point for a server behind NAT (`realm`) | not yet | upstream |
 
-Routing can also go by the program a connection comes from, which is Ghostlane's.
+In VPN mode the core takes the packets of the system's own interface and makes
+connections and datagrams of them itself, with no second program in between. That
+tunnel is Ghostlane's, and so is routing by the program a connection comes from.
 
 olcRTC was begun by [openlibrecommunity/olcrtc](https://github.com/openlibrecommunity/olcrtc),
 now archived. Ghostlane took it over: the meeting services added since and this
@@ -113,7 +118,11 @@ kept in [`docs/`](docs) with our additions: [status](docs/status.md),
 - [`olc/`](olc): the olcRTC client in Rust, ported from the Go engine
 - [`crates/ghostlane-core`](crates/ghostlane-core): the one library the apps link, with both engines
 - [`crates/ghostlane-runtime`](crates/ghostlane-runtime): the runtime, counting allocator and byte budget they share
+- [`crates/ghostlane-aead`](crates/ghostlane-aead): AES-GCM from whichever cipher library is the faster one on the processor
+- [`crates/ghostlane-tunnel`](crates/ghostlane-tunnel): the packets of the system's tunnel turned into connections and datagrams
 - [`crates/xray-ffi`](crates/xray-ffi): a [network reset](docs/ffi.md#network-reset) and a [log callback](docs/ffi.md#runtime-log-abi-121) in the C ABI
+- `crates/xray-transport/src/tuic`, `crates/xray-proxy/src/{tuic,anytls}`: TUIC and AnyTLS
+- `crates/xray-wireguard`, [`vendor/gotatun`](vendor/gotatun): AmneziaWG
 - `crates/xray-transport/src/relay`: Hysteria 2 through a TURN relay
 - `crates/xray-config`: VLESS over HTTP/2 (`type=http`), through XHTTP's `stream-one`
 - `crates/xray-core-rs`, `xray-proxy`: routing by the program a connection comes from
@@ -186,8 +195,9 @@ is a complete build at a pinned commit.
   release was made from; no crates or packages are published.
 - What works in the Ghostlane apps today is what the
   [app repository](https://github.com/ghostlane-project/ghostlane) says.
-- The olcRTC client on this branch reaches eight meeting services: Jitsi, Sber
-  SaluteJazz, VK Calls, VK Teams, MTS Link, DION, Kontur Talk and Bitrix24.
+- The olcRTC client on this branch reaches nine meeting services: Jitsi, Sber
+  SaluteJazz, VK Calls, VK Teams, MTS Link, DION, Kontur Talk, Bitrix24 and
+  Yandex Telemost.
 - No independent security audit: upstream says so of the proxy core in its
   [security policy](SECURITY.md), and none is recorded here for what we added.
 

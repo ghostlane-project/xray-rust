@@ -17,12 +17,12 @@ use crate::stream::{
 };
 use crate::utls_tls::TlsAlpnPolicy;
 use crate::{
-    canonicalize_socket_addr, connect_tcp_stream, connect_tcp_target, BoxedTransportStream,
-    ConnectorConfig, HappyEyeballsConfig, PreparedRealityTlsConnection, RealityClientConfig,
-    RealityRuntimeEngine, RealityTlsEngine, RecordResolver, ResolvedTcpConnector, RouteProbe,
-    RustlsRealityTlsSessionProvider, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
-    SocketProtector, SystemRecordResolver, SystemRouteProbe, TlsClientConfig, TlsConnector,
-    TransportError,
+    canonicalize_socket_addr, connect_tcp_stream, connect_tcp_target, server_socket,
+    BoxedTransportStream, ConnectorConfig, HappyEyeballsConfig, PreparedRealityTlsConnection,
+    RealityClientConfig, RealityRuntimeEngine, RealityTlsEngine, RecordResolver,
+    ResolvedTcpConnector, RouteProbe, RustlsRealityTlsSessionProvider, SocketOptions,
+    SocketOptionsProtector, SocketOptionsReport, SocketProtector, SystemRecordResolver,
+    SystemRouteProbe, TlsClientConfig, TlsConnector, TransportError,
 };
 use xray_routing::{Target, TargetAddr};
 
@@ -595,9 +595,10 @@ impl TransportDialer {
                 .await;
         }
         match config {
-            ConnectorConfig::Tcp => Ok(Box::new(
-                connect_tcp_target(target, self.socket_protector.as_deref()).await?,
-            )),
+            ConnectorConfig::Tcp => {
+                let stream = connect_tcp_target(target, self.socket_protector.as_deref()).await?;
+                Ok(Box::new(server_socket(stream)))
+            }
             ConnectorConfig::Tls(tls_config) => self.tls.connect(target, tls_config).await,
             ConnectorConfig::Reality(reality_config) => match &self.reality {
                 Some(reality) => reality.connect(reality_config, target).await,
@@ -1255,14 +1256,15 @@ impl TransportDialer {
     ) -> Result<BoxedTransportStream, TransportError> {
         if !self.has_wire_mask() {
             self.direct_carrier_opening(&mut stream, peer).await?;
-            return Ok(Box::new(stream));
+            return Ok(Box::new(server_socket(stream)));
         }
         let local = stream.local_addr().map_err(TransportError::Tcp)?;
         if let Some(preamble) = self.tcp_preamble() {
             let preamble = preamble(local, peer);
             Box::pin(Self::write_tcp_preamble(&mut stream, preamble)).await?;
         }
-        let mut stream = self.wire_carrier(Box::new(stream), peer).await?;
+        let stream = Box::new(server_socket(stream));
+        let mut stream = self.wire_carrier(stream, peer).await?;
         self.header_custom_handshake(&mut stream, local, peer)
             .await?;
         Ok(stream)

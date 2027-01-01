@@ -1,0 +1,11 @@
+{
+ "pin": "24c96ad395770486d6f828d499d281876d7e76ea",
+ "generator": "internal/engine/jitsi/zz_vectors_talk_test.go",
+ "sources": [
+  "internal/engine/jitsi/testdata/ktalk_frames.json"
+ ],
+ "cases": {
+  "sha256": "c644d04af5f7635917495d4be4feb36c752a74ff15943838a0bc2d9a6ac0248b",
+  "schema": 2
+ }
+}

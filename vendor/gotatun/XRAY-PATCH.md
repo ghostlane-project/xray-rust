@@ -13,7 +13,9 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-windows-msgsize.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-tai64n-base.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-windows-build.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-router-atomics.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-amneziawg.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-in-place.patch`.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -57,12 +59,12 @@ upstream's tree. Nothing changes on any other target.
 README and license notices, expands workspace manifest fields/dependencies and
 removes benchmark declarations. It does not copy upstream's privileged TUN runner.
 
-The same script makes the copy the package `xray-gotatun` 0.9.101: GotaTun
-0.9.1, fork release 1 (`docs/vendored-forks.md`). It sets the manifest's name,
+The same script makes the copy the package `xray-gotatun` 0.9.102: GotaTun
+0.9.1, fork release 2 (`docs/vendored-forks.md`). It sets the manifest's name,
 version, description and `repository`, names the library `gotatun` as before,
 and puts a notice above upstream's README.
 
-`scripts/check-wireguard-runtime.sh` verifies the archive, applies all eight patches with
+`scripts/check-wireguard-runtime.sh` verifies the archive, applies all ten patches with
 zero fuzz, regenerates this crate and compares every file except this note. It
 then runs engine tests, the IP adapter probe and TCP/UDP/core interoperability
 against a freshly built, verified Xray-core v26.7.28 checkout. The
@@ -71,5 +73,18 @@ the test suites. `GOTATUN_ARCHIVE` supplies an optional checksum-verified local
 archive for offline provenance checks.
 
 MPL-2.0 and upstream BSD notices are retained in LICENSE and LICENSE-CLOUDFLARE.
-Production selects only `ring,device`; no kernel TUN, UAPI, PCAP or DAITA feature
-is enabled. The runtime accepts one peer with optional PSK and rejects nonzero reserved bytes.
+Production selects only `ring`, and the tests of `xray-wireguard` `ring,device`;
+no kernel TUN, UAPI, PCAP or DAITA feature is enabled. The runtime accepts one peer with optional PSK and rejects nonzero reserved bytes.
+The AmneziaWG patch lets a tunnel append zeros to the plaintext of its
+transport messages (`TransportShape`, set per peer), treats a plaintext that
+starts with a zero byte as a keepalive, and adds to `TimerParams` the session
+age at which keys are rejected, a count of handshake attempts and a persistent
+keepalive interval drawn from a range; a device with bounded resources takes
+a peer's timer parameters. With the defaults and no shape, nothing
+changes.
+The in-place patch splits what `Tunn` does with a transport message from the
+buffer it is in: `seal_in_place` and `open_in_place` work on the caller's bytes,
+and the functions that take a `Packet` go through them. It also lets a caller
+bound the packets that wait for a session (`Tunn::set_queue_limit`) and the
+addresses whose handshakes are counted (`RateLimiter::set_source_limit`)
+without the `device` feature, which the runtime does not build.

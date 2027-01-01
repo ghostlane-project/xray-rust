@@ -35,7 +35,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientWriteHalf<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.state.poll_write(&mut this.inner, cx, data, true)
+        this.state.poll_write(&mut this.inner, cx, data)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();

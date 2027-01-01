@@ -227,12 +227,14 @@ impl WireguardOutbound {
             .ok_or(Error::NoRoute)?;
         }
         let generation = self.0.network_generation.load(Ordering::Acquire);
-        let client = Client::start_with_limits(
+        // In a block of its own: a device is opened once, and every flow's
+        // future would hold the room for it.
+        let client = Box::pin(Client::start_with_limits(
             config,
             self.0.masks.clone(),
             self.0.flow_limits,
             protector.clone(),
-        )
+        ))
         .await?;
         let mut slot = self.0.session.lock().unwrap_or_else(|e| e.into_inner());
         if *self.0.shutdown.borrow() {
@@ -308,11 +310,7 @@ impl WireguardOutbound {
             },
         };
         candidates.retain(|addr| routable(config, addr.ip()));
-        // That lookup also puts IPv6 answers first when there is an IPv6
-        // local address.
-        if has_ipv6 {
-            candidates.sort_by_key(SocketAddr::is_ipv4);
-        }
+        super::ipv4_first(&mut candidates);
         candidates.truncate(8);
         if candidates.is_empty() {
             return Err(Error::NoRoute.into());
@@ -429,11 +427,13 @@ fn engine_config(settings: &WireguardOutboundSettings) -> Config {
                 ),
                 allowed_ips: peer.allowed_ips.clone(),
                 keepalive: peer.keepalive,
+                keepalive_max: peer.keepalive_max,
             })
             .collect(),
         addresses: settings.addresses.clone(),
         mtu: settings.mtu,
         reserved: settings.reserved,
+        amnezia: settings.amnezia.clone(),
     }
 }
 /// The address a domain endpoint dials, as Xray-core's `MakeResolveLocal`

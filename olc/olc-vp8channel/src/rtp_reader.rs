@@ -925,7 +925,7 @@ impl Assembler {
     #[must_use]
     pub fn for_carrier(carrier: Carrier) -> Self {
         match carrier {
-            Carrier::Vp8 => Self::Vp8(Vp8Assembler::default()),
+            Carrier::Vp8 | Carrier::Vp8Sparing => Self::Vp8(Vp8Assembler::default()),
             Carrier::Vp9 => Self::Vp9(Vp9Assembler::default()),
         }
     }
@@ -1012,7 +1012,9 @@ impl Assembler {
 #[must_use]
 pub fn accepts(carrier: Carrier, mime: &str) -> bool {
     match carrier {
-        Carrier::Vp8 => mime.eq_ignore_ascii_case(MIME_VP8) || mime.eq_ignore_ascii_case(MIME_RED),
+        Carrier::Vp8 | Carrier::Vp8Sparing => {
+            mime.eq_ignore_ascii_case(MIME_VP8) || mime.eq_ignore_ascii_case(MIME_RED)
+        }
         Carrier::Vp9 => mime.eq_ignore_ascii_case(MIME_VP9),
     }
 }
@@ -1271,7 +1273,7 @@ mod tests {
     /// bytes.
     fn part(carrier: Carrier, seq: u16, first: bool, last: bool, body: usize) -> Received {
         let descriptor = match carrier {
-            Carrier::Vp8 => u8::from(first) << 4,
+            Carrier::Vp8 | Carrier::Vp8Sparing => u8::from(first) << 4,
             Carrier::Vp9 => u8::from(first) << 3 | u8::from(last) << 2,
         };
         let mut payload = vec![descriptor];

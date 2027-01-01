@@ -61,10 +61,10 @@ static ALLOCATION_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Size classes: class `c` holds blocks of `2^(c-1) < size <= 2^c` bytes.
 const SIZE_CLASSES: usize = 48;
 static LIVE_BY_CLASS: [AtomicIsize; SIZE_CLASSES] = [const { AtomicIsize::new(0) }; SIZE_CLASSES];
-/// Two allocation sizes watched exactly (0: none), and the live bytes in
-/// allocations of each.
-static WATCHED_SIZES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static LIVE_WATCHED: [AtomicIsize; 2] = [const { AtomicIsize::new(0) }; 2];
+/// An allocation size watched exactly (0: none), and the live bytes in
+/// allocations of it.
+static WATCHED_SIZE: AtomicUsize = AtomicUsize::new(0);
+static LIVE_WATCHED: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     /// Set on the servers' thread: its heap is not the client's. Memory that
@@ -84,10 +84,8 @@ fn size_class(size: usize) -> usize {
 fn add_live(size: usize, sign: isize) {
     let delta = size as isize * sign;
     LIVE_BY_CLASS[size_class(size)].fetch_add(delta, Ordering::Relaxed);
-    for (watched, live) in WATCHED_SIZES.iter().zip(&LIVE_WATCHED) {
-        if size == watched.load(Ordering::Relaxed) {
-            live.fetch_add(delta, Ordering::Relaxed);
-        }
+    if size == WATCHED_SIZE.load(Ordering::Relaxed) {
+        LIVE_WATCHED.fetch_add(delta, Ordering::Relaxed);
     }
     let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
     if delta > 0 {
@@ -157,17 +155,10 @@ fn live_bytes() -> isize {
     LIVE_BYTES.load(Ordering::SeqCst)
 }
 
-/// Watches allocations of exactly these sizes from now on (0: none).
-fn watch_sizes(sizes: [usize; 2]) {
-    for (watched, (live, size)) in WATCHED_SIZES.iter().zip(LIVE_WATCHED.iter().zip(sizes)) {
-        live.store(0, Ordering::SeqCst);
-        watched.store(size, Ordering::SeqCst);
-    }
-}
-
-/// Live bytes in allocations of each watched size.
-fn live_watched() -> [isize; 2] {
-    std::array::from_fn(|i| LIVE_WATCHED[i].load(Ordering::SeqCst))
+/// Watches allocations of exactly this size from now on (0: none).
+fn watch_size(size: usize) {
+    LIVE_WATCHED.store(0, Ordering::SeqCst);
+    WATCHED_SIZE.store(size, Ordering::SeqCst);
 }
 
 fn reset_peak() {
@@ -357,10 +348,8 @@ fn ok_response() -> Response<()> {
 /// all of it in), so the peak is what a queued byte costs, and it does not
 /// depend on how the readers are timed.
 /// With every download queued, every frame is checked to be in an
-/// allocation of exactly its own size: the reader's, 8,201 B with its
-/// header, for the frame a response passes straight to its queue, or the
-/// 8,192 B copy the XHTTP body makes of a frame that waits behind another
-/// (`drain_response`). A frame cut from a shared read buffer is neither.
+/// allocation of exactly its payload, 8,192 B: the one it was read into. A
+/// frame cut from a shared read buffer is not.
 const BURST: usize = 32;
 const BURST_DOWN_EACH: usize = 1 << 20;
 const GO_SERVER_FRAME: usize = 8 * 1024;
@@ -385,20 +374,18 @@ const CLIENT_CONNECTION_WINDOW: usize = 16 << 20;
 const _: () = assert!(BURST_FLOWS_PER_CONNECTION * BURST_DOWN_EACH <= CLIENT_CONNECTION_WINDOW);
 /// The DATA frames the burst queues: 32 × 1 MiB / 8 KiB = 4,096.
 const BURST_FRAMES: usize = BURST * BURST_DOWN_EACH / GO_SERVER_FRAME;
-/// A frame read into an allocation of its own size: its 9-byte header and
-/// its payload, 8,201 B.
-const FRAME_ALLOCATION: usize = 9 + GO_SERVER_FRAME;
-/// The structural part of the peak, at most: every queued frame in an
-/// allocation of its own size, 4,096 × 8,201 = 33,591,296 B.
-const BURST_FRAME_BYTES: isize = (BURST_FRAMES * FRAME_ALLOCATION) as isize;
-/// Everything else the peak may hold, with its margin: the `Bytes` handle
-/// each queued frame is held by, the bytes share that splits a frame's
-/// header off, 33 flows and three connections (about 50 to 80 KB measured
-/// for the warm-up flow and its connection). Measured on the build box:
-/// 0.70 to 0.74 MB; 2 MiB is 2.8 times the larger. A reader whose frames share
-/// larger buffers fails the exact check on the frames' allocations, not
-/// this one.
-const BURST_OTHER_LIMIT: isize = 2 << 20;
+/// What they are on the wire, each with its 9-byte header: 4,096 × 8,201 =
+/// 33,591,296 B.
+const BURST_WIRE_BYTES: usize = BURST_FRAMES * (9 + GO_SERVER_FRAME);
+/// The structural part of the peak: every queued frame in an allocation of
+/// its payload, 32 MiB.
+const BURST_FRAME_BYTES: isize = (BURST_FRAMES * GO_SERVER_FRAME) as isize;
+/// Everything else the peak may hold, with its margin: the slot each queued
+/// frame has in h2, 33 flows and three connections (about 50 to 80 KB
+/// measured for the warm-up flow and its connection). Measured on the build
+/// box: 1.86 MB. A reader whose frames share larger buffers fails the exact
+/// check on the frames' allocations, not this one.
+const BURST_OTHER_LIMIT: isize = 5 << 19;
 /// The ceiling on the burst's peak.
 const BURST_PEAK_LIMIT: isize = BURST_FRAME_BYTES + BURST_OTHER_LIMIT;
 
@@ -420,7 +407,7 @@ async fn download_burst() {
     settle().await;
     let idle = live_bytes() - baseline;
     reset_peak();
-    watch_sizes([FRAME_ALLOCATION, GO_SERVER_FRAME]);
+    watch_size(GO_SERVER_FRAME);
 
     let read_before = client_read();
     let mut flows = Vec::with_capacity(BURST);
@@ -431,24 +418,22 @@ async fn download_burst() {
     // clients have read every DATA frame's bytes, at most the last frame's
     // tail (the pipes also carry the responses' HEADERS and the new
     // connections' SETTINGS) is still on its way when the heap settles.
-    wait_for_client_read(read_before + BURST_FRAME_BYTES as usize).await;
+    wait_for_client_read(read_before + BURST_WIRE_BYTES).await;
     let queued = settled_heap().await - baseline;
     let read = client_read() - read_before;
-    let [in_read_allocations, in_copies] = live_watched();
+    let in_own_allocations = LIVE_WATCHED.load(Ordering::SeqCst);
     for flow in &mut flows {
         read_download(flow, BURST_DOWN_EACH).await;
     }
     let peak = peak_bytes() - baseline;
-    watch_sizes([0, 0]);
-    let frames_in_own_allocations =
-        in_read_allocations / FRAME_ALLOCATION as isize + in_copies / GO_SERVER_FRAME as isize;
+    watch_size(0);
+    let frames_in_own_allocations = in_own_allocations / GO_SERVER_FRAME as isize;
     eprintln!(
         "burst of {BURST} packet-up downloads of {BURST_DOWN_EACH} B in {GO_SERVER_FRAME} B \
          frames, read once all had arrived ({read} B read from the pipes): peak heap {peak} B \
          above the heap before the first connection ({queued} B with every download queued: \
-         {in_read_allocations} B in allocations of {FRAME_ALLOCATION} B and {in_copies} B in \
-         allocations of {GO_SERVER_FRAME} B, {frames_in_own_allocations} of the {BURST_FRAMES} \
-         frames; {idle} B kept by the idle warm-up flow), limit {BURST_PEAK_LIMIT} ({BURST_FRAME_BYTES} B of \
+         {in_own_allocations} B in allocations of {GO_SERVER_FRAME} B, \
+         {frames_in_own_allocations} of the {BURST_FRAMES} frames; {idle} B kept by the idle warm-up flow), limit {BURST_PEAK_LIMIT} ({BURST_FRAME_BYTES} B of \
          frames and {BURST_OTHER_LIMIT} B else)"
     );
     drop(flows);
@@ -456,7 +441,7 @@ async fn download_burst() {
     assert_eq!(
         frames_in_own_allocations, BURST_FRAMES as isize,
         "with every download queued, its {BURST_FRAMES} frames are not each in an allocation \
-         of their own size ({FRAME_ALLOCATION} B as read, {GO_SERVER_FRAME} B as copied)"
+         of their own size ({GO_SERVER_FRAME} B)"
     );
     assert!(
         peak <= BURST_PEAK_LIMIT,
