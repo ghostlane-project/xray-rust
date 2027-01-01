@@ -3157,8 +3157,12 @@ impl Connection {
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
         {
-            self.timers
-                .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+            let wait = space.pending_acks.ack_wait(
+                number,
+                self.path.rtt.min(),
+                self.ack_frequency.max_ack_delay,
+            );
+            self.timers.set(Timer::MaxAckDelay, now + wait);
             self.next_bundled_ack_time = Some(now);
         }
 

@@ -152,6 +152,22 @@ The complete 298-test protocol suite passed in the focused source copy.
 The paired WAN control did not demonstrate a throughput improvement; this
 correction must not be advertised as a measured speed gain.
 
+## Seldom ACKs once a transfer runs
+
+Upstream acknowledges every second ack-eliciting packet, and each
+acknowledgment of a download is a datagram of its own. From packet number 100
+on `PendingAcks` asks for one at every twentieth packet, and after a quarter of
+the smallest round trip for what is left, 1 ms at least and never past
+`max_ack_delay` (`SELDOM_ACKS_FROM`, `SELDOM_ACKS`, `ack_wait`). Google's QUIC
+has the same rule and the same numbers (`quic_constants.h`:
+`kMinReceivedBeforeAckDecimation` 100, `kMaxRetransmittablePacketsBeforeAck` 20,
+`kPeerAckDecimationDelay` 0.25, read on 2027-01-01). The
+first hundred packets keep upstream's rule: a sender's window opens by what is
+acknowledged. A packet out of order is still acknowledged at once, and an
+ACK_FREQUENCY frame of the peer goes before the rule. The unit tests
+`every_twentieth_packet_is_acknowledged_once_a_transfer_runs` and
+`the_end_of_a_burst_waits_a_quarter_of_the_round_trip` hold it.
+
 ## Resizing the stream receive window
 
 `Connection::set_stream_receive_window` sets the window every receive stream

@@ -13,7 +13,7 @@ use super::assembler::Assembler;
 use crate::{
     cid_queue::CidQueue, connection::StreamsState, crypto::Keys, frame, packet::SpaceId,
     range_set::ArrayRangeSet, shared::IssuedCid, Dir, Duration, Instant, SocketAddr, StreamId,
-    TransportError, VarInt,
+    TransportError, VarInt, TIMER_GRANULARITY,
 };
 
 pub(super) struct PacketSpace {
@@ -620,7 +620,8 @@ pub(super) struct PendingAcks {
     /// Once the count _exceeds_ `ack_eliciting_threshold`, an immediate ACK is required
     ack_eliciting_since_last_ack_sent: u64,
     non_ack_eliciting_since_last_ack_sent: u64,
-    ack_eliciting_threshold: u64,
+    /// What the peer asked for in an ACK_FREQUENCY frame, or none for the rule of our own
+    ack_eliciting_threshold: Option<u64>,
     /// The reordering threshold, controlling how we respond to out-of-order ack-eliciting packets
     ///
     /// Different values enable different behavior:
@@ -650,7 +651,7 @@ impl PendingAcks {
             immediate_ack_required: false,
             ack_eliciting_since_last_ack_sent: 0,
             non_ack_eliciting_since_last_ack_sent: 0,
-            ack_eliciting_threshold: 1,
+            ack_eliciting_threshold: None,
             reordering_threshold: 1,
             earliest_ack_eliciting_since_last_ack_sent: None,
             ranges: ArrayRangeSet::default(),
@@ -661,8 +662,23 @@ impl PendingAcks {
     }
 
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
-        self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
+        self.ack_eliciting_threshold = Some(frame.ack_eliciting_threshold.into_inner());
         self.reordering_threshold = frame.reordering_threshold.into_inner();
+    }
+
+    /// How long the packet `number` may wait for its acknowledgment: `max_ack_delay`, or less
+    /// where acknowledgments are sent seldom ([`SELDOM_ACKS_FROM`]), so that what ends a burst
+    /// does not wait long for a count it does not reach
+    pub(super) fn ack_wait(
+        &self,
+        number: u64,
+        rtt: Duration,
+        max_ack_delay: Duration,
+    ) -> Duration {
+        if self.ack_eliciting_threshold.is_some() || number < SELDOM_ACKS_FROM {
+            return max_ack_delay;
+        }
+        (rtt / 4).clamp(TIMER_GRANULARITY, TIMER_GRANULARITY.max(max_ack_delay))
     }
 
     pub(super) fn set_immediate_ack_required(&mut self) {
@@ -719,8 +735,14 @@ impl PendingAcks {
 
         // Handle ack_eliciting_threshold
         self.ack_eliciting_since_last_ack_sent += 1;
-        self.immediate_ack_required |=
-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
+        let threshold = self.ack_eliciting_threshold.unwrap_or({
+            if packet_number < SELDOM_ACKS_FROM {
+                1
+            } else {
+                SELDOM_ACKS - 1
+            }
+        });
+        self.immediate_ack_required |= self.ack_eliciting_since_last_ack_sent > threshold;
 
         // Handle out-of-order packets
         self.immediate_ack_required |=
@@ -925,6 +947,14 @@ impl PacketNumberFilter {
 /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
 const MAX_ACK_BLOCKS: usize = 64;
 
+/// From this packet on only every [`SELDOM_ACKS`]th one is acknowledged at once, and what is left
+/// of a burst after a quarter of the round trip. Before it every second one is: a sender's window
+/// opens by what is acknowledged. Google's QUIC, and so the browsers, do the same: an
+/// acknowledgment is a datagram of its own, with its encryption, its call of the system and, on a
+/// phone, its turn at the radio.
+const SELDOM_ACKS_FROM: u64 = 100;
+const SELDOM_ACKS: u64 = 20;
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1058,6 +1088,59 @@ mod test {
         dedup.insert(0);
         acks.packet_received(Instant::now(), 0, true, &dedup);
         assert!(!acks.immediate_ack_required);
+    }
+
+    /// Packets `numbers` in their order; the ones an acknowledgment left after.
+    fn acknowledged(
+        acks: &mut PendingAcks,
+        dedup: &mut Dedup,
+        numbers: impl IntoIterator<Item = u64>,
+    ) -> Vec<u64> {
+        let now = Instant::now();
+        let mut at = Vec::new();
+        for number in numbers {
+            dedup.insert(number);
+            acks.insert_one(number, now);
+            acks.packet_received(now, number, true, dedup);
+            if acks.can_send() {
+                at.push(number);
+                acks.acks_sent();
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn every_twentieth_packet_is_acknowledged_once_a_transfer_runs() {
+        let (mut acks, mut dedup) = (PendingAcks::new(), Dedup::new());
+        let at = acknowledged(&mut acks, &mut dedup, 0..160);
+        let every_second = (0..SELDOM_ACKS_FROM).filter(|number| number % 2 == 1);
+        assert!(at.iter().copied().eq(every_second.chain([119, 139, 159])), "{at:?}");
+
+        // A packet that is missing, and one that comes late, are told at once.
+        assert_eq!(acknowledged(&mut acks, &mut dedup, [160, 162]), [162]);
+        assert_eq!(acknowledged(&mut acks, &mut dedup, [161]), [161]);
+
+        // What the peer asks for goes before the rule.
+        acks.set_ack_frequency_params(&frame::AckFrequency {
+            sequence: 0u32.into(),
+            ack_eliciting_threshold: 1u32.into(),
+            request_max_ack_delay: 25_000u32.into(),
+            reordering_threshold: 1u32.into(),
+        });
+        assert_eq!(acknowledged(&mut acks, &mut dedup, 163..167), [164, 166]);
+    }
+
+    #[test]
+    fn the_end_of_a_burst_waits_a_quarter_of_the_round_trip() {
+        let acks = PendingAcks::new();
+        let ms = Duration::from_millis;
+        assert_eq!(acks.ack_wait(SELDOM_ACKS_FROM - 1, ms(40), ms(25)), ms(25));
+        assert_eq!(acks.ack_wait(SELDOM_ACKS_FROM, ms(40), ms(25)), ms(10));
+        assert_eq!(acks.ack_wait(SELDOM_ACKS_FROM, ms(400), ms(25)), ms(25));
+        // A timer is no finer than this.
+        let near = Duration::from_micros(50);
+        assert_eq!(acks.ack_wait(SELDOM_ACKS_FROM, near, ms(25)), TIMER_GRANULARITY);
     }
 
     #[test]
