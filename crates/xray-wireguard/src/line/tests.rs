@@ -716,6 +716,44 @@ async fn a_peer_speaks_for_its_own_addresses_alone() {
     assert_eq!(server.packet().await[..90], packet(true, 90, 4));
 }
 
+/// A server that restarts: its system refuses what comes meanwhile. Windows
+/// reports that to the next read of a socket without a peer.
+#[tokio::test]
+async fn a_refused_datagram_does_not_end_the_way() {
+    let (mut client, mut server) = plain().await;
+    // Not of the loopback address the other tests take ports of, where there
+    // is another: nobody takes it in the meantime.
+    let host = if cfg!(target_vendor = "apple") {
+        "127.0.0.1"
+    } else {
+        "127.0.0.2"
+    };
+    let closed = UdpSocket::bind((host, 0)).await.unwrap();
+    let nobody = closed.local_addr().unwrap();
+    drop(closed);
+    let Some(Sockets::Plain([Some(socket), None])) = client.comes.sockets.as_deref() else {
+        panic!("one socket of IPv4");
+    };
+    assert_eq!(socket.try_send(b"request", 7, nobody), 7);
+    let refused = Instant::now();
+    server.send(&packet(false, 90, 1)).await;
+    assert!(client.next().await == [packet(false, 90, 1)]);
+    assert!(refused.elapsed() < RETRY, "the sockets were left alone");
+}
+
+/// Windows reports a datagram that is larger than there is room for, other
+/// systems cut it.
+#[tokio::test]
+async fn a_datagram_larger_than_a_slot_does_not_end_the_way() {
+    let (mut client, mut server) = plain().await;
+    let to = server.client.unwrap();
+    server.socket.send_to(&[1; 9000], to).await.unwrap();
+    let sent = Instant::now();
+    server.send(&packet(false, 90, 1)).await;
+    assert!(client.next().await == [packet(false, 90, 1)]);
+    assert!(sent.elapsed() < RETRY, "the sockets were left alone");
+}
+
 /// Sockets that fail for good are left alone for a while each time, and read
 /// again then.
 #[tokio::test]
