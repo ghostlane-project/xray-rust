@@ -1390,6 +1390,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostlane-sets"
+version = "0.12.0"
+dependencies = [
+ "regex",
+ "thiserror 2.0.21",
+ "xray-routing",
+ "zstd",
+]
+
+[[package]]
 name = "ghostlane-tunnel"
 version = "0.12.0"
 dependencies = [
