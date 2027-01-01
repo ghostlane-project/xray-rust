@@ -17,7 +17,17 @@
 //! [`Refresh::issue`]; the load balancer gets none. A redirect is answered,
 //! never followed.
 //!
-//! Memory: one request at a time on a connection of its own; an answer is
+//! | request      | host     | needs of the one before             |
+//! |--------------|----------|-------------------------------------|
+//! | page         | portal   | nothing                             |
+//! | register     | portal   | the page's fields and cookies       |
+//! | tryJoinCall  | portal   | the user token and the page         |
+//! | balancer     | balancer | the user token and the call's token |
+//!
+//! The calls of one issue share their connections ([`olc_net::session`]);
+//! the balancer is dialled as the issue begins.
+//!
+//! Memory: one request at a time; an answer is
 //! read up to [`BODY_LIMIT`] (1 MiB; the conference page, 326 450 bytes and
 //! 95 127 with gzip, up to [`PAGE_RAW_LIMIT`], 1 MiB, as it comes and
 //! [`PAGE_LIMIT`], 2 MiB, decoded) and dropped once read; an issue's jar holds [`JAR_COOKIES`] cookies of
@@ -32,6 +42,7 @@ use olc_net::cookies;
 use olc_net::guests::{self, GuestStore};
 use olc_net::http::{HttpError, HttpRequest, HttpResponse};
 use olc_net::net::{Known, Route};
+use olc_net::session::{Options, Session};
 use olc_net::stream::{self, Target};
 use regex::Regex;
 use serde::Deserialize;
@@ -172,6 +183,8 @@ struct Run {
 /// One issue: its cookie jar and what its errors must not say (`flight`).
 #[derive(Default)]
 struct Flight {
+    /// The issue's connections.
+    http: Session,
     jar: Vec<String>,
     secrets: Vec<Zeroizing<String>>,
 }
@@ -303,11 +316,21 @@ impl Refresh {
     pub async fn issue(&self) -> Result<Credentials, AuthError> {
         let label = self.room.portal.split('.').next().unwrap_or("");
         let mut flight = Flight {
+            http: Session::new(),
             jar: Vec::new(),
             secrets: Vec::new(),
         };
         for secret in [&*self.room.portal, label, &*self.room.alias] {
             flight.hide(secret);
+        }
+        // The balancer is another host, asked last: dialled now.
+        let url = self.balancer_url.as_deref().unwrap_or(slb::SLB_JOIN_URL);
+        let portal = self.portal(STEP_PAGE, "/");
+        if let (Ok(target), Ok(portal)) = (stream::parse_url(url), portal) {
+            if stream::host_port(&target) != stream::host_port(&portal) {
+                let known = Some(self.known.clone());
+                flight.http.warm_route(&target, known, Some(HANDSHAKE_WAIT));
+            }
         }
         self.guest(&mut flight).await.map_err(|e| {
             // What was learnt may be what failed it.
@@ -394,7 +417,9 @@ impl Refresh {
             self.memory().page = Some(run.page.clone());
         }
         let (uuid, call_token) = call?;
-        let answer = self.balancer(&run.user_token, &call_token, &uuid).await?;
+        let answer = self
+            .balancer(&f.http, &run.user_token, &call_token, &uuid)
+            .await?;
         let joined = slb::read_answer(&answer.body);
         let room_data = Zeroizing::new(joined.room_data.unwrap_or_default());
         let media_url = Zeroizing::new(joined.media_url.unwrap_or_default());
@@ -456,7 +481,7 @@ impl Refresh {
             headers.push(("Cookie", cookies::header(&f.jar)));
         }
         let pairs: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        let got = page::load(&target, &pairs, self.stall, &self.known)
+        let got = page::load(&target, &pairs, self.stall, &self.known, &f.http)
             .await
             .map_err(|e| unreachable(STEP_PAGE, e))?;
         f.remember(&got.headers);
@@ -496,7 +521,8 @@ impl Refresh {
     /// One `POST`; `headers` are the identity's and the step's own.
     async fn post(
         &self,
-        step: &str,
+        http: &Session,
+        step: &'static str,
         target: &Target,
         headers: &[(&str, String)],
         body: &str,
@@ -518,7 +544,12 @@ impl Refresh {
             handshake: Some(HANDSHAKE_WAIT),
             answer: Some(ANSWER_WAIT),
         };
-        let got = olc_net::retry::fetch_route(target, &req, &route).await;
+        // These may reach the server twice ([`ANSWER_WAIT`]).
+        let how = Options {
+            route,
+            ..Options::new(step).retried()
+        };
+        let got = http.fetch(target, &req, how).await;
         if let Some(ip) = *dialling.lock().unwrap_or_else(PoisonError::into_inner) {
             match &got {
                 Ok(_) => self.known.good(&stream::host_port(target), ip),
@@ -607,7 +638,7 @@ impl Refresh {
         }
         let body = Zeroizing::new(guest::register_form(page, hash, &self.name));
         let got = self
-            .post(STEP_REGISTER, &target, &headers, &body)
+            .post(&f.http, STEP_REGISTER, &target, &headers, &body)
             .await
             .map_err(failed)?;
         f.remember(&got.headers);
@@ -655,7 +686,9 @@ impl Refresh {
             headers.push(("Cookie", cookies::header(&f.jar)));
         }
         let body = guest::join_form(chat_id, sessid);
-        let got = self.post(STEP_JOIN, &target, &headers, &body).await?;
+        let got = self
+            .post(&f.http, STEP_JOIN, &target, &headers, &body)
+            .await?;
         f.remember(&got.headers);
         let answer = match decode(STEP_JOIN, &got.body) {
             Ok(a) => a,
@@ -700,6 +733,7 @@ impl Refresh {
     /// `join`: one load balancer join, without cookies.
     async fn balancer(
         &self,
+        http: &Session,
         user_token: &str,
         call_token: &str,
         call_uuid: &str,
@@ -724,7 +758,8 @@ impl Refresh {
             ))
             .map_err(|_| unreachable(STEP_BALANCER, "encode"))?,
         );
-        self.post(STEP_BALANCER, &target, &headers, &body).await
+        self.post(http, STEP_BALANCER, &target, &headers, &body)
+            .await
     }
 }
 

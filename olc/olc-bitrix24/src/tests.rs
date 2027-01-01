@@ -766,3 +766,23 @@ async fn a_hash_is_kept_when_only_the_kept_page_was_refused() {
     assert_eq!(sent(&fake), ["", HASH, HASH]);
     assert_eq!(fake.counts()[0], 2);
 }
+
+/// One sign-in against a service 50 ms a round trip away: one connection a
+/// host, the balancer's dialled as the issue begins.
+#[tokio::test]
+async fn a_sign_in_keeps_its_connections() {
+    let rtt = Duration::from_millis(50);
+    let fake = Fake::start().await;
+    let portal = olc_net::testfront::Front::start(&fake.base, rtt).await;
+    let balancer = olc_net::testfront::Front::start(&fake.base, rtt).await;
+    let refresh = Refresh::new(ROOM, "Name", || "Guest".to_owned())
+        .unwrap()
+        .with_endpoints(&portal.base, &format!("{}/v2/join", balancer.base));
+    let began = std::time::Instant::now();
+    bounded(refresh.issue()).await.unwrap();
+    let trips = began.elapsed().as_millis() / rtt.as_millis();
+    eprintln!("bitrix24 sign-in: {trips} round trips");
+    assert_eq!((portal.connections(), portal.requests()), (1, 3));
+    assert_eq!((balancer.connections(), balancer.requests()), (1, 1));
+    assert!((5..=6).contains(&trips), "{trips}");
+}

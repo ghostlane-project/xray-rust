@@ -502,6 +502,12 @@ impl Session {
         ));
     }
 
+    /// Keeps nothing of `t` any longer: its address went quiet.
+    pub fn forget(&self, t: &Target) {
+        let key = Key::of(t);
+        held(&self.0.pool).idle.retain(|(k, _)| *k != key);
+    }
+
     /// Whether requests to `t` can go side by side on the connection kept to
     /// it: an HTTP/2 one. On HTTP/1.1 each beside another dials its own.
     #[must_use]
@@ -522,6 +528,7 @@ impl Session {
         retried: bool,
         times: &Arc<Mutex<Times>>,
         fresh: bool,
+        share: bool,
     ) -> io::Result<Conn> {
         let key = Key::of(t);
         while !fresh {
@@ -547,7 +554,7 @@ impl Session {
                     *held(told) = Some(ip);
                 }
                 // A warmed HTTP/2 connection takes what comes beside.
-                if let Wire::H2(h2) = &conn.wire {
+                if let (Wire::H2(h2), true) = (&conn.wire, share) {
                     self.keep(Conn {
                         key: conn.key.clone(),
                         wire: Wire::H2(h2.clone()),
@@ -566,7 +573,7 @@ impl Session {
             }
         }
         let conn = dial(&self.0.addresses, t, route, retried, times).await?;
-        if let Wire::H2(h2) = &conn.wire {
+        if let (Wire::H2(h2), true) = (&conn.wire, share) {
             self.keep(Conn {
                 key: conn.key.clone(),
                 wire: Wire::H2(h2.clone()),
@@ -582,7 +589,8 @@ impl Session {
     }
 
     /// A connection to `t` for a request of the caller's own making
-    /// ([`Session::send`]).
+    /// ([`Session::send`]): the kept one, or a new one with `fresh`. A new
+    /// HTTP/2 one is kept for others once it has brought an answer.
     ///
     /// # Errors
     /// The dial's or the TLS's.
@@ -592,10 +600,11 @@ impl Session {
         route: &Route<'_>,
         retried: bool,
         step: &'static str,
+        fresh: bool,
     ) -> io::Result<Conn> {
         let began = Instant::now();
         let times = Arc::default();
-        let mut conn = self.obtain(t, route, retried, &times, false).await?;
+        let mut conn = self.obtain(t, route, retried, &times, fresh, false).await?;
         conn.step = step;
         conn.began = began;
         conn.times = *held(&times);
@@ -702,7 +711,9 @@ impl Session {
                 route.known = Some(known);
                 route.dialling = Some(&dialling);
             }
-            let conn = self.obtain(t, &route, opts.retried, times, again).await?;
+            let conn = self
+                .obtain(t, &route, opts.retried, times, again, true)
+                .await?;
             let at = conn.ip;
             if limit.is_some() {
                 if let (Some(told), Some(ip)) = (opts.route.dialling, at) {

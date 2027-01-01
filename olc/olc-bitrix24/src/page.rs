@@ -10,24 +10,26 @@
 //! once in about two thousand loads. A slow page that keeps coming is read to
 //! its end.
 //!
+//! The first try takes the connection the sign-in has to the portal, if it
+//! has one; each one beside or after it dials its own.
+//!
 //! Memory: at most [`AT_ONCE`] tries at a time, each the body as it came, at most
 //! [`PAGE_RAW_LIMIT`](crate::auth::PAGE_RAW_LIMIT), and the body decoded, at
 //! most [`PAGE_LIMIT`](crate::auth::PAGE_LIMIT).
 
 use olc_net::net::{Known, Route};
 use std::future::{poll_fn, Future};
-use std::io::{self, Read};
+use std::io::Read;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::{Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
-use olc_net::fetch;
-use olc_net::http::{self, HttpError, HttpRequest, HttpResponse};
-use olc_net::stream::{host_port, Offer, Target};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use olc_net::http::{HttpError, HttpRequest, HttpResponse};
+use olc_net::session::{Heard, Session};
+use olc_net::stream::{host_port, Target};
 use tokio::time::Instant;
 
 use crate::auth::{PAGE_LIMIT, PAGE_RAW_LIMIT};
@@ -45,47 +47,6 @@ pub(crate) const TRIES: u32 = 6;
 /// What all the tries may take (`pageLimit`).
 pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
-type Heard = Arc<Mutex<Instant>>;
-
-/// A stream that says when it last brought something.
-struct Kicking<S> {
-    inner: S,
-    heard: Heard,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Kicking<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let out = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-        }
-        out
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Kicking<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 /// A transport error's text. A protocol error quotes the line it could not
 /// read after a colon; the line is the server's and does not go on.
 pub(crate) fn cause(e: HttpError) -> String {
@@ -102,17 +63,25 @@ struct Failed {
     again: bool,
 }
 
-/// One request for the page on a connection of its own.
+/// One request for the page, on a connection no other try is on.
 struct Try<'a> {
     call: Pin<Box<dyn Future<Output = Result<HttpResponse, Failed>> + Send + 'a>>,
-    heard: Heard,
-    dialling: Arc<Mutex<Option<IpAddr>>>,
+    began: Instant,
+    /// The connection's, once there is one.
+    heard: std::sync::Arc<Mutex<Option<Heard>>>,
+    dialling: std::sync::Arc<Mutex<Option<IpAddr>>>,
 }
 
 impl<'a> Try<'a> {
-    fn start(target: &'a Target, req: &'a HttpRequest<'a>, known: &'a Known) -> Self {
-        let heard: Heard = Arc::new(Mutex::new(Instant::now()));
-        let dialling = Arc::new(Mutex::new(None));
+    fn start(
+        target: &'a Target,
+        req: &'a HttpRequest<'a>,
+        known: &'a Known,
+        http: &'a Session,
+        first: bool,
+    ) -> Self {
+        let heard: std::sync::Arc<Mutex<Option<Heard>>> = Default::default();
+        let dialling = std::sync::Arc::new(Mutex::new(None));
         let (ear, at) = (heard.clone(), dialling.clone());
         let call = Box::pin(async move {
             // A handshake is part of the try: its quiet covers it.
@@ -122,28 +91,31 @@ impl<'a> Try<'a> {
                 handshake: None,
                 answer: None,
             };
-            let dialed = olc_net::retry::dial_for_route(target, Offer::Fetch, &route)
-                .await
-                .map_err(|e| Failed {
-                    cause: e.to_string(),
-                    again: false,
-                })?;
-            let mut stream = Kicking {
-                inner: dialed.stream,
-                heard: ear,
-            };
-            if dialed.h2 {
-                fetch::request_h2(stream, req).await
-            } else {
-                http::request(&mut stream, req).await
+            let mut fresh = !first;
+            loop {
+                let conn = http
+                    .connect(target, &route, true, "bitrix24 page", fresh)
+                    .await
+                    .map_err(|e| Failed {
+                        cause: e.to_string(),
+                        again: false,
+                    })?;
+                *ear.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn.heard());
+                let (got, dead) = http.send(conn, req).await;
+                // A kept connection that had ended: once more, on a new one.
+                if dead && !fresh {
+                    fresh = true;
+                    continue;
+                }
+                return got.map_err(|e| Failed {
+                    again: matches!(e, HttpError::Io(_) | HttpError::Protocol(_)),
+                    cause: cause(e),
+                });
             }
-            .map_err(|e| Failed {
-                again: matches!(e, HttpError::Io(_) | HttpError::Protocol(_)),
-                cause: cause(e),
-            })
         });
         Self {
             call,
+            began: Instant::now(),
             heard,
             dialling,
         }
@@ -151,7 +123,10 @@ impl<'a> Try<'a> {
 
     /// When it last brought something, or began.
     fn heard(&self) -> Instant {
-        *self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+        let heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        heard.as_ref().map_or(self.began, |at| {
+            (*at.lock().unwrap_or_else(PoisonError::into_inner)).max(self.began)
+        })
     }
 
     /// The address it is at.
@@ -201,6 +176,7 @@ pub(crate) async fn load(
     headers: &[(&str, &str)],
     stall: Duration,
     known: &Known,
+    http: &Session,
 ) -> Result<HttpResponse, String> {
     let req = HttpRequest {
         method: "GET",
@@ -223,13 +199,14 @@ pub(crate) async fn load(
             for t in tries.iter().filter(|t| now >= t.heard() + beside) {
                 if let Some(ip) = t.at() {
                     known.stalled(&name, ip);
+                    http.forget(target);
                 }
             }
             tries.retain(|t| now < t.heard() + stall);
             let quiet = tries.iter().all(|t| now >= t.heard() + beside);
             if asked < TRIES && tries.len() < AT_ONCE && quiet {
                 asked += 1;
-                tries.push(Try::start(target, &req, known));
+                tries.push(Try::start(target, &req, known, http, asked == 1));
             }
             // Another may be asked once all are quiet, the last one to bring
             // something being the one to wait for; else the first to stall.
@@ -316,9 +293,15 @@ mod tests {
         let target = olc_net::stream::parse_url(&format!("http://portal.test:{port}/x")).unwrap();
         let known = Known::default();
         known.fix(&format!("portal.test:{port}"), &addrs);
-        let got = load(&target, &[], Duration::from_millis(300), &known)
-            .await
-            .unwrap();
+        let got = load(
+            &target,
+            &[],
+            Duration::from_millis(300),
+            &known,
+            &Session::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(got.body, b"ok");
     }
 
@@ -369,7 +352,9 @@ mod tests {
     async fn a_quiet_address_costs_a_second() {
         let (target, known, name) = addresses([None, Some(Duration::ZERO)]).await;
         let began = std::time::Instant::now();
-        let got = load(&target, &[], STALL, &known).await.unwrap();
+        let got = load(&target, &[], STALL, &known, &Session::new())
+            .await
+            .unwrap();
         let took = began.elapsed();
         assert_eq!(got.body, b"ok");
         assert!(took >= BESIDE && took < BESIDE * 2, "{took:?}");
@@ -384,7 +369,9 @@ mod tests {
         let pause = BESIDE + Duration::from_millis(500);
         let (target, known, name) = addresses([Some(pause), None]).await;
         let began = std::time::Instant::now();
-        let got = load(&target, &[], STALL, &known).await.unwrap();
+        let got = load(&target, &[], STALL, &known, &Session::new())
+            .await
+            .unwrap();
         let took = began.elapsed();
         assert_eq!(got.body, b"ok");
         assert!(took >= pause && took < BESIDE * 3, "{took:?}");
