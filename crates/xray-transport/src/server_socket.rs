@@ -371,6 +371,10 @@ impl TransportStream for ServerSocket {
         self.reads.small_pieces = true;
     }
 
+    fn has_own_socket(&self) -> bool {
+        true
+    }
+
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {
         let Self { socket, reads } = *self;
         let (half, write) = socket.into_split();

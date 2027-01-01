@@ -602,6 +602,10 @@ where
         self.carrier_mut().expect_small_pieces();
     }
 
+    fn has_own_socket(&self) -> bool {
+        self.io.has_own_socket()
+    }
+
     /// Full records, or as many bytes as end with a segment of the carrier's
     /// where that knows its segments.
     fn whole_write(&self, most: usize) -> usize {

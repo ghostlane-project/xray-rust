@@ -200,6 +200,10 @@ impl TransportStream for VlessOutboundStream {
         self.inner.get_ref().whole_write(most)
     }
 
+    fn has_own_socket(&self) -> bool {
+        self.inner.get_ref().has_own_socket()
+    }
+
     fn poll_write_in_place(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

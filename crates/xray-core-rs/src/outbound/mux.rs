@@ -943,7 +943,7 @@ mod tests {
     }
     fn pair() -> (BoxedTransportStream, DuplexStream) {
         let (a, b) = tokio::io::duplex(256 * 1024);
-        (Box::new(protocol_stream::ProtocolStream(a)), b)
+        (Box::new(protocol_stream::ProtocolStream::new(a, false)), b)
     }
     async fn unused() -> Result<BoxedTransportStream, CoreError> {
         panic!("pool should reuse the parent");
@@ -1219,7 +1219,8 @@ mod tests {
             let target = destination(RoutingNetwork::Tcp);
             // A tiny pipe the peer never reads keeps the uplink frame in flight.
             let (stream, mut peer) = tokio::io::duplex(64);
-            let stream: BoxedTransportStream = Box::new(protocol_stream::ProtocolStream(stream));
+            let stream: BoxedTransportStream =
+                Box::new(protocol_stream::ProtocolStream::new(stream, false));
             let mut child = pool.open(&target, async { Ok(stream) }).await.unwrap();
             child.write_all(&[0x47; 4096]).await.unwrap();
             let id = child.token.id;

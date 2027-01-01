@@ -323,6 +323,7 @@ async fn hysteria_runtime_concurrent_open_isolated_trust_and_socket_policy() {
             )
         );
         let (mut left, _right) = (left.unwrap(), right.unwrap());
+        assert!(!left.has_own_socket(), "both are in one connection");
         assert_eq!(protector.0.load(Ordering::SeqCst), 1);
         assert_eq!(bootstrap.0.load(Ordering::SeqCst), 1);
         let alternative = Arc::new(Protector::default());

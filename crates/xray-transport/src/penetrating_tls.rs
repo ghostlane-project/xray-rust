@@ -27,11 +27,20 @@ pub(crate) trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {
     fn whole_write(&self, most: usize) -> usize {
         most
     }
+
+    /// [`TransportStream::has_own_socket`] of the carrier.
+    fn has_own_socket(&self) -> bool {
+        false
+    }
 }
 
 impl Carrier for TcpStream {
     fn whole_write(&self, most: usize) -> usize {
         TransportStream::whole_write(self, most)
+    }
+
+    fn has_own_socket(&self) -> bool {
+        true
     }
 
     #[cfg(target_os = "linux")]
@@ -62,6 +71,10 @@ impl Carrier for crate::BoxedTransportStream {
 
     fn whole_write(&self, most: usize) -> usize {
         TransportStream::whole_write(&**self, most)
+    }
+
+    fn has_own_socket(&self) -> bool {
+        TransportStream::has_own_socket(&**self)
     }
 }
 
@@ -258,6 +271,14 @@ where
         match &self.state {
             PenetratingTlsState::Tls(Some(stream)) => stream.whole_write(most),
             _ => most,
+        }
+    }
+
+    fn has_own_socket(&self) -> bool {
+        match &self.state {
+            PenetratingTlsState::Tls(Some(stream))
+            | PenetratingTlsState::ReadDirect { stream, .. } => stream.has_own_socket(),
+            PenetratingTlsState::Tls(None) => false,
         }
     }
 

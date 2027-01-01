@@ -307,6 +307,10 @@ impl TransportStream for PrefixedStream {
         self.inner.whole_write(most)
     }
 
+    fn has_own_socket(&self) -> bool {
+        self.inner.has_own_socket()
+    }
+
     fn poll_write_in_place(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -18,7 +18,9 @@ use xray_transport::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::relay_buffer::{RelayBuffer, PROCESS_POOL};
 use super::shared::{Delivered, ReadSide, SharedStream, WriteSide};
-use super::{copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts};
+use super::{
+    copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts, Turns,
+};
 use crate::connection::ConnectionTraffic;
 
 /// What a tunnel of this process is held to, for an interface of this MTU:
@@ -96,7 +98,9 @@ fn copy_download<'a, 's>(
             }
             client.send(buffer.lend(len))?;
             delivered.add(len);
-            if buffer.turn_is_over() {
+            // Short turns win nothing here: a client whose window is full is
+            // waited for, and that is a turn's end already.
+            if buffer.turn_is_over(Turns::Long) {
                 tokio::task::yield_now().await;
             }
         }
@@ -117,6 +121,7 @@ fn copy_upload<'a, 's>(
             &mut writer,
             &mut delivered,
             size,
+            Turns::Long,
             super::to_the_end,
         )
         .await
@@ -149,13 +154,19 @@ fn copy_upload<'a, 's>(
     let mut writer = WriteSide(outbound);
     let mut sink = Rest::Undecided;
     async move {
-        let copied =
-            copy_direction_with_counter(&mut client, &mut writer, &mut delivered, size, || {
+        let copied = copy_direction_with_counter(
+            &mut client,
+            &mut writer,
+            &mut delivered,
+            size,
+            Turns::Long,
+            || {
                 if matches!(sink, Rest::Undecided) {
                     sink = outbound.sink();
                 }
                 matches!(sink, Rest::Socket)
-            });
+            },
+        );
         copied.await?;
         if !matches!(sink, Rest::Socket) {
             return Ok(delivered.total);

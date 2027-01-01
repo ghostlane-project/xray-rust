@@ -314,6 +314,15 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
     /// that it reads.
     fn expect_small_pieces(&mut self) {}
 
+    /// Whether what a reader leaves for later waits in the system, in a socket
+    /// that is this stream's alone. Such a reader may let others go first as
+    /// often as it likes. What comes over a connection of many streams is taken
+    /// by a task of the connection, and what that keeps for a reader who lets
+    /// others go first grows to the stream's whole window.
+    fn has_own_socket(&self) -> bool {
+        false
+    }
+
     /// The application protocol that this stream's own TLS handshake
     /// negotiated (ALPN). Only the raw transport's TLS reports one, the
     /// session Xray-core's HTTP outbound reads it from; any other stream,
@@ -383,6 +392,10 @@ pub trait TransportStream: AsyncRead + AsyncWrite + Send + Unpin {
 impl TransportStream for TcpStream {
     fn whole_write(&self, most: usize) -> usize {
         socket_options::whole_segments(self, most)
+    }
+
+    fn has_own_socket(&self) -> bool {
+        true
     }
 
     fn into_io_halves(self: Box<Self>) -> (ParallelRead, ParallelWrite) {

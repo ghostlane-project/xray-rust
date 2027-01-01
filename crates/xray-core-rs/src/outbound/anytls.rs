@@ -196,6 +196,10 @@ impl TransportStream for Carried {
         wire::whole_write(self.0.carrier().whole_write(most))
     }
 
+    fn has_own_socket(&self) -> bool {
+        self.0.carrier().has_own_socket()
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
