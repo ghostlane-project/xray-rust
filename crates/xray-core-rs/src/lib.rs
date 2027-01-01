@@ -37,12 +37,14 @@ pub mod documents;
 mod fake_dns;
 mod group_checks;
 mod health;
+mod host_calls;
 mod http;
 mod http_forward;
 mod outbound;
 mod own_names;
 mod policy;
 mod process_lookup;
+mod program_finder;
 mod reverse;
 mod runtime_log;
 mod runtime_stats_log;
@@ -85,6 +87,7 @@ pub use outbound::{
     VlessTcpOutbound, VlessUdpFraming,
 };
 pub use policy::tunnel_options;
+pub use program_finder::{ProgramFinder, ProgramFinderPolicy, ProgramFlow};
 pub use runtime_log::{
     RuntimeLogConfig, RuntimeLogKind, RuntimeLogger, DEFAULT_RUNTIME_LOG_FILE_MAX_BYTES,
 };
@@ -1132,6 +1135,22 @@ impl Core {
             return Err(CoreError::AlreadyRunning);
         }
         self.tun_admission = policy;
+        Ok(())
+    }
+
+    /// A host's own finder of the program behind a flow, asked instead of the
+    /// system. Set before start, as the admission of flows is.
+    ///
+    /// # Errors
+    /// The core runs.
+    pub fn set_program_finder(
+        &mut self,
+        policy: Option<ProgramFinderPolicy>,
+    ) -> Result<(), CoreError> {
+        if self.state == CoreState::Running {
+            return Err(CoreError::AlreadyRunning);
+        }
+        self.outbound_router.set_program_finder(policy);
         Ok(())
     }
 

@@ -670,7 +670,8 @@ ABI 1.23 added the fields from `rule` on, and `ended`. `rule` is the place of
 the matched rule in `routing.rules`, from 0, and `null` for the default
 outbound; `groups` are the balancers it was led by, the rule's first. `site` is
 the name the rules were asked for when `address` is not it, and `program` the
-program it came from where the rules ask for that. `ended` holds the last 200
+program it came from (its path, or on Android its first package) where the
+rules ask for that. `ended` holds the last 200
 connections that are over, the newest last, with `endedUnixMs`; they are kept
 only while the document is asked for at least every 30 seconds.
 
@@ -955,6 +956,27 @@ The ABI currently defines:
 Use the numeric constants from the header rather than duplicating them in a
 foreign-language adapter. The checked-in Swift and JNI wrappers demonstrate
 the intended mapping.
+
+## Which program a flow comes from (ABI 1.23)
+
+A routing rule with `process` needs the program behind a flow. Windows, Linux
+and macOS are asked by the core itself. Android lets only the app ask
+(`ConnectivityManager.getConnectionOwnerUid`, API 29), so the app registers
+`xray_core_set_program_callback` before config load. Any host may register it,
+and where one is registered it is asked instead of the system.
+
+The callback gets the protocol, the program's own address and the far address
+(port 0 and a zero address where it is not known) and writes the names of the
+owner, one a line, into the buffer: on Android the packages of the uid, which
+may be several. It returns the number of bytes written, or 0. Any of the names
+may match a rule; the connections document shows the first.
+
+It runs on four process-wide workers of its own with 64 queued jobs, apart
+from those of the admission callback. A flow waits at most 1 second; then, as
+with an empty answer or a panic, its program is unknown and it matches no
+`process` rule. Without a `process` rule the callback is never called. The
+ownership of `user_data` and `release`, and what both callbacks must not do,
+are as for `xray_core_set_tun_admission` below.
 
 ## Optional TUN flow admission (ABI 1.11)
 

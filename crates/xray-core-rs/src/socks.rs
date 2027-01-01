@@ -951,7 +951,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         selected.tag.clone(),
         dial_target.clone(),
         Origin::new(selected.path, &route_target, &dial_target)
-            .by_program(program.as_deref().map(|program| program.path.as_str())),
+            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
     );
     let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
@@ -2072,7 +2072,7 @@ async fn bridge_socks_udp_flow(
         selected.tag.clone(),
         dial_target.clone(),
         Origin::new(selected.path, &route_target, &dial_target)
-            .by_program(program.as_deref().map(|program| program.path.as_str())),
+            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
     );
     let connection_close = connection.close_signal().clone();
 
@@ -2921,11 +2921,17 @@ mod tests {
         #[derive(Debug)]
         struct Owner(Mutex<Option<xray_config::ProcessImage>>);
         impl ProcessFinder for Owner {
-            fn find(&self, _: bool, _: SocketAddr) -> Option<xray_config::ProcessImage> {
+            fn find(
+                &self,
+                _: bool,
+                _: SocketAddr,
+                _: Option<SocketAddr>,
+            ) -> Option<xray_config::ProcessImage> {
                 self.0.lock().unwrap().clone()
             }
         }
         let program = |path: &str| xray_config::ProcessImage {
+            packages: Vec::new(),
             pid: 1,
             path: path.to_owned(),
         };
@@ -2946,6 +2952,7 @@ mod tests {
         let user = InboundUser::from_email("u").with_program_side(ProgramSide {
             udp: true,
             addr: "10.0.0.2:5000".parse().unwrap(),
+            far: None,
         });
         let mut watch = super::ProgramWatch::default();
         let step = |millis| tokio::time::advance(std::time::Duration::from_millis(millis));

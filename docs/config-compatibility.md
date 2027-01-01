@@ -4765,12 +4765,29 @@ config, where Xray-core panics. UDP flows and flows sniffing does not read as
 HTTP have no attributes and match no `attrs`. When a rule has `attrs`, TCP
 flows are sniffed for it as for `protocol`.
 
-`process` lists the programs a flow may come from: a name without a separator
-(the executable's name, `.exe` dropped), an absolute path, or a path ending in
-a separator (every file under it). On Windows case is ignored and `/` and `\`
-are alike. It matches only a flow whose program is known, which needs a SOCKS
-inbound with `settings.userCarriesSource` and Windows; anywhere else it matches
-nothing. See [the differences](xray-core-differences.md#which-program-a-flow-comes-from-usercarriessource-process).
+`process` lists the programs a flow may come from. Xray-core's three forms are
+read as it reads them: a name without a separator (the executable's name,
+`.exe` dropped), an absolute path, or a path ending in a separator (every file
+under it). On Windows case is ignored and `/` and `\` are alike. A name also
+matches an Android package.
+
+Three forms are ours, and ignore case on every system, as mihomo's
+`PROCESS-NAME` rules do:
+
+- `name:Telegram.exe`: the executable's file name, `.exe` dropped from both, or
+  an Android package.
+- `regexp:^com\.google\.`: a regular expression over that name (the file name
+  with or without `.exe`) or a package.
+- `path-regexp:/opt/[^/]+/bin/`: a regular expression over the path as the
+  system gives it.
+
+A pattern that does not compile, or an empty entry of ours, refuses the config.
+A configuration holds at most 1024 patterns of at most 1024 bytes, each
+compiled to at most 256 KiB; names are not limited. Any of a flow's names may
+match. It matches only a flow whose program is known: one of a SOCKS inbound
+with `settings.userCarriesSource`, or of the system's tunnel, on Windows, Linux,
+macOS, or a host that registered `xray_core_set_program_callback`. Anywhere else
+it matches nothing. See [the differences](xray-core-differences.md#which-program-a-flow-comes-from-usercarriessource-process).
 
 `localOS` limits a rule to operating systems named as Go's `runtime.GOOS`,
 compared case-insensitively: `darwin` on macOS, `ios` on iOS, its simulators

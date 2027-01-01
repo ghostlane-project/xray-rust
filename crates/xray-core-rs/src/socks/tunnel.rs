@@ -38,9 +38,10 @@ fn target(address: SocketAddr, network: Network) -> Target {
 impl ListenerContext {
     /// Where the program of a flow stands, for a rule that goes by it. The
     /// packets of a tunnel say so themselves.
-    fn program_at(&self, addr: SocketAddr, udp: bool) -> Option<InboundUser> {
+    fn program_at(&self, addr: SocketAddr, far: SocketAddr, udp: bool) -> Option<InboundUser> {
         let asked = self.router.sniffed_routing().process;
-        asked.then(|| InboundUser::nobody().with_program_side(ProgramSide { udp, addr }))
+        let far = Some(far);
+        asked.then(|| InboundUser::nobody().with_program_side(ProgramSide { udp, addr, far }))
     }
 }
 
@@ -146,7 +147,7 @@ async fn serve_one(
             },
             Some(stream) = arrivals.streams.recv() => {
                 let (from, to) = (stream.peer_addr(), stream.local_addr());
-                let user = context.program_at(from, false);
+                let user = context.program_at(from, to, false);
                 let ctx = context.clone();
                 let places = Arc::clone(&opening);
                 let carry = move |stream: Stream| {
@@ -218,7 +219,7 @@ async fn serve_one(
                         }),
                         client_addr: datagram.source,
                         local_addr: Some(datagram.destination),
-                        user: context.program_at(datagram.source, true),
+                        user: context.program_at(datagram.source, datagram.destination, true),
                         inbound_tag: context.inbound_tag.clone(),
                         config: Arc::clone(&context.config),
                         outbound_router: Arc::clone(&context.router),
@@ -249,14 +250,20 @@ mod tests {
 
     /// Says of every port but one that a program outside has it.
     #[derive(Debug, Default)]
-    struct Owners(Mutex<Vec<(bool, SocketAddr)>>);
+    struct Owners(Mutex<Vec<(bool, SocketAddr, Option<SocketAddr>)>>);
 
     impl crate::process_lookup::ProcessFinder for Owners {
-        fn find(&self, udp: bool, local: SocketAddr) -> Option<xray_config::ProcessImage> {
-            self.0.lock().unwrap().push((udp, local));
+        fn find(
+            &self,
+            udp: bool,
+            local: SocketAddr,
+            far: Option<SocketAddr>,
+        ) -> Option<xray_config::ProcessImage> {
+            self.0.lock().unwrap().push((udp, local, far));
             (local.port() != 5000).then(|| xray_config::ProcessImage {
                 pid: 1,
                 path: "/opt/outside/app".into(),
+                packages: Vec::new(),
             })
         }
     }
@@ -305,7 +312,9 @@ mod tests {
         drop(stream);
         tokio::time::sleep(Duration::from_secs(5)).await;
         let asked = owners.0.lock().unwrap().clone();
-        for one in [(true, program(5000)), (true, program(5001)), (false, from)] {
+        for (udp, source) in [(true, program(5000)), (true, program(5001)), (false, from)] {
+            // The packets say the far end too.
+            let one = (udp, source, Some(to));
             assert!(asked.contains(&one), "{one:?} is not in {asked:?}");
         }
         let used = registry.accounting_snapshot().outbounds;

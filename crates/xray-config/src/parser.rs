@@ -75,6 +75,11 @@ use crate::{
 };
 
 const MAX_ROUTING_RULES: usize = 4_096;
+/// `regexp:` and `path-regexp:` entries of `process` in one configuration,
+/// the bytes of one, and what one may compile to.
+const MAX_PROCESS_PATTERNS: usize = 1_024;
+const MAX_PROCESS_PATTERN_BYTES: usize = 1_024;
+const MAX_PROCESS_PATTERN_COMPILED_BYTES: usize = 256 * 1024;
 const MAX_OBSERVATORY_SUBJECT_SELECTORS: usize = 4_096;
 const MIN_OBSERVATORY_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_OBSERVATORY_PROBE_INTERVAL: std::time::Duration =
@@ -220,6 +225,7 @@ struct SelectorBudget {
     dns_outbound_rules: usize,
     dns_qtype_selectors: usize,
     routing_port_selectors: usize,
+    process_patterns: usize,
 }
 
 impl SelectorBudget {
@@ -239,6 +245,14 @@ impl SelectorBudget {
             return false;
         }
         self.dns_qtype_selectors += 1;
+        true
+    }
+
+    fn consume_process_pattern(&mut self) -> bool {
+        if self.process_patterns >= MAX_PROCESS_PATTERNS {
+            return false;
+        }
+        self.process_patterns += 1;
         true
     }
 

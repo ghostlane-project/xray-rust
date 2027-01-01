@@ -221,6 +221,39 @@ XrayStatus xray_core_set_tun_admission(
     XrayTunAdmissionRelease release, void *user_data, uint32_t timeout_ms,
     int32_t fail_open, XrayError **error);
 
+/* ABI 1.23, no capability bit: which program a flow comes from, for a routing
+ * rule's process. The flow is laid out as XrayTunFlow: ports host-endian,
+ * addresses network byte order, IPv4 in the first 4 bytes. destination_port 0
+ * with a zero address: the far end is not known (a SOCKS login does not say
+ * it). */
+typedef struct XrayProgramFlow {
+  uint8_t protocol; /* TCP=6, UDP=17 */
+  uint8_t address_family; /* 4 or 6 */
+  uint16_t source_port; /* the program's own end */
+  uint16_t destination_port;
+  uint16_t reserved;
+  uint8_t source_address[16];
+  uint8_t destination_address[16];
+} XrayProgramFlow;
+/* Write the owner's names, one a line, into names (on Android its packages,
+ * from ConnectivityManager.getConnectionOwnerUid) and return the bytes
+ * written; 0 when the owner is not known. A return past names_len is read as
+ * no answer. No terminating NUL is needed. */
+typedef size_t (*XrayProgramCallback)(const XrayProgramFlow *flow, char *names,
+    size_t names_len, void *user_data);
+typedef void (*XrayProgramRelease)(void *user_data);
+
+/* Register before config load. Where registered it is asked instead of the
+ * system, on any platform, and only when a routing rule names a process.
+ * Callbacks run concurrently on four process-wide workers of their own with a
+ * bounded queue; a flow waits at most 1 second, then matches no process.
+ * Ownership of user_data, release and the rules for both callbacks are those of
+ * xray_core_set_tun_admission. To clear, pass NULL for
+ * callback/release/user_data. */
+XrayStatus xray_core_set_program_callback(
+    XrayCoreHandle *handle, XrayProgramCallback callback,
+    XrayProgramRelease release, void *user_data, XrayError **error);
+
 /* ABI 1.21. Kind of a line handed to the log callback: Xray-core's log
  * severities, numbered as its Severity, and ACCESS for an access-log line. */
 typedef enum XrayLogLevel {

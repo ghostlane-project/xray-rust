@@ -47,7 +47,8 @@ pub struct ConnectionInfo {
     pub path: RoutePath,
     /// The name it was routed by, where `target` is an address.
     pub site: Option<Box<str>>,
-    /// The program it comes from, where that is known: its file's path.
+    /// The program it comes from, where that is known: its file's path, or on
+    /// Android its first package.
     pub program: Option<Box<str>>,
     /// Payload bytes from the client to the target so far.
     pub uplink_bytes: u64,

@@ -1012,6 +1012,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
             &self,
             udp: bool,
             local: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
         ) -> Option<xray_config::ProcessImage> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.known.get(&(udp, local)).cloned()
@@ -1020,6 +1021,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
     let side = |udp, addr: &str| ProgramSide {
         udp,
         addr: addr.parse().unwrap(),
+        far: None,
     };
     let listed = side(false, "10.0.0.2:50000");
     let other = side(false, "10.0.0.2:50001");
@@ -1032,6 +1034,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
                 xray_config::ProcessImage {
                     pid: 1,
                     path: "/opt/app/run".to_owned(),
+                    packages: Vec::new(),
                 },
             ),
             (
@@ -1039,6 +1042,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
                 xray_config::ProcessImage {
                     pid: 2,
                     path: "/usr/bin/other".to_owned(),
+                    packages: Vec::new(),
                 },
             ),
         ]),
@@ -1085,7 +1089,12 @@ async fn without_a_process_rule_the_system_is_never_asked() {
     #[derive(Debug)]
     struct Never;
     impl ProcessFinder for Never {
-        fn find(&self, _: bool, _: std::net::SocketAddr) -> Option<xray_config::ProcessImage> {
+        fn find(
+            &self,
+            _: bool,
+            _: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
+        ) -> Option<xray_config::ProcessImage> {
             panic!("no rule names a process");
         }
     }
@@ -1096,9 +1105,64 @@ async fn without_a_process_rule_the_system_is_never_asked() {
     let user = InboundUser::from_email("user").with_program_side(ProgramSide {
         udp: false,
         addr: "10.0.0.2:50000".parse().unwrap(),
+        far: None,
     });
     assert!(router
         .program_of(Some(&user), &crate::RuntimeLogger::disabled())
         .await
         .is_none());
+}
+
+#[tokio::test]
+async fn every_form_of_a_process_entry_routes_the_flow_of_a_found_program() {
+    use crate::process_lookup::{ProcessFinder, ProcessLookup};
+    use xray_proxy::inbound::{InboundUser, ProgramSide};
+
+    #[derive(Debug)]
+    struct At(&'static str);
+    impl ProcessFinder for At {
+        fn find(
+            &self,
+            _: bool,
+            _: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
+        ) -> Option<xray_config::ProcessImage> {
+            Some(xray_config::ProcessImage {
+                pid: 1,
+                path: self.0.to_owned(),
+                packages: Vec::new(),
+            })
+        }
+    }
+
+    let user = InboundUser::from_email("user").with_program_side(ProgramSide {
+        udp: false,
+        addr: "10.0.0.2:50000".parse().unwrap(),
+        far: None,
+    });
+    let logger = crate::RuntimeLogger::disabled();
+    for (entry, path) in [
+        ("curl", "/usr/bin/curl"),
+        ("/usr/bin/curl", "/usr/bin/curl"),
+        ("/opt/app/", "/opt/app/run"),
+        ("name:CURL.exe", "/usr/bin/curl"),
+        ("regexp:^cu", "/usr/bin/Curl"),
+        ("path-regexp:/BIN/", "/usr/bin/curl"),
+    ] {
+        let rules = json!({"rules": [{"process": [entry], "outboundTag": "second"}]});
+        let mut router = OutboundRouter::new(Arc::new(config(rules)));
+        router.process_lookup = ProcessLookup::new(Arc::new(At(path)));
+        let program = router.program_of(Some(&user), &logger).await;
+        let route = xray_config::RouteContext {
+            process: program.as_deref(),
+            ..xray_config::RouteContext::inbound(Some("socks-in"))
+        };
+        let node = router
+            .select_configured_node_with_resolver(&route, &target(), &Resolver::new(Vec::new()))
+            .await
+            .unwrap()
+            .node;
+        let tag = router.graph().node(node).unwrap().tag().unwrap().to_owned();
+        assert_eq!(tag, "second", "{entry}");
+    }
 }

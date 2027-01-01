@@ -54,6 +54,10 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_reset_network",
         "xray_core_network_changed",
         "xray_core_serve_tunnel",
+        "XrayProgramFlow",
+        "XrayProgramCallback",
+        "XrayProgramRelease",
+        "xray_core_set_program_callback",
         "xray_core_tunnel_traffic",
         "xray_core_probe_outbound_url",
         "xray_core_cancel_outbound_probes",
@@ -1340,6 +1344,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_close_connection",
     "xray_core_close_balancer_connections",
     "xray_core_check_balancer",
+    "xray_core_set_program_callback",
     "xray_core_rebind_wireguard",
     "xray_core_rebind_hysteria",
     "xray_core_reset_network",
@@ -1460,6 +1465,7 @@ static void use_xray_ffi_api(void) {
   (void)xray_core_set_geodata_search_dir_exclusive(handle, ".", &error);
   (void)xray_core_set_socket_protect_callback(handle, NULL, NULL, &error);
   (void)xray_core_set_file_logging(handle, ".", 0, &error);
+  (void)xray_core_set_program_callback(handle, NULL, NULL, NULL, &error);
   (void)xray_core_set_log_callback(
       handle, harness_log_line, harness_log_release, NULL, &error);
   (void)xray_core_set_log_callback(handle, NULL, NULL, NULL, &error);

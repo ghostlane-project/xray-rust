@@ -4001,7 +4001,12 @@ impl OutboundRouter {
             });
             return None;
         }
-        self.process_lookup.find(user?.program_side()?).await
+        // Boxed: a flow's future holds a pointer for it, whoever is asked.
+        Box::pin(self.process_lookup.find(user?.program_side()?)).await
+    }
+
+    pub(crate) fn set_program_finder(&self, policy: Option<crate::ProgramFinderPolicy>) {
+        self.process_lookup.set_host(policy);
     }
 
     #[cfg(test)]

@@ -127,7 +127,7 @@ impl fmt::Debug for SocksAccount {
 /// The account name a client authenticated with, which Xray-core gives
 /// routing as the user's email. It is a credential: never log it.
 #[derive(Clone, PartialEq, Eq)]
-pub struct InboundUser(Zeroizing<String>, Option<ProgramSide>);
+pub struct InboundUser(Zeroizing<String>, Option<Box<ProgramSide>>);
 
 /// Where a flow's program stands on the tunnel side, as a tunnel helper
 /// names it in its login (`<user>~<t|u>~<port>~<ip>`): the key the program
@@ -138,6 +138,9 @@ pub struct ProgramSide {
     pub udp: bool,
     /// The program's own socket address.
     pub addr: SocketAddr,
+    /// The address it sends to, where that is known: a tunnel's packets say
+    /// it, a login does not.
+    pub far: Option<SocketAddr>,
 }
 
 /// Splits `<user>~<t|u>~<port>~<ip>` into the user and the program's side.
@@ -166,6 +169,7 @@ pub fn split_program_side(login: &[u8]) -> Option<(&[u8], ProgramSide)> {
         ProgramSide {
             udp,
             addr: SocketAddr::new(ip, port),
+            far: None,
         },
     ))
 }
@@ -186,14 +190,14 @@ impl InboundUser {
 
     /// This user as a login that named where its program stands.
     #[must_use]
-    pub const fn with_program_side(mut self, side: ProgramSide) -> Self {
-        self.1 = Some(side);
+    pub fn with_program_side(mut self, side: ProgramSide) -> Self {
+        self.1 = Some(Box::new(side));
         self
     }
 
     /// The program's side the login carried, when the inbound reads one.
-    pub const fn program_side(&self) -> Option<ProgramSide> {
-        self.1
+    pub fn program_side(&self) -> Option<ProgramSide> {
+        self.1.as_deref().copied()
     }
 
     /// A user Xray-core names by email, such as the one a VLESS reverse
@@ -355,7 +359,7 @@ where
         .map_err(|_| SocksParseError::Io)?;
     if accepted {
         let mut user = InboundUser::new(user);
-        user.1 = side;
+        user.1 = side.map(Box::new);
         Ok(user)
     } else {
         Err(SocksParseError::AuthenticationFailed)

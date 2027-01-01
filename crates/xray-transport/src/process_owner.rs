@@ -1,13 +1,62 @@
-//! Which program owns a local socket, from Windows' own TCP and UDP tables
-//! (`GetExtendedTcpTable` / `GetExtendedUdpTable` with the owner's pid, both
-//! address families) and the owner's image path
-//! (`QueryFullProcessImageNameW`).
+//! Which program owns a local socket, as each system tells it: Windows' own
+//! TCP and UDP tables (`GetExtendedTcpTable` / `GetExtendedUdpTable` with the
+//! owner's pid, both address families) and the owner's image path
+//! (`QueryFullProcessImageNameW`); on Linux [`linux`] and on macOS
+//! [`macos`].
 //!
-//! The table rows are read by plain functions over the bytes the system
-//! returns, so their layout is tested on any host; only the system calls are
-//! `cfg(windows)`.
+//! What a system returns is read by plain functions over its bytes, so each
+//! layout is tested on any host; only the system calls are behind a `cfg`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+
+pub mod linux;
+pub mod macos;
+
+/// A socket as a system lists it: both its ends (a port of 0 is no far end)
+/// and whoever owns it, an inode on Linux and a pid on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Socket {
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    pub owner: u32,
+}
+
+/// The one owner of the socket a flow from `local` to `far` came out of.
+/// Sockets connected to another far end cannot have sent it, and those
+/// connected to `far` decide before the others. Then the address decides, as
+/// in [`pick_row`] and [`pick_dual_stack`].
+#[must_use]
+pub fn choose(sockets: &[Socket], local: SocketAddr, far: Option<SocketAddr>) -> Option<u32> {
+    let is_far = |remote: SocketAddr| {
+        far.is_some_and(|far| {
+            remote.port() == far.port() && remote.ip().to_canonical() == far.ip().to_canonical()
+        })
+    };
+    let able = sockets.iter().filter(|socket| {
+        socket.local.port() == local.port()
+            && (far.is_none() || socket.remote.port() == 0 || is_far(socket.remote))
+    });
+    let connected = able.clone().any(|socket| is_far(socket.remote));
+    let (v4, v6): (Vec<OwnerRow>, Vec<OwnerRow>) = able
+        .filter(|socket| !connected || is_far(socket.remote))
+        .map(|socket| OwnerRow {
+            addr: socket.local.ip(),
+            port: socket.local.port(),
+            pid: socket.owner,
+        })
+        .partition(|row| row.addr.is_ipv4());
+    let pick = match local {
+        SocketAddr::V4(flow) => match pick_row(&v4, local) {
+            Pick::Miss => pick_dual_stack(&v6, flow),
+            pick => pick,
+        },
+        SocketAddr::V6(_) => pick_row(&v6, local),
+    };
+    match pick {
+        Pick::One(owner) => Some(owner),
+        Pick::Miss | Pick::Ambiguous => None,
+    }
+}
 
 /// One socket of a table: its local side and the pid that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,13 +209,17 @@ pub fn pick_owner(rows: &[OwnerRow], local: SocketAddr) -> Option<u32> {
 }
 
 /// The executable of the process `pid`, and `pid` itself.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerImage {
     pub pid: u32,
     pub path: String,
 }
 
+#[cfg(target_os = "linux")]
+pub use linux::find_owner;
+#[cfg(target_os = "macos")]
+pub use macos::find_owner;
 #[cfg(windows)]
 pub use system::find_owner;
 
@@ -272,7 +325,11 @@ mod system {
     ///
     /// # Errors
     /// The system refused to give the table.
-    pub fn find_owner(udp: bool, local: SocketAddr) -> io::Result<Option<OwnerImage>> {
+    pub fn find_owner(
+        udp: bool,
+        local: SocketAddr,
+        _far: Option<SocketAddr>,
+    ) -> io::Result<Option<OwnerImage>> {
         let (family, table) = match (local.is_ipv4(), udp) {
             (true, false) => (AF_INET, Table::Tcp4),
             (false, false) => (AF_INET6, Table::Tcp6),
@@ -452,6 +509,38 @@ mod tests {
         );
     }
 
+    fn socket(local: &str, remote: &str, owner: u32) -> Socket {
+        Socket {
+            local: local.parse().unwrap(),
+            remote: remote.parse().unwrap(),
+            owner,
+        }
+    }
+
+    #[test]
+    fn the_far_end_tells_two_sockets_of_one_port_apart() {
+        let far = Some("203.0.113.7:443".parse().unwrap());
+        let local = "10.0.0.2:5000".parse().unwrap();
+        let sockets = [
+            socket("10.0.0.2:5000", "203.0.113.7:443", 1),
+            socket("10.0.0.2:5000", "198.51.100.1:443", 2),
+            socket("0.0.0.0:5000", "0.0.0.0:0", 3),
+        ];
+        assert_eq!(choose(&sockets, local, far), Some(1));
+        // One connected elsewhere did not send it: the unconnected one did.
+        assert_eq!(choose(&sockets[1..], local, far), Some(3));
+        // A mapped far end is the same far end.
+        let mapped = [socket(
+            "[::ffff:10.0.0.2]:5000",
+            "[::ffff:203.0.113.7]:443",
+            4,
+        )];
+        assert_eq!(choose(&mapped, local, far), Some(4));
+        // Without a far end the address alone decides.
+        assert_eq!(choose(&sockets[..2], local, None), None);
+        assert_eq!(choose(&sockets[..1], local, None), Some(1));
+    }
+
     #[test]
     fn a_dual_stack_socket_is_found_in_the_v6_table() {
         let local: SocketAddrV4 = "198.18.0.1:50000".parse().unwrap();
@@ -486,25 +575,25 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let found = find_owner(false, client.local_addr().unwrap())
+        let found = find_owner(false, client.local_addr().unwrap(), None)
             .unwrap()
             .unwrap();
         same(&found);
 
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let found = find_owner(true, socket.local_addr().unwrap())
+        let found = find_owner(true, socket.local_addr().unwrap(), None)
             .unwrap()
             .unwrap();
         same(&found);
 
         let socket6 = UdpSocket::bind("[::1]:0").unwrap();
-        let found = find_owner(true, socket6.local_addr().unwrap())
+        let found = find_owner(true, socket6.local_addr().unwrap(), None)
             .unwrap()
             .unwrap();
         same(&found);
 
         drop(socket);
-        assert!(find_owner(true, "127.0.0.1:1".parse().unwrap())
+        assert!(find_owner(true, "127.0.0.1:1".parse().unwrap(), None)
             .unwrap()
             .is_none());
     }

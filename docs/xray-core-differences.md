@@ -87,7 +87,7 @@ This establishes the listed tests on the combined tree, not NAT or device proof.
 | SOCKS inbound `udp` | `"udp": false` refuses `UDP ASSOCIATE` without a relay; an absent `udp` keeps it enabled | Explicit `false` matches the reference; the absent default differs and is an open question below |
 | SOCKS inbound `FWD_UDP` | hev-socks5's UDP in the control connection, served while `udp` is on | An extension: the reference answers the command `REP = 0x07`; see below |
 | SOCKS inbound `userCarriesSource` | An opt-in: a login `<user>~<t\|u>~<port>~<ip>` is checked as `<user>` and names where the flow's program stands | An extension for a tun-to-SOCKS client that tells the engine which program a flow came from; see below |
-| Routing `process` | Xray-core's names, absolute paths and folders, matched on a program the inbound named | Windows only: the owner comes from the system's TCP and UDP tables; elsewhere the rule never matches; see below |
+| Routing `process` | Xray-core's names, absolute paths and folders, and our `name:`, `regexp:`, `path-regexp:`, matched on a program the inbound or the system's tunnel named | The owner comes from a host callback, or from Windows, Linux or macOS; elsewhere the rule never matches; see below |
 | Policy half-close timeouts | SOCKS and HTTP relays switch from `connIdle` to `downlinkOnly` after the client finished sending and to `uplinkOnly` after the server did; both default to 1 s | Source-derived from the outbound timers (`proxy/freedom/freedom.go`, `proxy/vless/outbound/outbound.go`) and `SessionDefault` in `features/policy/policy.go`; covered by paused-clock unit tests, not by interop. Stricter: the inbound level also bounds each phase, while the reference SOCKS/HTTP inbounds run no timer of their own |
 
 ## Password-protected SOCKS UDP: deliberate restriction
@@ -205,15 +205,38 @@ well-formed suffix is taken whole, and without the setting nothing changes.
 `process` keeps Xray-core's JSON name and its three forms: a name without a
 separator (the executable's name, `.exe` dropped), an absolute path, and a path
 ending in a separator (every file under it). On Windows case is ignored and `/`
-and `\` are alike; elsewhere the comparison is exact. A rule with `process`
-matches only a flow whose program is known: the engine asks the system's TCP
-and UDP tables (`GetExtendedTcpTable`, `GetExtendedUdpTable`, both address
-families) for the socket's owner and `QueryFullProcessImageNameW` for its
-image, off the runtime's reactor threads and only when some rule has `process`.
-Nothing is cached: the table is read for every new flow, and a flow of a UDP association that was silent for over a second asks again, ending the association's flows when another program holds the port now. A port with several owners (a shared UDP port) is unknown, and an IPv4 flow from a dual-stack IPv6 socket is looked for in the IPv6 table (`::ffff:<ip>`, then `::`). On other systems the lookup
-finds nothing and the engine says so once in its log. The table layouts are
-tested on any host (`crates/xray-transport/src/process_owner.rs`); the lookup
-itself is tested on Windows. `self/` and `xray/` are not read.
+and `\` are alike; elsewhere the comparison is exact. `name:`, `regexp:` and
+`path-regexp:` are ours and ignore case everywhere (see
+[config compatibility](config-compatibility.md)). A flow of the system's tunnel
+is looked up too, by the addresses its packets say.
+
+A rule with `process` matches only a flow whose program is known. The engine
+asks, off the runtime's reactor threads and only when some rule has `process`:
+
+- the host's callback (`xray_core_set_program_callback`), where one is
+  registered: the only way on Android;
+- Windows: the TCP and UDP tables (`GetExtendedTcpTable`,
+  `GetExtendedUdpTable`) for the socket's owner, then
+  `QueryFullProcessImageNameW`;
+- Linux: `NETLINK_SOCK_DIAG` for the socket's inode and uid (one exact query
+  for a TCP connection whose far end is known, else a dump filtered by local
+  port), then the process whose `/proc/<pid>/fd` links to `socket:[inode]`,
+  the one found last for that uid first and then the newest, and
+  `/proc/<pid>/exe`;
+- macOS: the `net.inet.tcp.pcblist_n` and `udp` tables, whose `so_last_pid`
+  names the process, then `proc_pidpath`.
+
+No right beyond the user's is asked for, so on Linux and macOS another user's
+process may stay unknown. Nothing is cached: the question is asked for every new
+flow, and a flow of a UDP association that was silent for over a second asks
+again, ending the association's flows when another program holds the port now.
+A port with several owners (a shared UDP port) is unknown, sockets connected to
+another far end are not the flow's, and an IPv4 flow from a dual-stack IPv6
+socket is looked for among the IPv6 ones (`::ffff:<ip>`, then `::`). On other
+systems the lookup finds nothing and the engine says so once in its log. What
+each system returns is read by plain functions, tested on any host
+(`crates/xray-transport/src/process_owner.rs` and `process_owner/`); the lookup
+itself is tested on Windows and Linux. `self/` and `xray/` are not read.
 
 ## SOCKS inbound handshake deadline
 

@@ -2,6 +2,8 @@ mod log_callback;
 pub use log_callback::*;
 mod tun_admission;
 pub use tun_admission::*;
+mod program_callback;
+pub use program_callback::*;
 mod tunnel;
 pub use tunnel::{xray_core_serve_tunnel, xray_core_tunnel_traffic};
 mod profile_import;
@@ -41,7 +43,7 @@ pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
 /// `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`. 1.23 adds
 /// `xray_core_check_balancer` and `xray_core_close_balancer_connections`, and
 /// to the snapshots what a balancer with `members` goes by and how each
-/// connection was routed.
+/// connection was routed, and `xray_core_set_program_callback`.
 pub const XRAY_FFI_ABI_MINOR: u32 = 23;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
@@ -581,6 +583,7 @@ pub struct XrayCoreHandle {
     tunnels: Option<tunnel::Tunnels>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<xray_core_rs::TunAdmissionPolicy>,
+    program_finder: Option<xray_core_rs::ProgramFinderPolicy>,
     config_warnings: String,
     log_callback: Option<Arc<FfiLogCallback>>,
 }
@@ -798,6 +801,7 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
         tunnels: None,
         tun_runtime_options: TunRuntimeOptions::default(),
         tun_admission: None,
+        program_finder: None,
         config_warnings: String::new(),
         log_callback: None,
     }))
@@ -1157,6 +1161,8 @@ unsafe fn xray_core_load_config_json_inner(
         }
     };
     core.set_tun_admission((*handle).tun_admission.clone())
+        .expect("new core is not running");
+    core.set_program_finder((*handle).program_finder.clone())
         .expect("new core is not running");
     if let Some(options) = unsafe { (*handle).startup_probe_options.clone() } {
         core.set_startup_probe(Some(options));
