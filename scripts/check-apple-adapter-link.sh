@@ -62,7 +62,15 @@ verify_macos_universal_library() {
     echo "macOS static library not found in $XCFRAMEWORK_PATH" >&2
     exit 1
   fi
-  lipo "$binary" -verify_arch arm64 x86_64
+  # `-verify_arch` takes one architecture at a time since Xcode 27.
+  local archs arch
+  archs=" $(lipo -archs "$binary") "
+  for arch in arm64 x86_64; do
+    if [[ "$archs" != *" $arch "* ]]; then
+      echo "the macOS static library has no $arch, only:$archs" >&2
+      exit 1
+    fi
+  done
 }
 
 main() {
