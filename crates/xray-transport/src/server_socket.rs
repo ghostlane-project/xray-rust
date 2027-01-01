@@ -83,6 +83,13 @@ pub struct BulkReads {
     bulk: Option<Box<Bulk>>,
 }
 
+/// A lab's number from the environment, 0 without it.
+fn lab(name: &'static str) -> usize {
+    static TOLD: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, usize>>> = OnceLock::new();
+    let told = TOLD.get_or_init(Default::default);
+    *told.lock().unwrap().entry(name).or_insert_with(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 /// A socket that brought a lot.
 struct Bulk {
     /// `SO_RCVLOWAT`, where this set it.
@@ -154,6 +161,15 @@ impl BulkReads {
             return;
         }
         let taken = std::mem::take(&mut self.taken) as usize;
+        if self.by_the_kernel {
+            let clamp = lab("GL_SPLICE_CLAMP");
+            if clamp > 0 && window::is_nearby(socket) {
+                let _ = set_int(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, (clamp * 1024) as libc::c_int);
+            }
+            if lab("GL_SPLICE_WINDOW") > 0 && self.bulk.is_none() && window::is_nearby(socket) {
+                window::Size::Large.make(socket);
+            }
+        }
         match &mut self.bulk {
             Some(bulk) => bulk.brought(socket, taken),
             // The first of them only starts the clock.
