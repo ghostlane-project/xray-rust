@@ -2018,7 +2018,10 @@ async fn bridge_socks_udp_flow(
     };
     // Taken apart at once: what is used once is not kept for the flow's life.
     let SelectedUdpSessionOutbound {
-        outbound, tag, path, ..
+        outbound,
+        tag,
+        path,
+        ..
     } = match context
         .outbound_router
         .select_udp_session_outbound_with_tag_and_resolver(
