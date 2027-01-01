@@ -15,7 +15,15 @@
 //! are withheld from every cause as Go's `withhold` does, and an answer's
 //! body never reaches an error.
 //!
-//! Memory: one request at a time on a connection of its own; an answer is
+//! | request           | needs of the one before  |
+//! |-------------------|--------------------------|
+//! | context           | nothing                  |
+//! | authorize/session | the context's cookies    |
+//! | rooms/<room>      | the session's token      |
+//!
+//! All go to one host, over one connection ([`olc_net::session`]).
+//!
+//! Memory: one request at a time on that connection; an answer is
 //! read up to [`BODY_LIMIT`] (1 MiB) and zeroed once decoded; the jar holds
 //! the cookies of three answers, bounded by their heads (16 KiB over
 //! HTTP/1.1, 256 KiB over h2); what is kept is the four strings of
@@ -26,8 +34,8 @@ use std::fmt;
 use std::time::Duration;
 
 use olc_net::cookies;
-use olc_net::fetch;
 use olc_net::http::{HttpError, HttpRequest};
+use olc_net::session::{Options, Session};
 use olc_net::stream;
 use rand::Rng;
 use serde::Deserialize;
@@ -280,6 +288,7 @@ struct Caller {
     origin: String,
     /// `name=value` pairs, newest answer last, a name once.
     jar: Vec<String>,
+    http: Session,
 }
 
 impl Caller {
@@ -327,10 +336,20 @@ impl Caller {
             max_body: BODY_LIMIT,
             timeout: ISSUE_TIMEOUT,
         };
-        let resp = fetch::fetch(&target, &req).await.map_err(|e| match e {
-            HttpError::Timeout => unreachable("context deadline exceeded".to_owned()),
-            e => unreachable(e.to_string()),
-        })?;
+        // The session call makes a guest: never sent twice.
+        let how = match which {
+            Call::Context => Options::new("ktalk context"),
+            Call::Session => Options::new("ktalk session").once(),
+            Call::Room => Options::new("ktalk room"),
+        };
+        let resp = self
+            .http
+            .fetch(&target, &req, how)
+            .await
+            .map_err(|e| match e {
+                HttpError::Timeout => unreachable("context deadline exceeded".to_owned()),
+                e => unreachable(e.to_string()),
+            })?;
         self.remember(&resp.headers);
         let body = Zeroizing::new(resp.body);
         if resp.status != 200 {
@@ -363,6 +382,7 @@ async fn guest(
         ),
         origin: format!("https://{host}"),
         jar: Vec::new(),
+        http: Session::new(),
     };
     c.send(Call::Context, "GET", PATH_CONTEXT, None, None)
         .await?;
@@ -651,6 +671,21 @@ pub(crate) mod tests {
             Some(&*format!("Session {TOKEN}"))
         );
         assert_eq!(seen[1].header("Authorization"), None);
+    }
+
+    /// One sign-in against a service 50 ms a round trip away: one
+    /// connection for the three calls.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = std::time::Duration::from_millis(50);
+        let fake = Fake::start().await;
+        let front = olc_net::testfront::Front::start(&fake.base(), rtt).await;
+        let began = std::time::Instant::now();
+        bounded(issue(LINK, "n", Some(&front.base))).await.unwrap();
+        let trips = began.elapsed().as_millis() / rtt.as_millis();
+        eprintln!("ktalk sign-in: {trips} round trips");
+        assert_eq!((front.connections(), front.requests()), (1, 3));
+        assert!((4..=5).contains(&trips), "{trips}");
     }
 
     #[tokio::test]
