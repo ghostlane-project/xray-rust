@@ -31,8 +31,8 @@ use crate::dns_outbound::parse_dns_query_prefix;
 use crate::dns_outbound_runtime::DnsDirectExecutor;
 use crate::outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_udp_stream_with_resolver_and_dialer,
-    FlowSite, FreedomOutbound, GroupPath, OutboundNode, OutboundNodeId, OutboundNodeKind, TcpOutbound, UdpOutbound,
-    VlessUdpFraming,
+    FlowSite, FreedomOutbound, GroupPath, OutboundNode, OutboundNodeId, OutboundNodeKind,
+    TcpOutbound, UdpOutbound, VlessUdpFraming,
 };
 use crate::OutboundRouter;
 

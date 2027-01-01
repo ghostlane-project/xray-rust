@@ -23,6 +23,9 @@ ghostlane-engine version
 - `check-config` says whether this build accepts a session. It starts nothing.
 - `probe`, `olc-check` and `olc-ping` each ask one question in a process of
   their own and print one line.
+- `convert-sets` turns Clash rule sets into one geodata file. What `--session`
+  names is the request of `xray_sets_convert` (`docs/ffi.md`): the files to
+  read, the file to write and the report of what became of each set.
 - `version` prints the commit the build was made from (the pin), whether the
   rooms are built in, and whether their DTLS is BoringSSL.
 
@@ -243,6 +246,7 @@ is for people and is no part of the contract.
 |---|---|---|
 | `version` | `version` | `engine`, `protocol`, `pin` (40 hex digits, or `unknown`), `boringssl`, `rooms`, `target` |
 | `check_config` | `check-config` | `ok`, `diagnostics`: each `severity` (`warning`, `error`), `source`, `path`, `message` |
+| `convert_sets` | `convert-sets` | `ok`, `error`: both files are written, or why not. What became of each set is in the report |
 | `bound` | `run` | `interface`: the session's sockets leave by it. Before `ready`, and again whenever the way out moves |
 | `tunnel` | `run` | `interface`, `taken`: whether the engine has the session's tunnel. After `ready`, each time it takes it and each time it is gone |
 | `warning` | `run` | `source`, `path`, `message`: the session is accepted with a remark |

@@ -27,6 +27,7 @@ use ghostlane_engine::probe::{self, Outcome};
 use ghostlane_engine::room::{self, Room};
 use ghostlane_engine::session::{self, Session};
 use ghostlane_engine::{front, Ctx, Failure};
+use ghostlane_sets::files;
 
 /// The system allocator, counted, as in the phones' library.
 #[global_allocator]
@@ -63,6 +64,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::CheckConfig => check_config(&invocation, &events),
+        Command::ConvertSets => convert_sets(&invocation, &events),
         Command::Run => run(&invocation, &events, serve),
         Command::Interface => run(&invocation, &events, keep),
         Command::Probe => ask(&invocation, &events, probe::probe, |answer| Event::Probe {
@@ -142,6 +144,22 @@ fn check_config(invocation: &Invocation, events: &Events) -> ExitCode {
         .iter()
         .all(|found| found.severity != Severity::Error);
     events.emit(&Event::CheckConfig { ok, diagnostics });
+    yes_or_no(ok)
+}
+
+/// The request is a file, as a session is: it holds more paths than an
+/// argument should, and a list's own names.
+fn convert_sets(invocation: &Invocation, events: &Events) -> ExitCode {
+    let Some(path) = invocation.session.as_deref() else {
+        let failure = Failure::new(FailureCode::Usage, "no session file is named");
+        return refuse(events, &failure);
+    };
+    let error = std::fs::read_to_string(path)
+        .map_err(|error| format!("the request cannot be read: {error}"))
+        .and_then(|request| files::convert(&request).map_err(|error| error.to_string()))
+        .err();
+    let ok = error.is_none();
+    events.emit(&Event::ConvertSets { ok, error });
     yes_or_no(ok)
 }
 

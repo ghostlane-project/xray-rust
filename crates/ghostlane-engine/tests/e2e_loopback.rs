@@ -876,6 +876,47 @@ fn a_session_that_is_not_there_ends_a_run_and_fails_an_answer() {
     );
 }
 
+#[test]
+fn rule_sets_are_converted_by_a_request_in_a_file() {
+    let folder = std::env::temp_dir().join(format!("ghostlane-convert-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+    std::fs::write(at("names.txt"), "+.example.com\n").unwrap();
+    let room = json!({"unpacked": 4096, "names": 10, "ranges": 10, "patterns": 1});
+    let request = json!({
+        "out": at("sets.dat"), "report": at("report.json"), "setRoom": room, "fileRoom": room,
+        "sets": [{"code": "a", "behavior": "domain", "format": "text", "file": at("names.txt")}],
+    });
+    std::fs::write(at("request.json"), request.to_string()).unwrap();
+    let (lines, code) = Engine::answer(&["convert-sets", "--session", &at("request.json")]);
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        lines,
+        [Event::ConvertSets {
+            ok: true,
+            error: None
+        }]
+    );
+    assert!(std::fs::metadata(at("sets.dat")).unwrap().len() > 0);
+    assert!(std::fs::read_to_string(at("report.json"))
+        .unwrap()
+        .contains(r#""names":1"#));
+
+    let (lines, code) = Engine::answer(&["convert-sets", "--session", &at("absent.json")]);
+    assert_eq!(code, Some(1));
+    assert!(
+        matches!(
+            lines.as_slice(),
+            [Event::ConvertSets {
+                ok: false,
+                error: Some(_)
+            }]
+        ),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Without the `rooms` feature the build carries no room: a session with a
 /// room half is refused, by `run` and by `check-config`.
 #[cfg(not(feature = "rooms"))]

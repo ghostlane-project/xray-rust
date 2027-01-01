@@ -350,6 +350,25 @@ XrayStatus xray_profile_import_json(
     const uint8_t *request_json, size_t request_len,
     char *buffer, size_t buffer_len, size_t *written, XrayError **error);
 
+/* ABI 1.23, no capability bit. Turns Clash rule sets into one geodata file,
+ * whose entries a routing rule names as ext:<file>:<code>. Needs no core and no
+ * network; blocks its thread for as long as it takes, and holds about three
+ * times what the largest set is in the file. UTF-8 request (<=256 KiB):
+ * {"out":"<path of the .dat>","report":"<path>",
+ *  "setRoom":{"unpacked":<bytes>,"names":n,"ranges":n,"patterns":n},
+ *  "fileRoom":{the same, for all sets together},
+ *  "sets":[{"code":"<name>","behavior":"domain"|"ipcidr"|"classical",
+ *           "format":"yaml"|"text"|"mrs","file":"<path>"},...]}
+ * Names go into the entry <code>, address ranges into <code>-ip. The report is
+ * {"sets":[{"code","names","ranges","patterns","skipped","rest":[lines no
+ * entry can hold],"restDropped","resolve","error":null or why the set is not
+ * in the file},...]}, in the request's order. Both files appear whole or not at
+ * all; without one set that could be converted there is no .dat. Errors here:
+ * INVALID_ARGUMENT for the request, RUNTIME_ERROR for a file that could not be
+ * written. */
+XrayStatus xray_sets_convert(
+    const uint8_t *request_json, size_t request_len, XrayError **error);
+
 XrayCoreHandle *xray_core_new(XrayError **error);
 /* ABI 1.10. Host resource policy, independent of Xray JSON and TUN profiles.
  * Set before config load. Per Hysteria outbound: TCP 1..1024, UDP 1..128;

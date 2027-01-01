@@ -204,6 +204,15 @@ events! {
         diagnostics: Vec<Diagnostic>,
     }
 
+    /// `convert-sets`: the request was carried out. What became of each set is
+    /// in the report it names.
+    ConvertSets = "convert_sets" {
+        /// Both files are written.
+        ok: bool,
+        /// Why they are not; `null` when they are.
+        error: Option<String>,
+    }
+
     /// The session's sockets leave by this interface from now on. Printed
     /// before `ready`, and again whenever the way out moves.
     Bound = "bound" {

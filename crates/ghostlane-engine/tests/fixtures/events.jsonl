@@ -3,6 +3,8 @@
 {"event":"check_config","ok":true,"diagnostics":[]}
 {"event":"check_config","ok":true,"diagnostics":[{"severity":"warning","source":"core","path":"$.log.loglevel","message":"unknown loglevel `loud` reads as warning, as in Xray-core"}]}
 {"event":"check_config","ok":false,"diagnostics":[{"severity":"error","source":"core","path":"$.outbounds[0].streamSettings.network","message":"stream network `http` was removed from Xray; use `xhttp` instead"},{"severity":"error","source":"room","path":null,"message":"this build carries no rooms"}]}
+{"event":"convert_sets","ok":true,"error":null}
+{"event":"convert_sets","ok":false,"error":"cannot write: No such file or directory (os error 2)"}
 {"event":"bound","interface":"eth0"}
 {"event":"tunnel","interface":"tun0","taken":true}
 {"event":"tunnel","interface":"tun0","taken":false}

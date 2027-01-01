@@ -9,6 +9,7 @@
 mod classical;
 mod dat;
 mod domain;
+pub mod files;
 mod ip;
 mod lines;
 mod mrs;

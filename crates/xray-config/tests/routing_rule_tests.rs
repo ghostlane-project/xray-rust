@@ -628,7 +628,8 @@ fn resolve_says_whether_a_rule_has_names_looked_up() {
         let addresses = rule(raw).ip_matchers.expect("the rule's addresses");
         addresses.looks_names_up()
     };
-    let with = |resolve: Value| json!({"ip": "10.0.0.0/8", "resolve": resolve, "outboundTag": "direct"});
+    let with =
+        |resolve: Value| json!({"ip": "10.0.0.0/8", "resolve": resolve, "outboundTag": "direct"});
     assert!(looks_up(
         json!({"ip": "10.0.0.0/8", "outboundTag": "direct"})
     ));

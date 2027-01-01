@@ -8,6 +8,8 @@ mod tunnel;
 pub use tunnel::{xray_core_serve_tunnel, xray_core_tunnel_traffic};
 mod profile_import;
 pub use profile_import::xray_profile_import_json;
+mod sets;
+pub use sets::xray_sets_convert;
 
 use bytes::Bytes;
 use libc::{c_char, c_int, c_void};

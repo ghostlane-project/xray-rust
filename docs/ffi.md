@@ -978,6 +978,42 @@ with an empty answer or a panic, its program is unknown and it matches no
 ownership of `user_data` and `release`, and what both callbacks must not do,
 are as for `xray_core_set_tun_admission` below.
 
+## Clash rule sets (ABI 1.23)
+
+`xray_sets_convert` turns the files of a Clash list's `rule-providers` into one
+geodata file, whose entries a routing rule names as `ext:<file>:<code>`. It
+needs no core and no network, blocks its thread until it is done, and holds
+about three times what the largest set is in the file: call it away from the
+main thread, and on an iPhone in the app and not in the tunnel's extension.
+
+The request names files by their paths:
+
+```json
+{
+  "out": "/x/sets.dat", "report": "/x/sets.json",
+  "setRoom": {"unpacked": 67108864, "names": 1000000, "ranges": 200000, "patterns": 500},
+  "fileRoom": {"unpacked": 268435456, "names": 2000000, "ranges": 400000, "patterns": 2000},
+  "sets": [{"code": "SET0", "behavior": "domain", "format": "mrs", "file": "/x/0.mrs"}]
+}
+```
+
+`behavior` is `domain`, `ipcidr` or `classical`, `format` is `yaml`, `text` or
+`mrs`. Names go into the entry `<code>`, address ranges into `<code>-ip`.
+`setRoom` is what one set may come to, `fileRoom` what all of them may: the
+files come from strangers. A set that is broken or too large is left out, and
+the others are written.
+
+The report has `sets`, one for each asked in their order: `code`, `names`,
+`ranges`, `patterns`, `skipped` (entries nobody could read), `rest` (lines of a
+classical set that no entry can hold, such as `DST-PORT,443`, for the host to
+make rules of), `restDropped`, `resolve` (an address line lacked `no-resolve`)
+and `error`, why the set is not in the file, or null. Both files appear whole
+or not at all. Without one set that could be converted there is no `.dat`, and
+one that was there is gone.
+
+`ghostlane-engine convert-sets --session <request>` is the same for a host with
+the program.
+
 ## Optional TUN flow admission (ABI 1.11)
 
 `xray_core_set_tun_admission` installs an owned host callback before config load.

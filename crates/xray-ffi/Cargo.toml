@@ -27,6 +27,7 @@ zeroize.workspace = true
 # depends on it already (the byte budget), so it adds no crate.
 ghostlane-runtime = { path = "../ghostlane-runtime" }
 ghostlane-tunnel = { path = "../ghostlane-tunnel" }
+ghostlane-sets = { path = "../ghostlane-sets" }
 olc-dion = { path = "../../olc/olc-dion", optional = true }
 
 [features]
