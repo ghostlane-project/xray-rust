@@ -332,6 +332,98 @@
       }
     },
     {
+      "name": "groups-of-servers",
+      "config": {
+        "inbounds": [
+          {
+            "listen": "127.0.0.1",
+            "port": 1080,
+            "protocol": "socks",
+            "settings": {
+              "auth": "noauth",
+              "udp": true
+            }
+          }
+        ],
+        "outbounds": [
+          {
+            "tag": "a",
+            "protocol": "freedom"
+          },
+          {
+            "tag": "b",
+            "protocol": "freedom"
+          }
+        ],
+        "routing": {
+          "balancers": [
+            {
+              "tag": "chosen",
+              "members": [
+                "quickest",
+                "spare",
+                "a"
+              ],
+              "strategy": {
+                "type": "select",
+                "settings": {
+                  "first": "spare",
+                  "url": "https://example.com/204",
+                  "timeout": "3s",
+                  "status": "204"
+                }
+              }
+            },
+            {
+              "tag": "quickest",
+              "members": [
+                "a",
+                "b"
+              ],
+              "strategy": {
+                "type": "fastest",
+                "settings": {
+                  "url": "https://example.com/204",
+                  "interval": "60s",
+                  "timeout": "3s",
+                  "tolerance": "50ms",
+                  "status": "200-299,404",
+                  "lazy": false
+                }
+              }
+            },
+            {
+              "tag": "spare",
+              "members": [
+                "a",
+                "b"
+              ],
+              "strategy": {
+                "type": "firstAlive",
+                "settings": {
+                  "first": "b",
+                  "interval": "0s"
+                }
+              }
+            }
+          ],
+          "rules": [
+            {
+              "type": "field",
+              "network": "tcp,udp",
+              "balancerTag": "chosen"
+            }
+          ]
+        }
+      },
+      "accepted": true,
+      "objects": {
+        "GROUP_SELECT": "/routing/balancers/0/strategy/settings",
+        "GROUP_FASTEST": "/routing/balancers/1/strategy/settings",
+        "GROUP_CHECK": "/routing/balancers/2/strategy/settings"
+      }
+    },
+    {
       "name": "transport-chain",
       "config": {
         "inbounds": [
