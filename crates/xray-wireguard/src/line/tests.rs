@@ -764,10 +764,13 @@ async fn sockets_that_failed_are_read_again_later() {
     server.send(&packet(false, 90, 1)).await;
     assert!(client.next().await == [packet(false, 90, 1)]);
     assert!(failed.elapsed() >= RETRY, "it would spin");
-    // One datagram was refused, no more.
-    client
-        .comes
-        .failed(&std::io::ErrorKind::ConnectionRefused.into());
+    // One datagram was refused, no more: Windows says it with WSAECONNRESET.
+    let error = if cfg!(windows) {
+        std::io::Error::from_raw_os_error(10_054)
+    } else {
+        std::io::ErrorKind::ConnectionRefused.into()
+    };
+    client.comes.failed(&error);
     let refused = Instant::now();
     server.send(&packet(false, 90, 2)).await;
     assert!(client.next().await == [packet(false, 90, 2)]);
