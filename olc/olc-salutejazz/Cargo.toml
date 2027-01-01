@@ -28,4 +28,6 @@ boring = ["olc-rtc/boring"]
 turns-test-roots = ["olc-rtc/turns-test-roots"]
 
 [dev-dependencies]
+# A server that keeps connections, delays and counts, in front of the fakes.
+olc-net = { path = "../olc-net", features = ["test-front"] }
 tokio = { workspace = true, features = ["test-util"] }
