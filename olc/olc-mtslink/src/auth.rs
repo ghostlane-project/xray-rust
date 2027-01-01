@@ -1188,9 +1188,6 @@ pub(crate) mod tests {
         }
     }
 
-    // What Go's client leaves to its defaults is said here: the device id
-    // is new on every issue, sixteen lower-case hex digits, and the page
-    // id is the device id turned left by one.
     /// One sign-in against a gateway 50 ms a round trip away over HTTP/1.1:
     /// one connection, the calls in turn.
     #[tokio::test]
@@ -1233,6 +1230,9 @@ pub(crate) mod tests {
         }
     }
 
+    // What Go's client leaves to its defaults is said here: the device id
+    // is new on every issue, sixteen lower-case hex digits, and the page
+    // id is the device id turned left by one.
     #[tokio::test]
     async fn every_issue_has_a_new_device_id_unless_one_is_given() {
         let gw = Gateway::start().await;
