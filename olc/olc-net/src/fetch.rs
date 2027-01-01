@@ -1,7 +1,7 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A browser's `fetch`: one request on a connection whose TLS offered `h2`
+//! A browser's `fetch`: requests on a connection whose TLS offered `h2`
 //! and `http/1.1`, as Chrome's does (port plan section 8: what an observer
 //! sees of the auth's REST calls is Chrome's hello), spoken in whichever the
 //! server picked. HTTP/1.1 is [`crate::http`]'s; HTTP/2 is the fork's `h2`
@@ -18,17 +18,10 @@
 //! that sends far more than the call accepts; a SaluteJazz preconnect reply
 //! is a few hundred bytes.
 
-use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
-use std::task::{Context, Poll};
-use std::time::Duration;
-
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Instant;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::http::{self, HttpError, HttpRequest, HttpResponse};
-use crate::stream::{self, Dialed, Offer, Target};
 
 /// Chrome's `SETTINGS_HEADER_TABLE_SIZE`: 64 KiB.
 pub const H2_HEADER_TABLE_SIZE: u32 = 65_536;
@@ -40,29 +33,27 @@ pub const H2_MAX_HEADER_LIST: u32 = 256 * 1024;
 /// top of the protocol's 65,535.
 pub const H2_CONNECTION_WINDOW: u32 = 15 * 1024 * 1024;
 
-/// Sends `req` to `t` as a browser's `fetch` does: the TLS offers `h2` and
-/// `http/1.1` ([`Offer::Fetch`]), and the request goes in the protocol the
-/// server picked; a plain `http://` URL is HTTP/1.1. The whole call, the
-/// dial included, is bounded by `req.timeout`.
-///
-/// # Errors
-/// The dial's, the TLS's (as [`HttpError::Io`]), or the exchange's.
-pub async fn fetch(t: &Target, req: &HttpRequest<'_>) -> Result<HttpResponse, HttpError> {
-    let call = async {
-        let dialed = stream::dial_for(t, Offer::Fetch).await?;
-        on(dialed, req).await
-    };
-    bounded(req.timeout, call).await
-}
+pub(crate) type H2Send = h2::client::SendRequest<Bytes>;
 
-/// One exchange on a dialed connection, in the protocol its TLS picked.
-pub(crate) async fn on(dialed: Dialed, req: &HttpRequest<'_>) -> Result<HttpResponse, HttpError> {
-    if dialed.h2 {
-        request_h2(dialed.stream, req).await
-    } else {
-        let mut s = dialed.stream;
-        http::request(&mut s, req).await
-    }
+/// HTTP/2's preface on `io` as Chrome writes it: what sends requests, and
+/// the connection, which someone has to drive.
+pub(crate) async fn connect_h2<S>(
+    io: S,
+) -> Result<(H2Send, h2::client::Connection<S, Bytes>), HttpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    h2::client::Builder::new()
+        .header_table_size(H2_HEADER_TABLE_SIZE)
+        .enable_push(false)
+        .initial_window_size(H2_STREAM_WINDOW)
+        .max_header_list_size(H2_MAX_HEADER_LIST)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        // Chrome's order: :method, :authority, :scheme, :path.
+        .authority_after_method(true)
+        .handshake::<_, Bytes>(io)
+        .await
+        .map_err(h2_error)
 }
 
 /// Sends `req` on `io`, a stream whose TLS picked `h2`, and reads one
@@ -78,17 +69,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let call = async {
-        let (send, conn) = h2::client::Builder::new()
-            .header_table_size(H2_HEADER_TABLE_SIZE)
-            .enable_push(false)
-            .initial_window_size(H2_STREAM_WINDOW)
-            .max_header_list_size(H2_MAX_HEADER_LIST)
-            .initial_connection_window_size(H2_CONNECTION_WINDOW)
-            // Chrome's order: :method, :authority, :scheme, :path.
-            .authority_after_method(true)
-            .handshake::<_, Bytes>(io)
-            .await
-            .map_err(h2_error)?;
+        let (send, conn) = connect_h2(io).await?;
         // The connection runs until the exchange ends; when it fails first,
         // the exchange's own futures report that.
         let drive = async {
@@ -96,76 +77,11 @@ where
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            r = exchange(send, req) => r,
+            r = exchange_h2(send, req) => r.map_err(|failed| failed.error),
             () = drive => unreachable!("the drive never ends"),
         }
     };
-    bounded(req.timeout, call).await
-}
-
-/// [`on`] that keeps in `heard` when the connection last gave a byte: what
-/// [`crate::retry::fetch_route`] bounds a silence by. The bytes counted are
-/// the connection's own, HTTP/2's settings and frames with them.
-pub(crate) async fn on_heard(
-    dialed: Dialed,
-    req: &HttpRequest<'_>,
-    heard: &Mutex<Instant>,
-) -> Result<HttpResponse, HttpError> {
-    let mut s = Marking {
-        inner: dialed.stream,
-        heard,
-    };
-    if dialed.h2 {
-        request_h2(s, req).await
-    } else {
-        http::request(&mut s, req).await
-    }
-}
-
-/// A stream that notes in `heard` the time of each read that gave bytes.
-struct Marking<'a, S> {
-    inner: S,
-    heard: &'a Mutex<Instant>,
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Marking<'_, S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let out = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-        }
-        out
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Marking<'_, S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-pub(crate) async fn bounded<F>(limit: Duration, call: F) -> Result<HttpResponse, HttpError>
-where
-    F: std::future::Future<Output = Result<HttpResponse, HttpError>>,
-{
-    match tokio::time::timeout(limit, call).await {
+    match tokio::time::timeout(req.timeout, call).await {
         Ok(r) => r,
         Err(_) => Err(HttpError::Timeout),
     }
@@ -187,11 +103,33 @@ fn connection_specific(name: &str) -> bool {
     .any(|h| name.eq_ignore_ascii_case(h))
 }
 
+/// A request on `h2` that failed.
+pub(crate) struct H2Failed {
+    pub(crate) error: HttpError,
+    /// The connection itself ended before the answer began: the same request
+    /// on a new one may be answered.
+    pub(crate) dead: bool,
+}
+
+impl From<HttpError> for H2Failed {
+    fn from(error: HttpError) -> Self {
+        Self { error, dead: false }
+    }
+}
+
+fn ended(e: h2::Error) -> H2Failed {
+    let dead = e.is_io() || e.is_go_away();
+    H2Failed {
+        error: h2_error(e),
+        dead,
+    }
+}
+
 /// One request and its response on `send`.
-async fn exchange(
-    send: h2::client::SendRequest<Bytes>,
+pub(crate) async fn exchange_h2(
+    send: H2Send,
     req: &HttpRequest<'_>,
-) -> Result<HttpResponse, HttpError> {
+) -> Result<HttpResponse, H2Failed> {
     let bad = |e: &dyn std::fmt::Display| HttpError::Protocol(format!("request: {e}"));
     let mut b = ::http::Request::builder()
         .method(req.method)
@@ -210,15 +148,15 @@ async fn exchange(
         b = b.header("content-length", req.body.len());
     }
     let request = b.body(()).map_err(|e| bad(&e))?;
-    let mut send = send.ready().await.map_err(h2_error)?;
+    let mut send = send.ready().await.map_err(ended)?;
     let end = req.body.is_empty();
-    let (response, mut body_tx) = send.send_request(request, end).map_err(h2_error)?;
+    let (response, mut body_tx) = send.send_request(request, end).map_err(ended)?;
     if !end {
         body_tx
             .send_data(Bytes::copy_from_slice(req.body), true)
-            .map_err(h2_error)?;
+            .map_err(ended)?;
     }
-    let response = response.await.map_err(h2_error)?;
+    let response = response.await.map_err(ended)?;
     let (parts, mut body) = response.into_parts();
     let headers: Vec<(String, String)> = parts
         .headers
@@ -238,19 +176,19 @@ async fn exchange(
     };
     if let Some(enc) = find("content-encoding") {
         if !http::coding_allowed(enc, req.headers) {
-            return Err(HttpError::Unsupported(format!("content-encoding {enc}")));
+            return Err(HttpError::Unsupported(format!("content-encoding {enc}")).into());
         }
     }
     if let Some(n) = find("content-length").and_then(|v| v.parse::<u64>().ok()) {
         if n > req.max_body as u64 {
-            return Err(HttpError::TooLarge);
+            return Err(HttpError::TooLarge.into());
         }
     }
     let mut out = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(h2_error)?;
         if chunk.len() > req.max_body - out.len() {
-            return Err(HttpError::TooLarge);
+            return Err(HttpError::TooLarge.into());
         }
         let _ = body.flow_control().release_capacity(chunk.len());
         out.extend_from_slice(&chunk);
@@ -277,6 +215,9 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
     use crate::testing::bounded as within;
@@ -539,32 +480,6 @@ mod tests {
                 request_h2(io, &post(100)).await,
                 Err(HttpError::Unsupported(_))
             ));
-        })
-        .await;
-    }
-
-    /// A plain `http://` URL is HTTP/1.1, as before.
-    #[tokio::test]
-    async fn a_plain_fetch_is_http_1_1() {
-        within(async {
-            let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = ln.local_addr().unwrap().port();
-            let srv = tokio::spawn(async move {
-                let (mut s, _) = ln.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = s.read(&mut buf).await.unwrap();
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await
-                    .unwrap();
-                String::from_utf8_lossy(&buf[..n]).into_owned()
-            });
-            let t = crate::stream::parse_url(&format!("http://127.0.0.1:{port}/p")).unwrap();
-            let mut req = post(100);
-            req.host = &t.authority;
-            req.path = &t.path;
-            let resp = fetch(&t, &req).await.unwrap();
-            assert_eq!(resp.body, b"ok");
-            assert!(srv.await.unwrap().starts_with("POST /p HTTP/1.1\r\n"));
         })
         .await;
     }

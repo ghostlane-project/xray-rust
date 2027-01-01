@@ -1,10 +1,12 @@
 // Copyright 2026 The Ghostlane Project contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A minimal one-request HTTP/1.1 client over any async stream.
+//! A minimal HTTP/1.1 client over any async stream.
 //!
-//! One request is written with `Connection: close`, one response is read.
-//! Bodies may be delimited by `Content-Length`, by chunked transfer coding or
+//! One request is written, one response is read. The request names no
+//! `Connection` header (as Go writes it), so the connection may take the next
+//! one: [`crate::session`] keeps it when the response was read to its exact
+//! end. Bodies may be delimited by `Content-Length`, by chunked transfer coding or
 //! by the end of the stream, and are capped by the caller. Every buffer is
 //! bounded; the bound is stated in a doc comment next to it.
 
@@ -109,7 +111,7 @@ fn build_request(req: &HttpRequest<'_>) -> Result<Vec<u8>, HttpError> {
     {
         s.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }
-    s.push_str("Connection: close\r\n\r\n");
+    s.push_str("\r\n");
     // Head plus the caller's body.
     let mut out = s.into_bytes();
     out.extend_from_slice(req.body);
@@ -122,6 +124,8 @@ struct Src<'a, S> {
     /// Read buffer, at most `READ_CHUNK` bytes.
     buf: Vec<u8>,
     pos: usize,
+    /// Whether the stream has brought a byte.
+    got: bool,
 }
 
 impl<'a, S: AsyncRead + Unpin> Src<'a, S> {
@@ -130,7 +134,13 @@ impl<'a, S: AsyncRead + Unpin> Src<'a, S> {
             s,
             buf: Vec::new(),
             pos: 0,
+            got: false,
         }
+    }
+
+    /// Whether bytes are buffered that no one has read.
+    fn unread(&self) -> bool {
+        self.pos < self.buf.len()
     }
 
     /// Makes sure unread bytes are buffered; false at end of stream.
@@ -143,6 +153,7 @@ impl<'a, S: AsyncRead + Unpin> Src<'a, S> {
         self.buf.resize(READ_CHUNK, 0);
         let n = self.s.read(&mut self.buf).await?;
         self.buf.truncate(n);
+        self.got |= n > 0;
         Ok(n > 0)
     }
 
@@ -189,7 +200,8 @@ impl<'a, S: AsyncRead + Unpin> Src<'a, S> {
     }
 }
 
-type Head = (u16, Vec<(String, String)>);
+/// The status, the headers, and whether the server speaks HTTP/1.1.
+type Head = (u16, Vec<(String, String)>, bool);
 
 /// Reads and parses the head; its raw text is at most `MAX_HEAD` bytes.
 async fn read_head<S: AsyncRead + Unpin>(src: &mut Src<'_, S>) -> Result<Head, HttpError> {
@@ -228,7 +240,7 @@ async fn read_head<S: AsyncRead + Unpin>(src: &mut Src<'_, S>) -> Result<Head, H
             .ok_or_else(|| HttpError::Protocol(format!("bad header line: {l}")))?;
         headers.push((n.trim().to_string(), v.trim().to_string()));
     }
-    Ok((status, headers))
+    Ok((status, headers, version == "HTTP/1.1"))
 }
 
 fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -308,14 +320,23 @@ pub(crate) fn coding_allowed(enc: &str, asked: &[(&str, &str)]) -> bool {
             })
 }
 
+/// Whether a `Connection` header among `headers` says `close`.
+fn says_close<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    headers.into_iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+/// The response, and whether it was read to its exact end by its length or
+/// its last chunk, with nothing after it and no `close` from the server.
 async fn read_response<S: AsyncRead + Unpin>(
-    stream: &mut S,
+    src: &mut Src<'_, S>,
     method: &str,
     max_body: usize,
     asked: &[(&str, &str)],
-) -> Result<HttpResponse, HttpError> {
-    let mut src = Src::new(stream);
-    let (status, headers) = read_head(&mut src).await?;
+) -> Result<(HttpResponse, bool), HttpError> {
+    let (status, headers, http11) = read_head(src).await?;
     if let Some(enc) = find(&headers, "content-encoding") {
         let enc = enc.trim();
         if !coding_allowed(enc, asked) {
@@ -331,11 +352,13 @@ async fn read_response<S: AsyncRead + Unpin>(
             .next_back()
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
     });
+    // A body that only the stream's end delimits takes the connection.
+    let delimited = bodiless || chunked || find(&headers, "content-length").is_some();
     // Grows only as bytes arrive; capacity at most twice `max_body`.
     let body = if bodiless {
         Vec::new()
     } else if chunked {
-        read_chunked(&mut src, max_body).await?
+        read_chunked(src, max_body).await?
     } else if let Some(cl) = find(&headers, "content-length") {
         let n: u64 = cl
             .trim()
@@ -345,7 +368,7 @@ async fn read_response<S: AsyncRead + Unpin>(
             return Err(HttpError::TooLarge);
         }
         let mut body = Vec::new();
-        read_exact_body(&mut src, n as usize, &mut body).await?;
+        read_exact_body(src, n as usize, &mut body).await?;
         body
     } else {
         let mut body = Vec::new();
@@ -361,11 +384,67 @@ async fn read_response<S: AsyncRead + Unpin>(
             body.extend_from_slice(got);
         }
     };
-    Ok(HttpResponse {
+    let ended = http11
+        && delimited
+        && !(100..200).contains(&status)
+        && !src.unread()
+        && !says_close(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+    let response = HttpResponse {
         status,
         headers,
         body,
-    })
+    };
+    Ok((response, ended))
+}
+
+/// How an exchange on a stream ended.
+pub(crate) struct Exchanged {
+    pub(crate) result: Result<HttpResponse, HttpError>,
+    /// Whether a byte of an answer came.
+    pub(crate) answered: bool,
+    /// Whether the stream may take the next request.
+    pub(crate) reusable: bool,
+}
+
+impl Exchanged {
+    fn failed(error: HttpError, answered: bool) -> Self {
+        Self {
+            result: Err(error),
+            answered,
+            reusable: false,
+        }
+    }
+}
+
+/// Writes `req` and reads one response, with no bound of its own: the
+/// caller's is `req.timeout`.
+pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    req: &HttpRequest<'_>,
+) -> Exchanged {
+    let bytes = match build_request(req) {
+        Ok(bytes) => bytes,
+        Err(e) => return Exchanged::failed(e, true),
+    };
+    let written = async {
+        stream.write_all(&bytes).await?;
+        stream.flush().await
+    };
+    if let Err(e) = written.await {
+        return Exchanged::failed(e.into(), false);
+    }
+    let mut src = Src::new(stream);
+    match read_response(&mut src, req.method, req.max_body, req.headers).await {
+        Ok((response, ended)) => Exchanged {
+            result: Ok(response),
+            answered: true,
+            reusable: ended && !says_close(req.headers.iter().copied()),
+        },
+        Err(e) => {
+            let answered = src.got;
+            Exchanged::failed(e, answered)
+        }
+    }
 }
 
 /// Sends `req` on `stream` and reads one response. The whole call is bounded
@@ -374,14 +453,8 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     req: &HttpRequest<'_>,
 ) -> Result<HttpResponse, HttpError> {
-    let bytes = build_request(req)?;
-    let work = async {
-        stream.write_all(&bytes).await?;
-        stream.flush().await?;
-        read_response(stream, req.method, req.max_body, req.headers).await
-    };
-    match tokio::time::timeout(req.timeout, work).await {
-        Ok(r) => r,
+    match tokio::time::timeout(req.timeout, exchange(stream, req)).await {
+        Ok(done) => done.result,
         Err(_) => Err(HttpError::Timeout),
     }
 }
@@ -431,7 +504,7 @@ mod tests {
         (res, task.await.unwrap())
     }
 
-    const GET_LEN: usize = "GET /p HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n".len();
+    const GET_LEN: usize = "GET /p HTTP/1.1\r\nHost: h.test\r\n\r\n".len();
 
     async fn within<F: std::future::Future>(f: F) -> F::Output {
         tokio::time::timeout(Duration::from_secs(10), f)
@@ -451,7 +524,7 @@ mod tests {
                 max_body: 100,
                 timeout: Duration::from_secs(5),
             };
-            let expected = "POST /a?b=1 HTTP/1.1\r\nHost: h.test\r\nAccept: */*\r\nX-A: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let expected = "POST /a?b=1 HTTP/1.1\r\nHost: h.test\r\nAccept: */*\r\nX-A: 1\r\nContent-Length: 2\r\n\r\n{}";
             let (res, got) = call(r, expected.len(), b"HTTP/1.1 204 No Content\r\n\r\n").await;
             assert_eq!(String::from_utf8(got).unwrap(), expected);
             assert_eq!(res.unwrap().status, 204);
@@ -459,14 +532,14 @@ mod tests {
             let (res, got) = call(req(10), GET_LEN, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
             assert_eq!(
                 String::from_utf8(got).unwrap(),
-                "GET /p HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n"
+                "GET /p HTTP/1.1\r\nHost: h.test\r\n\r\n"
             );
             res.unwrap();
 
             // An empty POST still announces its length.
             let mut r = req(10);
             r.method = "POST";
-            let expected = "POST /p HTTP/1.1\r\nHost: h.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let expected = "POST /p HTTP/1.1\r\nHost: h.test\r\nContent-Length: 0\r\n\r\n";
             let (res, got) = call(r, expected.len(), b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
             assert_eq!(String::from_utf8(got).unwrap(), expected);
             res.unwrap();
@@ -614,8 +687,7 @@ mod tests {
         within(async {
             let mut r = req(100);
             r.method = "HEAD";
-            let expected_len =
-                "HEAD /p HTTP/1.1\r\nHost: h.test\r\nConnection: close\r\n\r\n".len();
+            let expected_len = "HEAD /p HTTP/1.1\r\nHost: h.test\r\n\r\n".len();
             let (res, _) = call(
                 r,
                 expected_len,

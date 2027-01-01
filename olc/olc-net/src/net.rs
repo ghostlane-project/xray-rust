@@ -121,6 +121,11 @@ pub async fn scoped<F: Future>(scope: Scope, work: F) -> F::Output {
     SCOPE.scope(scope, work).await
 }
 
+/// The scope of this task's dials, for one made on its behalf elsewhere.
+pub(crate) fn current_scope() -> Scope {
+    SCOPE.try_with(Clone::clone).unwrap_or_default()
+}
+
 /// The protector in force, if there is one.
 fn installed() -> Option<Arc<dyn PeerProtector>> {
     if let Ok(Some(scoped)) = SCOPE.try_with(|scope| scope.protector.clone()) {
@@ -379,7 +384,7 @@ pub struct Route<'a> {
     /// The bound of the TLS handshake ([`crate::stream::dial_route`]).
     pub handshake: Option<Duration>,
     /// The longest a request's connection may give no byte, before the answer
-    /// or in the middle of it ([`crate::retry::fetch_route`]): a request that
+    /// or in the middle of it ([`crate::session`]): a request that
     /// runs it out is written again, to the next address. Only for a request
     /// that is harmless when the server has it twice.
     pub answer: Option<Duration>,
