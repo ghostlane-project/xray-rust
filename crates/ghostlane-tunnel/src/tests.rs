@@ -1441,6 +1441,55 @@ async fn who_has_no_room_takes_the_answers_that_are_there() {
     assert_eq!(pair.server.traffic().packets(), 1);
 }
 
+/// A program that reads in small pieces makes room in small pieces.
+#[tokio::test(start_paused = true)]
+async fn room_is_used_once_there_is_enough_of_it() {
+    let mut pair = Pair::new(WHOLE);
+    let (hand, server) = ByHand::open(&mut pair, 5555).await;
+    let sent = || {
+        let mut down = hand.down.lock().unwrap();
+        let sizes = down.seen.iter().map(|packet| packet.len() - 40);
+        let sizes: Vec<_> = sizes.filter(|size| *size > 0).collect();
+        down.seen.clear();
+        sizes
+    };
+    // The way is used more and more, until only the program's window of 65,535
+    // bytes bounds what is on it.
+    sent();
+    server.send(Bytes::from(vec![7; 600_000])).unwrap();
+    let mut acked = 0;
+    while acked < 600_000 {
+        let more: usize = sent().iter().sum();
+        assert!(more > 0, "nothing follows {acked} bytes");
+        acked += more;
+        hand.give(1001, acked as u32, 16, u16::MAX, &[]);
+    }
+    server.send(Bytes::from(vec![7; 200_000])).unwrap();
+    let mut out = acked + sent().iter().sum::<usize>();
+    assert_eq!(out, acked + 44 * 1460);
+    // What is free grows by two segments with every acknowledgment.
+    let mut pieces = Vec::new();
+    while acked + 2920 < out && out < 700_000 {
+        acked += 2920;
+        hand.give(1001, acked as u32, 16, u16::MAX, &[]);
+        let more = sent();
+        out += more.iter().sum::<usize>();
+        pieces.extend(more);
+    }
+    assert!(
+        pieces.len() > 1 && pieces.iter().all(|size| *size >= 11 * 1460),
+        "{pieces:?}"
+    );
+    // The end of it does not wait for more room than it takes.
+    while out < 800_000 {
+        hand.give(1001, out as u32, 16, u16::MAX, &[]);
+        let more: usize = sent().iter().sum();
+        assert!(more > 0, "nothing follows {out} bytes");
+        out += more;
+    }
+    assert_eq!(out, 800_000);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_size_that_leaves_in_whole_segments() {
     for (kind, sizes) in [
