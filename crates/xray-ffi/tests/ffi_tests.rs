@@ -1379,7 +1379,6 @@ fn ffi_reset_network_validates_outputs_and_needs_a_loaded_core() {
 #[test]
 fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
     use xray_ffi::xray_core_reset_network;
-    let inbound_port = reserve_loopback_port();
     let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let echo_addr = echo_listener.local_addr().unwrap();
     let echo_thread = thread::spawn(move || {
@@ -1401,26 +1400,22 @@ fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
         }
     });
 
+    let config = |port: u16| {
+        format!(
+            r#"{{
+              "inbounds": [{{
+                "tag": "socks-in",
+                "protocol": "socks",
+                "listen": "127.0.0.1",
+                "port": {port},
+                "settings": {{ "udp": false }}
+              }}],
+              "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+            }}"#
+        )
+    };
     let mut err = std::ptr::null_mut();
-    let core = unsafe { xray_core_new(&mut err) };
-    let raw = CString::new(format!(
-        r#"{{
-          "inbounds": [{{
-            "tag": "socks-in",
-            "protocol": "socks",
-            "listen": "127.0.0.1",
-            "port": {inbound_port},
-            "settings": {{ "udp": false }}
-          }}],
-          "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
-        }}"#
-    ))
-    .unwrap();
-    assert_eq!(
-        unsafe { xray_core_load_config_json(core, raw.as_ptr(), &mut err) },
-        XrayStatus::Ok
-    );
-    let reset = |err: &mut *mut xray_ffi::XrayError| {
+    let reset = |core, err: &mut *mut xray_ffi::XrayError| {
         let mut closed = u64::MAX;
         assert_eq!(
             unsafe { xray_core_reset_network(core, &mut closed, err) },
@@ -1430,14 +1425,18 @@ fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
         );
         closed
     };
-    assert_eq!(reset(&mut err), 0);
+    // One that is loaded and not started.
+    let core = unsafe { xray_core_new(&mut err) };
+    let raw = CString::new(config(1)).unwrap();
     assert_eq!(
-        unsafe { xray_core_start(core, &mut err) },
-        XrayStatus::Ok,
-        "start error: {}",
-        error_message(err)
+        unsafe { xray_core_load_config_json(core, raw.as_ptr(), &mut err) },
+        XrayStatus::Ok
     );
-    assert_eq!(reset(&mut err), 0);
+    assert_eq!(reset(core, &mut err), 0);
+    unsafe { xray_core_free(core) };
+
+    let (core, inbound_port) = start_core_on_fresh_port(config);
+    assert_eq!(reset(core, &mut err), 0);
 
     let mut before = vec![
         socks_echo_flow(inbound_port, echo_addr),
@@ -1445,7 +1444,7 @@ fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
     ];
     let snapshot = read_snapshot_json(core, xray_core_connection_snapshot_json, &mut err);
     assert_eq!(snapshot["connections"].as_array().unwrap().len(), 2);
-    assert_eq!(reset(&mut err), 2);
+    assert_eq!(reset(core, &mut err), 2);
     for flow in &mut before {
         let mut byte = [0_u8; 1];
         assert_eq!(flow.read(&mut byte).unwrap(), 0);
@@ -1459,7 +1458,7 @@ fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
         assert!(Instant::now() < deadline, "reset flows stayed registered");
         thread::yield_now();
     }
-    assert_eq!(reset(&mut err), 0);
+    assert_eq!(reset(core, &mut err), 0);
 
     let after = socks_echo_flow(inbound_port, echo_addr);
     let accounting =
@@ -1470,7 +1469,7 @@ fn ffi_reset_network_closes_live_flows_and_keeps_the_listener() {
     assert_eq!(direct["hostClosedConnections"], 2);
 
     assert_eq!(unsafe { xray_core_stop(core, &mut err) }, XrayStatus::Ok);
-    assert_eq!(reset(&mut err), 0);
+    assert_eq!(reset(core, &mut err), 0);
     unsafe { xray_core_free(core) };
     drop(after);
     echo_thread.join().unwrap();
