@@ -4,9 +4,17 @@
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use xray_transport::process_owner::{find_owner, OwnerImage};
+
+/// A child holds every socket of ours until its own program begins, so while
+/// one is started the owner of a socket may be either.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn own(found: Option<OwnerImage>) {
     let found = found.expect("the socket is ours");
@@ -30,6 +38,7 @@ fn flow(address: SocketAddr) -> SocketAddr {
 
 #[test]
 fn a_tcp_connection_is_found_with_and_without_its_far_end() {
+    let _alone = alone();
     for (at, to) in [
         ("127.0.0.1:0", "127.0.0.1"),
         ("[::1]:0", "[::1]"),
@@ -46,6 +55,7 @@ fn a_tcp_connection_is_found_with_and_without_its_far_end() {
 
 #[test]
 fn a_udp_socket_is_found_bound_and_wildcard() {
+    let _alone = alone();
     for (bound, asked) in [
         ("127.0.0.1:0", "127.0.0.1"),
         ("0.0.0.0:0", "127.0.0.1"),
@@ -65,6 +75,7 @@ fn a_udp_socket_is_found_bound_and_wildcard() {
 
 #[test]
 fn a_connected_udp_socket_is_found_by_its_far_end() {
+    let _alone = alone();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.connect("127.0.0.1:9").unwrap();
     let local = socket.local_addr().unwrap();
@@ -104,6 +115,7 @@ impl Drop for Sleeper {
 
 #[test]
 fn a_childs_sockets_are_the_childs() {
+    let _alone = alone();
     let (_listener, stream) = connected("127.0.0.1:0", "127.0.0.1");
     let (local, far) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
     // The test's own copy is closed once the child holds it.
@@ -131,6 +143,7 @@ fn a_port_nobody_has_has_no_owner() {
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn one_lookup_with_many_processes_around() {
+    let _alone = alone();
     // The one looked for is the oldest of them: the worst the walk does.
     let (_listener, stream) = connected("127.0.0.1:0", "127.0.0.1");
     let (local, far) = (stream.local_addr().unwrap(), stream.peer_addr().unwrap());
