@@ -1,6 +1,7 @@
 use super::{Method, Records, MAX_PAYLOAD_LENGTH, MAX_WRITE_PAYLOAD, TAG_LENGTH};
 use crate::record_batch::{Next, OpenRecords, RecordBatch};
 use crate::shadowsocks::address;
+use crate::write_batch::{Around, SealInPlace, LEAST_IN_PLACE, MOST_IN_PLACE};
 use rand::RngCore;
 use std::{
     io,
@@ -353,6 +354,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> SealInPlace for ClientStream<S> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        if len < LEAST_IN_PLACE || !self.inner.is_write_vectored() {
+            return self.poll_write(cx, &buffer[..len]);
+        }
+        let this = self.get_mut();
+        if this.failed || this.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(this.drain(cx))?;
+        let len = len.min(MOST_IN_PLACE * MAX_WRITE_PAYLOAD);
+        let payloads = &mut buffer[..len];
+        let mut around = Around::new();
+        let sent = payloads
+            .chunks_mut(MAX_WRITE_PAYLOAD)
+            .try_for_each(|payload| {
+                let mut length = (payload.len() as u16).to_be_bytes();
+                let tag = this.writer.seal_apart(&mut length)?;
+                around.put(&length);
+                around.put(&tag);
+                around.payload();
+                around.put(&this.writer.seal_apart(payload)?);
+                Ok(())
+            })
+            .and_then(|()| {
+                around.send(
+                    &mut this.inner,
+                    cx,
+                    payloads,
+                    MAX_WRITE_PAYLOAD,
+                    &mut this.pending,
+                )
+            });
+        if sent.is_err() {
+            this.failed = true;
+        }
+        Poll::Ready(sent.map(|()| len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fixtures, method, unhex};
@@ -569,6 +615,54 @@ mod tests {
             let header = address::encode(&target()).unwrap();
             assert_eq!(&out[..header.len()], &header[..]);
             assert!(out[header.len()..] == input[..]);
+        }
+    }
+
+    /// What is sealed where it is, is what a copy of it is sealed to, and a
+    /// relay's read leaves in one write.
+    #[test]
+    fn sealed_in_place_it_is_the_same_wire_in_fewer_writes() {
+        use crate::write_batch::{wire::Wire, write_in_place};
+        for case in fixtures() {
+            let method = method(&case);
+            let salt = vec![0x5A; method.cipher.key_len()];
+            let stream = || {
+                ClientStream::with_salt(Wire::default(), method.clone(), &target(), &salt).unwrap()
+            };
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            for len in [
+                100,
+                LEAST_IN_PLACE,
+                MAX_WRITE_PAYLOAD + 1,
+                64 * 1024,
+                data.len(),
+            ] {
+                let mut copied = stream();
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                let mut at = 0;
+                while at < len {
+                    let Poll::Ready(Ok(taken)) =
+                        Pin::new(&mut copied).poll_write(&mut cx, &data[at..len])
+                    else {
+                        panic!("the write");
+                    };
+                    at += taken;
+                }
+                for takes in [
+                    vec![],
+                    vec![70, 0, 0, 9_000, 0, 1, 0],
+                    vec![40_000, 0, 30, 0],
+                ] {
+                    let mut sealed = stream();
+                    sealed.inner.takes.extend(takes.iter().copied());
+                    write_in_place(&mut sealed, &data[..len], len);
+                    assert!(sealed.inner.taken == copied.inner.taken, "{len} {takes:?}");
+                }
+            }
+            let mut sealed = stream();
+            write_in_place(&mut sealed, &data[..64 * 1024], 64 * 1024);
+            // The header, and all of it.
+            assert_eq!(sealed.inner.writes.len(), 2);
         }
     }
 

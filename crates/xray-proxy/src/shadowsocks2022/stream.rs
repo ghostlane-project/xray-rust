@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::record_batch::{Next, OpenRecords, RecordBatch};
+use crate::write_batch::{Around, SealInPlace, LEAST_IN_PLACE, MOST_IN_PLACE};
 use rand::RngCore;
 use std::{
     pin::Pin,
@@ -19,6 +20,9 @@ const OVERHEAD: usize = LENGTH_LEN + TAG_LENGTH;
 /// 0xFFFF bytes in one.
 const MAX_WRITE_PAYLOAD: usize = crate::write_batch::MAX_BATCH - OVERHEAD;
 const _: () = assert!(MAX_WRITE_PAYLOAD <= MAX_RECORD_LENGTH);
+/// The plaintext of a record that is sealed where it is: half of what a relay
+/// reads at once.
+const IN_PLACE_PAYLOAD: usize = 32 * 1024;
 
 impl OpenRecords for Records {
     fn length_len(&self) -> usize {
@@ -367,6 +371,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> SealInPlace for ClientStream<S> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        if len < LEAST_IN_PLACE || !self.inner.is_write_vectored() {
+            return self.poll_write(cx, &buffer[..len]);
+        }
+        let this = self.get_mut();
+        if this.failed || this.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(this.drain(cx))?;
+        let len = len.min(MOST_IN_PLACE * IN_PLACE_PAYLOAD);
+        let payloads = &mut buffer[..len];
+        let mut around = Around::new();
+        let sent = payloads
+            .chunks_mut(IN_PLACE_PAYLOAD)
+            .try_for_each(|payload| {
+                let mut length = (payload.len() as u16).to_be_bytes();
+                let tag = this.writer.seal_apart(&mut length)?;
+                around.put(&length);
+                around.put(&tag);
+                around.payload();
+                around.put(&this.writer.seal_apart(payload)?);
+                Ok(())
+            })
+            .and_then(|()| {
+                around.send(
+                    &mut this.inner,
+                    cx,
+                    payloads,
+                    IN_PLACE_PAYLOAD,
+                    &mut this.pending,
+                )
+            });
+        if sent.is_err() {
+            this.failed = true;
+        }
+        Poll::Ready(sent.map(|()| len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fixtures, unhex};
@@ -623,6 +672,65 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn ss2022_sealed_in_place_it_opens_and_a_relays_read_is_one_write() {
+        use crate::write_batch::{wire::Wire, write_in_place};
+        for case in fixtures() {
+            let method = Arc::new(
+                Method::new(
+                    case["method"].as_str().unwrap(),
+                    case["password"].as_str().unwrap(),
+                )
+                .unwrap(),
+            );
+            let target = Target::new(TargetAddr::Domain("example.test".into()), 443, Network::Tcp);
+            let salt = vec![0x33; method.cipher.key_len()];
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            for read in [LEAST_IN_PLACE - 1, LEAST_IN_PLACE, 64 * 1024, data.len()] {
+                for takes in [
+                    vec![],
+                    vec![70, 0, 0, 9_000, 0, 1, 0],
+                    vec![40_000, 0, 30, 0],
+                ] {
+                    let mut stream = ClientStream::with_entropy(
+                        Wire::default(),
+                        method.clone(),
+                        &target,
+                        &salt,
+                        now().unwrap(),
+                        1,
+                        &[],
+                    )
+                    .unwrap();
+                    let header = stream.pending.len();
+                    let whole = takes.is_empty();
+                    stream.inner.takes.extend(takes);
+                    write_in_place(&mut stream, &data, read);
+                    if whole && read == 64 * 1024 {
+                        // The header, and a write for each read.
+                        assert_eq!(stream.inner.writes.len(), 1 + data.len().div_ceil(read));
+                    }
+                    let mut records = Records::new(&method, &salt);
+                    for _ in 0..2 {
+                        records.next().unwrap(); // the request's two header records
+                    }
+                    let mut wire = std::mem::take(&mut stream.inner.taken);
+                    let (mut rest, mut out) = (&mut wire[header..], Vec::new());
+                    while !rest.is_empty() {
+                        let (length, body) = rest.split_at_mut(LENGTH_LEN);
+                        records.open(length).unwrap();
+                        let size = usize::from(u16::from_be_bytes([length[0], length[1]]));
+                        let (body, next) = body.split_at_mut(size + TAG_LENGTH);
+                        records.open(body).unwrap();
+                        out.extend_from_slice(&body[..size]);
+                        rest = next;
+                    }
+                    assert!(out == data, "{read}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ss2022_seals_a_bulk_write_as_one_record_and_keeps_no_room_for_it() {
         for case in fixtures() {
