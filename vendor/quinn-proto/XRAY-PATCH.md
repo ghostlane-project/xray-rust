@@ -156,26 +156,28 @@ correction must not be advertised as a measured speed gain.
 
 Upstream acknowledges every second ack-eliciting packet, and each
 acknowledgment of a download is a datagram of its own. Here one goes at every
-twentieth packet once a hundred have come one after another, and at the end of
-a transfer after a quarter of the smallest round trip in place of
-`max_ack_delay` (`SELDOM_ACKS_FROM`, `SELDOM_ACKS`, `ack_wait`). The numbers
-are Google's QUIC's (`kMinReceivedBeforeAckDecimation`,
-`kMaxRetransmittablePacketsBeforeAck`, `kPeerAckDecimationDelay`), and so the
-browsers'.
+tenth packet once a hundred have come one after another, and at the end of a
+transfer after a quarter of the smallest round trip in place of `max_ack_delay`
+(`SELDOM_ACKS_FROM`, `SELDOM_ACKS`, `ack_wait`). The rule is Google's QUIC's
+(`kMinReceivedBeforeAckDecimation`, `kMaxRetransmittablePacketsBeforeAck`,
+`kPeerAckDecimationDelay`), and so the browsers'.
 
-Two things are not. Google counts the hundred from the connection's first
-packet; here the count starts again after a pause of a quarter of the round
-trip, as the one connection of a tunnel carries every page, and a sender that
-pauses waits for its window to be acknowledged. And behind a missing packet the
-third one past it is acknowledged at once, with which the peer takes the missing
-one for lost (RFC 9002, 6.1.1), where Google acknowledges each of the next four.
+Three things are not. Google takes every twentieth packet; ten saves nine tenths
+of what that saves, and a server behind a relay near by sends no slower for it:
+eight downloads had 2.06 Gbit/s with twenty, 2.23 with ten and with two. Google
+counts the hundred from the connection's first packet; here the count starts
+again after a pause of a quarter of the round trip, as the one connection of a
+tunnel carries every page, and a sender that pauses waits for its window to be
+acknowledged. And behind a missing packet the third one past it is acknowledged
+at once, with which the peer takes the missing one for lost (RFC 9002, 6.1.1),
+where Google acknowledges each of the next four.
 Over 300 Mbit/s and 40 ms with one packet of two hundred lost, a download from
 Hysteria's server came at 257 Mbit/s by Google's count and comes at 285 by this
 one, as with every second packet acknowledged, for a fifth less processor time.
 
 A packet out of order is still acknowledged at once, and an ACK_FREQUENCY frame
 of the peer goes before all of this. The tests are
-`every_twentieth_packet_is_acknowledged_once_a_transfer_runs`,
+`every_tenth_packet_is_acknowledged_once_a_transfer_runs`,
 `packets_far_apart_are_acknowledged_as_ever` and
 `the_end_of_a_transfer_waits_a_quarter_of_the_round_trip`.
 

@@ -970,14 +970,18 @@ const MAX_ACK_BLOCKS: usize = 64;
 
 /// After so many packets one after another only every [`SELDOM_ACKS`]th one is acknowledged at
 /// once, and what is left at the end after a quarter of the round trip. Google's QUIC, and so the
-/// browsers, have the rule and its numbers: an acknowledgment is a datagram of its own, with its
-/// encryption, its call of the system and, on a phone, its turn at the radio.
+/// browsers, have the rule: an acknowledgment is a datagram of its own, with its encryption, its
+/// call of the system and, on a phone, its turn at the radio.
+///
+/// They take every twentieth. Every tenth saves nine tenths of what that saves, and a server
+/// behind a relay near by sends no slower for it: eight downloads had 2.06 Gbit/s with twenty,
+/// 2.23 with ten and with two.
 ///
 /// They count from the connection's first packet, and here the count starts again after a pause
 /// ([`pause`]): a sender that pauses has filled its window, which opens by what is acknowledged.
 /// The connection of a tunnel carries every page, and each one starts with such a window.
 const SELDOM_ACKS_FROM: u64 = 100;
-const SELDOM_ACKS: u64 = 20;
+const SELDOM_ACKS: u64 = 10;
 
 /// How long nothing comes while a sender waits for acknowledgments
 fn pause(rtt: Duration) -> Duration {
@@ -1142,16 +1146,17 @@ mod test {
     }
 
     #[test]
-    fn every_twentieth_packet_is_acknowledged_once_a_transfer_runs() {
+    fn every_tenth_packet_is_acknowledged_once_a_transfer_runs() {
         let near = Duration::from_micros(50);
         let mut peer = (PendingAcks::new(), Dedup::new(), Instant::now());
         let at = acknowledged(&mut peer, 0..160, near);
         let every_second = |from: u64| (from..from + SELDOM_ACKS_FROM).skip(1).step_by(2);
-        assert_eq!(at, every_second(0).chain([119, 139, 159]).collect::<Vec<_>>());
+        let seldom = (109..160).step_by(10);
+        assert_eq!(at, every_second(0).chain(seldom).collect::<Vec<_>>());
 
         // 160 is missing: told at once, and again as soon as it counts as lost.
         let at = acknowledged(&mut peer, 161..200, near);
-        assert_eq!(at, [161, 163, 183]);
+        assert_eq!(at, [161, 163, 173, 183, 193]);
         // What comes late is told at once as well.
         assert_eq!(acknowledged(&mut peer, [160], near), [160]);
 
@@ -1159,7 +1164,8 @@ mod test {
         let (_, _, now) = &mut peer;
         *now += RTT / 4;
         let at = acknowledged(&mut peer, 200..340, near);
-        assert_eq!(at, every_second(200).chain([319, 339]).collect::<Vec<_>>());
+        let seldom = (309..340).step_by(10);
+        assert_eq!(at, every_second(200).chain(seldom).collect::<Vec<_>>());
 
         // What the peer asks for goes before the rule.
         peer.0.set_ack_frequency_params(&frame::AckFrequency {

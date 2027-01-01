@@ -39,7 +39,7 @@ allocation of its own size, and small frames that wait are put together
 `xray-quinn-proto` 0.11.1901 differs from 0.11.1900 in how a stream merges the
 chunks it holds behind a gap: into blocks of 64 KiB while those fit its chunk
 limit, not always into one buffer, and in how often a running transfer is
-acknowledged: every twentieth packet in place of every second
+acknowledged: every tenth packet in place of every second
 (`vendor/quinn-proto/XRAY-PATCH.md`).
 
 `xray-quinn` 0.11.1201 differs from 0.11.1200 in how much one transmit takes:
