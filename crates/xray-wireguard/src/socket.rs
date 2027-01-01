@@ -138,7 +138,8 @@ impl Socket {
         }
     }
 
-    #[cfg(test)]
+    // The tests that look into a socket are of these systems alone.
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn inner(&self) -> &UdpSocket {
         &self.socket
     }

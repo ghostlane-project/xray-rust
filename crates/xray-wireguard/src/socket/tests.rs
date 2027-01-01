@@ -1,9 +1,5 @@
 use super::*;
-use std::{
-    future::poll_fn,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Duration,
-};
+use std::{future::poll_fn, net::Ipv4Addr, time::Duration};
 use tokio::time::timeout;
 
 const ANY: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
@@ -174,6 +170,7 @@ fn kernels_cut_since_4_18() {
 #[tokio::test]
 async fn a_socket_beside_has_what_its_sender_writes() {
     use socket2::{Domain, Type};
+    use std::net::{IpAddr, Ipv6Addr};
 
     let v4 = (
         IpAddr::from(Ipv4Addr::LOCALHOST),
