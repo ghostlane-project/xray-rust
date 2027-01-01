@@ -159,6 +159,15 @@ pub struct TlsClientConfig {
     pub fingerprint: Option<String>,
 }
 
+impl TlsClientConfig {
+    /// Whether `alpn` asks for `h3` and nothing beside it: by saying nothing,
+    /// or by the lone `h3` that panels write into every server of a list made
+    /// for Clash, whether the server names a protocol or not.
+    pub(crate) fn asks_for_h3_alone(&self) -> bool {
+        self.alpn.is_empty() || self.alpn == ["h3"]
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct RealityClientConfig {
     pub server_name: String,

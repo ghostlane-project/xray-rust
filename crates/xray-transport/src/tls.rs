@@ -230,8 +230,9 @@ impl TlsConnector {
     }
 
     /// A TUIC dial's configuration: the unshaped QUIC one with the whole
-    /// ALPN list of `config`, and early data when asked. Without a list it
-    /// offers `h3`, or nothing to a server that names none (`unnamed`).
+    /// ALPN list of `config`, and early data when asked. Without a list, or
+    /// with a lone `h3`, it offers `h3`, or nothing to a server that names
+    /// none (`unnamed`).
     /// Its session tickets are those of the cached configuration it is cut
     /// from, so they outlive the connection.
     pub(crate) fn tuic_client_config_for(
@@ -241,7 +242,9 @@ impl TlsConnector {
         early_data: bool,
     ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
         let mut tls = (*self.quic_client_config_for(config, b"h3")?).clone();
-        if unnamed || !config.alpn.is_empty() {
+        if unnamed && config.asks_for_h3_alone() {
+            tls.alpn_protocols.clear();
+        } else if !config.alpn.is_empty() {
             tls.alpn_protocols = config
                 .alpn
                 .iter()

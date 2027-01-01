@@ -62,8 +62,8 @@ pub enum TuicUdpRelayMode {
 /// policy; the socket protector is taken from the supplied TLS connector.
 pub struct TuicConfig {
     pub remote_addr: SocketAddr,
-    /// An empty `alpn` offers `h3`, and no protocol to a server that turns
-    /// out to name none.
+    /// An empty `alpn`, or a lone `h3`, offers `h3`, and no protocol to a
+    /// server that turns out to name none.
     pub tls: TlsClientConfig,
     /// Whether that has turned out. The dials of one outbound share it, so
     /// that only the first of them asks twice.
@@ -543,7 +543,7 @@ impl TuicClient {
             };
             match dialed {
                 Ok(dialed) => break (session, dialed),
-                Err(Failed::Protocol) if config.tls.alpn.is_empty() => {
+                Err(Failed::Protocol) if config.tls.asks_for_h3_alone() => {
                     config.unnamed.store(!unnamed, Ordering::Relaxed);
                     if std::mem::replace(&mut asked_again, true) {
                         return Err(TuicError::Connect);
