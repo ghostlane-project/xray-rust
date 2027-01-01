@@ -19,7 +19,7 @@ pub const MAX_OUTBOUND_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which HTTP responses prove that a probed outbound works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProbeStatusPolicy {
+pub(crate) enum ProbeStatusPolicy<'a> {
     /// Any parseable HTTP response, whatever its status. This is how Xray-core
     /// counts a probe: `app/observatory/observer.go` and
     /// `app/observatory/burst/ping.go` mark an outbound alive as soon as
@@ -32,6 +32,20 @@ pub(crate) enum ProbeStatusPolicy {
     /// their documented FFI contract reports other statuses as `HttpStatus`,
     /// and nothing about the status check is visible on the wire.
     Success,
+    /// A status within one of these ranges: what the check of a group names.
+    OneOf(&'a [(u16, u16)]),
+}
+
+impl ProbeStatusPolicy<'_> {
+    fn accepts(self, status: u16) -> bool {
+        match self {
+            Self::AnyResponse => true,
+            Self::Success => (200..400).contains(&status),
+            Self::OneOf(ranges) => ranges
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(&status)),
+        }
+    }
 }
 
 /// What a probe sends and which way, where Xray-core's observers differ.
@@ -238,7 +252,7 @@ pub(crate) async fn run_outbound_url_probe(
     destination_resolver: &dyn DnsResolver,
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
-    status_policy: ProbeStatusPolicy,
+    status_policy: ProbeStatusPolicy<'_>,
 ) -> Result<Duration, StartupProbeError> {
     run_health_probe(
         outbound_router,
@@ -260,7 +274,7 @@ pub(crate) async fn run_health_probe(
     destination_resolver: &dyn DnsResolver,
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
-    status_policy: ProbeStatusPolicy,
+    status_policy: ProbeStatusPolicy<'_>,
 ) -> Result<Duration, StartupProbeError> {
     let timeout_ms = options.timeout.as_millis();
     let url = diagnostic_probe_url(&options.url);
@@ -296,7 +310,7 @@ async fn run_startup_probe_inner(
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
     tls_connector: Option<&TlsConnector>,
-    status_policy: ProbeStatusPolicy,
+    status_policy: ProbeStatusPolicy<'_>,
 ) -> Result<Duration, StartupProbeError> {
     let started_at = tokio::time::Instant::now();
     let parsed = parse_probe_url(&options.url)?;
@@ -399,11 +413,10 @@ async fn run_startup_probe_inner(
     let status_line = read_http_status_line(&mut stream, &url).await?;
     let status = parse_http_status_line(&status_line)
         .ok_or_else(|| StartupProbeError::MalformedHttpResponse(url.clone()))?;
-    match status_policy {
-        ProbeStatusPolicy::Success if !(200..400).contains(&status) => {
-            Err(StartupProbeError::HttpStatus { url, status })
-        }
-        _ => Ok(started_at.elapsed()),
+    if status_policy.accepts(status) {
+        Ok(started_at.elapsed())
+    } else {
+        Err(StartupProbeError::HttpStatus { url, status })
     }
 }
 

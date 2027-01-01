@@ -9296,6 +9296,8 @@ fn phase2_selector_config(member_count: usize) -> CoreConfig {
             balancers: vec![RoutingBalancer {
                 tag: "automatic".to_owned(),
                 selectors: vec!["proxy-".to_owned()],
+                members: Vec::new(),
+                first: None,
                 strategy: RoutingBalancerStrategy::RoundRobin,
                 fallback_tag: Some("proxy-0000".to_owned()),
             }],

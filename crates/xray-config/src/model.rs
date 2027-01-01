@@ -204,6 +204,13 @@ pub enum RoutingDomainStrategy {
 pub struct RoutingBalancer {
     pub tag: String,
     pub selectors: Vec<String>,
+    /// Ghostlane's own form of a balancer, a group of servers: the exact tags
+    /// of its members, in order, of outbounds and of other balancers. Empty
+    /// in Xray's form, whose members are found by `selectors`.
+    pub members: Vec<String>,
+    /// Of a group: the member it goes by until one is chosen; `None` for the
+    /// first of `members`.
+    pub first: Option<String>,
     pub strategy: RoutingBalancerStrategy,
     pub fallback_tag: Option<String>,
 }
@@ -215,6 +222,54 @@ pub enum RoutingBalancerStrategy {
     RoundRobin,
     LeastPing,
     LeastLoad(RoutingLeastLoadSettings),
+    /// Of a group: the member the application chose.
+    Select,
+    /// Of a group: the member that answers fastest. One that is slower by no
+    /// more than `tolerance` stays.
+    Fastest {
+        check: RoutingGroupCheck,
+        tolerance: Duration,
+    },
+    /// Of a group: the first member, in order, that answers.
+    FirstAlive {
+        check: RoutingGroupCheck,
+    },
+    /// Of a group: each site through one of the members that answer, always
+    /// the same one.
+    BySite {
+        check: RoutingGroupCheck,
+    },
+    /// Of a group: the members that answer, one after another.
+    InTurn {
+        check: RoutingGroupCheck,
+    },
+}
+
+impl RoutingBalancerStrategy {
+    /// How the members are asked, for a strategy that goes by their answers.
+    pub fn check(&self) -> Option<&RoutingGroupCheck> {
+        match self {
+            Self::Fastest { check, .. }
+            | Self::FirstAlive { check }
+            | Self::BySite { check }
+            | Self::InTurn { check } => Some(check),
+            _ => None,
+        }
+    }
+}
+
+/// How a group asks its members whether they answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoutingGroupCheck {
+    pub url: String,
+    /// Zero: never by the clock, only when a flow first goes by the group,
+    /// when flows fail, and when the application asks.
+    pub interval: Duration,
+    pub timeout: Duration,
+    /// The HTTP statuses that count as an answer; empty for any.
+    pub status: Vec<(u16, u16)>,
+    /// Nothing is asked while no flow goes by the group.
+    pub lazy: bool,
 }
 
 /// Bounded subset of Xray's `leastLoad` strategy settings.

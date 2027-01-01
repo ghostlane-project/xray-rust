@@ -6,6 +6,7 @@ mod filter;
 mod forward;
 mod fragment;
 mod freedom;
+mod groups;
 use xray_proxy::go_url;
 mod header_custom;
 mod http_inbound;

@@ -1,7 +1,9 @@
 //! Routing configuration, selectors, and their bounded parser budgets.
 
 use super::xray_lists::ListEntry;
-use super::{parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIMEOUT};
+use super::{
+    groups, parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIMEOUT,
+};
 use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
@@ -77,11 +79,17 @@ impl Parser<'_> {
 
         let mut seen_tags = HashSet::with_capacity(balancers.len());
         let mut selector_count = 0usize;
-        balancers
+        let mut member_count = 0usize;
+        let parsed: Vec<RoutingBalancer> = balancers
             .iter()
             .enumerate()
             .filter_map(|(index, balancer)| {
-                let parsed = self.parse_routing_balancer(balancer, index, &mut selector_count)?;
+                let parsed = self.parse_routing_balancer(
+                    balancer,
+                    index,
+                    &mut selector_count,
+                    &mut member_count,
+                )?;
                 if !seen_tags.insert(parsed.tag.clone()) {
                     self.error(
                         format!("$.routing.balancers[{index}].tag"),
@@ -91,7 +99,12 @@ impl Parser<'_> {
                 }
                 Some(parsed)
             })
-            .collect()
+            .collect();
+        // With one missing, what names it would be told a second time.
+        if parsed.len() == balancers.len() {
+            self.check_groups(&parsed);
+        }
+        parsed
     }
 
     fn parse_routing_balancer(
@@ -99,6 +112,7 @@ impl Parser<'_> {
         balancer: &Value,
         index: usize,
         selector_count: &mut usize,
+        member_count: &mut usize,
     ) -> Option<RoutingBalancer> {
         let path = format!("$.routing.balancers[{index}]");
         if !balancer.is_object() {
@@ -112,6 +126,13 @@ impl Parser<'_> {
         if tag.is_empty() {
             self.error(tag_path, "routing balancer tag cannot be empty");
             return None;
+        }
+
+        if balancer
+            .get("members")
+            .is_some_and(|members| !members.is_null())
+        {
+            return self.parse_group(balancer, &path, tag, member_count);
         }
 
         let selector_path = format!("{path}.selector");
@@ -162,6 +183,8 @@ impl Parser<'_> {
         Some(RoutingBalancer {
             tag: tag.to_owned(),
             selectors,
+            members: Vec::new(),
+            first: None,
             strategy,
             fallback_tag,
         })
@@ -219,10 +242,12 @@ impl Parser<'_> {
         } else if kind.eq_ignore_ascii_case("leastping") {
             Some(RoutingBalancerStrategy::LeastPing)
         } else {
-            self.error(
-                format!("{strategy_path}.type"),
-                format!("unsupported routing balancer strategy `{kind}`"),
-            );
+            let problem = if groups::is_strategy(kind) {
+                format!("routing balancer strategy `{kind}` chooses among `members`")
+            } else {
+                format!("unsupported routing balancer strategy `{kind}`")
+            };
+            self.error(format!("{strategy_path}.type"), problem);
             None
         }
     }

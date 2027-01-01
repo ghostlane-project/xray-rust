@@ -39,7 +39,7 @@ pub use model::{
     PolicyLevelConfig, PolicySystemConfig, ProxyProtocolVersion, QuicBbrProfile, QuicCongestion,
     QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RawHttpHeader, RealitySettings,
     RealityShortId, RegexMatcher, RouteContext, RoutingAttributes, RoutingBalancer,
-    RoutingBalancerStrategy, RoutingConfig, RoutingDomainStrategy, RoutingLeastLoadCost,
+    RoutingBalancerStrategy, RoutingConfig, RoutingDomainStrategy, RoutingGroupCheck, RoutingLeastLoadCost,
     RoutingLeastLoadCostPattern, RoutingLeastLoadSettings, RoutingOrigin, RoutingPortRange,
     RoutingProcesses, RoutingRule, RoutingRuleTarget, RoutingUsers,
     Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, StreamSecurity,

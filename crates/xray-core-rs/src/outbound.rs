@@ -35,6 +35,7 @@ mod carrier;
 pub(crate) mod datagram;
 mod domain_strategy;
 pub(crate) mod final_rules;
+pub(crate) mod groups;
 pub(crate) mod proxy_protocol;
 pub(crate) use domain_strategy::DomainStrategyResolver;
 mod mux;
@@ -47,6 +48,7 @@ mod xhttp;
 mod xudp;
 pub(crate) use carrier::direct_udp_masks;
 use carrier::{ResolvedDownload, StreamCarrier};
+use groups::FlowSite;
 mod freedom_udp;
 pub(crate) use freedom_udp::FreedomUdpSocket;
 
@@ -2312,6 +2314,7 @@ pub struct OutboundGraph {
     proxy_validation_error: Option<OutboundProxyGraphError>,
     selector_groups: Box<[OutboundSelectorGroup]>,
     first_group_node: HashMap<String, OutboundNodeId>,
+    groups: groups::GroupPlan,
     default_node: Option<OutboundNodeId>,
     unresolved_default_tag: bool,
 }
@@ -2371,20 +2374,38 @@ impl OutboundGraph {
         let unresolved_default_tag =
             config.default_outbound_tag.is_some() && default_node.is_none();
 
-        let mut selector_groups = Vec::with_capacity(config.routing.balancers.len());
-        let mut first_group_node = HashMap::with_capacity(config.routing.balancers.len());
-        for balancer in &config.routing.balancers {
-            let mut selected_tags = first_tag_node
-                .iter()
-                .filter(|(tag, _)| {
-                    balancer
-                        .selectors
-                        .iter()
-                        .any(|selector| tag.starts_with(selector))
-                })
-                .map(|(tag, node)| (tag.as_str(), *node))
-                .collect::<Vec<_>>();
-            selected_tags.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        let balancers = &config.routing.balancers;
+        let mut selector_groups = Vec::with_capacity(balancers.len());
+        let mut first_group_node = HashMap::with_capacity(balancers.len());
+        // The nodes that the balancers with `members` get below.
+        let mut member_groups = HashMap::new();
+        for (index, balancer) in balancers.iter().enumerate() {
+            if !balancer.members.is_empty() {
+                member_groups
+                    .entry(balancer.tag.as_str())
+                    .or_insert(OutboundNodeId {
+                        graph_identity: identity,
+                        index: leaf_count + index,
+                    });
+            }
+        }
+        for balancer in balancers {
+            let selected_tags = if balancer.members.is_empty() {
+                let mut selected_tags = first_tag_node
+                    .iter()
+                    .filter(|(tag, _)| {
+                        balancer
+                            .selectors
+                            .iter()
+                            .any(|selector| tag.starts_with(selector))
+                    })
+                    .map(|(tag, node)| (tag.as_str(), *node))
+                    .collect::<Vec<_>>();
+                selected_tags.sort_unstable_by(|left, right| left.0.cmp(right.0));
+                selected_tags
+            } else {
+                groups::members(balancer, &first_tag_node, &member_groups)
+            };
             let least_load_costs = match &balancer.strategy {
                 RoutingBalancerStrategy::LeastLoad(settings) => selected_tags
                     .iter()
@@ -2417,6 +2438,11 @@ impl OutboundGraph {
                 fallback_tag: balancer.fallback_tag.clone(),
             });
         }
+        let members: Vec<_> = selector_groups
+            .iter()
+            .map(OutboundSelectorGroup::members)
+            .collect();
+        let groups = groups::GroupPlan::new(balancers, &members, &nodes, leaf_count);
 
         Self {
             identity,
@@ -2429,6 +2455,7 @@ impl OutboundGraph {
             proxy_validation_error,
             selector_groups: selector_groups.into_boxed_slice(),
             first_group_node,
+            groups,
             default_node,
             unresolved_default_tag,
         }
@@ -2983,6 +3010,8 @@ pub struct OutboundSelectionOverlay {
     failure_reports: crate::health::FailureReports,
     /// Which balancers carried traffic, from the flows to the observatory.
     balancer_use: crate::health::BalancerUse,
+    /// The balancers with `members`.
+    group_state: groups::GroupState,
     /// Set once, before a burst observatory records its first sample.
     burst_health: OnceLock<BurstHealthPolicy>,
     /// Advanced when the device changes network. A window drops the samples
@@ -3007,12 +3036,14 @@ impl OutboundSelectionOverlay {
             .into_boxed_slice();
         let failure_reports = crate::health::FailureReports::new(graph.leaf_count);
         let balancer_use = crate::health::BalancerUse::new(graph.selector_groups().len());
+        let group_state = groups::GroupState::new(&graph.groups, graph.leaf_count);
         Self {
             graph,
             groups,
             health,
             failure_reports,
             balancer_use,
+            group_state,
             burst_health: OnceLock::new(),
             health_epoch: AtomicU64::new(0),
             revision: AtomicU64::new(0),
@@ -3042,6 +3073,7 @@ impl OutboundSelectionOverlay {
         self.groups[group_index]
             .override_member
             .store(member_index + 1, Ordering::Release);
+        self.choice_changed();
         Ok(self.revision.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -3054,6 +3086,7 @@ impl OutboundSelectionOverlay {
         self.groups[group_index]
             .override_member
             .store(0, Ordering::Release);
+        self.choice_changed();
         Ok(self.revision.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
@@ -3335,8 +3368,18 @@ impl OutboundSelectionOverlay {
     ///
     /// Each call is a use of the balancer, which has the observatory probe
     /// its members at the next scheduled round.
-    pub(crate) fn select(&self, group_tag: &str) -> Result<Option<OutboundNodeId>, CoreError> {
+    ///
+    /// A balancer with `members` chooses as [`groups`] has it, for a flow to
+    /// `site`, and always picks one.
+    pub(crate) fn select(
+        &self,
+        group_tag: &str,
+        site: FlowSite<'_>,
+    ) -> Result<Option<OutboundNodeId>, CoreError> {
         let (group_index, group) = self.group_for_tag(group_tag)?;
+        if self.has_members(group_index) {
+            return self.select_in_group(group_index, site).map(Some);
+        }
         self.balancer_use.record(group_index);
         let state = &self.groups[group_index];
         if let Some(member_index) = state.override_member.load(Ordering::Acquire).checked_sub(1) {
@@ -3355,6 +3398,12 @@ impl OutboundSelectionOverlay {
             }
             RoutingBalancerStrategy::LeastPing => self.select_least_ping(group),
             RoutingBalancerStrategy::LeastLoad(settings) => self.select_least_load(group, settings),
+            // Only a balancer with `members` has these.
+            RoutingBalancerStrategy::Select
+            | RoutingBalancerStrategy::Fastest { .. }
+            | RoutingBalancerStrategy::FirstAlive { .. }
+            | RoutingBalancerStrategy::BySite { .. }
+            | RoutingBalancerStrategy::InTurn { .. } => None,
         };
         match (selected, group.fallback_tag()) {
             (Some(node), _) => Ok(Some(node)),
@@ -3417,13 +3466,15 @@ impl OutboundSelectionOverlay {
         &self.balancer_use
     }
 
-    /// Tells the observatory that a flow could not open through leaf `node`.
-    /// Unless the observatory watches `node`, which it does only for an
-    /// outbound with a server of its own, this is one atomic load, and it
-    /// never changes health by itself: the observatory probes `node` again.
+    /// Tells the observatory, and the checks of the groups, that a flow could
+    /// not open through leaf `node`. Unless one of them watches `node`, which
+    /// it does only for an outbound with a server of its own, this is an
+    /// atomic load for each, and it never changes health by itself: `node` is
+    /// probed again.
     pub(crate) fn report_dial_failure(&self, node: OutboundNodeId) {
         if let Some(index) = self.leaf_index(node) {
             self.failure_reports.report(index);
+            self.group_state.report_failure(index);
         }
     }
 
@@ -4549,7 +4600,13 @@ impl OutboundRouter {
             target_port,
         );
         match routed_target {
-            Some(target) => self.node_for_target(target),
+            Some(target) => self.node_for_target(
+                target,
+                FlowSite {
+                    domain: target_domain,
+                    ip: target_ip,
+                },
+            ),
             None => self.select_default_configured_node(),
         }
     }
@@ -4619,7 +4676,7 @@ impl OutboundRouter {
             Some(target_network(target)),
             Some(target.port),
         ) {
-            return self.node_for_target(routed_target);
+            return self.node_for_target(routed_target, flow_site(target, target));
         }
 
         if policy.routing.domain_strategy == RoutingDomainStrategy::IpIfNonMatch {
@@ -4632,7 +4689,7 @@ impl OutboundRouter {
                     Some(target_network(target)),
                     Some(target.port),
                 ) {
-                    return self.node_for_target(routed_target);
+                    return self.node_for_target(routed_target, flow_site(target, target));
                 }
             }
         }
@@ -4696,7 +4753,7 @@ impl OutboundRouter {
         )
         .await?
         {
-            Some(target) => self.node_for_target(target)?,
+            Some(routed) => self.node_for_target(routed, flow_site(target, dial_target))?,
             None => self.select_default_configured_node()?,
         };
         // A loopback's connection is the same Xray-core outbound session, so
@@ -4734,14 +4791,26 @@ impl OutboundRouter {
             .ok_or(CoreError::NoSupportedOutbound)
     }
 
-    fn node_for_target(&self, target: &RoutingRuleTarget) -> Result<OutboundNodeId, CoreError> {
+    fn node_for_target(
+        &self,
+        target: &RoutingRuleTarget,
+        site: FlowSite<'_>,
+    ) -> Result<OutboundNodeId, CoreError> {
         match target {
             RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag),
-            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag)? {
+            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag, site)? {
                 Some(node) => Ok(node),
                 None => self.select_default_configured_node(),
             },
         }
+    }
+}
+
+/// The site of a flow routed by `target` that goes to `dial_target`.
+fn flow_site<'a>(target: &'a Target, dial_target: &'a Target) -> FlowSite<'a> {
+    FlowSite {
+        domain: target_domain(target).or(target_domain(dial_target)),
+        ip: target_ip(dial_target).or(target_ip(target)),
     }
 }
 
@@ -9135,6 +9204,8 @@ mod tests {
         config.routing.balancers = vec![RoutingBalancer {
             tag: "automatic".to_owned(),
             selectors: vec!["proxy-".to_owned()],
+            members: Vec::new(),
+            first: None,
             strategy,
             fallback_tag: Some("direct".to_owned()),
         }];
@@ -10246,6 +10317,8 @@ mod tests {
         config.routing.balancers = vec![RoutingBalancer {
             tag: "dns-group".to_owned(),
             selectors: vec!["dns-".to_owned()],
+            members: Vec::new(),
+            first: None,
             strategy: RoutingBalancerStrategy::Random,
             fallback_tag: None,
         }];

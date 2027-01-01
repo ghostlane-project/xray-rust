@@ -33,6 +33,7 @@ mod dns_outbound;
 mod dns_outbound_runtime;
 mod dns_servers;
 mod fake_dns;
+mod group_checks;
 mod health;
 mod http;
 mod http_forward;
@@ -1973,6 +1974,24 @@ impl Core {
                     .tasks
                     .push(task);
             }
+        }
+
+        if !outbound_router.selection().group_checks().is_empty() {
+            let runtime = Arc::new(group_checks::GroupChecksRuntime {
+                outbound_router: Arc::clone(&outbound_router),
+                destination_resolver: Arc::clone(&runtime_dns_resolvers.destination),
+                bootstrap_resolver: Arc::clone(&runtime_dns_resolvers.bootstrap),
+                transport_dialer: Arc::clone(&self.transport_dialer),
+            });
+            let task = tokio::spawn(group_checks::run_group_checks(
+                runtime,
+                self.shutdown.subscribe(),
+            ));
+            self.runtime
+                .as_mut()
+                .expect("running core retains runtime state")
+                .tasks
+                .push(task);
         }
 
         Ok(())
