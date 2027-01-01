@@ -19,6 +19,7 @@ use tokio::time::{sleep_until, timeout, Instant, Sleep};
 
 use crate::device::{Device, Offload};
 use crate::packet::{self, checksum, sum, u16_at, Packet, TCP, UDP};
+use crate::stack::Used;
 use crate::{Arrivals, Options, Stream, Tunnel};
 
 const CLIENT: &str = "10.0.0.2";
@@ -538,6 +539,85 @@ async fn a_reader_that_waits_holds_the_writer_and_goes_on() {
         );
         drop(writer.await.unwrap());
     }
+}
+
+/// An upload has a few buffers, which go around for as long as it lasts.
+#[tokio::test(start_paused = true)]
+async fn buffers_are_given_up_once_no_packet_is_kept() {
+    const ROOM: usize = 1000;
+    let mut used = Used::new(ROOM);
+    let mut buffer = BytesMut::with_capacity(ROOM);
+    let mut waiting = VecDeque::new();
+    for byte in 0..100 {
+        buffer.extend_from_slice(&[byte; ROOM]);
+        waiting.push_back(buffer.split().freeze());
+        buffer = used.instead_of(buffer);
+        assert!(buffer.is_empty() && buffer.capacity() >= ROOM);
+        if waiting.len() > 3 {
+            assert!(waiting.pop_front().unwrap() == [byte - 3; ROOM][..]);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        poll_fn(|cx| {
+            used.rest(cx);
+            Poll::Ready(())
+        })
+        .await;
+        assert!((1..=4).contains(&used.len()), "{} buffers", used.len());
+    }
+    let given_up = poll_fn(|cx| {
+        used.rest(cx);
+        if used.len() == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    let soon = timeout(Duration::from_millis(250), given_up).await;
+    assert!(soon.is_ok(), "the buffers of an upload that is over stay");
+}
+
+/// What a large window would have more of would only wait here.
+#[tokio::test(start_paused = true)]
+async fn who_reads_slowly_is_not_sent_much_ahead() {
+    const LARGE: usize = 2 << 20;
+    let kind = Kind {
+        window: LARGE as u32,
+        ..WHOLE
+    };
+    let mut pair = Pair::new(kind);
+    let (mut client, server) = pair.open().await;
+    let writer = tokio::spawn(async move {
+        // Until nobody is there any more.
+        while client.write_all(&[1; 64 * 1024]).await.is_ok() {}
+    });
+    let mut pieces = VecDeque::new();
+    for slowly in [true, false, true] {
+        let (mut came, mut held) = (0, 0);
+        while came < 16 << 20 {
+            if slowly {
+                // It takes a whole packet, and so about 30 MB a second.
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // What was sent ahead before is still to be read at first.
+            if came > 8 << 20 {
+                held = held.max(pair.server.0.held());
+            }
+            came += poll_fn(|cx| server.poll_take(cx, 32 * 1024, &mut pieces))
+                .await
+                .unwrap();
+            pieces.clear();
+        }
+        if slowly {
+            assert!(held <= LARGE / 4, "{held} bytes waited to be read");
+        } else {
+            // As much as there may be for one that read fast.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held = pair.server.0.held();
+            assert!(held > LARGE / 10 * 9, "only {held} bytes were sent ahead");
+        }
+    }
+    drop(server);
+    writer.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1081,6 +1161,36 @@ async fn the_end_follows_what_the_interface_had_no_room_for() {
         .expect("the end came")
         .unwrap();
     assert_eq!(came, [5; 5000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_has_arrived_is_told_and_stays() {
+    for kind in KINDS {
+        let mut pair = Pair::new(kind);
+        let (mut client, server) = pair.open().await;
+        let arrived = || poll_fn(|cx| server.poll_arrived(cx));
+        let none = timeout(Duration::from_secs(1), arrived()).await;
+        assert!(none.is_err(), "nothing was sent");
+        client.write_all(&[1; 300]).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(arrived().await.unwrap(), 300);
+        }
+        let mut pieces = VecDeque::new();
+        client.shutdown().await.unwrap();
+        for left in [300, 0] {
+            let taken = poll_fn(|cx| server.poll_take(cx, 1000, &mut pieces)).await;
+            assert_eq!(taken.unwrap(), left);
+        }
+        // The end, which stays too.
+        for _ in 0..2 {
+            assert_eq!(arrived().await.unwrap(), 0);
+        }
+
+        let (client, server) = pair.open().await;
+        client.refuse();
+        let gone = poll_fn(|cx| server.poll_arrived(cx)).await;
+        assert!(gone.is_err(), "the connection was reset");
+    }
 }
 
 #[tokio::test(start_paused = true)]

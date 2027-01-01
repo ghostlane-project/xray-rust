@@ -78,9 +78,9 @@ impl Options {
             mtu,
             packet: mtu,
             connections: 16 * 1024,
-            // One upload is a twentieth slower with half as much, and eight
-            // at once are no faster with less.
-            window: 1024 * 1024,
+            // So that a program sends on while a large part of a fast upload
+            // is being taken.
+            window: 2 * 1024 * 1024,
             flight: 512 * 1024,
             unread: 16 << 20,
             datagrams: 16 << 20,

@@ -41,9 +41,13 @@ const HELD: usize = 1024;
 const SMALLEST_MSS: usize = 48;
 /// How many segments are sent before any of them is acknowledged.
 const START: u32 = 10;
-/// The window a connection has at first. It has twice as much every time a
-/// whole one was read: what nobody reads is not worth the memory.
+/// The window a connection has at first, and the least. It has twice as much
+/// every time a whole one was read, as long as its reader had to wait for more
+/// or reads that much within [`WINDOW_LASTS`]. It has half when a slower
+/// reader took more than twice that time and always found something: what
+/// nobody reads is not worth the memory.
 pub(crate) const FIRST_WINDOW: u32 = 64 * 1024;
+const WINDOW_LASTS: Duration = Duration::from_millis(10);
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
 /// How large a payload is at least to stay in the buffer it was read into,
@@ -189,7 +193,7 @@ pub(crate) struct Connection {
     stack: Arc<Stack>,
     header: IpHeader,
     /// The most it takes before its reader has taken it.
-    window: u32,
+    pub(crate) window: u32,
     /// The most it has on its way to the other side.
     most: u32,
     /// Which of the tunnel's segments was the last of this connection.
@@ -220,10 +224,12 @@ struct State {
     sack: bool,
 
     received: Received,
-    /// What it takes now before its reader has taken it, and how much was read
-    /// since it takes so much.
+    /// What it takes now before its reader has taken it, how much of that was
+    /// read since when, and whether there was nothing to read for a while.
     window: u32,
     read: usize,
+    read_since: Instant,
+    waited: bool,
     rcv_nxt: u32,
     /// The last acknowledgment sent, and the end of what they were told they
     /// may send.
@@ -431,6 +437,8 @@ impl State {
             received: Received::default(),
             window: window.min(FIRST_WINDOW),
             read: 0,
+            read_since: Instant::now(),
+            waited: false,
             rcv_nxt: 0,
             rcv_acked: 0,
             rcv_edge: 0,
@@ -1212,6 +1220,23 @@ impl Connection {
         })
     }
 
+    pub(crate) fn poll_arrived(&self, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        Self::arrived(&mut self.lock(), cx)
+    }
+
+    /// How much there is to take. Nothing is the end.
+    fn arrived(state: &mut State, cx: &Context<'_>) -> Poll<io::Result<usize>> {
+        if state.received.len > 0 || state.rcv_fin {
+            return Poll::Ready(Ok(state.received.len));
+        }
+        if let Some(gone) = state.gone {
+            return Poll::Ready(Err(gone.into()));
+        }
+        state.waited = true;
+        keep(&mut state.reader, cx);
+        Poll::Pending
+    }
+
     /// Has `take` take of what has come. Answers how much it took: nothing is
     /// the end.
     fn poll_received(
@@ -1220,34 +1245,33 @@ impl Connection {
         take: impl FnOnce(&mut Received),
     ) -> Poll<io::Result<usize>> {
         let mut state = self.lock();
-        let had = state.received.len;
-        if had > 0 {
-            take(&mut state.received);
-            let taken = had - state.received.len;
-            self.count(&mut state);
-            state.read += taken;
-            if state.read >= state.window as usize {
-                state.window = self.window.min(state.window * 2);
-                state.read = 0;
-            }
-            // They may also have stopped at the window they were told.
-            if state.gone.is_none()
-                && (state.rcv_acked != state.rcv_nxt
-                    || state.told() < self.stack.share(state.window) / 2)
-            {
-                self.send_ack(&mut state);
-                drop(self.push(state));
-            }
-            return Poll::Ready(Ok(taken));
-        }
-        if state.rcv_fin {
+        let had = ready!(Self::arrived(&mut state, cx))?;
+        if had == 0 {
             return Poll::Ready(Ok(0));
         }
-        if let Some(gone) = state.gone {
-            return Poll::Ready(Err(gone.into()));
+        take(&mut state.received);
+        let taken = had - state.received.len;
+        self.count(&mut state);
+        state.read += taken;
+        if state.read >= state.window as usize {
+            let now = Instant::now();
+            let took = now - std::mem::replace(&mut state.read_since, now);
+            state.read = 0;
+            if std::mem::take(&mut state.waited) || took <= WINDOW_LASTS {
+                state.window = self.window.min(state.window * 2);
+            } else if took > WINDOW_LASTS * 2 {
+                state.window = (state.window / 2).max(self.window.min(FIRST_WINDOW));
+            }
         }
-        keep(&mut state.reader, cx);
-        Poll::Pending
+        // They may also have stopped at the window they were told.
+        if state.gone.is_none()
+            && (state.rcv_acked != state.rcv_nxt
+                || state.told() < self.stack.share(state.window) / 2)
+        {
+            self.send_ack(&mut state);
+            drop(self.push(state));
+        }
+        Poll::Ready(Ok(taken))
     }
 
     pub(crate) fn poll_write(
