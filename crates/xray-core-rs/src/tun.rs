@@ -43,6 +43,7 @@ use xray_tun::{
 
 use crate::connection::{
     wait_for_connection_close, CloseSignal, ConnectionLease, ConnectionRegistry, ConnectionTraffic,
+    Origin,
 };
 use crate::dns_outbound_runtime::{FakeIpTargetProvenance, RestoredClientTarget};
 use crate::fake_dns::FakeIpMapper;
@@ -50,8 +51,8 @@ use crate::outbound::{
     absorb_udp_datagrams_until, final_rules, open_tcp_stream_with_resolvers_and_dialer,
     open_vless_udp_stream_with_resolver_dialer_and_options, proxy_protocol, DnsOutbound,
     DomainStrategyResolver, FreedomOutbound, InboundSource, OutboundNodeId, OutboundNodeKind,
-    RoutingPolicyState, TcpOutbound, TcpSessionOutbound, UdpOutbound, UdpSessionOutbound,
-    VlessTcpOutbound, VlessUdpFraming, VlessUdpOpenOptions,
+    RoutePath, RoutedNode, RoutingPolicyState, TcpOutbound, TcpSessionOutbound, UdpOutbound,
+    UdpSessionOutbound, VlessTcpOutbound, VlessUdpFraming, VlessUdpOpenOptions,
 };
 use crate::policy::{await_with_optional_timeout, tcp_outbound_policy};
 use crate::policy::{effective_policy_for_level, EffectivePolicy};
@@ -1289,6 +1290,7 @@ pub(crate) async fn serve_tun_endpoint(
     inbound_policy: EffectivePolicy,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
+    rule_resolver: Arc<dyn DnsResolver>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
@@ -1344,6 +1346,7 @@ pub(crate) async fn serve_tun_endpoint(
         inbound_policy,
         config,
         outbound_router,
+        rule_resolver,
         dns_resolver,
         dns_bootstrap_resolver,
         dns_outbound_runtime,
@@ -1881,6 +1884,7 @@ struct TunRuntimeContext {
     inbound_policy: EffectivePolicy,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
+    rule_resolver: Arc<dyn DnsResolver>,
     dns_resolver: Arc<dyn DnsResolver>,
     dns_bootstrap_resolver: Option<Arc<dyn DnsResolver>>,
     dns_outbound_runtime: Arc<crate::dns_outbound_runtime::DnsOutboundRuntime>,
@@ -4187,19 +4191,20 @@ async fn open_tcp_flow(
         attributes: attributes.as_ref(),
         ..context.app_route(client)
     };
-    let node = tokio::select! {
+    let routed = tokio::select! {
         biased;
         () = wait_for_tun_shutdown(&mut shutdown) => return None,
         result = context.outbound_router.select_session_node_with_resolver(
             &route, route_target.as_ref().unwrap_or(client_target), client_target,
-            context.dns_resolver.as_ref(),
+            context.rule_resolver.as_ref(),
         ) => result,
     };
-    let Ok(node) = node else {
+    let Ok(routed) = routed else {
         record_tcp_target_rejection(&context, client_target, "TUN TCP outbound selection failed");
         close_guard.abort().await;
         return None;
     };
+    let node = routed.node;
     let action = if context.outbound_router.graph().node(node)?.kind() == OutboundNodeKind::Dns {
         match context.outbound_router.factory().cached_dns_outbound(node) {
             Ok(outbound) => DnsTcpAction::Outbound(outbound),
@@ -4299,7 +4304,7 @@ async fn open_tcp_flow(
         None,
         initial_upload,
         client.map(InboundSource::tcp),
-        Some(node),
+        Some(routed),
     )
     .await
     .map(OpenTcpFlow::Bridge)
@@ -4590,7 +4595,7 @@ fn bridge_tcp_flow_inner(
     operation_timeout_override: Option<Duration>,
     initial_upload: VecDeque<StackToRemoteData>,
     source: Option<InboundSource>,
-    selected: Option<OutboundNodeId>,
+    selected: Option<RoutedNode>,
 ) -> impl std::future::Future<Output = ()> + Send {
     // Boxed here: as arguments of the returned future these would stay in
     // it, moved out of and empty, for as long as the flow lives.
@@ -4644,7 +4649,7 @@ async fn open_tcp_bridge(
     operation_timeout_override: Option<Duration>,
     mut initial_upload: VecDeque<StackToRemoteData>,
     source: Option<InboundSource>,
-    mut selected: Option<OutboundNodeId>,
+    mut selected: Option<RoutedNode>,
 ) -> Option<OpenTcpBridge> {
     let collect_tcp_timings = context.tun_runtime_options.collect_tcp_timings;
     let tcp_timing_start = collect_tcp_timings.then(StdInstant::now);
@@ -4682,11 +4687,18 @@ async fn open_tcp_bridge(
             last_failure = Some(("DNS TCP proxy deadline elapsed".to_owned(), None));
             break;
         }
-        let outbound_result = if let Some(node) = selected.take() {
+        let outbound_result = if let Some(routed) = selected.take() {
             context
                 .outbound_router
-                .tcp_session_outbound_for_node(node, true)
-                .map(|selected| (selected.outbound, selected.tag, Some(node)))
+                .tcp_session_outbound_for_node(routed, true)
+                .map(|selected| {
+                    (
+                        selected.outbound,
+                        selected.tag,
+                        Some(selected.node),
+                        selected.path,
+                    )
+                })
                 .map_err(|error| error.to_string())
         } else if dns_upstream
             .as_ref()
@@ -4696,6 +4708,7 @@ async fn open_tcp_bridge(
                 TcpSessionOutbound::Transport(TcpOutbound::Freedom(FreedomOutbound::default())),
                 None,
                 None,
+                RoutePath::default(),
             ))
         } else {
             debug_assert!(is_dns_proxy);
@@ -4711,13 +4724,23 @@ async fn open_tcp_bridge(
                         TcpSessionOutbound::Transport(selection.outbound),
                         selection.tag,
                         Some(selection.node),
+                        selection.path,
                     )
                 })
                 .map_err(|error| error.to_string())
         };
-        let (outbound, outbound_tag, outbound_node) = match outbound_result {
-            Ok((TcpSessionOutbound::Transport(outbound), tag, node)) => (outbound, tag, node),
-            Ok((TcpSessionOutbound::Blackhole(blackhole), outbound_tag, _)) => {
+        let origin = |path| {
+            Origin::new(
+                path,
+                route_target.as_ref().unwrap_or(&client_target),
+                &client_target,
+            )
+        };
+        let (outbound, outbound_tag, outbound_node, path) = match outbound_result {
+            Ok((TcpSessionOutbound::Transport(outbound), tag, node, path)) => {
+                (outbound, tag, node, path)
+            }
+            Ok((TcpSessionOutbound::Blackhole(blackhole), outbound_tag, _, path)) => {
                 drop(pending_open);
                 blackhole::finish_blackholed_tcp_flow(
                     blackhole::BlackholedTcpFlow {
@@ -4725,6 +4748,7 @@ async fn open_tcp_bridge(
                         generation,
                         blackhole,
                         outbound_tag,
+                        origin: origin(path),
                         client_target: &client_target,
                         routing_inbound_tag,
                         client_already_opened,
@@ -4738,7 +4762,7 @@ async fn open_tcp_bridge(
                 return None;
             }
             // A DNS handler is not a byte-stream transport for this flow.
-            Ok((TcpSessionOutbound::Dns(_), _, _)) => {
+            Ok((TcpSessionOutbound::Dns(_), ..)) => {
                 last_failure = Some((crate::CoreError::NoSupportedOutbound.to_string(), None));
                 continue;
             }
@@ -4747,10 +4771,11 @@ async fn open_tcp_bridge(
                 continue;
             }
         };
-        let connection = context.connection_registry.register(
+        let connection = context.connection_registry.register_from(
             context.inbound_tag.clone(),
             outbound_tag.clone(),
             client_target.clone(),
+            origin(path),
         );
         let connection_close = connection.close_signal().clone();
         let (policy_timeout, _) =
@@ -6009,10 +6034,10 @@ async fn bridge_udp_flow(
     else {
         return;
     };
-    let (node, target, sniffed_target, from_stack) = match route {
+    let (routed, target, sniffed_target, from_stack) = match route {
         dns_routes::Route::Selected(choice) => {
-            let (node, target, sniffed) = choice.into_targets(key);
-            (node, target, sniffed, from_stack)
+            let (routed, target, sniffed) = choice.into_targets(key);
+            (routed, target, sniffed, from_stack)
         }
         dns_routes::Route::Ordinary(policy) => {
             let Some(restored) = context
@@ -6030,7 +6055,7 @@ async fn bridge_udp_flow(
                 policy.sniffed_routing.protocol,
             )
             .await;
-            let Ok(node) = dns_routes::select_node(&context, &policy, key, &sniffed).await else {
+            let Ok(routed) = dns_routes::select_node(&context, &policy, key, &sniffed).await else {
                 crate::debug_log::log_access_rejected(
                     &context.runtime_logger,
                     "tun",
@@ -6040,7 +6065,7 @@ async fn bridge_udp_flow(
                 context.tun.record_udp_open_error();
                 return;
             };
-            (node, restored.target, sniffed, from_stack)
+            (routed, restored.target, sniffed, from_stack)
         }
         dns_routes::Route::Existing | dns_routes::Route::Failed => {
             unreachable!("only a new relay is admitted")
@@ -6051,7 +6076,7 @@ async fn bridge_udp_flow(
     let dial_target = sniffed_target.dial_target;
     let selected = match context
         .outbound_router
-        .udp_session_outbound_for_node(node, true)
+        .udp_session_outbound_for_node(routed, true)
     {
         Ok(selected) => selected,
         Err(error) => {
@@ -6105,10 +6130,11 @@ async fn bridge_udp_flow(
         );
     }
 
-    let connection = context.connection_registry.register(
+    let connection = context.connection_registry.register_from(
         context.inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target),
     );
     let connection_close = connection.close_signal().clone();
     let outbound = match selected.outbound {

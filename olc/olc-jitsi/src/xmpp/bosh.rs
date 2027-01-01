@@ -12,7 +12,8 @@
 //! million and go up by one. Two requests are open at most: the poll, and
 //! one other, which is answered before the next goes.
 //!
-//! Each request is a connection of its own ([`olc_net::fetch`], plan W3).
+//! The requests go over the join's connections ([`olc_net::session`]): the
+//! held poll and the request beside it are on one each over HTTP/1.1.
 //!
 //! Where this differs from the library, and why:
 //!
@@ -56,8 +57,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use olc_net::fetch::fetch;
 use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
 use olc_net::stream::{parse_url, Target};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
@@ -197,10 +198,10 @@ pub trait Post: Send + Sync + 'static {
     fn post(&self, body: String, timeout: Duration) -> BoxFut<'_, Result<String, String>>;
 }
 
-/// The POST over HTTP: a connection for each request, the answer read up to
-/// [`REPLY_LIMIT`].
+/// The POST over HTTP, the answer read up to [`REPLY_LIMIT`].
 pub struct Http {
     target: Target,
+    http: Session,
 }
 
 impl Http {
@@ -208,9 +209,9 @@ impl Http {
     ///
     /// # Errors
     /// The URL is not one this client can dial.
-    pub fn new(url: &str) -> Result<Self, String> {
+    pub fn new(url: &str, http: Session) -> Result<Self, String> {
         parse_url(url)
-            .map(|target| Self { target })
+            .map(|target| Self { target, http })
             .map_err(|e| e.to_string())
     }
 }
@@ -231,7 +232,11 @@ impl Post for Http {
                 max_body: REPLY_LIMIT,
                 timeout,
             };
-            let resp = fetch(&self.target, &req).await.map_err(|e| e.to_string())?;
+            let resp = self
+                .http
+                .fetch(&self.target, &req, Options::new("jitsi bosh"))
+                .await
+                .map_err(|e| e.to_string())?;
             if resp.status != 200 {
                 let said = String::from_utf8_lossy(&resp.body);
                 return Err(format!("bosh: HTTP {}: {}", resp.status, quote(&said)));

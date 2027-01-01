@@ -756,6 +756,8 @@ jobs:
 
   apple:
     if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')
+    # Xcode 27 builds for macOS 12 and later, the Swift package for 11 as well.
+    # What the app's own Xcode makes of the library, the app's checks tell.
     runs-on: macos-15
     timeout-minutes: 90
     env:

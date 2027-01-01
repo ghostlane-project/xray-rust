@@ -41,6 +41,7 @@ members = [
     "crates/ghostlane-tunnel",
     "crates/ghostlane-core",
     "crates/ghostlane-engine",
+    "crates/ghostlane-sets",
 ]
 resolver = "2"
 # `.claude` holds agent worktrees, each a checkout with its own workspace.

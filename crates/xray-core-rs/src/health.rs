@@ -135,7 +135,7 @@ impl FailureReports {
         }
     }
 
-    fn watch(&self, index: usize, watched: bool) {
+    pub(crate) fn watch(&self, index: usize, watched: bool) {
         if let Some(slot) = self.slots.get(index) {
             slot.pending.store(false, Ordering::Release);
             slot.watched.store(watched, Ordering::Release);
@@ -154,7 +154,14 @@ impl FailureReports {
         }
     }
 
-    fn notified(&self) -> Notified<'_> {
+    /// Whether leaf `index` was reported since this was last asked.
+    pub(crate) fn take(&self, index: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.pending.swap(false, Ordering::AcqRel))
+    }
+
+    pub(crate) fn notified(&self) -> Notified<'_> {
         self.wake.notified()
     }
 }
@@ -310,7 +317,7 @@ fn is_server_io_failure(kind: io::ErrorKind) -> bool {
 /// its own, whose failure to answer says something about that outbound.
 /// Freedom dials the flow's target itself, blackhole and DNS outbounds open
 /// no connection, and loopback hands the flow back to routing.
-fn reaches_its_own_server(kind: OutboundNodeKind) -> bool {
+pub(crate) fn reaches_its_own_server(kind: OutboundNodeKind) -> bool {
     !matches!(
         kind,
         OutboundNodeKind::Freedom
@@ -708,7 +715,7 @@ async fn burst_request(
     .await
 }
 
-async fn sleep_until_due(due: Option<tokio::time::Instant>) {
+pub(crate) async fn sleep_until_due(due: Option<tokio::time::Instant>) {
     match due {
         Some(due) => tokio::time::sleep_until(due).await,
         None => std::future::pending().await,
@@ -716,7 +723,7 @@ async fn sleep_until_due(due: Option<tokio::time::Instant>) {
 }
 
 /// Resolves on the next network change, and never once nothing can announce one.
-async fn network_changed(changes: &mut watch::Receiver<u64>) {
+pub(crate) async fn network_changed(changes: &mut watch::Receiver<u64>) {
     if changes.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -1377,7 +1384,7 @@ fn record_result(
     }
 }
 
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     if *shutdown.borrow() {
         return;
     }
@@ -1392,7 +1399,7 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
 mod call_site_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::cell::Cell;
@@ -1530,13 +1537,13 @@ mod tests {
         );
     }
 
-    pub(super) fn parse(profile: &Value) -> CoreConfig {
+    pub(crate) fn parse(profile: &Value) -> CoreConfig {
         xray_config::parse_xray_json(&profile.to_string())
             .expect("synthetic profile parses")
             .config
     }
 
-    pub(super) fn socks(tag: &str, address: &str, port: u16) -> Value {
+    pub(crate) fn socks(tag: &str, address: &str, port: u16) -> Value {
         json!({"tag": tag, "protocol": "socks",
             "settings": {"address": address, "port": port}})
     }
@@ -1621,7 +1628,10 @@ mod tests {
 
         /// A flow routed to the `auto` balancer.
         fn use_balancer(&self) {
-            self.router.selection().select("auto").unwrap();
+            self.router
+                .selection()
+                .select("auto", Default::default(), &mut Default::default())
+                .unwrap();
         }
 
         /// Ends a probe of `node` as the observatory does, recording its
@@ -2263,7 +2273,7 @@ mod tests {
     /// counting them, and answers the request that follows with `204` after
     /// `delay`, as the observatory's probe expects. Aborting the returned
     /// task closes its port.
-    pub(super) async fn socks_server(
+    pub(crate) async fn socks_server(
         delay: Duration,
     ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2343,7 +2353,7 @@ mod tests {
 
     /// A SOCKS5 CONNECT through `proxy` to a documentation address; returns
     /// the reply code.
-    pub(super) async fn socks_connect(proxy: std::net::SocketAddr) -> u8 {
+    pub(crate) async fn socks_connect(proxy: std::net::SocketAddr) -> u8 {
         let mut client = TcpStream::connect(proxy)
             .await
             .expect("reach SOCKS inbound");
@@ -2671,7 +2681,10 @@ mod tests {
 
         /// A flow routed to the `auto` balancer.
         fn use_balancer(&self) {
-            self.router.selection().select("auto").unwrap();
+            self.router
+                .selection()
+                .select("auto", Default::default(), &mut Default::default())
+                .unwrap();
         }
 
         async fn stop(self) {

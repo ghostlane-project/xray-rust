@@ -28,6 +28,8 @@ zeroize.workspace = true
 boring = ["olc-rtc/boring"]
 
 [dev-dependencies]
+# A server that keeps connections, delays and counts, in front of the fakes.
+olc-net = { path = "../olc-net", features = ["test-front"] }
 base64.workspace = true
 olc-interop = { path = "../interop/oracle-client" }
 olc-wire = { path = "../olc-wire" }

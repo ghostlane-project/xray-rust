@@ -14,7 +14,16 @@
 //! is bounded and has its token-like values removed, and a decode error
 //! names the kind of the fault, never the reply.
 //!
-//! Memory: one request at a time on a connection of its own. A reply is
+//! | request     | needs of the one before   |
+//! |-------------|---------------------------|
+//! | lookup      | nothing                   |
+//! | register    | the lookup's event id     |
+//! | connect/wss | the guest's token (signal)|
+//!
+//! All go to one host, over one connection ([`olc_net::session`]), which
+//! the credentials carry on to the signalling's call.
+//!
+//! Memory: one request at a time on that connection. A reply is
 //! read up to [`BODY_LIMIT`] and dropped (zeroed) once decoded; what is
 //! kept is the four strings of [`Credentials`], at most
 //! [`CREDENTIALS_HELD`] bytes in all.
@@ -22,8 +31,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use olc_net::fetch;
 use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
 use olc_net::stream;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -75,6 +84,8 @@ pub struct Credentials {
     pub slug: Zeroizing<String>,
     /// The API base the guest was made at.
     pub api: String,
+    /// The connections of this sign-in, for the signalling's call.
+    pub(crate) http: Session,
 }
 
 impl fmt::Debug for Credentials {
@@ -426,6 +437,7 @@ fn redact_fields(text: &str) -> String {
 /// is 200 or 201, [`AuthError::RoomGone`] for a 404 when `gone_on_404`,
 /// [`AuthError::Api`] for any other.
 async fn call(
+    http: &Session,
     api: &str,
     method: &'static str,
     path: &str,
@@ -451,7 +463,14 @@ async fn call(
         max_body: BODY_LIMIT,
         timeout: HTTP_TIMEOUT,
     };
-    let resp = fetch::fetch(&target, &req)
+    // The registration makes a guest: never sent twice.
+    let how = if method == "GET" {
+        Options::new("dion lookup")
+    } else {
+        Options::new("dion register").once()
+    };
+    let resp = http
+        .fetch(&target, &req, how)
         .await
         .map_err(|e| transport(e.to_string()))?;
     match resp.status {
@@ -478,14 +497,16 @@ async fn issue_slug(slug: &str, name: &str, api: Option<&str>) -> Result<Credent
         return Err(AuthError::RoomGone);
     }
     let api = api.unwrap_or(API_BASE);
-    let event: Event =
-        decode(&call(api, "GET", &format!("{LOOKUP_PATH}{slug}"), None, true).await?)?;
+    let http = Session::new();
+    let path = format!("{LOOKUP_PATH}{slug}");
+    let event: Event = decode(&call(&http, api, "GET", &path, None, true).await?)?;
     let event_id = event
         .id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| AuthError::Api("lookup: no event id: dion: api error".to_owned()))?;
     let name = if name.is_empty() { DEFAULT_NAME } else { name };
     let reply = call(
+        &http,
         api,
         "POST",
         REGISTER_PATH,
@@ -504,6 +525,7 @@ async fn issue_slug(slug: &str, name: &str, api: Option<&str>) -> Result<Credent
         event_id,
         slug: Zeroizing::new(slug.to_owned()),
         api: api.to_owned(),
+        http,
     })
 }
 
@@ -624,6 +646,33 @@ pub(crate) mod tests {
         ] {
             assert_eq!(parse_room(room), None, "{room:?}");
         }
+    }
+
+    /// One sign-in, the signalling's call included, against a service 50 ms
+    /// a round trip away: one connection.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = std::time::Duration::from_millis(50);
+        let trips = olc_net::testfront::fewest_trips(5, || async {
+            let api = Api::start().await;
+            let front = olc_net::testfront::Front::start(&api.stub.base, rtt).await;
+            let began = std::time::Instant::now();
+            let guest = bounded(issue(SLUG, "n", Some(&front.base))).await.unwrap();
+            // The fake has no signalling: the call is made and refused.
+            let _ = bounded(crate::signal::connect_wss(
+                &guest.http,
+                &guest.api,
+                &guest.token,
+                "s-0001",
+            ))
+            .await;
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("dion sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 3));
+            trips
+        })
+        .await;
+        assert!((4..=5).contains(&trips), "{trips}");
     }
 
     #[tokio::test]

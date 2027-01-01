@@ -20,7 +20,7 @@ use xray_proxy::inbound::{
 };
 use xray_transport::TransportDialer;
 
-use crate::connection::{wait_for_connection_close, ConnectionTraffic};
+use crate::connection::{wait_for_connection_close, ConnectionTraffic, Origin};
 use crate::dns::RuntimeDnsResolvers;
 use crate::outbound::{
     open_tcp_stream_with_resolvers_and_dialer, InboundSource, TcpSessionOutbound,
@@ -88,7 +88,7 @@ pub(crate) async fn forward_plain_request(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.rules.as_ref(),
         )
         .await;
     // Only access lines name the source.
@@ -107,10 +107,11 @@ pub(crate) async fn forward_plain_request(
             return false;
         }
     };
-    let connection = context.registry.register(
+    let connection = context.registry.register_from(
         context.inbound_tag.map(ToOwned::to_owned),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target),
     );
     let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();

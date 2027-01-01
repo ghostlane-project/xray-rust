@@ -141,7 +141,7 @@ mod tests {
             RoutingNetwork::Udp,
         );
         let session = Session::new(
-            Box::new(protocol_stream::ProtocolStream(stream)),
+            Box::new(protocol_stream::ProtocolStream::new(stream, false)),
             target.clone(),
             [7; 8],
         );

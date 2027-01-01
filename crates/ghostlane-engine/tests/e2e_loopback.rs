@@ -187,6 +187,38 @@ impl Engine {
         })
     }
 
+    /// Writes one line to the engine.
+    fn write(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("its stdin is held");
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// The answer to the command `id`: what it says, or why it was not done.
+    fn answer_to(&mut self, id: u64) -> Result<Value, String> {
+        self.until(SOON, |event| match event {
+            Event::Reply {
+                id: of,
+                ok,
+                error,
+                result,
+            } if *of == Some(id) => {
+                assert_eq!(*ok, error.is_none());
+                Some(match error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(result.clone().unwrap_or(Value::Null)),
+                })
+            }
+            _ => None,
+        })
+    }
+
+    fn ask(&mut self, id: u64, command: &str) -> Result<Value, String> {
+        self.write(&format!("{{\"id\":{id},\"command\":{command}}}"));
+        self.answer_to(id)
+    }
+
     /// Every line from here to the end of the engine's stdout.
     fn rest(&mut self) -> Vec<Event> {
         let mut rest = Vec::new();
@@ -508,6 +540,145 @@ fn closing_stdin_ends_it_within_two_seconds() {
     assert!(left.is_empty(), "nothing more comes through an ended flow");
 }
 
+/// A page of an application shows the groups, has them asked, sees the
+/// connections, and moves them by a choice: all over stdin, while it runs.
+#[test]
+fn a_parent_sees_the_groups_and_chooses_over_stdin() {
+    let scratch = Scratch::new("commands");
+    let origin = origin();
+    let line = LineServer::start();
+    let mut session = core_line(line.address, &Value::Null);
+    let core = session["core"].as_object_mut().unwrap();
+    core["outbounds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"tag": "direct", "protocol": "freedom"}));
+    core.insert(
+        "routing".to_owned(),
+        json!({
+            "balancers": [{
+                "tag": "sites",
+                "members": ["direct", "proxy"],
+                "strategy": {"type": "select", "settings": {"url": format!("http://{origin}/")}},
+            }],
+            "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "sites"}],
+        }),
+    );
+    let mut engine = Engine::spawn(&["run", "--session", &scratch.session(&session, 0o600)]);
+    let proxy = engine.ready();
+
+    let groups = engine.ask(1, "\"groups\"").unwrap();
+    assert_eq!(
+        groups["groups"],
+        json!([{
+            "tag": "sites",
+            "candidates": ["direct", "proxy"],
+            "overrideTag": null,
+            "strategy": "select",
+            "current": "direct",
+            "outbound": "direct",
+            "members": [
+                {"tag": "direct", "outbound": "direct", "delayMs": null, "silent": false},
+                {"tag": "proxy", "outbound": "proxy", "delayMs": null, "silent": false},
+            ],
+        }])
+    );
+    assert_eq!(
+        engine.ask(2, r#""test","group":"sites""#),
+        Ok(Value::Null),
+        "both were asked"
+    );
+    let asked = engine.ask(3, "\"groups\"").unwrap();
+    for member in asked["groups"][0]["members"].as_array().unwrap() {
+        assert!(member["delayMs"].is_u64(), "{asked}");
+    }
+
+    // A connection that is open when the choice is made ends with it.
+    let mut idle = socks_connect(proxy, origin);
+    let shown = engine.ask(4, "\"connections\"").unwrap();
+    let connection = &shown["connections"][0];
+    assert_eq!(connection["outboundTag"], "direct", "{shown}");
+    assert_eq!(connection["groups"], json!(["sites"]), "{shown}");
+    assert_eq!(connection["rule"], 0, "{shown}");
+    let carried = line.carried.load(Ordering::SeqCst);
+    assert_eq!(
+        engine.ask(5, r#""select","group":"sites","member":"proxy""#),
+        Ok(json!({"closed": 1}))
+    );
+    let mut left = Vec::new();
+    let _ = idle.read_to_end(&mut left);
+    assert!(left.is_empty(), "the connection was closed");
+    assert_eq!(fetch(proxy, origin), body());
+    assert_eq!(
+        line.carried.load(Ordering::SeqCst),
+        carried + 1,
+        "the next one goes by the line"
+    );
+
+    // What cannot be done is said, and the session goes on.
+    for (command, says) in [
+        (r#""select","group":"sites","member":"nobody""#, "nobody"),
+        (r#""test","group":"nobody""#, "has this tag"),
+        (r#""closeGroup","group":"nobody""#, "nobody"),
+        (r#""stop""#, "not a command"),
+    ] {
+        let why = engine.ask(6, command).expect_err(command);
+        assert!(why.contains(says), "{command}: {why}");
+    }
+    engine.write("groups");
+    engine.until(SOON, |event| match event {
+        Event::Reply {
+            id: None,
+            ok: false,
+            ..
+        } => Some(()),
+        _ => None,
+    });
+    assert_eq!(engine.ask(7, "\"stopTests\""), Ok(Value::Null));
+    assert_eq!(fetch(proxy, origin), body());
+
+    drop(engine.stdin.take());
+    assert!(engine.exit(GONE_WITHIN).success());
+}
+
+/// A test of a group whose member never answers does not hold up the other
+/// answers, and is ended when it is no longer wanted.
+#[test]
+fn a_question_that_takes_long_holds_nobody_up() {
+    let scratch = Scratch::new("long-question");
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut session = core_line(silent.local_addr().unwrap(), &Value::Null);
+    session["core"]["routing"] = json!({
+        "balancers": [{
+            "tag": "sites",
+            "members": ["proxy"],
+            "strategy": {"type": "select", "settings": {"timeout": "60s"}},
+        }],
+        "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "sites"}],
+    });
+    let mut engine = Engine::spawn(&["run", "--session", &scratch.session(&session, 0o600)]);
+    engine.ready();
+
+    engine.write(r#"{"id":1,"command":"test","group":"sites"}"#);
+    engine.write(r#"{"id":2,"command":"test","group":"sites"}"#);
+    // The member is being asked when the next line comes.
+    let _held = silent.accept().unwrap();
+    assert!(engine.ask(3, "\"groups\"").is_ok());
+    engine.write(r#"{"id":4,"command":"stopTests"}"#);
+    let mut answered = Vec::new();
+    while answered.len() < 3 {
+        let (id, ok) = engine.until(SOON, |event| match event {
+            Event::Reply { id, ok, .. } => Some((id.unwrap(), *ok)),
+            _ => None,
+        });
+        answered.push((id, ok));
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, [(1, false), (2, false), (4, true)]);
+    drop(engine.stdin.take());
+    assert!(engine.exit(GONE_WITHIN).success());
+}
+
 #[cfg(unix)]
 #[test]
 fn sigterm_ends_it_as_well() {
@@ -703,6 +874,47 @@ fn a_session_that_is_not_there_ends_a_run_and_fails_an_answer() {
         ),
         "{lines:?}"
     );
+}
+
+#[test]
+fn rule_sets_are_converted_by_a_request_in_a_file() {
+    let folder = std::env::temp_dir().join(format!("ghostlane-convert-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+    std::fs::write(at("names.txt"), "+.example.com\n").unwrap();
+    let room = json!({"unpacked": 4096, "names": 10, "ranges": 10, "patterns": 1});
+    let request = json!({
+        "out": at("sets.dat"), "report": at("report.json"), "setRoom": room, "fileRoom": room,
+        "sets": [{"code": "a", "behavior": "domain", "format": "text", "file": at("names.txt")}],
+    });
+    std::fs::write(at("request.json"), request.to_string()).unwrap();
+    let (lines, code) = Engine::answer(&["convert-sets", "--session", &at("request.json")]);
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        lines,
+        [Event::ConvertSets {
+            ok: true,
+            error: None
+        }]
+    );
+    assert!(std::fs::metadata(at("sets.dat")).unwrap().len() > 0);
+    assert!(std::fs::read_to_string(at("report.json"))
+        .unwrap()
+        .contains(r#""names":1"#));
+
+    let (lines, code) = Engine::answer(&["convert-sets", "--session", &at("absent.json")]);
+    assert_eq!(code, Some(1));
+    assert!(
+        matches!(
+            lines.as_slice(),
+            [Event::ConvertSets {
+                ok: false,
+                error: Some(_)
+            }]
+        ),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// Without the `rooms` feature the build carries no room: a session with a

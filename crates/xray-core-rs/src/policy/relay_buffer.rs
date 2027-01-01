@@ -978,7 +978,7 @@ impl<'p> RelayBuffer<'p> {
         self.hold_for_unflushed();
     }
 
-    /// Whether the direction has moved [`super::TURN`] without a wait, and
+    /// Whether the direction has moved one of its `turns` without a wait, and
     /// its task has to let the others of its thread run. A new turn begins.
     ///
     /// One that waits for its reader now and then lets them run each time,
@@ -987,8 +987,8 @@ impl<'p> RelayBuffer<'p> {
     /// thread is dozens of tasks later. Meanwhile the streams of a QUIC
     /// connection, which another of those tasks fills, held up to a megabyte
     /// that nobody read.
-    pub(super) fn turn_is_over(&mut self) -> bool {
-        let over = self.moved as usize >= super::TURN;
+    pub(super) fn turn_is_over(&mut self, turns: super::Turns) -> bool {
+        let over = self.moved as usize >= turns.bytes();
         if over {
             self.moved = 0;
         }

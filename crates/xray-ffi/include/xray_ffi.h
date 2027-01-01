@@ -221,6 +221,39 @@ XrayStatus xray_core_set_tun_admission(
     XrayTunAdmissionRelease release, void *user_data, uint32_t timeout_ms,
     int32_t fail_open, XrayError **error);
 
+/* ABI 1.23, no capability bit: which program a flow comes from, for a routing
+ * rule's process. The flow is laid out as XrayTunFlow: ports host-endian,
+ * addresses network byte order, IPv4 in the first 4 bytes. destination_port 0
+ * with a zero address: the far end is not known (a SOCKS login does not say
+ * it). */
+typedef struct XrayProgramFlow {
+  uint8_t protocol; /* TCP=6, UDP=17 */
+  uint8_t address_family; /* 4 or 6 */
+  uint16_t source_port; /* the program's own end */
+  uint16_t destination_port;
+  uint16_t reserved;
+  uint8_t source_address[16];
+  uint8_t destination_address[16];
+} XrayProgramFlow;
+/* Write the owner's names, one a line, into names (on Android its packages,
+ * from ConnectivityManager.getConnectionOwnerUid) and return the bytes
+ * written; 0 when the owner is not known. A return past names_len is read as
+ * no answer. No terminating NUL is needed. */
+typedef size_t (*XrayProgramCallback)(const XrayProgramFlow *flow, char *names,
+    size_t names_len, void *user_data);
+typedef void (*XrayProgramRelease)(void *user_data);
+
+/* Register before config load. Where registered it is asked instead of the
+ * system, on any platform, and only when a routing rule names a process.
+ * Callbacks run concurrently on four process-wide workers of their own with a
+ * bounded queue; a flow waits at most 1 second, then matches no process.
+ * Ownership of user_data, release and the rules for both callbacks are those of
+ * xray_core_set_tun_admission. To clear, pass NULL for
+ * callback/release/user_data. */
+XrayStatus xray_core_set_program_callback(
+    XrayCoreHandle *handle, XrayProgramCallback callback,
+    XrayProgramRelease release, void *user_data, XrayError **error);
+
 /* ABI 1.21. Kind of a line handed to the log callback: Xray-core's log
  * severities, numbered as its Severity, and ACCESS for an access-log line. */
 typedef enum XrayLogLevel {
@@ -316,6 +349,25 @@ uint64_t xray_ffi_capabilities(void);
 XrayStatus xray_profile_import_json(
     const uint8_t *request_json, size_t request_len,
     char *buffer, size_t buffer_len, size_t *written, XrayError **error);
+
+/* ABI 1.23, no capability bit. Turns Clash rule sets into one geodata file,
+ * whose entries a routing rule names as ext:<file>:<code>. Needs no core and no
+ * network; blocks its thread for as long as it takes, and holds about three
+ * times what the largest set is in the file. UTF-8 request (<=256 KiB):
+ * {"out":"<path of the .dat>","report":"<path>",
+ *  "setRoom":{"unpacked":<bytes>,"names":n,"ranges":n,"patterns":n},
+ *  "fileRoom":{the same, for all sets together},
+ *  "sets":[{"code":"<name>","behavior":"domain"|"ipcidr"|"classical",
+ *           "format":"yaml"|"text"|"mrs","file":"<path>"},...]}
+ * Names go into the entry <code>, address ranges into <code>-ip. The report is
+ * {"sets":[{"code","names","ranges","patterns","skipped","rest":[lines no
+ * entry can hold],"restDropped","resolve","error":null or why the set is not
+ * in the file},...]}, in the request's order. Both files appear whole or not at
+ * all; without one set that could be converted there is no .dat. Errors here:
+ * INVALID_ARGUMENT for the request, RUNTIME_ERROR for a file that could not be
+ * written. */
+XrayStatus xray_sets_convert(
+    const uint8_t *request_json, size_t request_len, XrayError **error);
 
 XrayCoreHandle *xray_core_new(XrayError **error);
 /* ABI 1.10. Host resource policy, independent of Xray JSON and TUN profiles.
@@ -421,6 +473,30 @@ XrayStatus xray_core_outbound_accounting_snapshot_json(
 XrayStatus xray_core_close_connection(
     XrayCoreHandle *handle,
     uint64_t connection_id,
+    XrayError **error);
+/* ABI 1.23, no capability bit. Requests cancellation of every connection that
+ * went by balancer tag, the one its rule names or one further on: what makes a
+ * choice in a balancer hold for the connections there are. closed is required
+ * and receives how many were asked. An unknown tag: INVALID_ARGUMENT. A shared
+ * call like xray_core_close_connection. */
+XrayStatus xray_core_close_balancer_connections(
+    XrayCoreHandle *handle,
+    const char *tag,
+    uint64_t *closed,
+    XrayError **error);
+/* ABI 1.23, no capability bit. Asks every member of balancer tag, one with
+ * members in the config, whether it answers and how fast, four at a time on a
+ * phone and ten elsewhere, and blocks until all have answered or had their
+ * time. The answers stand in xray_core_outbound_selection_snapshot_json as
+ * they come, and a balancer that chooses by answers goes by them. No such
+ * balancer: INVALID_ARGUMENT. Not running, or ended by
+ * xray_core_cancel_inflight_outbound_probes or
+ * xray_core_cancel_outbound_probes: RUNTIME_ERROR. Concurrent with
+ * data-path/snapshot calls, but not lifecycle/free; never call it from the
+ * socket-protect callback. */
+XrayStatus xray_core_check_balancer(
+    XrayCoreHandle *handle,
+    const char *tag,
     XrayError **error);
 /* ABI 1.6. Queue fresh protected WireGuard carrier sockets after an OS network
  * change. Retains sessions, pending packets, endpoints and inner flows; no DNS

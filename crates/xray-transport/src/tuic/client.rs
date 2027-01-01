@@ -18,6 +18,7 @@ use xray_proxy::tuic::{authenticate, dissociate, HEARTBEAT, MAX_COMMAND_LENGTH};
 use zeroize::Zeroizing;
 
 use super::udp::Registry;
+use super::window::ReceiveWindows;
 use crate::hysteria::carrier::{CarrierOpenError, CarrierSession};
 use crate::hysteria::client::RELAY_FIRST_ANSWER;
 use crate::hysteria::{HysteriaCarrierConfig, HysteriaLimits, HysteriaWindows};
@@ -61,8 +62,8 @@ pub enum TuicUdpRelayMode {
 /// policy; the socket protector is taken from the supplied TLS connector.
 pub struct TuicConfig {
     pub remote_addr: SocketAddr,
-    /// An empty `alpn` offers `h3`, and no protocol to a server that turns
-    /// out to name none.
+    /// An empty `alpn`, or a lone `h3`, offers `h3`, and no protocol to a
+    /// server that turns out to name none.
     pub tls: TlsClientConfig,
     /// Whether that has turned out. The dials of one outbound share it, so
     /// that only the first of them asks twice.
@@ -87,7 +88,9 @@ pub struct TuicConfig {
 
 impl TuicConfig {
     /// Native relay, a 10 s heartbeat, no early data, and the windows of the
-    /// host's memory class ([`HysteriaWindows::for_class`]).
+    /// host's memory class ([`HysteriaWindows::for_class`]), from which the
+    /// receive windows grow to the `max` ones of [`Self::quic`], or to what
+    /// that class takes at most where there are none.
     pub fn new(
         remote_addr: SocketAddr,
         tls: TlsClientConfig,
@@ -288,6 +291,7 @@ pub(super) struct Shared {
     pub connection: Connection,
     endpoint: Endpoint,
     send_window: QuicSendWindow,
+    pub receive_windows: ReceiveWindows,
     driver: Mutex<Option<JoinHandle<()>>>,
     follower: Option<JoinHandle<()>>,
     relay: Option<Arc<crate::relay::RelayClient>>,
@@ -539,7 +543,7 @@ impl TuicClient {
             };
             match dialed {
                 Ok(dialed) => break (session, dialed),
-                Err(Failed::Protocol) if config.tls.alpn.is_empty() => {
+                Err(Failed::Protocol) if config.tls.asks_for_h3_alone() => {
                     config.unnamed.store(!unnamed, Ordering::Relaxed);
                     if std::mem::replace(&mut asked_again, true) {
                         return Err(TuicError::Connect);
@@ -617,6 +621,11 @@ impl TuicClient {
                 connection,
                 endpoint,
                 send_window: QuicSendWindow::new(config.limits.max_send_window),
+                receive_windows: ReceiveWindows::new(
+                    &config.quic,
+                    memory_class(),
+                    std::time::Instant::now(),
+                ),
                 driver: Mutex::new(Some(driver)),
                 follower,
                 relay,

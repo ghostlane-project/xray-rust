@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,13 +33,18 @@ mod dns_forward;
 mod dns_outbound;
 mod dns_outbound_runtime;
 mod dns_servers;
+pub mod documents;
 mod fake_dns;
+mod group_checks;
 mod health;
+mod host_calls;
 mod http;
 mod http_forward;
 mod outbound;
+mod own_names;
 mod policy;
 mod process_lookup;
+mod program_finder;
 mod reverse;
 mod runtime_log;
 mod runtime_stats_log;
@@ -73,13 +79,15 @@ pub use outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_tcp_stream,
     open_vless_tcp_stream_with_resolver, open_vless_tcp_stream_with_resolver_and_dialer,
     open_vless_udp_stream_with_resolver_and_dialer, DnsOutbound, OutboundFactory, OutboundGraph,
-    OutboundHealthFailure, OutboundHealthSnapshot, OutboundHealthState,
-    OutboundHealthStatusSnapshot, OutboundNode, OutboundNodeId, OutboundNodeKind,
-    OutboundProxyGraphError, OutboundRouter, OutboundSelectionOverlay, OutboundSelectionSnapshot,
-    OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, TcpOutbound,
-    UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
+    OutboundGroupAnswer, OutboundGroupMember, OutboundGroupSnapshot, OutboundHealthFailure,
+    OutboundHealthSnapshot, OutboundHealthState, OutboundHealthStatusSnapshot, OutboundNode,
+    OutboundNodeId, OutboundNodeKind, OutboundProxyGraphError, OutboundRouter,
+    OutboundSelectionOverlay, OutboundSelectionSnapshot, OutboundSelectorGroup,
+    OutboundSelectorGroupSnapshot, RoutePath, RoutingPolicySnapshot, TcpOutbound, UdpOutbound,
+    VlessTcpOutbound, VlessUdpFraming,
 };
 pub use policy::tunnel_options;
+pub use program_finder::{ProgramFinder, ProgramFinderPolicy, ProgramFlow};
 pub use runtime_log::{
     RuntimeLogConfig, RuntimeLogKind, RuntimeLogger, DEFAULT_RUNTIME_LOG_FILE_MAX_BYTES,
 };
@@ -459,6 +467,8 @@ pub enum CoreError {
     UnauthenticatedLanExposure,
     #[error("invalid fake-IP configuration")]
     InvalidFakeIpConfiguration,
+    #[error("dns dialTag names no DNS outbound with an IP rewriteAddress and a rewritePort")]
+    InvalidDnsDialTag,
     #[error("invalid observatory probe URL")]
     InvalidObservatoryProbeUrl,
     #[error("outbound network is not supported")]
@@ -590,6 +600,9 @@ pub struct Core {
     managed_dns_fallback_resolver: Option<Arc<dyn DnsResolver>>,
     dns_rules: DnsRules,
     managed_dns_resolver: bool,
+    /// What the core asks its own names with, when `dns.dialTag` has it ask
+    /// them itself: the resolvers above are then its own.
+    own_names: Option<dns_outbound_runtime::DnsDirectExecutor>,
     transport_dialer: Arc<TransportDialer>,
     /// What `addressPortStrategy` asks on a phone without `/etc/resolv.conf`.
     unconfigured_records: Arc<xray_transport::RecordResolverSlot>,
@@ -619,6 +632,7 @@ struct CoreDnsDependencies {
     managed_fallback: Option<Arc<dyn DnsResolver>>,
     rules: DnsRules,
     managed: bool,
+    own_names: Option<dns_outbound_runtime::DnsDirectExecutor>,
 }
 
 impl Core {
@@ -650,6 +664,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             Arc::new(TransportDialer::system()?),
             TunRuntimeOptions::default(),
@@ -723,9 +738,32 @@ impl Core {
         transport_dialer: Arc<TransportDialer>,
         tun_runtime_options: TunRuntimeOptions,
     ) -> Result<Self, CoreError> {
+        let dns_limits = DnsRuntimeLimits::for_profile(tun_runtime_options.profile);
+        let own_names = own_names::OwnNames::from_config(
+            &config,
+            &transport_dialer,
+            dns_limits.max_concurrent_operations,
+            || {
+                direct_dns_executor(
+                    Arc::new(FailClosedDnsResolver),
+                    Arc::clone(&transport_dialer),
+                    forbidden_dns_servers(has_tun_inbound(&config)),
+                    dns_limits,
+                )
+            },
+        )?;
         let dns_rules = DnsRules::from_config(&mut config);
+        // A core that asks for its own names leaves the host's resolver alone.
+        let (platform_dns_resolver, dns_bootstrap, own_names) = match own_names {
+            Some(own) => (own.resolver, DnsBootstrapMode::System, Some(own.executor)),
+            None => (
+                platform_dns_resolver,
+                tun_runtime_options.dns_bootstrap,
+                None,
+            ),
+        };
         let (dns_resolver, dns_bootstrap_resolver, managed_dns_fallback_resolver) =
-            match tun_runtime_options.dns_bootstrap {
+            match dns_bootstrap {
                 DnsBootstrapMode::System => (
                     configured_dns_resolver_for_config_with_socket_protector(
                         &config,
@@ -760,6 +798,7 @@ impl Core {
                 managed_fallback: managed_dns_fallback_resolver,
                 rules: dns_rules,
                 managed: true,
+                own_names,
             },
             transport_dialer,
             tun_runtime_options,
@@ -780,6 +819,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             transport_dialer,
             TunRuntimeOptions::default(),
@@ -802,6 +842,7 @@ impl Core {
                 managed_fallback: None,
                 rules: dns_rules,
                 managed: false,
+                own_names: None,
             },
             transport_dialer,
             tun_runtime_options,
@@ -1039,6 +1080,7 @@ impl Core {
             managed_dns_fallback_resolver: dns.managed_fallback,
             dns_rules: dns.rules,
             managed_dns_resolver: dns.managed,
+            own_names: dns.own_names,
             transport_dialer,
             unconfigured_records,
             outbound_router,
@@ -1093,6 +1135,22 @@ impl Core {
             return Err(CoreError::AlreadyRunning);
         }
         self.tun_admission = policy;
+        Ok(())
+    }
+
+    /// A host's own finder of the program behind a flow, asked instead of the
+    /// system. Set before start, as the admission of flows is.
+    ///
+    /// # Errors
+    /// The core runs.
+    pub fn set_program_finder(
+        &mut self,
+        policy: Option<ProgramFinderPolicy>,
+    ) -> Result<(), CoreError> {
+        if self.state == CoreState::Running {
+            return Err(CoreError::AlreadyRunning);
+        }
+        self.outbound_router.set_program_finder(policy);
         Ok(())
     }
 
@@ -1197,6 +1255,19 @@ impl Core {
 
     pub fn close_connection(&self, id: ConnectionId) -> Result<u64, ConnectionCloseError> {
         self.connection_registry.close(id)
+    }
+
+    /// Asks every connection that went by balancer `tag` to close, and
+    /// returns how many were asked: what a choice within it has to do to hold
+    /// for the connections there are.
+    pub fn close_balancer_connections(&self, tag: &str) -> Result<u64, CoreError> {
+        let place = self
+            .outbound_graph()
+            .selector_groups()
+            .iter()
+            .position(|group| group.tag() == tag)
+            .ok_or_else(|| CoreError::OutboundSelectorGroupNotFound(tag.to_owned()))?;
+        Ok(self.connection_registry.close_group(place))
     }
 
     /// Queues fresh protected carrier sockets for live Hysteria connections.
@@ -1330,11 +1401,7 @@ impl Core {
             return Ok(());
         };
         let mut cancellation = self.startup_probe_shutdown.subscribe();
-        let has_tun = self
-            .config
-            .inbounds
-            .iter()
-            .any(|inbound| matches!(inbound.protocol, InboundProtocol::Tun));
+        let has_tun = has_tun_inbound(&self.config);
         let dns = self.runtime_dns_resolvers(&self.config, &self.outbound_router, has_tun);
         self.runtime_logger
             .debug(|| "Debug startupProbe preflight start".to_owned());
@@ -1387,9 +1454,7 @@ impl Core {
             _ => return Err(OutboundProbeError::NotRunning),
         };
         startup_probe::validate_outbound_probe(&options, self.outbound_graph())?;
-        let mut cancellation = self.probe_shutdown.subscribe();
-        let mut generation = self.probe_generation.subscribe();
-        let started_generation = *generation.borrow_and_update();
+        let cancelled = self.probes_cancelled();
 
         let probe_url = startup_probe::diagnostic_probe_url(&options.url);
         let timeout_ms = options.timeout.as_millis();
@@ -1405,16 +1470,7 @@ impl Core {
         });
         let result = tokio::select! {
             biased;
-            _ = async {
-                while !*cancellation.borrow_and_update() {
-                    if cancellation.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => return Err(OutboundProbeError::Cancelled),
-            _ = generation.wait_for(|current| *current != started_generation) => {
-                return Err(OutboundProbeError::CancelledInFlight)
-            }
+            why = cancelled => return Err(why),
             result = startup_probe::run_outbound_url_probe(
                 self.outbound_router.as_ref(),
                 options,
@@ -1452,6 +1508,61 @@ impl Core {
         Ok(outcome)
     }
 
+    /// Asks every member of balancer `group_tag` at once whether it answers
+    /// and how fast, for a person who looks at them, and returns when all
+    /// have answered or had their time.
+    ///
+    /// The balancer is one with `members`. It is asked as its strategy has
+    /// it, a `select` as one that says nothing of it. The answers stand in
+    /// [`Self::outbound_selection_snapshot`] as they come, and a balancer
+    /// that chooses by answers goes by these too. Only a running core asks.
+    /// [`Self::cancel_outbound_probes`] and
+    /// [`Self::cancel_inflight_outbound_probes`] end it as they end a probe.
+    pub async fn check_outbound_group(&self, group_tag: &str) -> Result<(), OutboundProbeError> {
+        let dns = match (self.state, self.runtime.as_ref()) {
+            (CoreState::Running, Some(runtime)) => runtime.probe_dns.clone(),
+            _ => return Err(OutboundProbeError::NotRunning),
+        };
+        let (index, check) = self
+            .outbound_selection()
+            .group_to_ask(group_tag)
+            .ok_or(OutboundProbeError::UnknownGroup)?;
+        let cancelled = self.probes_cancelled();
+        let runtime = Arc::new(group_checks::GroupChecksRuntime {
+            outbound_router: Arc::clone(&self.outbound_router),
+            destination_resolver: dns.destination,
+            bootstrap_resolver: dns.bootstrap,
+            transport_dialer: Arc::clone(&self.transport_dialer),
+        });
+        tokio::select! {
+            biased;
+            why = cancelled => Err(why),
+            () = group_checks::ask_group(runtime, index, check) => Ok(()),
+        }
+    }
+
+    /// Resolves when the host cancels the probes that run at this moment.
+    fn probes_cancelled(&self) -> impl Future<Output = OutboundProbeError> {
+        let mut teardown = self.probe_shutdown.subscribe();
+        let mut generation = self.probe_generation.subscribe();
+        let started = *generation.borrow_and_update();
+        async move {
+            tokio::select! {
+                biased;
+                _ = async {
+                    while !*teardown.borrow_and_update() {
+                        if teardown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => OutboundProbeError::Cancelled,
+                _ = generation.wait_for(|current| *current != started) => {
+                    OutboundProbeError::CancelledInFlight
+                }
+            }
+        }
+    }
+
     fn runtime_dns_resolvers(
         &self,
         config: &Arc<CoreConfig>,
@@ -1462,24 +1573,19 @@ impl Core {
             .dns_bootstrap_resolver
             .clone()
             .unwrap_or_else(|| Arc::clone(&self.dns_resolver));
-        let forbidden_servers: Vec<SocketAddr> = if forbid_tun_runtime_servers {
-            vec![
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_DNS_ANCHOR), 0),
-                SocketAddr::new(std::net::IpAddr::V4(tun::TUN_CLIENT_IPV4), 0),
-            ]
-        } else {
-            Vec::new()
-        };
+        let forbidden_servers = forbidden_dns_servers(forbid_tun_runtime_servers);
         let dns_limits = DnsRuntimeLimits::for_profile(self.tun_runtime_options.profile);
-        let direct_executor = Arc::new(dns_outbound_runtime::DnsDirectExecutor::with_pool_config(
-            Arc::clone(&bootstrap),
-            Arc::clone(&self.transport_dialer),
-            forbidden_servers.clone(),
-            dns_outbound_runtime::DnsDirectPoolConfig::from_runtime_limit(
-                dns_limits.max_concurrent_operations,
-                dns_limits.idle_ttl_cap,
+        let direct_executor = Arc::new(match &self.own_names {
+            Some(executor) => {
+                executor.for_runtime(Arc::clone(&bootstrap), Arc::clone(&self.transport_dialer))
+            }
+            None => direct_dns_executor(
+                Arc::clone(&bootstrap),
+                Arc::clone(&self.transport_dialer),
+                forbidden_servers.clone(),
+                dns_limits,
             ),
-        ));
+        });
         let fake_ip_mapper = fake_ip_pool(config)
             .and_then(|fake_ip| {
                 fake_dns::FakeIpMapper::from_config(
@@ -1520,7 +1626,7 @@ impl Core {
             .managed_dns_fallback_resolver
             .as_ref()
             .filter(|_| self.managed_dns_resolver);
-        let destination = if let Some(fallback) = fallback {
+        let rules = if let Some(fallback) = fallback {
             let resolver = configured_dns_resolver_from_config_with_transport(
                 config.as_ref(),
                 Arc::clone(fallback),
@@ -1544,7 +1650,7 @@ impl Core {
         };
         let mut outbound =
             dns_outbound_runtime::DnsOutboundRuntime::with_direct_executor_and_fake_ip(
-                Arc::clone(&destination),
+                Arc::clone(&rules),
                 direct_executor.clone(),
                 fake_ip_mapper.clone(),
                 Arc::clone(&self.dns_rules.static_hosts),
@@ -1552,7 +1658,7 @@ impl Core {
             )
             .with_forward_router(Arc::clone(outbound_router));
         // A split `fakedns` answers applications from its own plan; names it
-        // does not fake go to `destination` and its cache.
+        // does not fake go to `rules` and its cache.
         if let (Some(split), Some(mapper), Some(fallback)) =
             (&self.dns_rules.fake_split, &fake_ip_mapper, fallback)
         {
@@ -1570,7 +1676,7 @@ impl Core {
                     inner,
                     Arc::clone(split),
                     Arc::new(fake_dns::FakeIpAddresses(Arc::clone(mapper))),
-                    Arc::clone(&destination),
+                    Arc::clone(&rules),
                 ));
             if let Some(probe) = self.dns_rules.route_probe.as_ref() {
                 if config.dns.check_system_routes {
@@ -1588,7 +1694,13 @@ impl Core {
             .with_forward_router(Arc::clone(outbound_router));
         }
         let outbound = Arc::new(outbound);
+        let destination = Arc::clone(if self.own_names.is_some() {
+            &bootstrap
+        } else {
+            &rules
+        });
         dns::RuntimeDnsResolvers {
+            rules,
             destination,
             bootstrap,
             outbound,
@@ -1858,6 +1970,7 @@ impl Core {
                     .unwrap_or_default(),
                 Arc::clone(&config),
                 Arc::clone(&outbound_router),
+                Arc::clone(&runtime_dns_resolvers.rules),
                 Arc::clone(&runtime_dns_resolvers.destination),
                 Some(Arc::clone(&runtime_dns_resolvers.bootstrap)),
                 Arc::clone(&runtime_dns_resolvers.outbound),
@@ -1975,6 +2088,24 @@ impl Core {
             }
         }
 
+        if outbound_router.selection().has_checks() {
+            let runtime = Arc::new(group_checks::GroupChecksRuntime {
+                outbound_router: Arc::clone(&outbound_router),
+                destination_resolver: Arc::clone(&runtime_dns_resolvers.destination),
+                bootstrap_resolver: Arc::clone(&runtime_dns_resolvers.bootstrap),
+                transport_dialer: Arc::clone(&self.transport_dialer),
+            });
+            let task = tokio::spawn(group_checks::run_group_checks(
+                runtime,
+                self.shutdown.subscribe(),
+            ));
+            self.runtime
+                .as_mut()
+                .expect("running core retains runtime state")
+                .tasks
+                .push(task);
+        }
+
         Ok(())
     }
 
@@ -2046,6 +2177,41 @@ fn system_dns_resolver(network_changes: &NetworkChanges) -> Arc<dyn DnsResolver>
     Arc::new(
         CachingDnsResolver::new(Arc::new(SystemDnsResolver))
             .following_network_changes(network_changes),
+    )
+}
+
+fn has_tun_inbound(config: &CoreConfig) -> bool {
+    config
+        .inbounds
+        .iter()
+        .any(|inbound| matches!(inbound.protocol, InboundProtocol::Tun))
+}
+
+/// The addresses a core with a TUN inbound answers DNS at itself: a question
+/// sent there would come back to it.
+fn forbidden_dns_servers(has_tun: bool) -> Vec<SocketAddr> {
+    if !has_tun {
+        return Vec::new();
+    }
+    [tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4]
+        .map(|address| SocketAddr::new(std::net::IpAddr::V4(address), 0))
+        .to_vec()
+}
+
+fn direct_dns_executor(
+    bootstrap: Arc<dyn DnsResolver>,
+    transport_dialer: Arc<TransportDialer>,
+    forbidden_servers: Vec<SocketAddr>,
+    limits: DnsRuntimeLimits,
+) -> dns_outbound_runtime::DnsDirectExecutor {
+    dns_outbound_runtime::DnsDirectExecutor::with_pool_config(
+        bootstrap,
+        transport_dialer,
+        forbidden_servers,
+        dns_outbound_runtime::DnsDirectPoolConfig::from_runtime_limit(
+            limits.max_concurrent_operations,
+            limits.idle_ttl_cap,
+        ),
     )
 }
 

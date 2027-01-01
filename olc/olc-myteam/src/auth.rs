@@ -4,20 +4,30 @@
 //! The VK Teams (Myteam) auth provider: a guest's way from a join link to
 //! the signalling endpoint, with no account.
 //!
-//! [`issue`] walks the six steps the Myteam frontend asks: the guest identity
-//! (`rapi/auth/guest`, the invite link's hash is the scope credential), the
-//! ICQ/BOS session (`wim/aim/startSession`), the okcalls token
-//! (`rapi/okcalls/getAuthToken`), the link's info
-//! (`rapi/okcalls/callLinkInfo`, whose 40003 a self-created link draws from a
-//! non-creator guest and is not fatal), the SDK's anonymous login
+//! [`issue`] walks the steps of the Myteam frontend that a guest's join needs:
+//! the guest identity (`rapi/auth/guest`, the invite link's hash is the scope
+//! credential), the ICQ/BOS session (`wim/aim/startSession`), the okcalls
+//! token (`rapi/okcalls/getAuthToken`), the SDK's anonymous login
 //! (`auth.anonymLogin`) and the join by link
 //! (`vchat.joinConversationByLink`). Three calls go to the Myteam API
-//! (`u.myteam.vmailru.net`), one is the ICQ/BOS session, two to the okcalls
-//! SDK's (`calls.okcdn.ru`, the same backend VK Calls uses). The join's answer
-//! becomes the [`Credentials`] the engine connects with.
+//! (`u.myteam.vmailru.net`, the ICQ/BOS session among them), two to the
+//! okcalls SDK's (`calls.okcdn.ru`, the same backend VK Calls uses). The
+//! join's answer becomes the [`Credentials`] the engine connects with, and
+//! tells a link that names no call. The web client also asks the link's info
+//! (`rapi/okcalls/callLinkInfo`); its answer to a guest is a refusal whether
+//! the link lives or not, so it is not asked.
 //!
-//! Every call is one `POST` on its own connection (`olc_net::retry::fetch`);
-//! nothing is kept between calls but the tokens the next call presents, and
+//! | request          | host   | needs of the one before |
+//! |------------------|--------|-------------------------|
+//! | guest            | Myteam | nothing                 |
+//! | startSession     | Myteam | the guest's id and token|
+//! | getAuthToken     | Myteam | the session's `aimsid`  |
+//! | anonymLogin      | okcdn  | the okcalls token       |
+//! | join             | okcdn  | the token and the key   |
+//!
+//! The calls of one sign-in share their connections
+//! ([`olc_net::session`]); the okcalls host is dialled as the chain begins.
+//! Nothing is kept between calls but the tokens the next call presents, and
 //! those are wiped when the chain ends. A reply is bounded by [`REPLY_LIMIT`]
 //! before it is read and dropped once decoded; every text taken out of one is
 //! bounded before it is copied.
@@ -30,9 +40,9 @@
 use std::time::Duration;
 
 use olc_net::agent::Agent;
-use olc_net::http::{self, HttpError, HttpRequest};
-use olc_net::stream::Offer;
-use olc_net::{fetch, form, retry, stream};
+use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
+use olc_net::{form, stream};
 use serde_json::Value;
 use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
@@ -124,8 +134,6 @@ pub const STAGE_GUEST: &str = "rapi/auth/guest";
 pub const STAGE_START_SESSION: &str = "wim/aim/startSession";
 /// The okcalls token step (`rapi/okcalls/getAuthToken`).
 pub const STAGE_OKCALLS_TOKEN: &str = "rapi/okcalls/getAuthToken";
-/// The link info step (`rapi/okcalls/callLinkInfo`).
-pub const STAGE_LINK_INFO: &str = "rapi/okcalls/callLinkInfo";
 /// The SDK's anonymous login (`auth.anonymLogin`).
 pub const STAGE_LOGIN: &str = "auth.anonymLogin";
 /// The join by link (`vchat.joinConversationByLink`).
@@ -555,6 +563,19 @@ struct Chain<'a> {
     rapi_base: &'a str,
     fb_base: &'a str,
     deadline: Instant,
+    http: Session,
+}
+
+/// The step as the log names it, and whether it makes a guest, a session or
+/// a place in the call: such a request is never sent twice.
+fn step_of(stage: &str) -> (&'static str, bool) {
+    match stage {
+        STAGE_GUEST => ("myteam guest", true),
+        STAGE_START_SESSION => ("myteam session", true),
+        STAGE_LOGIN => ("myteam login", true),
+        STAGE_JOIN => ("myteam join", true),
+        _ => ("myteam token", false),
+    }
 }
 
 impl Chain<'_> {
@@ -574,38 +595,25 @@ impl Chain<'_> {
         if left.is_zero() {
             return Err(transport("timed out".to_owned()));
         }
-        // `olc_net::retry::fetch` taken apart, for the one thing it cannot be
-        // told: what to send once the protocol is known. Only the TCP dial is
-        // tried again; the request is written at most once, and the whole call
-        // ends within what is left of the chain's time.
-        let exchange = async {
-            let dialed = retry::dial_for(&target, Offer::Fetch).await?;
-            // Go's order on the wire: the User-Agent, then the body's type.
-            let mut headers: Vec<(&str, &str)> = Vec::with_capacity(2);
-            let agent = Agent::Go.on(dialed.h2);
-            if !agent.is_empty() {
-                headers.push(("User-Agent", agent));
-            }
-            headers.push(("Content-Type", content_type));
-            let req = HttpRequest {
-                method: "POST",
-                host: &target.authority,
-                path: &target.path,
-                headers: &headers,
-                body: body.as_bytes(),
-                max_body: REPLY_LIMIT,
-                timeout: left,
-            };
-            if dialed.h2 {
-                fetch::request_h2(dialed.stream, &req).await
-            } else {
-                let mut stream = dialed.stream;
-                http::request(&mut stream, &req).await
-            }
+        // Go's order on the wire: the User-Agent, then the body's type. Only
+        // the TCP dial is tried again, and the whole call ends within what
+        // is left of the chain's time.
+        let req = HttpRequest {
+            method: "POST",
+            host: &target.authority,
+            path: &target.path,
+            headers: &[("Content-Type", content_type)],
+            body: body.as_bytes(),
+            max_body: REPLY_LIMIT,
+            timeout: left,
         };
-        let mut resp = tokio::time::timeout(left, exchange)
+        let (step, once) = step_of(stage);
+        let mut how = Options::new(step).retried().agent(Agent::Go);
+        how.once = once;
+        let mut resp = self
+            .http
+            .fetch(&target, &req, how)
             .await
-            .unwrap_or(Err(HttpError::Timeout))
             .map_err(|e| transport(e.to_string()))?;
         let body = Zeroizing::new(std::mem::take(&mut resp.body));
         if resp.status != 200 {
@@ -644,7 +652,16 @@ impl Chain<'_> {
         let raw = self.post(method, &url, FORM_TYPE, &body).await?;
         let value: Value =
             serde_json::from_slice(&raw).map_err(|_| Error::api(method, "invalid_json"))?;
-        Ok(value)
+        // A refusal is a 200 with an `error_code`; its `error_msg` is the
+        // service's own text and is not read.
+        match value.get("error_code").and_then(Value::as_i64) {
+            Some(code) if code != 0 => Err(Error::Api(ApiError {
+                stage: method,
+                code,
+                reason: String::new(),
+            })),
+            _ => Ok(value),
+        }
     }
 }
 
@@ -677,7 +694,12 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
             req.fb_base
         },
         deadline: Instant::now() + REQUEST_WAIT,
+        http: Session::new(),
     };
+    // The SDK's host is needed after three calls to the other: dialled now.
+    if let Ok(target) = stream::parse_url(&format!("{}/fb.do", chain.fb_base)) {
+        chain.http.warm(&target);
+    }
     let name = if req.name.is_empty() {
         format!("{}{}", GUEST_PREFIX, hex(&rand::random::<[u8; 4]>()))
     } else {
@@ -696,7 +718,7 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
 
     // Step 1: the guest identity. The name and the scopes field are required
     // (40000 without either); the scopes' value is not checked at auth time,
-    // the access is enforced later by callLinkInfo.
+    // the access is enforced later, by the join.
     let body = serde_json::json!({
         "params": {"name": name, "scopes": [format!("calls/{hash}")]},
         "reqId": req_id(),
@@ -776,30 +798,7 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
         return Err(Error::api(STAGE_OKCALLS_TOKEN, "missing_token"));
     }
 
-    // Step 4: the link's info. 40300 "Method forbidden" is a dead or unknown
-    // link; 40003 is what a self-created link draws from a non-creator guest
-    // while the join itself still works, so it is not fatal and the join is
-    // not gated on it.
-    let body = serde_json::json!({
-        "aimsid": aimsid,
-        "params": {"joinLink": hash},
-        "reqId": req_id(),
-    });
-    let value = chain.rapi(STAGE_LINK_INFO, body).await?;
-    let (code, reason) = fault(&value);
-    match code {
-        Some(40003) => {}
-        Some(20000) => {}
-        _ => {
-            return Err(Error::Api(ApiError {
-                stage: STAGE_LINK_INFO,
-                code: code.unwrap_or(0),
-                reason,
-            }))
-        }
-    }
-
-    // Step 5: the SDK's anonymous login. The session_data is written as Go's
+    // Step 4: the SDK's anonymous login. The session_data is written as Go's
     // `json.Marshal` writes a map: the keys in byte order.
     let sdk_device_id = format!("{}{}", SDK_DEVICE_PREFIX, hex(&rand::random::<[u8; 8]>()));
     let session_data = format!(
@@ -816,7 +815,7 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
         return Err(Error::api(STAGE_LOGIN, "missing_session_key"));
     }
 
-    // Step 6: the join by link.
+    // Step 5: the join by link.
     let value = chain
         .fb_call(
             STAGE_JOIN,
@@ -859,10 +858,6 @@ pub(crate) mod tests {
             }
             STAGE_OKCALLS_TOKEN => {
                 r#"{"status":{"code":20000},"results":{"token":"uumk-fake-token","apiServer":"https://calls.okcdn.ru"}}"#
-                    .to_owned()
-            }
-            STAGE_LINK_INFO => {
-                r#"{"status":{"code":20000},"results":{"id":"call-id","creatorId":"001122334455@guest","type":"group"}}"#
                     .to_owned()
             }
             STAGE_LOGIN => {
@@ -990,11 +985,10 @@ pub(crate) mod tests {
         }
     }
 
-    const CHAIN: [&str; 6] = [
+    const CHAIN: [&str; 5] = [
         STAGE_GUEST,
         STAGE_START_SESSION,
         STAGE_OKCALLS_TOKEN,
-        STAGE_LINK_INFO,
         STAGE_LOGIN,
         STAGE_JOIN,
     ];
@@ -1023,7 +1017,6 @@ pub(crate) mod tests {
                 "rapi/auth/guest",
                 "wim/aim/startSession",
                 "rapi/okcalls/getAuthToken",
-                "rapi/okcalls/callLinkInfo",
                 "auth.anonymLogin",
                 "vchat.joinConversationByLink"
             ]
@@ -1032,7 +1025,7 @@ pub(crate) mod tests {
         assert_eq!(SCHEMA_VERSION, "1");
     }
 
-    /// The happy path: the six steps in order, the credentials of the join's
+    /// The happy path: the five steps in order, the credentials of the join's
     /// answer, and the guest identity the WS carries.
     #[tokio::test]
     async fn issue_happy_path() {
@@ -1128,33 +1121,47 @@ pub(crate) mod tests {
         assert_eq!(body["params"]["name"], serde_json::json!("Anna"));
     }
 
-    /// The link info step: 40003 is what a self-created link draws from a
-    /// non-creator guest while the join still works, so it is tolerated; 40300
-    /// is a dead or unknown link and refuses the chain.
+    /// One sign-in against a service 50 ms a round trip away: one
+    /// connection a host, the second dialled while the first is asked.
     #[tokio::test]
-    async fn the_link_info_40003_is_tolerated() {
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = std::time::Duration::from_millis(50);
+        let trips = olc_net::testfront::fewest_trips(7, || async {
+            let mt = FakeMyteam::start().await;
+            let api = olc_net::testfront::Front::start(&mt.stub.base, rtt).await;
+            let fb = olc_net::testfront::Front::start(&mt.stub.base, rtt).await;
+            let req = Request {
+                api_base: &api.base,
+                fb_base: &fb.base,
+                ..mt.request(TEST_ROOM, "Test")
+            };
+            let began = std::time::Instant::now();
+            bounded(issue(&req)).await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("myteam sign-in: {trips} round trips");
+            assert_eq!((api.connections(), api.requests()), (1, 3));
+            assert_eq!((fb.connections(), fb.requests()), (1, 2));
+            trips
+        })
+        .await;
+        assert!((6..=7).contains(&trips), "{trips}");
+    }
+
+    /// A link that names no call is told by the join's own answer.
+    #[tokio::test]
+    async fn a_refused_join_names_the_services_code() {
         let mt = FakeMyteam::start().await;
         mt.reply(
-            STAGE_LINK_INFO,
+            STAGE_JOIN,
             200,
-            r#"{"status":{"code":40003,"reason":"no access"}}"#,
-        );
-        let creds = mt.issue(TEST_ROOM, "").await.unwrap();
-        assert_eq!(mt.taken(), CHAIN, "the chain goes on past the 40003");
-        assert_eq!(creds.url, ENDPOINT);
-        // 40300 refuses, and the steps after it are not asked.
-        mt.reset();
-        mt.reply(
-            STAGE_LINK_INFO,
-            200,
-            r#"{"status":{"code":40300,"reason":"Method forbidden"}}"#,
+            r#"{"error_code":960,"error_msg":"no such conversation","error_data":null}"#,
         );
         let got = mt.issue(TEST_ROOM, "").await;
-        let Err(Error::Api(api)) = &got else {
-            panic!("40300 refusal: {got:?}");
-        };
-        assert_eq!((api.stage, api.code), (STAGE_LINK_INFO, 40300));
-        assert_eq!(mt.taken(), CHAIN[..4]);
+        assert_eq!(
+            got.unwrap_err().to_string(),
+            "myteam: vchat.joinConversationByLink: api error 960"
+        );
+        assert_eq!(mt.taken(), CHAIN);
     }
 
     /// The startSession body's byte shape: the fields in the browser's order,
@@ -1225,7 +1232,7 @@ pub(crate) mod tests {
         let mt = FakeMyteam::start().await;
         mt.issue(TEST_ROOM, "").await.unwrap();
         let seen = mt.stub.seen();
-        let join = seen[5].body.as_slice();
+        let join = seen[4].body.as_slice();
         assert_eq!(form_value(join, "method"), Some(STAGE_JOIN));
         assert_eq!(form_value(join, "application_key"), Some(APPLICATION_KEY));
         assert_eq!(form_value(join, "protocolVersion"), Some(PROTOCOL_VERSION));
@@ -1239,7 +1246,7 @@ pub(crate) mod tests {
         assert_eq!(form_value(join, "session_key"), Some("sk"));
         // The login's session_data: the keys in byte order, the client_version
         // a number, the device id of the prefix.
-        let login = seen[4].body.as_slice();
+        let login = seen[3].body.as_slice();
         let session_data = form_value(login, "session_data").unwrap();
         let session_data: serde_json::Value =
             serde_json::from_str(&unescape(session_data)).unwrap();

@@ -8,11 +8,9 @@
 //! guest auth frontend.
 //!
 //! [`auth`] walks a guest from a join link to the signalling endpoint in
-//! six steps the Myteam frontend asks: the guest identity (`rapi/auth/guest`),
-//! the ICQ/BOS session (`wim/aim/startSession`), the okcalls token
-//! (`rapi/okcalls/getAuthToken`), the link's info (`rapi/okcalls/callLinkInfo`,
-//! whose 40003 a self-created link draws from a non-creator guest and is not
-//! fatal), the SDK's anonymous login and the join by link; [`signaling`] is
+//! five steps: the guest identity (`rapi/auth/guest`), the ICQ/BOS session
+//! (`wim/aim/startSession`), the okcalls token (`rapi/okcalls/getAuthToken`),
+//! the SDK's anonymous login and the join by link; [`signaling`] is
 //! that endpoint's WebSocket, with the Myteam query profile (`clientType`
 //! `VK_TEAMS`, `version` 6, capabilities `253F`, the identity
 //! `externalUserId`, and a `change-media-settings` blob with no animoji

@@ -4290,14 +4290,13 @@ mod tests {
                 "/rapi/auth/guest",
                 "/wim/aim/startSession",
                 "/rapi/okcalls/getAuthToken",
-                "/rapi/okcalls/callLinkInfo",
                 "/fb.do",
                 "/fb.do",
             ];
             assert_eq!(targets, [chain, chain].concat());
             // The guest step carries the name the join was asked with, as
             // JSON; the session step's device id is new for every guest.
-            for guest in [&seen[0], &seen[6]] {
+            for guest in [&seen[0], &seen[5]] {
                 let body: serde_json::Value = serde_json::from_slice(&guest.body).unwrap();
                 assert_eq!(body["params"]["name"], serde_json::json!("Anna"));
             }
@@ -4306,7 +4305,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("request {index} has no deviceId"))
                     .to_owned()
             };
-            let (first_device, second_device) = (device(1), device(7));
+            let (first_device, second_device) = (device(1), device(6));
             assert_eq!(first_device.len(), 32);
             assert!(first_device.bytes().all(|b| b.is_ascii_hexdigit()));
             assert_ne!(first_device, second_device);

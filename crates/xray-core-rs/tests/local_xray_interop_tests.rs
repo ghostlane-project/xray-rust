@@ -370,6 +370,8 @@ async fn run_local_xray_round_robin_balancer_interop() {
             selectors: vec!["proxy-".to_owned()],
             strategy: RoutingBalancerStrategy::RoundRobin,
             fallback_tag: None,
+            members: Vec::new(),
+            first: None,
         }],
         ..RoutingConfig::default()
     };

@@ -155,6 +155,7 @@ impl Shadowsocks2022Outbound {
         Method::validate_target(target)?;
         let mut inner = self.0.carrier.open(candidates, download, dialer).await?;
         inner.release_record_alignment();
+        let own_socket = inner.has_own_socket();
         let carrier: BoxedTransportStream = Box::new(HeldHeader::first_write(inner));
         let stream = wire::ClientStream::new(carrier, &self.0.method, target)?;
         // Like Xray-core, the request header waits for the first payload so
@@ -167,7 +168,7 @@ impl Shadowsocks2022Outbound {
             SHADOWSOCKS_FIRST_PAYLOAD_WAIT
         };
         Ok(Box::new(FirstPayloadDeadline::new(
-            protocol_stream::ProtocolStream(stream),
+            protocol_stream::ProtocolStream::new(stream, own_socket),
             wait,
             flush_header_alone,
         )))

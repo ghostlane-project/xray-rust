@@ -577,8 +577,9 @@ async fn a_connection_without_flows_ends_though_the_server_keeps_talking() {
 
 /// A server that names no application protocol, as a panel's does whose TLS
 /// settings have no ALPN. The first dial finds that out for the next ones.
+/// Lists made for Clash say `h3` of every server, of such a one too.
 #[tokio::test]
-async fn a_server_that_names_no_protocol_is_reached_unless_one_was_asked_for() {
+async fn a_server_that_names_no_protocol_is_reached_unless_another_was_asked_for() {
     let server = Server::start().await;
     let unnamed = Arc::new(AtomicBool::new(false));
     let dial = |alpn: &[&str]| {
@@ -588,13 +589,17 @@ async fn a_server_that_names_no_protocol_is_reached_unless_one_was_asked_for() {
         TuicClient::connect(config, &server.connector)
     };
     let h3 = &["h3"][..];
-    for (taken, found) in [(h3, false), (&[], true), (&[], true), (h3, false)] {
-        server.speak(taken);
-        dial(&[]).await.unwrap();
-        assert_eq!(unnamed.load(Ordering::Relaxed), found, "{taken:?}");
+    for asked in [&[][..], h3] {
+        for (taken, found) in [(h3, false), (&[], true), (&[], true), (h3, false)] {
+            server.speak(taken);
+            dial(asked).await.unwrap();
+            let unnamed = unnamed.load(Ordering::Relaxed);
+            assert_eq!(unnamed, found, "{asked:?} of a server with {taken:?}");
+        }
     }
     server.speak(&[]);
-    assert_eq!(dial(h3).await.unwrap_err(), TuicError::Connect);
+    let more = dial(&["h3", "spdy/3.1"]).await;
+    assert_eq!(more.unwrap_err(), TuicError::Connect);
     assert!(!unnamed.load(Ordering::Relaxed));
 }
 

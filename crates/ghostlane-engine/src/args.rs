@@ -14,6 +14,7 @@ pub const USAGE: &str = "usage: ghostlane-engine run --session <file>
        ghostlane-engine probe --session <file> --url <url> [--timeout-ms <n>] [--outbound <tag>]
        ghostlane-engine olc-check --session <file> [--timeout-ms <n>]
        ghostlane-engine olc-ping --session <file> --url <url> [--timeout-ms <n>]
+       ghostlane-engine convert-sets --session <file>
        ghostlane-engine interface --session <file>
        ghostlane-engine version
 
@@ -36,6 +37,8 @@ pub enum Command {
     OlcPing,
     /// Make the interface of a tunnel, and keep it until told to stop.
     Interface,
+    /// Turn rule sets into a geodata file. Its file is the request.
+    ConvertSets,
     /// Say what this build is.
     Version,
 }
@@ -49,6 +52,7 @@ impl Command {
             "olc-check" => Self::OlcCheck,
             "olc-ping" => Self::OlcPing,
             "interface" => Self::Interface,
+            "convert-sets" => Self::ConvertSets,
             "version" => Self::Version,
             _ => return None,
         })
@@ -57,7 +61,9 @@ impl Command {
     /// The flags the command takes besides `--session`.
     fn flags(self) -> &'static [&'static str] {
         match self {
-            Self::Run | Self::CheckConfig | Self::Interface | Self::Version => &[],
+            Self::Run | Self::CheckConfig | Self::Interface | Self::ConvertSets | Self::Version => {
+                &[]
+            }
             Self::Probe => probe::PROBE_FLAGS,
             Self::OlcCheck => probe::OLC_CHECK_FLAGS,
             Self::OlcPing => probe::OLC_PING_FLAGS,

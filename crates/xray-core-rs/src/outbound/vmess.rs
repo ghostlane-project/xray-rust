@@ -127,10 +127,9 @@ impl VmessOutbound {
     ) -> Result<BoxedTransportStream, CoreError> {
         let mut inner = self.0.carrier.open(candidates, download, dialer).await?;
         inner.release_record_alignment();
-        Ok(held(ClientStream::new_mux(
-            holding(inner),
-            &self.0.account,
-        )?))
+        let own_socket = inner.has_own_socket();
+        let stream = ClientStream::new_mux(holding(inner), &self.0.account)?;
+        Ok(held(stream, own_socket))
     }
     async fn open_direct(
         &self,
@@ -155,11 +154,9 @@ impl VmessOutbound {
             stream.flush().await?;
             return Ok(Box::new(ParallelStream(Some(stream))));
         }
-        Ok(held(ClientStream::new(
-            holding(inner),
-            &self.0.account,
-            target,
-        )?))
+        let own_socket = inner.has_own_socket();
+        let stream = ClientStream::new(holding(inner), &self.0.account, target)?;
+        Ok(held(stream, own_socket))
     }
     pub(super) async fn open_udp(
         &self,
@@ -194,9 +191,10 @@ impl VmessOutbound {
             let download = self.0.carrier.resolve_download(resolver, dialer).await?;
             let mut inner = self.0.carrier.open(&candidates, &download, dialer).await?;
             inner.release_record_alignment();
+            let own_socket = inner.has_own_socket();
             let stream = ClientStream::new_mux(holding(inner), &self.0.account)?;
             return Ok(UdpSession::Xudp(super::xudp::Session::new(
-                held(stream),
+                held(stream, own_socket),
                 target.clone(),
                 self.0.flow_ids.derive(flow_id),
             )));
@@ -216,9 +214,9 @@ impl VmessOutbound {
 fn holding(carrier: BoxedTransportStream) -> BoxedTransportStream {
     Box::new(HeldHeader::first_write(carrier))
 }
-fn held(stream: ClientStream<BoxedTransportStream>) -> BoxedTransportStream {
+fn held(stream: ClientStream<BoxedTransportStream>, own_socket: bool) -> BoxedTransportStream {
     Box::new(FirstPayloadDeadline::new(
-        protocol_stream::ProtocolStream(stream),
+        protocol_stream::ProtocolStream::new(stream, own_socket),
         VMESS_FIRST_PAYLOAD_WAIT,
         flush_header_alone,
     ))

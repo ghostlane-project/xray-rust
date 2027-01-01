@@ -602,10 +602,11 @@
         "tag",
         "selector",
         "strategy",
-        "fallbackTag"
+        "fallbackTag",
+        "members"
       ],
       "id": "BALANCER",
-      "notes": "Value types, bounds and activation rules are enforced by the executable parser."
+      "notes": "members, which Xray-core does not have, makes the balancer a group: the exact tags of its members in order, of outbounds or of other balancers, up to eight groups one in another and 16384 members in all. It stands instead of selector and fallbackTag, and has strategies of its own. Value types, bounds and activation rules are enforced by the executable parser."
     },
     {
       "context": "$.routing.balancers[].strategy",
@@ -614,7 +615,7 @@
         "settings"
       ],
       "id": "BALANCER_STRATEGY",
-      "notes": "random, roundRobin, leastPing and leastLoad only; settings for random, roundRobin and leastPing must be an object or null and are ignored, while leastLoad interprets them."
+      "notes": "random, roundRobin, leastPing and leastLoad; settings for random, roundRobin and leastPing must be an object or null and are ignored, while leastLoad interprets them. A balancer with members takes others, which Xray-core does not have: select (the application's choice, the default), fastest, firstAlive, bySite and inTurn."
     },
     {
       "context": "$.outbounds[].settings (loopback)",
@@ -678,10 +679,11 @@
         "disableFallback",
         "disableFallbackIfMatch",
         "clientIp",
-        "enableParallelQuery"
+        "enableParallelQuery",
+        "dialTag"
       ],
       "id": "DNS",
-      "notes": "At most 32 servers; the TUN DNS proxy forwards to the first eight distinct ones. clientIp is an IP address every server without its own sends as the EDNS client subnet (/24 for IPv4, /96 for IPv6), as Xray-core sends it. enableParallelQuery asks the selected servers at once, at most eight at a time in selection order; adjacent servers with the same policy race as a group, groups settling in order. Managed selection, cache/fallback policy and IPv4 fake IP only. hosts keys are domain rules as Xray-core reads them, plain text being the whole name; a \"#N\" value answers with DNS RCODE N from 0 to 15. Hosts and server URL semantics require the executable validator."
+      "notes": "At most 32 servers; the TUN DNS proxy forwards to the first eight distinct ones. clientIp is an IP address every server without its own sends as the EDNS client subnet (/24 for IPv4, /96 for IPv6), as Xray-core sends it. enableParallelQuery asks the selected servers at once, at most eight at a time in selection order; adjacent servers with the same policy race as a group, groups settling in order. Managed selection, cache/fallback policy and IPv4 fake IP only. hosts keys are domain rules as Xray-core reads them, plain text being the whole name; a \"#N\" value answers with DNS RCODE N from 0 to 15. Hosts and server URL semantics require the executable validator. dialTag, which Xray-core does not have, names a dns outbound with an IP rewriteAddress and a rewritePort: every name the core dials itself, an outbound's server or a site a freedom outbound reaches, is asked of that outbound's servers straight out of the device, never of the host's resolver, and dns.servers answer only the rules by address and the dns outbounds' own answers."
     },
     {
       "context": "$.outbounds[].settings (dns)",
@@ -711,10 +713,11 @@
         "rCode",
         "address",
         "port",
-        "outboundTag"
+        "outboundTag",
+        "balancerTag"
       ],
       "id": "DNS_RULE",
-      "notes": "Read as Xray-core v26.10.31 reads it. qType is a number or a comma-separated string of types and ranges; a reversed range adds no type, and a rule with no type answers every type. domain takes an array or a comma-separated string of domain rules, plain text being a substring; an empty list sets no condition. qtype and Reject are deprecated aliases with warnings; qType/qtype cannot both be non-null. action forward, which Xray-core does not have, sends the query unchanged to address (an IP address) and port (53 when absent) through the outbound outboundTag names, never a dns, blackhole or loopback outbound; only forward takes those three fields."
+      "notes": "Read as Xray-core v26.10.31 reads it. qType is a number or a comma-separated string of types and ranges; a reversed range adds no type, and a rule with no type answers every type. domain takes an array or a comma-separated string of domain rules, plain text being a substring; an empty list sets no condition. qtype and Reject are deprecated aliases with warnings; qType/qtype cannot both be non-null. action forward, which Xray-core does not have, sends the query unchanged to address (an IP address) and port (53 when absent) through the outbound outboundTag names, never a dns, blackhole or loopback outbound, or through the one the balancer balancerTag names picks; only forward takes those four fields."
     },
     {
       "context": "$.dns.servers[] (object entries)",
@@ -1315,6 +1318,44 @@
       "notes": "Value types, bounds and activation rules are enforced by the executable parser."
     },
     {
+      "context": "$.routing.balancers[].strategy.settings (firstAlive, bySite, inTurn)",
+      "fields": [
+        "first",
+        "url",
+        "interval",
+        "timeout",
+        "status",
+        "lazy"
+      ],
+      "id": "GROUP_CHECK",
+      "notes": "How a group asks its members, which Xray-core does not have. first: the member firstAlive goes by until one answers, the first of members by default. url: http or https, https://www.gstatic.com/generate_204 by default. interval: 300s by default, 10s to 24h, 0s for never by the clock. timeout: 5s by default, 100ms to 60s. status: the HTTP statuses that count as an answer, such as 200-299,404; any by default. lazy, true by default: nothing is asked while no flow goes by the group."
+    },
+    {
+      "context": "$.routing.balancers[].strategy.settings (fastest)",
+      "fields": [
+        "first",
+        "url",
+        "interval",
+        "timeout",
+        "tolerance",
+        "status",
+        "lazy"
+      ],
+      "id": "GROUP_FASTEST",
+      "notes": "As for firstAlive. tolerance, 0s by default and at most 60s: a member slower than the fastest by no more than this stays."
+    },
+    {
+      "context": "$.routing.balancers[].strategy.settings (select)",
+      "fields": [
+        "first",
+        "url",
+        "timeout",
+        "status"
+      ],
+      "id": "GROUP_SELECT",
+      "notes": "first: the member used until the application chooses one; the first of members by default. url, timeout and status, as for firstAlive: how the members are asked when the application wants to know who answers; the choice does not depend on it."
+    },
+    {
       "context": "$.routing.balancers[].strategy.settings.costs[]",
       "fields": [
         "regexp",
@@ -1540,10 +1581,11 @@
         "localOS",
         "outboundTag",
         "balancerTag",
-        "ruleTag"
+        "ruleTag",
+        "resolve"
       ],
       "id": "ROUTING_RULE",
-      "notes": "Read as Xray-core v26.10.31 reads it. type is not read. A nonempty outboundTag wins over balancerTag. inboundTag, domain, domains, ip and localOS take an array or a comma-separated string; domains replaces domain when both are given. network names other than tcp and udp match nothing, and any port given sets a condition, so 0, \"\" or a reversed range matches no port. A rule with no condition is refused. sourceIP (or source), sourcePort, localIP and localPort match the peer and the address the connection arrived on; user matches a SOCKS account by name or regexp:. protocol matches a prefix of the sniffed protocol: http1, tls, quic, bittorrent or fakedns. attrs maps lowercased attribute names, such as an HTTP request's :method, :path and headers, to regular expressions their values must match; a pattern that does not compile is refused. Domain/geodata, port selectors and aggregate budgets are validated. localOS matches the running platform as Go's runtime.GOOS names it: darwin on macOS, ios on Apple mobile platforms, android, linux, windows. process names the programs a flow may come from, an array of strings: a name without a separator matches the executable's name (a trailing .exe dropped), an absolute path that file, a path ending in a separator every file under it; case is ignored and / and \\ are alike on Windows only. It reads only a flow whose program the inbound names (a SOCKS inbound with userCarriesSource) and the system can find, which is Windows alone; elsewhere, and for any flow whose program is unknown, it matches nothing."
+      "notes": "Read as Xray-core v26.10.31 reads it. type is not read. A nonempty outboundTag wins over balancerTag. inboundTag, domain, domains, ip and localOS take an array or a comma-separated string; domains replaces domain when both are given. network names other than tcp and udp match nothing, and any port given sets a condition, so 0, \"\" or a reversed range matches no port. A rule with no condition is refused. sourceIP (or source), sourcePort, localIP and localPort match the peer and the address the connection arrived on; user matches a SOCKS account by name or regexp:. protocol matches a prefix of the sniffed protocol: http1, tls, quic, bittorrent or fakedns. attrs maps lowercased attribute names, such as an HTTP request's :method, :path and headers, to regular expressions their values must match; a pattern that does not compile is refused. Domain/geodata, port selectors and aggregate budgets are validated. localOS matches the running platform as Go's runtime.GOOS names it: darwin on macOS, ios on Apple mobile platforms, android, linux, windows. process names the programs a flow may come from, an array of strings: a name without a separator matches the executable's name (a trailing .exe dropped), an absolute path that file, a path ending in a separator every file under it; case is ignored and / and \\ are alike on Windows only; a name also matches an Android package. Ours, each ignoring case on every system: name:<file name or package> (.exe dropped), regexp:<expression over that name> and path-regexp:<expression over the path>; a pattern that does not compile is refused, and at most 1024 patterns of 1024 bytes are read. It reads only a flow whose program is known: of a SOCKS inbound with userCarriesSource or of the system's tunnel, on Windows, Linux, macOS or a host with a program callback; elsewhere, and for any flow whose program is unknown, it matches nothing. resolve, which Xray-core does not have, is true when absent: under IPOnDemand a rule with ip has a name looked up."
     },
     {
       "context": "$.inbounds[].sniffing",

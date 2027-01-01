@@ -122,7 +122,7 @@ fn named_in_go(request: &Value, host: &str) -> Vec<(String, String)> {
 /// The header lines sent here, in the same form.
 fn named_here(seen: &Seen, host: &str) -> Vec<(String, String)> {
     assert_eq!(seen.header("Host"), Some(host));
-    assert_eq!(seen.header("Connection"), Some("close"));
+    assert_eq!(seen.header("Connection"), None);
     assert_eq!(seen.header("Accept-Encoding"), None);
     let mut out: Vec<(String, String)> = seen
         .headers
@@ -389,9 +389,14 @@ async fn signal_wss_requests_are_gos() {
     let flow = &file["connect_wss"];
     let stub =
         Stub::start(|_| Reply::new(200, r#"{"url":"wss://signal.example/ws?token=x"}"#)).await;
-    let url = bounded(signal::connect_wss(&stub.base, "tok-1", "s-0001"))
-        .await
-        .unwrap();
+    let url = bounded(signal::connect_wss(
+        &Default::default(),
+        &stub.base,
+        "tok-1",
+        "s-0001",
+    ))
+    .await
+    .unwrap();
     assert_eq!(url, str_of(&flow["url"]));
     let want = list(&flow["requests"]);
     let seen = stub.seen();
@@ -480,7 +485,13 @@ async fn signal_wss_refusals_are_gos() {
             str_of(&case["body"]).to_owned(),
         );
         let stub = Stub::start(move |_| Reply::new(status, &body)).await;
-        let got = bounded(signal::connect_wss(&stub.base, "tok-1", "s-0001")).await;
+        let got = bounded(signal::connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-1",
+            "s-0001",
+        ))
+        .await;
         match (&got, str_of(&case["error"])) {
             (Ok(_), "") => {}
             (Err(e), want) if !want.is_empty() => assert_eq!(e.to_string(), want, "{name}"),

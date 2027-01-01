@@ -241,6 +241,10 @@ impl TransportStream for HeldHeader {
         self.inner.whole_write(most)
     }
 
+    fn has_own_socket(&self) -> bool {
+        self.inner.has_own_socket()
+    }
+
     fn poll_write_in_place(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -405,6 +409,10 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
 
     fn whole_write(&self, most: usize) -> usize {
         self.inner.whole_write(most)
+    }
+
+    fn has_own_socket(&self) -> bool {
+        self.inner.has_own_socket()
     }
 
     fn poll_write_in_place(
@@ -1013,7 +1021,7 @@ mod tests {
         let writes = recorder.writes.clone();
         let carrier: BoxedTransportStream = Box::new(HeldHeader::first_write(Box::new(recorder)));
         let stream = FirstPayloadDeadline::new(
-            protocol_stream::ProtocolStream(build(carrier)),
+            protocol_stream::ProtocolStream::new(build(carrier), false),
             wait,
             flush_header_alone,
         );

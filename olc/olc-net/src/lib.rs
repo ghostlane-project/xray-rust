@@ -13,8 +13,9 @@
 //!   SaluteJazz connector's WebSocket, its auth's HTTPS calls), over any
 //!   byte stream: plain TCP from [`net`], or TLS the host shapes (with the
 //!   `shaped-tls` feature, `shaped_tls::install` puts the fork's own in);
-//!   [`fetch`] is a browser's `fetch` on top: `h2` or `http/1.1`, as the
-//!   server picks.
+//!   [`fetch`] is HTTP/2 as a browser speaks it;
+//! - [`session`]: the HTTP connections of one sign-in, kept from one request
+//!   to the next, `h2` or `http/1.1` as the server picks.
 //! - [`form`], [`cookies`] and [`retry`]: what a carrier's room provider
 //!   takes from Go's standard library and HTTP client: a form body as
 //!   `url.Values.Encode` writes it, a reply's cookies as
@@ -44,12 +45,17 @@ pub mod net;
 pub mod reconnect;
 pub mod resolver;
 pub mod retry;
+pub mod session;
 #[cfg(feature = "shaped-tls")]
 pub mod shaped_tls;
 pub mod stream;
 mod sys;
 pub mod ws;
 mod ws_deflate;
+
+#[cfg(feature = "test-front")]
+#[doc(hidden)]
+pub mod testfront;
 
 /// Bounds for this crate's tests: a stuck test fails instead of holding the
 /// shared build box.

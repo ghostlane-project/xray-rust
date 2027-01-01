@@ -54,6 +54,11 @@ const WINDOW_LASTS: Duration = Duration::from_millis(10);
 const AT_ONCE: Duration = Duration::from_millis(2);
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
+/// The part of a window, one of so many, that is free before more is sent into
+/// it while something is on its way. Room comes back a segment or two at a
+/// time, and the program's system works as long on a small packet as on a
+/// large one.
+const ROOM: usize = 4;
 /// How large a payload is at least to stay in the buffer it was read into,
 /// half of which it fills at least. A smaller one is copied behind the one
 /// before it, so that a connection nobody reads does not hold a large buffer
@@ -1445,10 +1450,17 @@ impl Connection {
     /// one now.
     fn next(&self, state: &State) -> usize {
         let left = state.unsent() as usize;
-        let space = state.space(self.stack.flight()) as usize;
-        if left == 0
-            || space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt)
-        {
+        let flight = self.stack.flight();
+        let space = state.space(flight) as usize;
+        // Nothing is on its way: no acknowledgment would make more room.
+        let enough = if state.snd_una == state.snd_nxt {
+            1
+        } else {
+            let window = state.snd_window.min(flight).min(state.cwnd) as usize;
+            left.min(LARGEST_SEGMENT)
+                .min((window / ROOM).max(state.mss))
+        };
+        if left == 0 || space < enough {
             return 0;
         }
         let most = if self.stack.segments() {

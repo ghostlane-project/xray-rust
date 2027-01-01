@@ -85,6 +85,41 @@ pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
 /// for beside them would wait for all of that at every step.
 const TURN: usize = 512 * 1024;
 
+/// [`TURN`] of a download that waits in a socket of its own
+/// ([`TransportStream::has_own_socket`](xray_transport::TransportStream::has_own_socket)).
+/// To open what a cipher closed costs the thread ten times what it costs to
+/// move it: eight downloads with turns of this size let others run every
+/// quarter of a millisecond, and nothing is lost by it. Of a connection with
+/// many streams each of them would hold megabytes.
+const SHORT_TURN: usize = 64 * 1024;
+
+/// How long the turns of a direction are.
+#[derive(Clone, Copy)]
+enum Turns {
+    /// [`TURN`].
+    Long,
+    /// [`SHORT_TURN`].
+    Short,
+}
+
+impl Turns {
+    /// For the download from `outbound`.
+    fn of(outbound: &shared::SharedStream<'_>) -> Self {
+        if outbound.lock().has_own_socket() {
+            Self::Short
+        } else {
+            Self::Long
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::Long => TURN,
+            Self::Short => SHORT_TURN,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectivePolicy {
     pub handshake: Duration,
@@ -343,6 +378,7 @@ where
             &mut write,
             &mut uplink,
             upload_size,
+            Turns::Long,
             to_the_end,
         ));
         let mut read = shared::ReadSide(&outbound);
@@ -352,6 +388,7 @@ where
             &mut client_write,
             &mut downlink,
             buffer_size,
+            Turns::of(&outbound),
             to_the_end,
         ));
         let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
@@ -495,7 +532,16 @@ where
 {
     let counter = ghostlane_atomic64::AtomicU64::new(0);
     let mut delivered = Delivered::new(&counter, activity);
-    copy_direction_with_counter(reader, writer, &mut delivered, buffer_size, to_the_end).await
+    let turns = Turns::Long;
+    copy_direction_with_counter(
+        reader,
+        writer,
+        &mut delivered,
+        buffer_size,
+        turns,
+        to_the_end,
+    )
+    .await
 }
 
 trait CopyActivity {
@@ -570,6 +616,7 @@ fn copy_direction_with_counter<'a, 'c, R, W, A, T>(
     writer: &'a mut W,
     delivered: &'a mut Delivered<'c, A>,
     buffer_size: usize,
+    turns: Turns,
     mut taken_over: T,
 ) -> impl Future<Output = io::Result<u64>> + use<'a, 'c, R, W, A, T>
 where
@@ -668,7 +715,7 @@ where
                     _ => Ok(delivered.total),
                 };
             }
-            if buffer.turn_is_over() {
+            if buffer.turn_is_over(turns) {
                 tokio::task::yield_now().await;
             }
         }
@@ -753,7 +800,7 @@ mod tests {
 
     use super::{
         copy_bidirectional_with_idle_timeout, copy_direction, effective_policy_for_level,
-        AcceptBackoff, RelayActivity, RelayTimeouts, TURN,
+        AcceptBackoff, RelayActivity, RelayTimeouts, Turns, TURN,
     };
 
     #[derive(Default)]
@@ -1625,6 +1672,7 @@ mod tests {
             &mut writer,
             &mut super::Delivered::new(&counter, &activity),
             128 * 1024,
+            super::Turns::Long,
             || {
                 if sent == 0 && state.lock().unwrap().bytes_written == WHOLE_READS {
                     sent = sender.try_write_now(&[2; 5000]);
@@ -1717,31 +1765,55 @@ mod tests {
     /// lets another task run.
     #[tokio::test]
     async fn copy_direction_lets_the_other_tasks_run_after_every_turn() {
-        const TURNS: usize = 16;
-        let source = ChunkedReadIo {
-            remaining: TURNS * TURN,
-            chunk_size: usize::MAX,
-        };
-        let (mut reader, _source) = tokio::io::split(source);
-        let sink = RecordingIo {
-            state: Arc::default(),
-        };
-        let (_sink, mut writer) = tokio::io::split(sink);
-        let activity = RelayActivity::default();
-        let mut others = 0;
-        tokio::select! {
-            biased;
-            copied = copy_direction(&mut reader, &mut writer, &activity, 128 * 1024) => {
-                assert_eq!(copied.unwrap(), (TURNS * TURN) as u64);
-            }
-            () = async {
-                loop {
-                    others += 1;
-                    tokio::task::yield_now().await;
+        const COUNT: usize = 16;
+        for turns in [Turns::Long, Turns::Short] {
+            let source = ChunkedReadIo {
+                remaining: COUNT * turns.bytes(),
+                chunk_size: usize::MAX,
+            };
+            let (mut reader, _source) = tokio::io::split(source);
+            let sink = RecordingIo {
+                state: Arc::default(),
+            };
+            let (_sink, mut writer) = tokio::io::split(sink);
+            let activity = RelayActivity::default();
+            let counter = ghostlane_atomic64::AtomicU64::new(0);
+            let mut delivered = super::Delivered::new(&counter, &activity);
+            let mut others = 0;
+            tokio::select! {
+                biased;
+                copied = super::copy_direction_with_counter(
+                    &mut reader,
+                    &mut writer,
+                    &mut delivered,
+                    32 * 1024,
+                    turns,
+                    super::to_the_end,
+                ) => {
+                    assert_eq!(copied.unwrap(), (COUNT * turns.bytes()) as u64);
                 }
-            } => {}
+                () = async {
+                    loop {
+                        others += 1;
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            assert!((COUNT - 1..=COUNT).contains(&others), "{others}");
         }
-        assert!((TURNS - 1..=TURNS).contains(&others), "{others}");
+    }
+
+    /// What a download leaves in a socket of its own costs nothing there. What
+    /// it leaves to the task of a connection with many streams is held by that.
+    #[tokio::test]
+    async fn only_a_download_with_a_socket_of_its_own_has_short_turns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let mut own: xray_transport::BoxedTransportStream = Box::new(socket.await.unwrap());
+        let mut shared: xray_transport::BoxedTransportStream = Box::new(tokio::io::duplex(64).0);
+        let turns = |stream| Turns::of(&super::shared::SharedStream::new(stream)).bytes();
+        assert_eq!(turns(&mut own), super::SHORT_TURN);
+        assert_eq!(turns(&mut shared), TURN);
     }
 
     #[tokio::test]

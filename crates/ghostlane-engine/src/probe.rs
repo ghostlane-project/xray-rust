@@ -140,7 +140,8 @@ fn refusal(error: &OutboundProbeError) -> Failure {
         ),
         OutboundProbeError::NotRunning
         | OutboundProbeError::Cancelled
-        | OutboundProbeError::CancelledInFlight => Failure::new(
+        | OutboundProbeError::CancelledInFlight
+        | OutboundProbeError::UnknownGroup => Failure::new(
             FailureCode::Internal,
             format!("the probe was not asked: {error}"),
         ),

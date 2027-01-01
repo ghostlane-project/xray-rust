@@ -20,6 +20,8 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# A server that keeps connections, delays and counts, in front of the fakes.
+olc-net = { path = "../olc-net", features = ["test-front"] }
 # The tests' HTTP/2 server (testing.rs): the fork's h2, as olc-net's.
 bytes.workspace = true
 h2.workspace = true

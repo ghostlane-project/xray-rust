@@ -288,7 +288,12 @@ pub(crate) async fn secure(tcp: TcpStream, t: &Target, offer: Offer) -> io::Resu
     }
     let tls = TLS.read().unwrap_or_else(PoisonError::into_inner).clone();
     match tls {
-        Some(connect) => connect(tcp, t.host.clone(), offer).await,
+        Some(connect) => {
+            let began = tokio::time::Instant::now();
+            let done = connect(tcp, t.host.clone(), offer).await;
+            crate::session::note_tls(began.elapsed());
+            done
+        }
         None => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no TLS connector installed for a TLS URL",

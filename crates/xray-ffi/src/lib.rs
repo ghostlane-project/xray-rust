@@ -2,10 +2,14 @@ mod log_callback;
 pub use log_callback::*;
 mod tun_admission;
 pub use tun_admission::*;
+mod program_callback;
+pub use program_callback::*;
 mod tunnel;
 pub use tunnel::{xray_core_serve_tunnel, xray_core_tunnel_traffic};
 mod profile_import;
 pub use profile_import::xray_profile_import_json;
+mod sets;
+pub use sets::xray_sets_convert;
 
 use bytes::Bytes;
 use libc::{c_char, c_int, c_void};
@@ -23,12 +27,11 @@ use xray_config::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dirs,
 };
 use xray_core_rs::{
-    ConnectionId, ConnectionState, Core, DnsBootstrapMode, OutboundHealthFailure,
-    OutboundHealthState, OutboundProbeError, OutboundProbeOutcome, RuntimeLogConfig, RuntimeLogger,
-    StartupProbeOptions, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime,
-    TunRuntimeOptions, TunRuntimeProfile,
+    documents, ConnectionId, Core, DnsBootstrapMode, OutboundHealthFailure, OutboundHealthState,
+    OutboundProbeError, OutboundProbeOutcome, RuntimeLogConfig, RuntimeLogger, StartupProbeOptions,
+    TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime, TunRuntimeOptions,
+    TunRuntimeProfile,
 };
-use xray_routing::{Network, TargetAddr};
 use xray_transport::{SocketHandle, SocketProtector, TransportDialer};
 use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
@@ -39,8 +42,11 @@ pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
 /// first minor that also promises `xray_core_reset_network`,
 /// `xray_core_set_log_callback` and the hosts' own geodata folder, which this
 /// line had under 1.18 and 1.19 before it took those three. 1.22 adds
-/// `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`.
-pub const XRAY_FFI_ABI_MINOR: u32 = 22;
+/// `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`. 1.23 adds
+/// `xray_core_check_balancer` and `xray_core_close_balancer_connections`, and
+/// to the snapshots what a balancer with `members` goes by and how each
+/// connection was routed, and `xray_core_set_program_callback`.
+pub const XRAY_FFI_ABI_MINOR: u32 = 23;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -579,6 +585,7 @@ pub struct XrayCoreHandle {
     tunnels: Option<tunnel::Tunnels>,
     tun_runtime_options: TunRuntimeOptions,
     tun_admission: Option<xray_core_rs::TunAdmissionPolicy>,
+    program_finder: Option<xray_core_rs::ProgramFinderPolicy>,
     config_warnings: String,
     log_callback: Option<Arc<FfiLogCallback>>,
 }
@@ -796,6 +803,7 @@ unsafe fn xray_core_new_inner(error: *mut *mut XrayError) -> *mut XrayCoreHandle
         tunnels: None,
         tun_runtime_options: TunRuntimeOptions::default(),
         tun_admission: None,
+        program_finder: None,
         config_warnings: String::new(),
         log_callback: None,
     }))
@@ -1155,6 +1163,8 @@ unsafe fn xray_core_load_config_json_inner(
         }
     };
     core.set_tun_admission((*handle).tun_admission.clone())
+        .expect("new core is not running");
+    core.set_program_finder((*handle).program_finder.clone())
         .expect("new core is not running");
     if let Some(options) = unsafe { (*handle).startup_probe_options.clone() } {
         core.set_startup_probe(Some(options));
@@ -1722,6 +1732,106 @@ unsafe fn xray_core_close_connection_inner(
     }
 }
 
+/// Requests cancellation of every connection that went by balancer `tag`, be
+/// it the one its rule names or one further on (ABI 1.23, no capability bit:
+/// check the minor). A choice made in a balancer holds for new flows; this is
+/// what makes it hold for those there are. `closed` receives how many were
+/// asked to close. An unknown tag returns `INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `handle` must either be null or a live core handle, `tag` must point to a
+/// valid NUL-terminated UTF-8 string, and `closed` must be null or writable.
+/// This function may run concurrently with data-path and snapshot calls, but
+/// not lifecycle calls or `xray_core_free`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_close_balancer_connections(
+    handle: *mut XrayCoreHandle,
+    tag: *const c_char,
+    closed: *mut u64,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_result_status(error, || {
+            clear_error(error);
+            ensure_non_null(closed, error, "closed connections output is null")?;
+            *closed = 0;
+            let handle = shared_handle(handle, error)?;
+            let tag = required_utf8_argument(tag, "balancer tag", error)?;
+            match loaded_core(handle, error)?.close_balancer_connections(tag) {
+                Ok(asked) => {
+                    *closed = asked;
+                    Ok(XrayStatus::Ok)
+                }
+                Err(source) => {
+                    set_error(error, XrayStatus::InvalidArgument, source.to_string());
+                    Err(XrayStatus::InvalidArgument)
+                }
+            }
+        })
+    }
+}
+
+/// Asks every member of balancer `tag`, one with `members`, whether it
+/// answers and how fast, and returns when all have answered or had their time
+/// (ABI 1.23, no capability bit: check the minor).
+///
+/// The answers stand in `xray_core_outbound_selection_snapshot_json` as they
+/// come, and a balancer that chooses by answers goes by these too. The caller
+/// blocks for the time of the balancer's own check times the members over
+/// how many are asked at once, four on a phone and ten elsewhere. A tag no
+/// such balancer has returns `INVALID_ARGUMENT`; a core that does not run,
+/// and a call that `xray_core_cancel_outbound_probes` or
+/// `xray_core_cancel_inflight_outbound_probes` ended, `RUNTIME_ERROR`.
+///
+/// # Safety
+///
+/// `handle` must be null or a live core handle and `tag` must point to a valid
+/// NUL-terminated UTF-8 string. If `error` is non-null, it must point to an
+/// initialized `*mut XrayError` value that is either null or a live error
+/// pointer returned by this library. This function may run concurrently with
+/// data-path, snapshot, and other shared calls, but not lifecycle calls or
+/// `xray_core_free`. It must not be called from a runtime worker thread such
+/// as the socket-protect callback.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_check_balancer(
+    handle: *mut XrayCoreHandle,
+    tag: *const c_char,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_result_status(error, || {
+            clear_error(error);
+            let handle = shared_handle(handle, error)?;
+            let tag = required_utf8_argument(tag, "balancer tag", error)?;
+            let core = loaded_core(handle, error)?;
+            handle
+                .runtime
+                .block_on(core.check_outbound_group(tag))
+                .map(|()| XrayStatus::Ok)
+                .map_err(|source| {
+                    let status = probe_refusal(&source);
+                    set_error(error, status, source.to_string());
+                    status
+                })
+        })
+    }
+}
+
+/// What a probe that never ran is answered with.
+fn probe_refusal(source: &OutboundProbeError) -> XrayStatus {
+    match source {
+        OutboundProbeError::NotRunning
+        | OutboundProbeError::Cancelled
+        | OutboundProbeError::CancelledInFlight => XrayStatus::RuntimeError,
+        OutboundProbeError::UnsupportedUrl
+        | OutboundProbeError::InvalidTimeout
+        | OutboundProbeError::UnknownOutbound
+        | OutboundProbeError::NoDefaultOutbound
+        | OutboundProbeError::UnknownGroup => XrayStatus::InvalidArgument,
+    }
+}
+
 /// Queues a carrier socket rebind for live WireGuard clients (ABI 1.6).
 /// Endpoint addresses and inner flows are retained. The returned count is
 /// accepted coalesced requests, not successful binds or handshakes.
@@ -2102,15 +2212,7 @@ unsafe fn xray_core_probe_outbound_url_inner(
             Ok(XrayStatus::Ok)
         }
         Err(source) => {
-            let status = match source {
-                OutboundProbeError::NotRunning
-                | OutboundProbeError::Cancelled
-                | OutboundProbeError::CancelledInFlight => XrayStatus::RuntimeError,
-                OutboundProbeError::UnsupportedUrl
-                | OutboundProbeError::InvalidTimeout
-                | OutboundProbeError::UnknownOutbound
-                | OutboundProbeError::NoDefaultOutbound => XrayStatus::InvalidArgument,
-            };
+            let status = probe_refusal(&source);
             unsafe {
                 set_error(error, status, source.to_string());
             }
@@ -2163,9 +2265,9 @@ unsafe fn xray_core_snapshot_json_inner(
     };
     let json = match kind {
         SnapshotKind::RoutingPolicy => routing_policy_snapshot_json(core),
-        SnapshotKind::Selection => outbound_selection_snapshot_json(core),
+        SnapshotKind::Selection => documents::balancers(core).to_string(),
         SnapshotKind::Health => outbound_health_snapshot_json(core),
-        SnapshotKind::Connections => connection_snapshot_json(core),
+        SnapshotKind::Connections => documents::connections(core).to_string(),
         SnapshotKind::Accounting => outbound_accounting_snapshot_json(core),
     };
     unsafe {
@@ -4619,27 +4721,6 @@ unsafe fn write_utf8_output(
     XrayStatus::Ok
 }
 
-fn outbound_selection_snapshot_json(core: &Core) -> String {
-    let snapshot = core.outbound_selection_snapshot();
-    let groups = snapshot
-        .groups
-        .into_iter()
-        .map(|group| {
-            serde_json::json!({
-                "tag": group.tag,
-                "candidates": group.candidates,
-                "overrideTag": group.override_tag,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "schemaVersion": 1,
-        "revision": snapshot.revision,
-        "groups": groups,
-    })
-    .to_string()
-}
-
 fn routing_policy_snapshot_json(core: &Core) -> String {
     let snapshot = core.routing_policy_snapshot();
     let domain_strategy = match snapshot.domain_strategy {
@@ -4696,45 +4777,6 @@ fn outbound_health_snapshot_json(core: &Core) -> String {
         "schemaVersion": 1,
         "revision": snapshot.revision,
         "outbounds": outbounds,
-    })
-    .to_string()
-}
-
-fn connection_snapshot_json(core: &Core) -> String {
-    let snapshot = core.connection_snapshot();
-    let connections = snapshot
-        .connections
-        .into_iter()
-        .map(|connection| {
-            let state = match connection.state {
-                ConnectionState::Opening => "opening",
-                ConnectionState::Active => "active",
-            };
-            let network = match connection.network {
-                Network::Tcp => "tcp",
-                Network::Udp => "udp",
-            };
-            let (address_type, address) = match connection.target.addr {
-                TargetAddr::Ip(ip) => ("ip", ip.to_string()),
-                TargetAddr::Domain(domain) => ("domain", domain),
-            };
-            serde_json::json!({
-                "id": connection.id.get(),
-                "state": state,
-                "inboundTag": connection.inbound_tag,
-                "outboundTag": connection.outbound_tag,
-                "network": network,
-                "addressType": address_type,
-                "address": address,
-                "port": connection.target.port,
-                "startedUnixMs": connection.started_unix_ms,
-            })
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "schemaVersion": 1,
-        "revision": snapshot.revision,
-        "connections": connections,
     })
     .to_string()
 }

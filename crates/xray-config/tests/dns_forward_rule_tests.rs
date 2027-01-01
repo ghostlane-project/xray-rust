@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde_json::{json, Value};
 use xray_config::{
     parse_xray_json, DiagnosticSeverity, DnsForwardTarget, DnsOutboundRuleAction,
-    DnsOutboundSettings, OutboundSettings,
+    DnsOutboundSettings, OutboundSettings, RoutingRuleTarget,
 };
 
 /// The line `out`, a direct outbound, a blackhole and a loopback, and the
@@ -68,7 +68,7 @@ fn forward(address: IpAddr, port: u16, outbound_tag: &str) -> DnsOutboundRuleAct
     DnsOutboundRuleAction::Forward(DnsForwardTarget {
         address,
         port,
-        outbound_tag: outbound_tag.to_owned(),
+        through: RoutingRuleTarget::Outbound(outbound_tag.to_owned()),
     })
 }
 
@@ -216,6 +216,7 @@ fn only_a_forward_rule_takes_a_server() {
         ("address", json!("1.1.1.1")),
         ("port", json!(53)),
         ("outboundTag", json!("out")),
+        ("balancerTag", json!("rest")),
     ] {
         for action in ["direct", "drop", "return", "hijack"] {
             let mut rule = json!({"action": action});
@@ -249,4 +250,38 @@ fn rules_without_forward_parse_as_before() {
         settings.action_for(1, "example.com"),
         DnsOutboundRuleAction::Hijack
     );
+}
+
+/// A session of several servers sends these queries where a balancer leads.
+#[test]
+fn a_forward_rule_may_leave_the_way_to_a_balancer() {
+    let with_group = |rule: Value| {
+        let mut raw: Value = serde_json::from_str(&config(json!([rule]))).unwrap();
+        raw["routing"] = json!({"balancers": [{"tag": "rest", "members": ["out", "direct"]}]});
+        raw.to_string()
+    };
+    let through = |raw: &str| match dns_settings(raw).rules[0].action.clone() {
+        DnsOutboundRuleAction::Forward(target) => target.through,
+        action => panic!("no forward: {action:?}"),
+    };
+
+    assert_eq!(
+        through(&with_group(
+            json!({"action": "forward", "address": "1.1.1.1", "balancerTag": "rest"})
+        )),
+        RoutingRuleTarget::Balancer("rest".to_owned())
+    );
+    // As in a routing rule, an outboundTag wins.
+    assert_eq!(
+        through(&with_group(json!({
+            "action": "forward", "address": "1.1.1.1", "outboundTag": "out", "balancerTag": "rest"
+        }))),
+        RoutingRuleTarget::Outbound("out".to_owned())
+    );
+    for tag in [json!("missing"), json!("out"), json!(5)] {
+        let (path, message) = first_error(&with_group(
+            json!({"action": "forward", "address": "1.1.1.1", "balancerTag": tag}),
+        ));
+        assert_eq!(path, format!("{RULE}.balancerTag"), "{tag}: {message}");
+    }
 }

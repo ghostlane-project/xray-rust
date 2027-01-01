@@ -33,6 +33,7 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_ffi_version_minor",
         "xray_ffi_capabilities",
         "xray_profile_import_json",
+        "xray_sets_convert",
         "xray_core_new",
         "xray_core_set_geodata_search_dir",
         "xray_core_set_geodata_search_dir_exclusive",
@@ -47,11 +48,17 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_connection_snapshot_json",
         "xray_core_outbound_accounting_snapshot_json",
         "xray_core_close_connection",
+        "xray_core_close_balancer_connections",
+        "xray_core_check_balancer",
         "xray_core_rebind_wireguard",
         "xray_core_rebind_hysteria",
         "xray_core_reset_network",
         "xray_core_network_changed",
         "xray_core_serve_tunnel",
+        "XrayProgramFlow",
+        "XrayProgramCallback",
+        "XrayProgramRelease",
+        "xray_core_set_program_callback",
         "xray_core_tunnel_traffic",
         "xray_core_probe_outbound_url",
         "xray_core_cancel_outbound_probes",
@@ -1008,7 +1015,9 @@ fn apple_adapter_link_script_covers_mobile_triples() {
     assert!(script.contains("XRAY_USE_PREBUILT_ARTIFACTS"));
     assert!(script.contains("EXPECTED_XCFRAMEWORK_PATH"));
     assert!(script.contains("custom XCFRAMEWORK_PATH is unsupported"));
-    assert!(script.contains("lipo \"$binary\" -verify_arch arm64 x86_64"));
+    assert!(script.contains("lipo -archs \"$binary\""));
+    assert!(script.contains("for arch in arm64 x86_64"));
+    assert!(!script.contains("-verify_arch arm64 x86_64"));
 }
 
 #[test]
@@ -1322,6 +1331,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_ffi_version_minor",
     "xray_ffi_capabilities",
     "xray_profile_import_json",
+    "xray_sets_convert",
     "xray_core_new",
     "xray_core_set_geodata_search_dir",
     "xray_core_set_geodata_search_dir_exclusive",
@@ -1336,6 +1346,9 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_connection_snapshot_json",
     "xray_core_outbound_accounting_snapshot_json",
     "xray_core_close_connection",
+    "xray_core_close_balancer_connections",
+    "xray_core_check_balancer",
+    "xray_core_set_program_callback",
     "xray_core_rebind_wireguard",
     "xray_core_rebind_hysteria",
     "xray_core_reset_network",
@@ -1450,12 +1463,14 @@ static void use_xray_ffi_api(void) {
   capabilities &= XRAY_FFI_CAPABILITY_OUTBOUND_PROBE;
   (void)capabilities;
   (void)xray_profile_import_json(packet, sizeof(packet), NULL, 0, &written, &error);
+  (void)xray_sets_convert(packet, sizeof(packet), &error);
   (void)xray_core_set_tun_mtu(handle, 1500, &error);
   (void)xray_core_set_runtime_worker_threads(handle, 2, &error);
   (void)xray_core_set_geodata_search_dir(handle, ".", &error);
   (void)xray_core_set_geodata_search_dir_exclusive(handle, ".", &error);
   (void)xray_core_set_socket_protect_callback(handle, NULL, NULL, &error);
   (void)xray_core_set_file_logging(handle, ".", 0, &error);
+  (void)xray_core_set_program_callback(handle, NULL, NULL, NULL, &error);
   (void)xray_core_set_log_callback(
       handle, harness_log_line, harness_log_release, NULL, &error);
   (void)xray_core_set_log_callback(handle, NULL, NULL, NULL, &error);

@@ -222,7 +222,7 @@ impl CompiledDnsOutboundPolicy {
         decision_for_action(action, r_code, query)
     }
 
-    /// The server and outbound of the `forward` rule at `rule`, the index a
+    /// The server of the `forward` rule at `rule` and the way to it, the index a
     /// [`DnsOutboundDecision::Forward`] carries.
     pub fn forward_target(&self, rule: usize) -> Option<&DnsForwardTarget> {
         self.rules.get(rule)?.forward.as_ref()
@@ -327,7 +327,7 @@ enum RuleKind {
 #[derive(Debug)]
 struct CompiledDnsOutboundRule {
     action: RuleKind,
-    /// The server and outbound of a `forward` rule; `None` for the others.
+    /// The server of a `forward` rule and the way to it; `None` for the others.
     forward: Option<DnsForwardTarget>,
     r_code: u16,
     all_qtypes: bool,
@@ -749,7 +749,7 @@ pub fn build_refused_response(message: &[u8]) -> Result<Bytes, DnsQueryParseErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xray_config::{compile_dns_domain_matchers, DomainMatcher};
+    use xray_config::{compile_dns_domain_matchers, DomainMatcher, RoutingRuleTarget};
 
     fn query(id: u16, domain: &str, qtype: u16, flags: u16) -> Vec<u8> {
         let mut message = Vec::new();
@@ -1156,7 +1156,7 @@ mod tests {
         DnsOutboundRuleAction::Forward(DnsForwardTarget {
             address: std::net::IpAddr::from(address),
             port: 53,
-            outbound_tag: outbound_tag.to_owned(),
+            through: RoutingRuleTarget::Outbound(outbound_tag.to_owned()),
         })
     }
 
@@ -1218,12 +1218,18 @@ mod tests {
 
         let target = |rule| policy.forward_target(rule).cloned();
         assert_eq!(
-            target(0).map(|target| (target.address, target.outbound_tag)),
-            Some((std::net::IpAddr::from([10, 0, 0, 1]), "direct".to_owned()))
+            target(0).map(|target| (target.address, target.through)),
+            Some((
+                std::net::IpAddr::from([10, 0, 0, 1]),
+                RoutingRuleTarget::Outbound("direct".to_owned())
+            ))
         );
         assert_eq!(
-            target(2).map(|target| (target.address, target.outbound_tag)),
-            Some((std::net::IpAddr::from([1, 1, 1, 1]), "out".to_owned()))
+            target(2).map(|target| (target.address, target.through)),
+            Some((
+                std::net::IpAddr::from([1, 1, 1, 1]),
+                RoutingRuleTarget::Outbound("out".to_owned())
+            ))
         );
         assert_eq!(target(1), None, "a return rule has no target");
         assert_eq!(target(3), None, "past the rules");

@@ -22,9 +22,10 @@
 
 use std::time::Duration;
 
-use olc_net::http::{self, HttpError, HttpRequest, HttpResponse};
-use olc_net::stream::{self, Offer};
-use olc_net::{fetch, form, retry};
+use olc_net::form;
+use olc_net::http::{HttpRequest, HttpResponse};
+use olc_net::session::{Options, Session};
+use olc_net::stream;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -104,10 +105,13 @@ pub fn offer_url(join: &str, audio_player_mid: &str) -> Result<String, Error> {
     Ok(url.string_with_query(&form::encode(&pairs)))
 }
 
-/// One request to `url`, written at most once, in the protocol the
+/// One request to `url` on `http`'s connections, in the protocol the
 /// connection speaks: the sender's User-Agent for that protocol, then
-/// `rest`. The whole call, dials and waits included, ends within `limit`.
+/// `rest`. The join is written at most once. The whole call, dials and
+/// waits included, ends within `limit`.
+#[allow(clippy::too_many_arguments)]
 async fn send(
+    http: &Session,
     call: &'static str,
     method: &'static str,
     url: &str,
@@ -125,44 +129,29 @@ async fn send(
     };
     // `parse_url`'s error quotes the URL.
     let target = stream::parse_url(url).map_err(|_| failed(&"the URL names no http(s) host"))?;
-    // `olc_net::retry::fetch` taken apart, for the one thing it cannot be
-    // told: what to send once the protocol is known. Only the TCP dial is
-    // tried again (D4).
-    let exchange = async {
-        let dialed = retry::dial_for(&target, Offer::Fetch).await?;
-        let headers = headers(sfu, dialed.h2, rest);
-        let req = HttpRequest {
-            method,
-            host: &target.authority,
-            path: &target.path,
-            headers: &headers,
-            body,
-            max_body: REPLY_LIMIT,
-            timeout: limit,
-        };
-        if dialed.h2 {
-            fetch::request_h2(dialed.stream, &req).await
-        } else {
-            let mut stream = dialed.stream;
-            http::request(&mut stream, &req).await
-        }
+    let req = HttpRequest {
+        method,
+        host: &target.authority,
+        path: &target.path,
+        headers: rest,
+        body,
+        max_body: REPLY_LIMIT,
+        timeout: limit,
     };
-    tokio::time::timeout(limit, exchange)
+    // Only the TCP dial is tried again (D4).
+    let how = match call {
+        "join" => Options::new("mtslink join").once(),
+        "pin" => Options::new("mtslink pin"),
+        _ => Options::new("mtslink leave"),
+    };
+    // `fetch` names the sender once the connection says its protocol.
+    let agent = match sfu.user_agent {
+        Agent::Go => olc_net::agent::Agent::Go,
+        Agent::Named(words) => olc_net::agent::Agent::Named(words),
+    };
+    http.fetch(&target, &req, how.retried().agent(agent))
         .await
-        .unwrap_or(Err(HttpError::Timeout))
         .map_err(|e| failed(&e))
-}
-
-/// The headers of a call on a connection that speaks HTTP/2 (`h2`) or
-/// HTTP/1.1: the sender's User-Agent, then `rest`.
-fn headers<'a>(sfu: &Sfu<'a>, h2: bool, rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    let agent = sfu.user_agent.on(h2);
-    let mut out = Vec::with_capacity(rest.len() + 1);
-    if !agent.is_empty() {
-        out.push(("User-Agent", agent));
-    }
-    out.extend_from_slice(rest);
-    out
 }
 
 /// Where a request to the join URL goes: none for a URL that does not
@@ -205,12 +194,24 @@ pub async fn join_offer_holding(
     sfu: &Sfu<'_>,
     held: &Held,
 ) -> Result<String, Error> {
+    join_offer_on(&Session::new(), join_url, offer, sfu, held).await
+}
+
+/// [`join_offer_holding`] on a sign-in's connections.
+pub(crate) async fn join_offer_on(
+    http: &Session,
+    join_url: &str,
+    offer: &str,
+    sfu: &Sfu<'_>,
+    held: &Held,
+) -> Result<String, Error> {
     // The copy holds both tickets, as the URL does.
     let url = Url::parse(join_url)
         .and_then(|u| request_url(&u))
         .map(Zeroizing::new)
         .ok_or(Error::JoinUrl)?;
     let resp = send(
+        http,
         "join",
         "POST",
         &url,
@@ -523,11 +524,22 @@ pub fn peer_of(answer: &str) -> Option<&str> {
 /// [`Error::PinStatus`] for another status than 200; [`Error::Transport`]
 /// (`mtslink: pin: Post: …`) when no reply came.
 pub async fn pin_peer(join_url: &str, peer_id: &str, sfu: &Sfu<'_>) -> Result<(), Error> {
+    pin_peer_on(&Session::new(), join_url, peer_id, sfu).await
+}
+
+/// [`pin_peer`] on a sign-in's connections.
+pub(crate) async fn pin_peer_on(
+    http: &Session,
+    join_url: &str,
+    peer_id: &str,
+    sfu: &Sfu<'_>,
+) -> Result<(), Error> {
     let join = Url::parse(join_url)
         .filter(|u| !u.has_userinfo())
         .ok_or(Error::JoinUrl)?;
     let url = format!("{}://{}/rtc/peer/{peer_id}/pin", join.scheme, join.host);
     let resp = send(
+        http,
         "pin",
         "POST",
         &url,
@@ -571,6 +583,7 @@ pub async fn take_back(
     let cookie = [("Cookie", cookies)];
     let sent = usize::from(!cookies.is_empty());
     send(
+        &Session::new(),
         "leave",
         "DELETE",
         &url,

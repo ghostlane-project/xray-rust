@@ -884,6 +884,8 @@ struct Held {
     token: Zeroizing<String>,
     event_id: Zeroizing<String>,
     api: String,
+    /// The sign-in's connections until the join takes them.
+    http: olc_net::session::Session,
 }
 
 impl Held {
@@ -896,6 +898,7 @@ impl Held {
             } else {
                 c.api.clone()
             },
+            http: c.http.clone(),
         }
     }
 }
@@ -1116,13 +1119,21 @@ impl Session {
         if !self.published.load(Ordering::Acquire) {
             return Err(Error::NoVideoTrack);
         }
-        let (token, event_id, api) = {
-            let held = locked(&self.creds);
-            (held.token.clone(), held.event_id.clone(), held.api.clone())
+        let (token, event_id, api, http) = {
+            let mut held = locked(&self.creds);
+            let http = std::mem::take(&mut held.http);
+            (
+                held.token.clone(),
+                held.event_id.clone(),
+                held.api.clone(),
+                http,
+            )
         };
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
         self.remember(&id);
-        let url = Zeroizing::new(signal::connect_wss(&api, &token, &id).await?);
+        let url = Zeroizing::new(signal::connect_wss(&http, &api, &token, &id).await?);
+        // The sign-in's last HTTP call: nothing of it stays open.
+        drop(http);
         let (socket, events) = Signal::dial(&url, &self.waits).await?;
         let (gen, waiters) = Generation::new(Arc::downgrade(self), socket, id, self.waits);
         {
@@ -1464,6 +1475,7 @@ fn direct(j: &Join<'_>) -> Credentials {
         event_id: Zeroizing::new(extra("event_id")),
         slug: Zeroizing::new(extra("slug")),
         api: extra("api"),
+        http: Default::default(),
     }
 }
 

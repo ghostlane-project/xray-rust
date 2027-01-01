@@ -69,6 +69,27 @@ impl RegexMatcher {
         Ok(Self { regex })
     }
 
+    /// A pattern that matches whatever the case, with its compiled size held
+    /// to `size_limit` bytes. [`Self::pattern`] is the pattern as written.
+    ///
+    /// # Errors
+    /// The pattern does not compile, or compiles to more than the limit.
+    pub fn ignoring_case(
+        pattern: impl Into<String>,
+        size_limit: usize,
+    ) -> Result<Self, DomainRegexError> {
+        let pattern = pattern.into();
+        let regex = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .size_limit(size_limit)
+            .build()
+            .map_err(|error| DomainRegexError {
+                pattern,
+                message: error.to_string(),
+            })?;
+        Ok(Self { regex })
+    }
+
     pub fn pattern(&self) -> &str {
         self.regex.as_str()
     }

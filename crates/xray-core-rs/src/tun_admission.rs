@@ -1,10 +1,11 @@
 //! Optional host policy for new TUN flows. No host code runs on the packet loop.
 use std::net::SocketAddr;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch, Semaphore, SemaphorePermit};
-use tokio::time::{timeout_at, Instant};
+use tokio::sync::watch;
+
+use crate::host_calls::{HostPool, Missed};
 
 /// Addresses are the original application tuple, before FakeDNS restoration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,80 +86,26 @@ impl TunAdmissionPolicy {
         } else {
             Verdict::Unanswered
         };
-        let Some(pool) = WORKERS.get_or_init(worker_pool) else {
-            return silent;
-        };
-        let deadline = Instant::now() + self.timeout;
-        let Ok(Ok(place)) = timeout_at(deadline, PLACES.acquire()).await else {
-            return Verdict::Unanswered;
-        };
-        let (result, answered) = oneshot::channel();
-        let job = Job {
-            callback: Arc::clone(&self.callback),
-            flow,
-            result,
-            _place: place,
-        };
-        if pool.try_send(job).is_err() {
-            return silent;
-        }
-        match timeout_at(deadline, answered).await {
-            Ok(Ok(true)) => Verdict::Carried,
-            Ok(Ok(false)) => Verdict::Refused,
-            _ => silent,
+        let callback = Arc::clone(&self.callback);
+        let answer = HOST.call(self.timeout, move || callback.admit(flow)).await;
+        match answer {
+            Ok(true) => Verdict::Carried,
+            Ok(false) | Err(Missed::Panicked) => Verdict::Refused,
+            Err(Missed::Silent) => silent,
+            // The host was not asked: many flows at once would get past it.
+            Err(Missed::NoPlace) => Verdict::Unanswered,
         }
     }
 }
 
-struct Job {
-    callback: Arc<dyn TunFlowAdmission>,
-    flow: TunFlow,
-    result: oneshot::Sender<bool>,
-    /// Held until the host has answered, or need not any more.
-    _place: SemaphorePermit<'static>,
-}
-
-const HOST_WORKERS: usize = 4;
-/// What the workers have in hand and what waits for them.
-const JOBS: usize = HOST_WORKERS + 64;
-static PLACES: Semaphore = Semaphore::const_new(JOBS);
-static WORKERS: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
-
-fn worker_pool() -> Option<mpsc::SyncSender<Job>> {
-    // Room for every job there can be: a place is free again before its
-    // worker has taken the next one.
-    let (tx, rx) = mpsc::sync_channel::<Job>(JOBS);
-    let rx = Arc::new(Mutex::new(rx));
-    for index in 0..HOST_WORKERS {
-        let rx = Arc::clone(&rx);
-        std::thread::Builder::new()
-            .name(format!("xray-tun-policy-{index}"))
-            .spawn(move || loop {
-                let job = match rx.lock() {
-                    Ok(receiver) => receiver.recv(),
-                    Err(_) => return,
-                };
-                let Ok(job) = job else {
-                    return;
-                };
-                if job.result.is_closed() {
-                    continue;
-                }
-                let allowed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job.callback.admit(job.flow)
-                }))
-                .unwrap_or(false);
-                let _ = job.result.send(allowed);
-            })
-            .ok()?;
-    }
-    Some(tx)
-}
+static HOST: HostPool = HostPool::new("xray-tun-policy");
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_calls::{HOST_WORKERS, JOBS};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -264,7 +211,7 @@ mod tests {
             let (slow, shutdown) = (slow.clone(), shutdown.clone());
             first.spawn(async move { slow.ask(flow(), shutdown).await });
         }
-        while PLACES.available_permits() > 0 || asked.load(Ordering::SeqCst) < HOST_WORKERS {
+        while HOST.places.available_permits() > 0 || asked.load(Ordering::SeqCst) < HOST_WORKERS {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         for fail_open in [false, true] {
@@ -281,7 +228,7 @@ mod tests {
         let next = policy(Duration::from_secs(5), false);
         assert_eq!(next.ask(flow(), shutdown).await, Verdict::Carried);
         assert_eq!(asked.load(Ordering::SeqCst), HOST_WORKERS + 1);
-        while PLACES.available_permits() < JOBS {
+        while HOST.places.available_permits() < JOBS {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

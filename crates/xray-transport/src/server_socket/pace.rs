@@ -331,7 +331,6 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     use super::super::{window, ServerSocket, BEGINNING};
     use super::*;
@@ -515,12 +514,7 @@ mod tests {
         const STRETCH: usize = 24 << 20;
         const LARGE: libc::c_int = 2 * 208 * 1024;
         for (in_halves, small_pieces) in [(false, false), (true, false), (false, true)] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let mut server = listener.accept().await.unwrap().0;
-            assert!(window::is_nearby(&client));
+            let (client, mut server) = window::nearby_pair().await;
             let fd = client.as_raw_fd();
             let room = || get_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF).unwrap();
             let mut client: Box<dyn TransportStream> = Box::new(ServerSocket::from(client));

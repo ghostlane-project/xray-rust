@@ -7,14 +7,23 @@
 //! services, the room; and once more on docker-jitsi-meet's defaults when the
 //! server refused the guessed domain.
 //!
+//! | request   | needs of the one before              |
+//! |-----------|--------------------------------------|
+//! | config.js | nothing                              |
+//! | WebSocket | config.js's domain and URL           |
+//! | BOSH      | the WebSocket not dialling           |
+//!
+//! config.js and BOSH go over the join's connections
+//! ([`olc_net::session`]); the WebSocket's is a connection of its own.
+//!
 //! When the WebSocket does not dial and config.js names a BOSH URL, the
 //! login goes over BOSH ([`crate::xmpp::bosh`]), as the library's does
 //! (`conn.go:164-171`).
 
 use std::time::Duration;
 
-use olc_net::fetch::fetch;
 use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
 use olc_net::stream::{parse_url, BoxStream};
 use olc_net::ws::{self, Message};
 use tokio::sync::mpsc;
@@ -256,6 +265,7 @@ impl Rx for WsRx {
 /// # Errors
 /// Why the last attempt failed, in Go's words.
 pub async fn fetch_config(
+    http: &Session,
     base: &str,
     host: &str,
     limits: Limits,
@@ -266,6 +276,7 @@ pub async fn fetch_config(
     let mut attempt = 1u32;
     loop {
         let err = match try_once(
+            http,
             &target,
             host,
             limits
@@ -303,6 +314,7 @@ struct AttemptError {
 }
 
 async fn try_once(
+    http: &Session,
     target: &olc_net::stream::Target,
     host: &str,
     timeout: Duration,
@@ -320,10 +332,14 @@ async fn try_once(
         max_body: FETCH_MAX,
         timeout,
     };
-    let resp = fetch(target, &req).await.map_err(|e| AttemptError {
-        text: format!("get config.js: {e}"),
-        is_final: false,
-    })?;
+    let how = Options::new("jitsi config.js");
+    let resp = http
+        .fetch(target, &req, how)
+        .await
+        .map_err(|e| AttemptError {
+            text: format!("get config.js: {e}"),
+            is_final: false,
+        })?;
     if resp.status != 200 {
         let e = StatusError {
             code: resp.status,
@@ -367,6 +383,7 @@ async fn join_once(
     stop: &Option<Stop>,
 ) -> (Result<Joined, JoinError>, Discovery) {
     let mut disc = Discovery::default();
+    let http = Session::new();
     let jc = if let Some(signal) = &cfg.signal {
         // `signalConfig`: the service has no config.js, and hands out the
         // URL the library dials. Nothing is asked of the host.
@@ -382,7 +399,7 @@ async fn join_once(
                 .config_base
                 .clone()
                 .unwrap_or_else(|| format!("https://{}", cfg.host));
-            match until_stopped(stop, fetch_config(&base, &cfg.host, cfg.limits)).await {
+            match until_stopped(stop, fetch_config(&http, &base, &cfg.host, cfg.limits)).await {
                 None => return (Err(JoinError(STOPPED.into())), disc),
                 Some(Ok((body, domain))) => {
                     disc.found = domain;
@@ -401,17 +418,16 @@ async fn join_once(
         (None, Some(u)) => with_room(u, &cfg.room),
         (_, None) => jc.websocket_url(&cfg.host, &cfg.room),
     };
-    let result =
-        join_steps(cfg, &jc, &ws_url, stop)
-            .await
-            .map(|(conn, incoming, focus, services)| Joined {
-                conn,
-                incoming,
-                ice: convert_ice(&services),
-                focus,
-                discovery: disc.clone(),
-                fell_back: fallback,
-            });
+    let result = join_steps(cfg, &http, &jc, &ws_url, stop).await.map(
+        |(conn, incoming, focus, services)| Joined {
+            conn,
+            incoming,
+            ice: convert_ice(&services),
+            focus,
+            discovery: disc.clone(),
+            fell_back: fallback,
+        },
+    );
     (result, disc)
 }
 
@@ -442,13 +458,15 @@ type Entered = (Conn, mpsc::Receiver<Incoming>, FocusInfo, Vec<Service>);
 /// (`_ = conn.Close()`, `j.go:516,523,528`) before the failure is said.
 async fn join_steps(
     cfg: &JoinConfig,
+    http: &Session,
     jc: &JitsiConfig,
     ws_url: &str,
     stop: &Option<Stop>,
 ) -> Result<Entered, JoinError> {
     let deadline = Instant::now() + cfg.budget;
     // Stopped before the login: nothing is logged in, nothing to leave.
-    let Some(login) = until_stopped(stop, dial_and_login(cfg, jc, ws_url, deadline)).await else {
+    let Some(login) = until_stopped(stop, dial_and_login(cfg, http, jc, ws_url, deadline)).await
+    else {
         return Err(JoinError(STOPPED.into()));
     };
     let (conn, incoming) = login?;
@@ -507,6 +525,7 @@ fn left(deadline: Instant) -> Duration {
 /// WebSocket did not dial and config.js names one (the library's order).
 async fn dial_and_login(
     cfg: &JoinConfig,
+    http: &Session,
     jc: &JitsiConfig,
     ws_url: &str,
     deadline: Instant,
@@ -530,7 +549,7 @@ async fn dial_and_login(
             if !(cfg.quiet || cfg.signal.is_some()) {
                 olc_net::debug!("jitsi: the WebSocket did not dial ({e}); BOSH instead");
             }
-            login_bosh(&jc.bosh, cc, deadline).await
+            login_bosh(http, &jc.bosh, cc, deadline).await
         }
     };
     login.map_err(|e| JoinError(format!("xmpp dial: {e}")))
@@ -572,11 +591,13 @@ async fn enter_muc(conn: &Conn, nick: &str, deadline: Instant) -> Result<(), Joi
 /// it, both within what is left until `deadline`. A login that fails ends
 /// the session it opened.
 async fn login_bosh(
+    http: &Session,
     url: &str,
     cc: ConnConfig,
     deadline: Instant,
 ) -> Result<(Conn, mpsc::Receiver<Incoming>), ConnError> {
-    let post = bosh::Http::new(url).map_err(|e| ConnError::Transport(format!("bosh init: {e}")))?;
+    let post = bosh::Http::new(url, http.clone())
+        .map_err(|e| ConnError::Transport(format!("bosh init: {e}")))?;
     let open = bosh::open(std::sync::Arc::new(post), &cc.xmpp_domain);
     let (tx, rx) = tokio::time::timeout_at(deadline, open)
         .await
@@ -1529,16 +1550,32 @@ pub(crate) mod tests {
             names.sort();
             assert_eq!(
                 names,
-                [
-                    "connection",
-                    "content-length",
-                    "content-type",
-                    "host",
-                    "user-agent"
-                ],
+                ["content-length", "content-type", "host", "user-agent"],
                 "{head}"
             );
         }
+    }
+
+    /// A join's HTTP calls, config.js and BOSH, keep their connections:
+    /// no more than the held poll and the request beside it need.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = Duration::from_millis(50);
+        let (f, _bosh) = bosh_fake(WITH_BOSH, no_ws()).await;
+        let upstream = format!("http://{}", f.addr);
+        let front = olc_net::testfront::Front::start(&upstream, rtt).await;
+        let mut cfg = quick(&f, "web.example");
+        let ws = front.base.replacen("http", "ws", 1);
+        cfg.config_base = Some(front.base.clone());
+        cfg.ws_url = Some(format!("{ws}/xmpp-websocket"));
+        let began = Instant::now();
+        let j = join_muc(&cfg).await.unwrap();
+        let trips = began.elapsed().as_millis() / rtt.as_millis();
+        let (connections, requests) = (front.connections(), front.requests());
+        eprintln!("jitsi sign-in over BOSH: {connections} connections, {requests} requests, {trips} round trips");
+        j.conn.close().await;
+        // One is the WebSocket that was refused.
+        assert!(connections < requests / 2, "{connections} of {requests}");
     }
 
     /// Without a BOSH URL in config.js a refused WebSocket is the join's

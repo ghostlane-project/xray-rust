@@ -13,7 +13,7 @@ use super::assembler::Assembler;
 use crate::{
     cid_queue::CidQueue, connection::StreamsState, crypto::Keys, frame, packet::SpaceId,
     range_set::ArrayRangeSet, shared::IssuedCid, Dir, Duration, Instant, SocketAddr, StreamId,
-    TransportError, VarInt,
+    TransportError, VarInt, TIMER_GRANULARITY,
 };
 
 pub(super) struct PacketSpace {
@@ -620,7 +620,8 @@ pub(super) struct PendingAcks {
     /// Once the count _exceeds_ `ack_eliciting_threshold`, an immediate ACK is required
     ack_eliciting_since_last_ack_sent: u64,
     non_ack_eliciting_since_last_ack_sent: u64,
-    ack_eliciting_threshold: u64,
+    /// What the peer asked for in an ACK_FREQUENCY frame, or none for the rule of our own
+    ack_eliciting_threshold: Option<u64>,
     /// The reordering threshold, controlling how we respond to out-of-order ack-eliciting packets
     ///
     /// Different values enable different behavior:
@@ -642,6 +643,12 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// How many ack-eliciting packets came one after another, without a pause between them, and
+    /// when the last one did ([`SELDOM_ACKS_FROM`])
+    running: u64,
+    last_ack_eliciting: Option<Instant>,
+    /// The packet whose ACK lets the peer take one that is missing for lost
+    tells_of_loss: Option<u64>,
 }
 
 impl PendingAcks {
@@ -650,19 +657,37 @@ impl PendingAcks {
             immediate_ack_required: false,
             ack_eliciting_since_last_ack_sent: 0,
             non_ack_eliciting_since_last_ack_sent: 0,
-            ack_eliciting_threshold: 1,
+            ack_eliciting_threshold: None,
             reordering_threshold: 1,
             earliest_ack_eliciting_since_last_ack_sent: None,
             ranges: ArrayRangeSet::default(),
             largest_packet: None,
             largest_ack_eliciting_packet: None,
             largest_acked: None,
+            running: 0,
+            last_ack_eliciting: None,
+            tells_of_loss: None,
         }
     }
 
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
-        self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
+        self.ack_eliciting_threshold = Some(frame.ack_eliciting_threshold.into_inner());
         self.reordering_threshold = frame.reordering_threshold.into_inner();
+    }
+
+    /// Whether acknowledgments are sent seldom now ([`SELDOM_ACKS_FROM`])
+    fn seldom(&self) -> bool {
+        self.ack_eliciting_threshold.is_none() && self.running > SELDOM_ACKS_FROM
+    }
+
+    /// How long a packet may wait for its acknowledgment: `max_ack_delay`, or less where they are
+    /// sent seldom, so that what ends a transfer does not wait long for a count it does not reach
+    pub(super) fn ack_wait(&self, rtt: Duration, max_ack_delay: Duration) -> Duration {
+        if self.seldom() {
+            pause(rtt).min(max_ack_delay)
+        } else {
+            max_ack_delay
+        }
     }
 
     pub(super) fn set_immediate_ack_required(&mut self) {
@@ -702,6 +727,7 @@ impl PendingAcks {
         now: Instant,
         packet_number: u64,
         ack_eliciting: bool,
+        rtt: Duration,
         dedup: &Dedup,
     ) -> bool {
         if !ack_eliciting {
@@ -717,14 +743,31 @@ impl PendingAcks {
             .map(|pn| pn.max(packet_number))
             .or(Some(packet_number));
 
+        let paused = self
+            .last_ack_eliciting
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) >= pause(rtt));
+        self.running = if paused { 1 } else { self.running + 1 };
+
         // Handle ack_eliciting_threshold
         self.ack_eliciting_since_last_ack_sent += 1;
-        self.immediate_ack_required |=
-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
+        let seldom = self.seldom();
+        let threshold = self
+            .ack_eliciting_threshold
+            .unwrap_or(if seldom { SELDOM_ACKS - 1 } else { 1 });
+        self.immediate_ack_required |= self.ack_eliciting_since_last_ack_sent > threshold;
 
         // Handle out-of-order packets
-        self.immediate_ack_required |=
-            self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
+        if self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup) {
+            self.immediate_ack_required = true;
+            // A packet counts as lost once one three numbers past it is acknowledged, see
+            // https://www.rfc-editor.org/rfc/rfc9002#section-6.1.1
+            self.tells_of_loss = (seldom && packet_number > prev_largest_ack_eliciting)
+                .then_some(packet_number + 2);
+        } else if self.tells_of_loss.is_some_and(|told| packet_number >= told) {
+            self.immediate_ack_required = true;
+            self.tells_of_loss = None;
+        }
 
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
@@ -925,6 +968,26 @@ impl PacketNumberFilter {
 /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
 const MAX_ACK_BLOCKS: usize = 64;
 
+/// After so many packets one after another only every [`SELDOM_ACKS`]th one is acknowledged at
+/// once, and what is left at the end after a quarter of the round trip. Google's QUIC, and so the
+/// browsers, have the rule: an acknowledgment is a datagram of its own, with its encryption, its
+/// call of the system and, on a phone, its turn at the radio.
+///
+/// They take every twentieth. Every tenth saves nine tenths of what that saves, and a server
+/// behind a relay near by sends no slower for it: eight downloads had 2.06 Gbit/s with twenty,
+/// 2.23 with ten and with two.
+///
+/// They count from the connection's first packet, and here the count starts again after a pause
+/// ([`pause`]): a sender that pauses has filled its window, which opens by what is acknowledged.
+/// The connection of a tunnel carries every page, and each one starts with such a window.
+const SELDOM_ACKS_FROM: u64 = 100;
+const SELDOM_ACKS: u64 = 10;
+
+/// How long nothing comes while a sender waits for acknowledgments
+fn pause(rtt: Duration) -> Duration {
+    (rtt / 4).max(TIMER_GRANULARITY)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1056,8 +1119,83 @@ mod test {
         let mut acks = PendingAcks::new();
         let mut dedup = Dedup::new();
         dedup.insert(0);
-        acks.packet_received(Instant::now(), 0, true, &dedup);
+        acks.packet_received(Instant::now(), 0, true, Duration::ZERO, &dedup);
         assert!(!acks.immediate_ack_required);
+    }
+
+    const RTT: Duration = Duration::from_millis(40);
+
+    /// Packets `numbers` in their order and `apart`; the ones an acknowledgment left after.
+    fn acknowledged(
+        (acks, dedup, now): &mut (PendingAcks, Dedup, Instant),
+        numbers: impl IntoIterator<Item = u64>,
+        apart: Duration,
+    ) -> Vec<u64> {
+        let mut at = Vec::new();
+        for number in numbers {
+            *now += apart;
+            dedup.insert(number);
+            acks.insert_one(number, *now);
+            acks.packet_received(*now, number, true, RTT, dedup);
+            if acks.can_send() {
+                at.push(number);
+                acks.acks_sent();
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn every_tenth_packet_is_acknowledged_once_a_transfer_runs() {
+        let near = Duration::from_micros(50);
+        let mut peer = (PendingAcks::new(), Dedup::new(), Instant::now());
+        let at = acknowledged(&mut peer, 0..160, near);
+        let every_second = |from: u64| (from..from + SELDOM_ACKS_FROM).skip(1).step_by(2);
+        let seldom = (109..160).step_by(10);
+        assert_eq!(at, every_second(0).chain(seldom).collect::<Vec<_>>());
+
+        // 160 is missing: told at once, and again as soon as it counts as lost.
+        let at = acknowledged(&mut peer, 161..200, near);
+        assert_eq!(at, [161, 163, 173, 183, 193]);
+        // What comes late is told at once as well.
+        assert_eq!(acknowledged(&mut peer, [160], near), [160]);
+
+        // A quarter of the round trip without a packet: the sender waits for its window.
+        let (_, _, now) = &mut peer;
+        *now += RTT / 4;
+        let at = acknowledged(&mut peer, 200..340, near);
+        let seldom = (309..340).step_by(10);
+        assert_eq!(at, every_second(200).chain(seldom).collect::<Vec<_>>());
+
+        // What the peer asks for goes before the rule.
+        peer.0.set_ack_frequency_params(&frame::AckFrequency {
+            sequence: 0u32.into(),
+            ack_eliciting_threshold: 1u32.into(),
+            request_max_ack_delay: 25_000u32.into(),
+            reordering_threshold: 1u32.into(),
+        });
+        assert_eq!(acknowledged(&mut peer, 340..344, near), [341, 343]);
+    }
+
+    #[test]
+    fn packets_far_apart_are_acknowledged_as_ever() {
+        let mut peer = (PendingAcks::new(), Dedup::new(), Instant::now());
+        let at = acknowledged(&mut peer, 0..400, RTT / 4);
+        assert_eq!(at, (1..400).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_end_of_a_transfer_waits_a_quarter_of_the_round_trip() {
+        let ms = Duration::from_millis;
+        let mut peer = (PendingAcks::new(), Dedup::new(), Instant::now());
+        acknowledged(&mut peer, 0..SELDOM_ACKS_FROM, Duration::ZERO);
+        assert_eq!(peer.0.ack_wait(ms(40), ms(25)), ms(25));
+        acknowledged(&mut peer, [SELDOM_ACKS_FROM], Duration::ZERO);
+        assert_eq!(peer.0.ack_wait(ms(40), ms(25)), ms(10));
+        assert_eq!(peer.0.ack_wait(ms(400), ms(25)), ms(25));
+        // A timer is no finer than this.
+        let near = Duration::from_micros(50);
+        assert_eq!(peer.0.ack_wait(near, ms(25)), TIMER_GRANULARITY);
     }
 
     #[test]
@@ -1069,7 +1207,7 @@ mod test {
         dedup.insert(0);
         let now = Instant::now();
         acks.insert_one(0, now);
-        acks.packet_received(now, 0, true, &dedup);
+        acks.packet_received(now, 0, true, Duration::ZERO, &dedup);
 
         // Sanity check
         assert!(!acks.ranges.is_empty());
@@ -1095,7 +1233,7 @@ mod test {
         // In-order packet
         dedup.insert(0);
         acks.insert_one(0, t1);
-        acks.packet_received(t1, 0, true, &dedup);
+        acks.packet_received(t1, 0, true, Duration::ZERO, &dedup);
         assert_eq!(acks.ack_delay(t1), Duration::from_millis(0));
         assert_eq!(acks.ack_delay(t2), Duration::from_millis(2));
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(7));
@@ -1103,14 +1241,14 @@ mod test {
         // Out of order (higher than expected)
         dedup.insert(3);
         acks.insert_one(3, t2);
-        acks.packet_received(t2, 3, true, &dedup);
+        acks.packet_received(t2, 3, true, Duration::ZERO, &dedup);
         assert_eq!(acks.ack_delay(t2), Duration::from_millis(0));
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
 
         // Out of order (lower than expected, so previous instant is kept)
         dedup.insert(2);
         acks.insert_one(2, t3);
-        acks.packet_received(t3, 2, true, &dedup);
+        acks.packet_received(t3, 2, true, Duration::ZERO, &dedup);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
     }
 

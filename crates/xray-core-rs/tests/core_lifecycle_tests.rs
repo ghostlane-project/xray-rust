@@ -154,6 +154,8 @@ async fn core_selector_override_is_available_before_and_during_runtime() {
         selectors: vec!["proxy-".to_owned()],
         strategy: RoutingBalancerStrategy::RoundRobin,
         fallback_tag: None,
+        members: Vec::new(),
+        first: None,
     }];
     let mut core = Core::new(config).unwrap();
 

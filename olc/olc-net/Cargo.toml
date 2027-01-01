@@ -46,6 +46,10 @@ tls-test-pin = ["shaped-tls"]
 # build box does not have; it runs on a GitHub runner.
 alps-test-server = ["shaped-tls", "dep:boring", "dep:boring-sys", "dep:foreign-types"]
 
+# The other crates' tests: a server in front of their fakes that keeps its
+# connections, delays and counts (testfront.rs). No build but a test's.
+test-front = []
+
 [dev-dependencies]
 olc-interop = { path = "../interop/oracle-client" }
 tokio = { workspace = true, features = ["test-util"] }

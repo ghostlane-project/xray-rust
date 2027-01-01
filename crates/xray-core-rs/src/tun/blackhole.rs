@@ -9,6 +9,7 @@ pub(super) struct BlackholedTcpFlow<'a> {
     pub(super) generation: u64,
     pub(super) blackhole: BlackholeOutbound,
     pub(super) outbound_tag: Option<String>,
+    pub(super) origin: Origin,
     pub(super) client_target: &'a Target,
     pub(super) routing_inbound_tag: Option<&'a str>,
     /// Whether sniffing already handed client upload to the bridge.
@@ -32,10 +33,11 @@ pub(super) async fn finish_blackholed_tcp_flow(
     mut shutdown: watch::Receiver<bool>,
     mut close_guard: TcpBridgeCloseGuard,
 ) {
-    let connection = context.connection_registry.register(
+    let connection = context.connection_registry.register_from(
         context.inbound_tag.clone(),
         flow.outbound_tag.clone(),
         flow.client_target.clone(),
+        flow.origin.clone(),
     );
     let connection_close = connection.close_signal().clone();
     if context.runtime_logger.is_enabled() {

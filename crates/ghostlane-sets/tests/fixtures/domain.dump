@@ -1,0 +1,11 @@
+*.star.example.com
++.*.deep.example.com
++.both.example.net
++.example.org
+.sub.example.net
+a.b.c.d.example.com
+aexample.com
+api.*.example.net
+example.com
+xn--e1afmkfd.example.com
+пример.example.com

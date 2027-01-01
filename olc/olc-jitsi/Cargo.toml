@@ -27,6 +27,8 @@ zeroize.workspace = true
 ice-test-relay = []
 
 [dev-dependencies]
+# A server that keeps connections, delays and counts, in front of the fakes.
+olc-net = { path = "../olc-net", features = ["test-front"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 olc-interop = { path = "../interop/oracle-client" }
 tokio = { workspace = true, features = ["test-util"] }

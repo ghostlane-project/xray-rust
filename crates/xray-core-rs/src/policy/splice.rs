@@ -37,7 +37,7 @@ use xray_transport::{BoxedTransportStream, BulkReads, RawRead, RawWrite};
 
 use super::shared::{Delivered, ReadSide, Rest, SharedStream, WriteSide};
 use super::{
-    copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts,
+    copy_direction_with_counter, relay_until_done_or_idle, RelayActivity, RelayTimeouts, Turns,
     MIN_COPY_BUFFER_SIZE,
 };
 use crate::connection::ConnectionTraffic;
@@ -141,6 +141,7 @@ fn copy_upload<'a, 's>(
                 &mut writer,
                 &mut delivered,
                 buffer_size,
+                Turns::Long,
                 || {
                     if matches!(sink, Rest::Undecided) {
                         sink = if splice_enabled() {
@@ -187,6 +188,7 @@ fn copy_download<'a, 's>(
 ) -> impl Future<Output = io::Result<u64>> + use<'a, 's> {
     let mut reader = ReadSide(outbound);
     let mut source = Rest::Undecided;
+    let turns = Turns::of(outbound);
     async move {
         loop {
             let copied = copy_direction_with_counter(
@@ -194,6 +196,7 @@ fn copy_download<'a, 's>(
                 inbound,
                 &mut delivered,
                 buffer_size,
+                turns,
                 || {
                     if matches!(source, Rest::Undecided) {
                         source = if splice_enabled() {

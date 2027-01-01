@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     num::NonZeroU16,
     time::Duration,
@@ -204,6 +204,13 @@ pub enum RoutingDomainStrategy {
 pub struct RoutingBalancer {
     pub tag: String,
     pub selectors: Vec<String>,
+    /// Ghostlane's own form of a balancer, a group of servers: the exact tags
+    /// of its members, in order, of outbounds and of other balancers. Empty
+    /// in Xray's form, whose members are found by `selectors`.
+    pub members: Vec<String>,
+    /// Of a group: the member it goes by until one is chosen; `None` for the
+    /// first of `members`.
+    pub first: Option<String>,
     pub strategy: RoutingBalancerStrategy,
     pub fallback_tag: Option<String>,
 }
@@ -215,6 +222,93 @@ pub enum RoutingBalancerStrategy {
     RoundRobin,
     LeastPing,
     LeastLoad(RoutingLeastLoadSettings),
+    /// Of a group: the member the application chose. Nobody's answer counts;
+    /// `check` is for an application that shows who answers, and its
+    /// `interval` and `lazy` mean nothing.
+    Select {
+        check: RoutingGroupCheck,
+    },
+    /// Of a group: the member that answers fastest. One that is slower by no
+    /// more than `tolerance` stays.
+    Fastest {
+        check: RoutingGroupCheck,
+        tolerance: Duration,
+    },
+    /// Of a group: the first member, in order, that answers.
+    FirstAlive {
+        check: RoutingGroupCheck,
+    },
+    /// Of a group: each site through one of the members that answer, always
+    /// the same one.
+    BySite {
+        check: RoutingGroupCheck,
+    },
+    /// Of a group: the members that answer, one after another.
+    InTurn {
+        check: RoutingGroupCheck,
+    },
+}
+
+impl RoutingBalancerStrategy {
+    /// The name a configuration gives it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::RoundRobin => "roundRobin",
+            Self::LeastPing => "leastPing",
+            Self::LeastLoad(_) => "leastLoad",
+            Self::Select { .. } => "select",
+            Self::Fastest { .. } => "fastest",
+            Self::FirstAlive { .. } => "firstAlive",
+            Self::BySite { .. } => "bySite",
+            Self::InTurn { .. } => "inTurn",
+        }
+    }
+
+    /// How the members of a group are asked whether they answer; `None` for
+    /// one of Xray's strategies.
+    pub fn check(&self) -> Option<&RoutingGroupCheck> {
+        match self {
+            Self::Select { check }
+            | Self::Fastest { check, .. }
+            | Self::FirstAlive { check }
+            | Self::BySite { check }
+            | Self::InTurn { check } => Some(check),
+            Self::Random | Self::RoundRobin | Self::LeastPing | Self::LeastLoad(_) => None,
+        }
+    }
+
+    /// Whether the answers of the members decide where flows go.
+    pub fn goes_by_answers(&self) -> bool {
+        self.check().is_some() && !matches!(self, Self::Select { .. })
+    }
+}
+
+/// How a group asks its members whether they answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoutingGroupCheck {
+    pub url: String,
+    /// Zero: never by the clock, only when a flow first goes by the group,
+    /// when flows fail, and when the application asks.
+    pub interval: Duration,
+    pub timeout: Duration,
+    /// The HTTP statuses that count as an answer; empty for any.
+    pub status: Vec<(u16, u16)>,
+    /// Nothing is asked while no flow goes by the group.
+    pub lazy: bool,
+}
+
+impl Default for RoutingGroupCheck {
+    /// How a group is asked that says nothing of it.
+    fn default() -> Self {
+        Self {
+            url: "https://www.gstatic.com/generate_204".to_owned(),
+            interval: Duration::from_secs(300),
+            timeout: Duration::from_secs(5),
+            status: Vec::new(),
+            lazy: true,
+        }
+    }
 }
 
 /// Bounded subset of Xray's `leastLoad` strategy settings.
@@ -288,6 +382,11 @@ pub struct DnsConfig {
     pub client_ip: Option<IpAddr>,
     /// Xray-core's `enableParallelQuery`: query every selected server at once.
     pub enable_parallel_query: bool,
+    /// The DNS outbound whose servers are asked for every name the core dials
+    /// itself: an outbound's server, and a site a freedom outbound reaches.
+    /// `servers` then answer only the rules by address and the DNS outbounds'
+    /// own answers. Xray-core has no such field.
+    pub dial_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -746,29 +845,51 @@ impl RoutingUsers {
 }
 
 /// The program a flow comes from, as the system names it: the image of the
-/// process that owns the flow's local socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// process that owns the flow's local socket, or on Android the packages of
+/// the owner's uid.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessImage {
     pub pid: u32,
-    /// The full path of the executable.
+    /// The full path of the executable; empty where only packages are known.
     pub path: String,
+    /// The Android packages of the owner. One uid may have several.
+    pub packages: Vec<String>,
 }
 
-/// A rule's `process`, read as Xray-core reads it: a name without a
-/// separator matches the executable's name (a trailing `.exe` is dropped from
-/// both), an absolute path matches that file, and a path ending in a
-/// separator matches every file under it. `\` and `/` are alike, and case is
-/// ignored where `fold_case` is set (Windows). A flow whose program is not
-/// known matches none.
+impl ProcessImage {
+    /// What the program is called where one name is shown: its first package,
+    /// or else its path.
+    pub fn shown(&self) -> &str {
+        self.packages.first().unwrap_or(&self.path)
+    }
+}
+
+/// A rule's `process`. The entries of Xray-core are read as it reads them: a
+/// name without a separator matches the executable's name (a trailing `.exe`
+/// is dropped from both), an absolute path matches that file, and a path
+/// ending in a separator matches every file under it. `\` and `/` are alike,
+/// and case is ignored where `fold_case` is set (Windows). A name also matches
+/// an Android package, which is what a program is called there.
+///
+/// `name:`, `regexp:` and `path-regexp:` are ours, and ignore case on every
+/// system, as mihomo's rules do. A flow whose program is not known matches
+/// none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutingProcesses {
     fold_case: bool,
-    names: Vec<String>,
-    files: Vec<String>,
+    names: HashSet<String>,
+    files: HashSet<String>,
     folders: Vec<String>,
+    /// `name:` entries, lowercased, without `.exe`.
+    folded: HashSet<String>,
+    /// `regexp:`, over the name.
+    name_patterns: Vec<RegexMatcher>,
+    /// `path-regexp:`, over the path as the system gives it.
+    path_patterns: Vec<RegexMatcher>,
 }
 
 impl RoutingProcesses {
+    /// The entries as Xray-core reads them.
     pub fn new<'a>(entries: impl IntoIterator<Item = &'a str>, fold_case: bool) -> Self {
         let mut this = Self {
             fold_case,
@@ -782,12 +903,27 @@ impl RoutingProcesses {
             if text.ends_with('/') {
                 this.folders.push(text);
             } else if text.contains('/') {
-                this.files.push(text);
+                this.files.insert(text);
             } else {
-                this.names.push(strip_exe(&text).to_owned());
+                this.names.insert(strip_exe(&text).to_owned());
             }
         }
         this
+    }
+
+    /// A `name:` entry.
+    pub fn add_name(&mut self, name: &str) {
+        self.folded.insert(folded_name(name));
+    }
+
+    /// A `regexp:` entry, compiled to ignore case.
+    pub fn add_name_pattern(&mut self, pattern: RegexMatcher) {
+        self.name_patterns.push(pattern);
+    }
+
+    /// A `path-regexp:` entry, compiled to ignore case.
+    pub fn add_path_pattern(&mut self, pattern: RegexMatcher) {
+        self.path_patterns.push(pattern);
     }
 
     fn normalize(&self, text: &str) -> String {
@@ -800,26 +936,81 @@ impl RoutingProcesses {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.files.is_empty() && self.folders.is_empty()
+        self.names.is_empty()
+            && self.files.is_empty()
+            && self.folders.is_empty()
+            && self.folded.is_empty()
+            && self.name_patterns.is_empty()
+            && self.path_patterns.is_empty()
     }
 
     pub fn matches(&self, process: Option<&ProcessImage>) -> bool {
         let Some(process) = process else {
             return false;
         };
-        let path = self.normalize(&process.path);
-        let name = strip_exe(path.rsplit('/').next().unwrap_or(&path));
-        self.names.iter().any(|entry| entry == name)
-            || self.files.contains(&path)
+        let file = process
+            .path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty());
+        self.matches_path(&process.path)
+            || file.is_some_and(|name| self.matches_name(name))
+            || process
+                .packages
+                .iter()
+                .any(|package| self.matches_package(package))
+    }
+
+    fn matches_path(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        if self.path_patterns.iter().any(|one| one.is_match(path)) {
+            return true;
+        }
+        if self.files.is_empty() && self.folders.is_empty() {
+            return false;
+        }
+        let path = self.normalize(path);
+        self.files.contains(&path)
             || self
                 .folders
                 .iter()
                 .any(|entry| path.starts_with(entry.as_str()))
     }
+
+    fn matches_name(&self, file: &str) -> bool {
+        (!self.names.is_empty() && self.names.contains(strip_exe(&self.normalize(file))))
+            || (!self.folded.is_empty() && self.folded.contains(&folded_name(file)))
+            // With and without `.exe`: a pattern may be anchored on either.
+            || self.name_patterns.iter().any(|one| {
+                one.is_match(file) || one.is_match(without_exe_any_case(file))
+            })
+    }
+
+    /// A package is a whole name: nothing is cut off it for the entries Xray
+    /// has.
+    fn matches_package(&self, package: &str) -> bool {
+        self.names.contains(package)
+            || (!self.folded.is_empty() && self.folded.contains(&folded_name(package)))
+            || self.name_patterns.iter().any(|one| one.is_match(package))
+    }
 }
 
 fn strip_exe(name: &str) -> &str {
     name.strip_suffix(".exe").unwrap_or(name)
+}
+
+fn without_exe_any_case(name: &str) -> &str {
+    let cut = name.len().saturating_sub(4);
+    match name.get(cut..) {
+        Some(end) if end.eq_ignore_ascii_case(".exe") => &name[..cut],
+        _ => name,
+    }
+}
+
+fn folded_name(name: &str) -> String {
+    without_exe_any_case(name).to_lowercase()
 }
 
 /// The running platform as Go's `runtime.GOOS` names it, which Xray's
@@ -839,7 +1030,7 @@ pub const LOCAL_OS: &str = if cfg!(target_os = "macos") {
     std::env::consts::OS
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RoutingRuleTarget {
     Outbound(String),
     Balancer(String),
@@ -2025,13 +2216,13 @@ pub enum DnsOutboundRuleAction {
 }
 
 /// Where a `forward` rule sends a query: `address`:`port`, reached through
-/// the outbound tagged `outbound_tag`, which is never a DNS, blackhole or
-/// loopback outbound.
+/// the outbound `through` names, which is never a DNS, blackhole or loopback
+/// outbound, or through the one its balancer picks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsForwardTarget {
     pub address: IpAddr,
     pub port: u16,
-    pub outbound_tag: String,
+    pub through: RoutingRuleTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

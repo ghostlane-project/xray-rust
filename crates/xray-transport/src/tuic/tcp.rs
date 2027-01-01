@@ -13,6 +13,7 @@ use xray_proxy::tuic::put_connect;
 use xray_routing::{Network, Target};
 
 use super::client::{EarlySlot, Shared, Streams, Verdict};
+use super::window::{Epoch, SAMPLE};
 use super::{TuicClient, TuicError};
 use crate::stream::QUIC_SEND_WINDOW_SAMPLE_BYTES;
 use crate::{quic_pieces, TransportStream};
@@ -86,6 +87,9 @@ pub struct TuicTcpStream {
     link: Link,
     send_finished: bool,
     bytes_since_window_sample: usize,
+    /// Read since the receive windows were told, and since they were looked at.
+    untold: u64,
+    epoch: Epoch,
     shared: Arc<Shared>,
     _slot: OwnedSemaphorePermit,
 }
@@ -146,6 +150,8 @@ impl TuicClient {
                 link,
                 send_finished: false,
                 bytes_since_window_sample: 0,
+                untold: 0,
+                epoch: Epoch::new(std::time::Instant::now()),
                 shared: Arc::clone(shared),
                 _slot: slot,
             },
@@ -238,7 +244,17 @@ impl AsyncRead for TuicTcpStream {
         let this = self.get_mut();
         ready!(this.poll_settled(cx, Side::Reader))?;
         let (_, recv) = this.streams()?;
-        redact_io(AsyncRead::poll_read(Pin::new(recv), cx, output))
+        let before = output.filled().len();
+        let result = redact_io(AsyncRead::poll_read(Pin::new(recv), cx, output));
+        this.untold += (output.filled().len() - before) as u64;
+        if this.untold >= SAMPLE {
+            let bytes = std::mem::take(&mut this.untold);
+            let shared = &this.shared;
+            shared
+                .receive_windows
+                .read(&mut this.epoch, bytes, &shared.connection);
+        }
+        result
     }
 }
 

@@ -8,7 +8,7 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) struct Choice {
-    node: OutboundNodeId,
+    routed: RoutedNode,
     // Plain IP tuples need no additional target storage. Retain the original
     // target and sniff result only for mapped or sniffed destinations.
     targets: Option<Box<(Target, TunUdpSniffedTarget)>>,
@@ -44,18 +44,15 @@ impl Choice {
         })
     }
 
-    fn ip(node: OutboundNodeId) -> Self {
+    fn ip(routed: RoutedNode) -> Self {
         Self {
-            node,
+            routed,
             targets: None,
             activity: None,
         }
     }
 
-    pub(super) fn into_targets(
-        self,
-        key: UdpFlowKey,
-    ) -> (OutboundNodeId, Target, TunUdpSniffedTarget) {
+    pub(super) fn into_targets(self, key: UdpFlowKey) -> (RoutedNode, Target, TunUdpSniffedTarget) {
         let (target, sniffed) = self.targets.map_or_else(
             || {
                 let target = raw_target(key);
@@ -64,7 +61,7 @@ impl Choice {
             },
             |targets| *targets,
         );
-        (self.node, target, sniffed)
+        (self.routed, target, sniffed)
     }
 
     fn dial_target(&self, key: UdpFlowKey) -> Target {
@@ -244,7 +241,7 @@ pub(super) async fn process(
                     &context.app_route(Some(key.client.socket_addr())),
                     &raw,
                 ) {
-                    Ok(node) => Route::Selected(Choice::ip(node)),
+                    Ok(routed) => Route::Selected(Choice::ip(routed)),
                     Err(_) => Route::Failed,
                 }
             } else if budget.dns_routes.pending.len() >= dns_udp_task_limit(budget.udp_flow_limit())
@@ -286,8 +283,8 @@ pub(super) async fn process(
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .map(|node| Choice {
-                        node,
+                    .map(|routed| Choice {
+                        routed,
                         targets: Some(Box::new((restored.target, sniffed))),
                         activity: None,
                     });
@@ -322,7 +319,7 @@ pub(super) async fn select_node(
     policy: &RoutingPolicyState,
     key: UdpFlowKey,
     sniffed: &TunUdpSniffedTarget,
-) -> Result<OutboundNodeId, crate::CoreError> {
+) -> Result<RoutedNode, crate::CoreError> {
     let route = xray_config::RouteContext {
         protocol: sniffed.protocol.map(crate::sniffing::SniffedProtocol::name),
         ..context.app_route(Some(key.client.socket_addr()))
@@ -334,7 +331,7 @@ pub(super) async fn select_node(
             &route,
             &sniffed.route_target,
             &sniffed.dial_target,
-            context.dns_resolver.as_ref(),
+            context.rule_resolver.as_ref(),
         )
         .await
 }
@@ -426,10 +423,13 @@ async fn dispatch(
         Route::Selected(choice)
             if router
                 .graph()
-                .node(choice.node)
+                .node(choice.routed.node)
                 .is_some_and(|node| node.kind() == OutboundNodeKind::Dns) =>
         {
-            router.factory().cached_dns_outbound(choice.node).map(Some)
+            router
+                .factory()
+                .cached_dns_outbound(choice.routed.node)
+                .map(Some)
         }
         _ => Ok(None),
     };
@@ -469,12 +469,13 @@ async fn dispatch(
             let target = choice.dial_target(key);
             let leaf = router
                 .graph()
-                .node(choice.node)
+                .node(choice.routed.node)
                 .expect("routed outbound node");
-            let lease = context.connection_registry.register(
+            let lease = context.connection_registry.register_from(
                 context.inbound_tag.clone(),
                 leaf.tag().map(str::to_owned),
                 target.clone(),
+                Origin::new(choice.routed.path, &target, &target),
             );
             lease.mark_active();
             lease.traffic().record_uplink(packet.payload.len() as u64);
@@ -556,7 +557,7 @@ mod tests {
             .unwrap()
             .config;
         let router = OutboundRouter::new(Arc::new(config));
-        let node = router.graph().default_node().unwrap();
+        let node = RoutedNode::from(router.graph().default_node().unwrap());
         let tuple = |port| {
             UdpFlowKey::new(
                 IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), port),
@@ -604,7 +605,7 @@ mod tests {
             .unwrap()
             .config;
         let router = OutboundRouter::new(Arc::new(config));
-        let node = router.graph().default_node().unwrap();
+        let node = RoutedNode::from(router.graph().default_node().unwrap());
         let tuple = |port| {
             UdpFlowKey::new(
                 IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), port),

@@ -3477,7 +3477,7 @@ It never connects to Cloudflare.
 | `zeroRtt` | `false` by default. |
 | `heartbeat` | 3 to 60 seconds, 10 by default, sent while a flow is open. |
 
-`tlsSettings` takes `serverName`, `alpn` (absent or empty offers `h3`, and no
+`tlsSettings` takes `serverName`, `alpn` (absent, empty or a lone `h3` offers `h3`, and no
 protocol to a server that turns out to name none, as a sing-box one without
 `alpn`), `pinnedPeerCertSha256`, `verifyPeerCertByName` and `allowInsecure`. A
 `fingerprint` is ignored with a warning, as on Hysteria: TUIC's handshake is
@@ -4678,7 +4678,9 @@ Supported routing configuration:
   or empty, as in Xray-core;
 - `routing.balancers` with `tag`, prefix-based `selector`, optional
   `fallbackTag`, and `random` (the default), `roundRobin`, `leastPing`, or the
-  bounded `leastLoad` strategy.
+  bounded `leastLoad` strategy;
+- balancers with `members`, a form of our own: [groups of
+  servers](#groups-of-servers).
 
 Rule fields read as Xray-core v26.10.31 reads them:
 
@@ -4763,12 +4765,29 @@ config, where Xray-core panics. UDP flows and flows sniffing does not read as
 HTTP have no attributes and match no `attrs`. When a rule has `attrs`, TCP
 flows are sniffed for it as for `protocol`.
 
-`process` lists the programs a flow may come from: a name without a separator
-(the executable's name, `.exe` dropped), an absolute path, or a path ending in
-a separator (every file under it). On Windows case is ignored and `/` and `\`
-are alike. It matches only a flow whose program is known, which needs a SOCKS
-inbound with `settings.userCarriesSource` and Windows; anywhere else it matches
-nothing. See [the differences](xray-core-differences.md#which-program-a-flow-comes-from-usercarriessource-process).
+`process` lists the programs a flow may come from. Xray-core's three forms are
+read as it reads them: a name without a separator (the executable's name,
+`.exe` dropped), an absolute path, or a path ending in a separator (every file
+under it). On Windows case is ignored and `/` and `\` are alike. A name also
+matches an Android package.
+
+Three forms are ours, and ignore case on every system, as mihomo's
+`PROCESS-NAME` rules do:
+
+- `name:Telegram.exe`: the executable's file name, `.exe` dropped from both, or
+  an Android package.
+- `regexp:^com\.google\.`: a regular expression over that name (the file name
+  with or without `.exe`) or a package.
+- `path-regexp:/opt/[^/]+/bin/`: a regular expression over the path as the
+  system gives it.
+
+A pattern that does not compile, or an empty entry of ours, refuses the config.
+A configuration holds at most 1024 patterns of at most 1024 bytes, each
+compiled to at most 256 KiB; names are not limited. Any of a flow's names may
+match. It matches only a flow whose program is known: one of a SOCKS inbound
+with `settings.userCarriesSource`, or of the system's tunnel, on Windows, Linux,
+macOS, or a host that registered `xray_core_set_program_callback`. Anywhere else
+it matches nothing. See [the differences](xray-core-differences.md#which-program-a-flow-comes-from-usercarriessource-process).
 
 `localOS` limits a rule to operating systems named as Go's `runtime.GOOS`,
 compared case-insensitively: `darwin` on macOS, `ios` on iOS, its simulators
@@ -4808,6 +4827,12 @@ Each selection attempts at most one lookup through the shared managed
 resolver/cache. On lookup failure or an empty answer, later domain/metadata
 rules still apply, otherwise the configured default is used. Internal DNS
 bootstrap routing skips resolution for both strategies to prevent recursion.
+
+A rule with `"resolve": false`, which Xray-core does not have, has no name
+looked up for its `ip` under `IPOnDemand`. The `ip` is held against the address
+the flow has or one an earlier rule had looked up, as Clash's `no-resolve` has
+it; a flow whose name nobody has looked up does not match. Other conditions are
+unchanged, and a rule without `ip` has no use for the field.
 The new strategy inherits configured DNS families, single-flight, bounded
 stale service, and cancellation; it does not introduce its own resolver or
 background tasks. Literal IP targets never require DNS.
@@ -4871,6 +4896,78 @@ must name loaded outbounds. Balancer targets may be reused only with the exact
 loaded balancer definitions because group membership, strategies, fallback
 edges, and handler pools remain part of the immutable graph. Other top-level
 config fields and full topology replacement require a new core handle.
+
+### Groups of servers
+
+A balancer with `members` in place of `selector` names its outbounds one by
+one, keeps their order, and may hold other balancers with `members`. Xray-core
+has no such form and would read a balancer without candidates.
+
+```json
+"routing": {
+  "balancers": [
+    {"tag": "fast", "members": ["de-1", "de-2"],
+     "strategy": {"type": "fastest", "settings": {"tolerance": "50ms"}}},
+    {"tag": "video", "members": ["fast", "nl-1", "direct"],
+     "strategy": {"type": "select", "settings": {"first": "nl-1"}}}
+  ],
+  "rules": [{"domain": ["geosite:youtube"], "balancerTag": "video"}]
+}
+```
+
+`members` holds exact tags. A tag is an outbound's before it is a balancer's.
+A tag nobody has, a balancer with a `selector`, `fallbackTag` beside `members`,
+a circle, and more than eight groups one in another are refused; so are more
+than 16,384 members in all and more than 255 balancers in a configuration that
+has one with `members`. A member named twice counts once.
+
+| `strategy.type` | Where a new flow goes |
+| --- | --- |
+| `select` (the default) | The member the application chose, `settings.first` until it does, or the first of `members`. Whether it answers does not matter |
+| `fastest` | The member that answers soonest. The one in use stays while it answers and is slower by no more than `tolerance` |
+| `firstAlive` | The first of `members` that answers |
+| `bySite` | Of the members that answer, always the same one for a site: for the last two labels of its name, or three under a name such as `co.uk`, or for the address when there is no name. When a member falls silent only its own sites move |
+| `inTurn` | The members that answer, one after another |
+
+The strategies but `select` ask their members. Their settings:
+
+| Field | Meaning and default |
+| --- | --- |
+| `first` | The member in use until the members are asked. The first of `members`. `bySite` and `inTurn` have no use for it |
+| `url` | What is asked for through each member, by `GET` over HTTP or HTTPS. `https://www.gstatic.com/generate_204` |
+| `timeout` | How long a member may take, `100ms` to `60s`. `5s` |
+| `status` | The statuses that count as an answer, such as `200-299,404`. Any |
+| `interval` | How often all members are asked while flows go by the group, `10s` to `24h`; `0s` for only at the first flow and after failures. `300s` |
+| `lazy` | Whether nobody is asked while no flow goes by the group. `true` |
+| `tolerance` | Of `fastest` alone, up to `60s`. `0s` |
+
+`select` takes `url`, `timeout` and `status` too, for an application that wants
+to know who answers; nobody is asked without it. Other fields are refused.
+
+A flow never waits for a question: it goes by what is known, and before the
+first answers through the first member.
+
+- All members are asked at the first flow through the group, four at a time on
+  a phone and ten elsewhere, and then every `interval`. Groups that ask alike
+  share the answers.
+- When a flow fails through a member, that member alone is asked at once. If it
+  does not answer, flows go by the best of the others, and that one is asked as
+  well, with the two after it. In a question that flows wait for, a member
+  silent for 1.5 seconds makes way already, and is taken back when its answer
+  comes after all.
+- When nobody answers the choice stays as it was and the next questions come
+  after 10 seconds, then twice as long each time, up to `interval`.
+- After a change of network all are asked again.
+
+The application chooses a member of any group by its tag, as it overrides a
+balancer. In a group that chooses by itself the choice holds while the member
+answers. A choice holds for new flows; the C ABI and `ghostlane-engine` can
+close those there are. They also say what each group goes by and what every
+member answered, and ask all members on demand: see [the C
+ABI](ffi.md#outbound-selection-and-health).
+
+`observatory` and `burstObservatory` do not watch for groups and need not be
+there.
 
 ## Observatory and outbound health
 
@@ -5511,6 +5608,40 @@ The raw path retains its own transport-aware per-attempt and five-second
 per-query budget; those protect the TUN adapter rather than model a managed
 Xray DNS client.
 
+### Names the core dials itself
+
+`dns.dialTag`, which Xray-core does not have, names a DNS outbound whose
+servers are asked for every name the core dials itself: an outbound's server,
+and a site a `freedom` outbound reaches.
+
+```json
+"dns": {
+  "servers": [{"address": "1.1.1.1", "tag": "rules"}],
+  "dialTag": "names"
+},
+"outbounds": [
+  {"tag": "names", "protocol": "dns", "settings": {
+    "rewriteAddress": "192.168.1.1", "rewritePort": 53,
+    "rewriteFallbacks": ["1.1.1.1", "9.9.9.9"]}}
+]
+```
+
+- The questions leave straight out of the device, past the tunnel, whatever
+  the rules say, over sockets that go through the socket protector. The host's
+  resolver is asked for nothing: inside a VPN it would answer with the tunnel's
+  own addresses.
+- `dns.servers` are left to the rules by address and to the DNS outbounds' own
+  answers, so their questions may be routed through an outbound whose server
+  has a name of its own.
+- `dns.hosts` come first. Answers are kept for as long as they say, and
+  forgotten at a change of network. Only the address families the network has a
+  route for are asked for, whatever `queryStrategy` says.
+- The outbound must have an IP `rewriteAddress` and a `rewritePort`, and its
+  `rewriteFallbacks` stand in for it as for any query ([DNS
+  outbound](#dns-outbound)). Its `rules` do not apply to these questions.
+- A core given a resolver by its host in code (`with_dns_resolver`,
+  `with_runtime_dependencies`) keeps to that one.
+
 ### DNS outbound
 
 `outbounds[].protocol: "dns"` accepts Xray's canonical settings:
@@ -5610,8 +5741,10 @@ config that uses one:
 
 `address` must be an IP address, never a tunnel-local DNS address; `port`
 defaults to 53; `outboundTag` must name an outbound that carries flows, not a
-`dns`, `blackhole` or `loopback` one. Only a Forward rule takes these three
-fields, and a rule of another action that has one is an error. The query goes
+`dns`, `blackhole` or `loopback` one. `balancerTag` in its place leaves the
+choice to a balancer, for the name the query asks for; when the one it picks
+carries nothing, the query is answered SERVFAIL. Only a Forward rule takes these
+four fields, and a rule of another action that has one is an error. The query goes
 over UDP when the client asked over UDP and the outbound carries UDP, and over
 TCP when either does not; a UDP answer with TC set is asked again over TCP
 before the deadline. The flow is opened through the outbound's own protocol

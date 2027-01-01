@@ -89,7 +89,8 @@ async fn selected_tag(
             resolver,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .node;
     router.graph().node(node).unwrap().tag().unwrap().to_owned()
 }
 
@@ -172,7 +173,8 @@ async fn route_only_tag(router: &OutboundRouter, original: &str, resolver: &Reso
             resolver,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .node;
     router.graph().node(node).unwrap().tag().unwrap().to_owned()
 }
 
@@ -316,6 +318,41 @@ async fn ip_on_demand_checks_the_last_address_at_the_limit_and_rejects_overflow(
         error,
         CoreError::RoutingDnsAddressLimitExceeded { limit: 256 }
     ));
+}
+
+/// Clash's `no-resolve`: the rule has no name looked up, and is held against
+/// the address an earlier rule had looked up.
+#[tokio::test]
+async fn a_rule_without_lookup_asks_for_no_address_and_takes_a_known_one() {
+    let keeps = json!({"ip": ["203.0.113.7/32"], "resolve": false, "outboundTag": "ip"});
+    let asks = json!({"ip": ["198.51.100.0/24"], "outboundTag": "second"});
+    let selected = |rules: Value, target: Target| async move {
+        let routing = json!({"domainStrategy": "IPOnDemand", "rules": rules});
+        let router = OutboundRouter::new(Arc::new(config(routing)));
+        let resolver = Resolver::new(vec!["203.0.113.7".parse().unwrap()]);
+        let tag = selected_tag(&router, &target, &resolver).await;
+        (tag, resolver.calls.load(Ordering::SeqCst))
+    };
+    let address = Target::new(
+        TargetAddr::Ip("203.0.113.7".parse().unwrap()),
+        443,
+        RoutingNetwork::Tcp,
+    );
+
+    let chosen = |tag: &str, asked: usize| (tag.to_owned(), asked);
+    assert_eq!(
+        selected(json!([keeps]), target()).await,
+        chosen("default", 0)
+    );
+    assert_eq!(selected(json!([keeps]), address).await, chosen("ip", 0));
+    assert_eq!(
+        selected(json!([asks, keeps]), target()).await,
+        chosen("ip", 1)
+    );
+    assert_eq!(
+        selected(json!([keeps, asks]), target()).await,
+        chosen("default", 1)
+    );
 }
 
 #[tokio::test]
@@ -567,7 +604,8 @@ async fn ip_on_demand_checks_origin_conditions_in_xray_core_order() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -622,7 +660,8 @@ async fn ip_on_demand_checks_the_sniffed_protocol() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -655,7 +694,8 @@ async fn ip_on_demand_checks_attributes_before_the_lookup() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -720,7 +760,15 @@ async fn loopback_selection(
     let node = router
         .select_session_node_with_resolver(route, target, dial_target, &resolver)
         .await
-        .map(|node| router.graph().node(node).unwrap().tag().unwrap().to_owned());
+        .map(|routed| {
+            router
+                .graph()
+                .node(routed.node)
+                .unwrap()
+                .tag()
+                .unwrap()
+                .to_owned()
+        });
     (node, resolver.calls.load(Ordering::SeqCst))
 }
 
@@ -964,6 +1012,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
             &self,
             udp: bool,
             local: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
         ) -> Option<xray_config::ProcessImage> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.known.get(&(udp, local)).cloned()
@@ -972,6 +1021,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
     let side = |udp, addr: &str| ProgramSide {
         udp,
         addr: addr.parse().unwrap(),
+        far: None,
     };
     let listed = side(false, "10.0.0.2:50000");
     let other = side(false, "10.0.0.2:50001");
@@ -984,6 +1034,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
                 xray_config::ProcessImage {
                     pid: 1,
                     path: "/opt/app/run".to_owned(),
+                    packages: Vec::new(),
                 },
             ),
             (
@@ -991,6 +1042,7 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
                 xray_config::ProcessImage {
                     pid: 2,
                     path: "/usr/bin/other".to_owned(),
+                    packages: Vec::new(),
                 },
             ),
         ]),
@@ -1015,7 +1067,8 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &Resolver::new(Vec::new()))
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             router.graph().node(node).unwrap().tag().unwrap().to_owned()
         }
     };
@@ -1036,7 +1089,12 @@ async fn without_a_process_rule_the_system_is_never_asked() {
     #[derive(Debug)]
     struct Never;
     impl ProcessFinder for Never {
-        fn find(&self, _: bool, _: std::net::SocketAddr) -> Option<xray_config::ProcessImage> {
+        fn find(
+            &self,
+            _: bool,
+            _: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
+        ) -> Option<xray_config::ProcessImage> {
             panic!("no rule names a process");
         }
     }
@@ -1047,9 +1105,64 @@ async fn without_a_process_rule_the_system_is_never_asked() {
     let user = InboundUser::from_email("user").with_program_side(ProgramSide {
         udp: false,
         addr: "10.0.0.2:50000".parse().unwrap(),
+        far: None,
     });
     assert!(router
         .program_of(Some(&user), &crate::RuntimeLogger::disabled())
         .await
         .is_none());
+}
+
+#[tokio::test]
+async fn every_form_of_a_process_entry_routes_the_flow_of_a_found_program() {
+    use crate::process_lookup::{ProcessFinder, ProcessLookup};
+    use xray_proxy::inbound::{InboundUser, ProgramSide};
+
+    #[derive(Debug)]
+    struct At(&'static str);
+    impl ProcessFinder for At {
+        fn find(
+            &self,
+            _: bool,
+            _: std::net::SocketAddr,
+            _: Option<std::net::SocketAddr>,
+        ) -> Option<xray_config::ProcessImage> {
+            Some(xray_config::ProcessImage {
+                pid: 1,
+                path: self.0.to_owned(),
+                packages: Vec::new(),
+            })
+        }
+    }
+
+    let user = InboundUser::from_email("user").with_program_side(ProgramSide {
+        udp: false,
+        addr: "10.0.0.2:50000".parse().unwrap(),
+        far: None,
+    });
+    let logger = crate::RuntimeLogger::disabled();
+    for (entry, path) in [
+        ("curl", "/usr/bin/curl"),
+        ("/usr/bin/curl", "/usr/bin/curl"),
+        ("/opt/app/", "/opt/app/run"),
+        ("name:CURL.exe", "/usr/bin/curl"),
+        ("regexp:^cu", "/usr/bin/Curl"),
+        ("path-regexp:/BIN/", "/usr/bin/curl"),
+    ] {
+        let rules = json!({"rules": [{"process": [entry], "outboundTag": "second"}]});
+        let mut router = OutboundRouter::new(Arc::new(config(rules)));
+        router.process_lookup = ProcessLookup::new(Arc::new(At(path)));
+        let program = router.program_of(Some(&user), &logger).await;
+        let route = xray_config::RouteContext {
+            process: program.as_deref(),
+            ..xray_config::RouteContext::inbound(Some("socks-in"))
+        };
+        let node = router
+            .select_configured_node_with_resolver(&route, &target(), &Resolver::new(Vec::new()))
+            .await
+            .unwrap()
+            .node;
+        let tag = router.graph().node(node).unwrap().tag().unwrap().to_owned();
+        assert_eq!(tag, "second", "{entry}");
+    }
 }

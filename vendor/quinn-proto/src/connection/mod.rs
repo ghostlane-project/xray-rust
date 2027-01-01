@@ -3155,10 +3155,12 @@ impl Connection {
         let space = &mut self.spaces[SpaceId::Data];
         if space
             .pending_acks
-            .packet_received(now, number, ack_eliciting, &space.dedup)
+            .packet_received(now, number, ack_eliciting, self.path.rtt.min(), &space.dedup)
         {
-            self.timers
-                .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+            let wait = space
+                .pending_acks
+                .ack_wait(self.path.rtt.min(), self.ack_frequency.max_ack_delay);
+            self.timers.set(Timer::MaxAckDelay, now + wait);
             self.next_bundled_ack_time = Some(now);
         }
 
@@ -4457,7 +4459,7 @@ mod tests {
                 space.dedup.insert(pn);
                 space
                     .pending_acks
-                    .packet_received(now, pn, true, &space.dedup);
+                    .packet_received(now, pn, true, Duration::ZERO, &space.dedup);
             }
             conn.close(now, 0u32.into(), Bytes::new());
             let mut buf = Vec::new();

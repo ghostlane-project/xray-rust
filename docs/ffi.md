@@ -375,6 +375,9 @@ loaded selector group and one of its configured members, then atomically
 redirects new flows. Existing flows and compiled/shared outbound handlers are
 unchanged. `xray_core_clear_outbound_selector_override` restores the group's
 configured strategy. Both calls are valid before or after `xray_core_start`.
+In a balancer with `members` a member may be another balancer: give its tag.
+In one that chooses by answers the member of an override is left for the
+others while it does not answer, and taken again when it does.
 
 `xray_core_outbound_selection_snapshot_json` and
 `xray_core_outbound_health_snapshot_json` use the same two-pass UTF-8 buffer
@@ -389,11 +392,31 @@ from the C ABI so fields can be evolved deliberately. Schema version 1 is:
     {
       "tag": "automatic",
       "candidates": ["proxy-a", "proxy-b"],
-      "overrideTag": "proxy-b"
+      "overrideTag": "proxy-b",
+      "strategy": "fastest",
+      "current": "proxy-b",
+      "outbound": "proxy-b",
+      "members": [
+        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "silent": true},
+        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 84, "silent": false}
+      ]
     }
   ]
 }
 ```
+
+ABI 1.23 added the last four fields. `strategy` is the name of the config. Of a
+balancer with `members`, `current` is the member its flows go by, `outbound`
+the outbound that is, or the one it leads to through the balancers in it, and
+each member has what it said the last time it was asked: `delayMs`, or `silent`
+when it gave no answer, or neither when nobody has asked it. Both are `null`
+for `bySite` and `inTurn` while no member was chosen: their flows are spread
+over those that answer. A balancer in Xray's form has `null` in all three.
+
+`xray_core_check_balancer` (ABI 1.23) has every member of a balancer with
+`members` asked now, as the settings of its strategy say, and returns when all
+have answered or had their time. Read the snapshot meanwhile to show the
+answers as they come. `xray_core_cancel_inflight_outbound_probes` ends it.
 
 ```json
 {
@@ -629,11 +652,28 @@ The connection document is an ID-sorted point-in-time inventory:
       "addressType": "ip",
       "address": "127.0.0.1",
       "port": 53,
-      "startedUnixMs": 1788220800000
+      "startedUnixMs": 1788220800000,
+      "rule": 4,
+      "groups": ["sites", "automatic"],
+      "site": "example.com",
+      "program": null,
+      "uplinkBytes": 64,
+      "downlinkBytes": 96,
+      "endedUnixMs": null
     }
-  ]
+  ],
+  "ended": []
 }
 ```
+
+ABI 1.23 added the fields from `rule` on, and `ended`. `rule` is the place of
+the matched rule in `routing.rules`, from 0, and `null` for the default
+outbound; `groups` are the balancers it was led by, the rule's first. `site` is
+the name the rules were asked for when `address` is not it, and `program` the
+program it came from (its path, or on Android its first package) where the
+rules ask for that. `ended` holds the last 200
+connections that are over, the newest last, with `endedUnixMs`; they are kept
+only while the document is asked for at least every 30 seconds.
 
 States are `opening` and `active`; networks are `tcp` and `udp`; address types
 are `ip` and `domain`. Tags are nullable. Targets are intentionally visible to
@@ -700,6 +740,11 @@ outbound, with the query's and the answer's bytes, and closing it cancels the
 query. A DNS-over-TCP flow of the TUN and a query the TUN answers without a
 `dns` outbound have no entry.
 
+`xray_core_close_balancer_connections` (ABI 1.23) asks every connection that
+went by a balancer to close, whatever its place among the balancers of the
+connection, and says how many there were. A choice in a balancer holds for new
+connections; this has the programs dial again by the new one.
+
 ## Threading
 
 Serialize all configuration and lifecycle calls for a handle:
@@ -709,9 +754,9 @@ Serialize all configuration and lifecycle calls for a handle:
 - every pre-load `xray_core_set_*` call;
 - `xray_core_free`.
 
-Routing-policy replacement, selector override/clear, connection close, the
-carrier rebinds, the network reset and the on-demand outbound probe are the
-exceptions: they use the shared runtime gate and may overlap packet/statistics
+Routing-policy replacement, selector override/clear, connection and balancer
+close, the carrier rebinds, the network reset, the on-demand outbound probe and
+the question of a balancer are the exceptions: they use the shared runtime gate and may overlap packet/statistics
 calls, snapshot reads, and each other. All five snapshot calls have the same
 shared-call behavior. None of these shared calls may overlap
 load/start/stop/free.
@@ -911,6 +956,63 @@ The ABI currently defines:
 Use the numeric constants from the header rather than duplicating them in a
 foreign-language adapter. The checked-in Swift and JNI wrappers demonstrate
 the intended mapping.
+
+## Which program a flow comes from (ABI 1.23)
+
+A routing rule with `process` needs the program behind a flow. Windows, Linux
+and macOS are asked by the core itself. Android lets only the app ask
+(`ConnectivityManager.getConnectionOwnerUid`, API 29), so the app registers
+`xray_core_set_program_callback` before config load. Any host may register it,
+and where one is registered it is asked instead of the system.
+
+The callback gets the protocol, the program's own address and the far address
+(port 0 and a zero address where it is not known) and writes the names of the
+owner, one a line, into the buffer: on Android the packages of the uid, which
+may be several. It returns the number of bytes written, or 0. Any of the names
+may match a rule; the connections document shows the first.
+
+It runs on four process-wide workers of its own with 64 queued jobs, apart
+from those of the admission callback. A flow waits at most 1 second; then, as
+with an empty answer or a panic, its program is unknown and it matches no
+`process` rule. Without a `process` rule the callback is never called. The
+ownership of `user_data` and `release`, and what both callbacks must not do,
+are as for `xray_core_set_tun_admission` below.
+
+## Clash rule sets (ABI 1.23)
+
+`xray_sets_convert` turns the files of a Clash list's `rule-providers` into one
+geodata file, whose entries a routing rule names as `ext:<file>:<code>`. It
+needs no core and no network, blocks its thread until it is done, and holds
+about three times what the largest set is in the file: call it away from the
+main thread, and on an iPhone in the app and not in the tunnel's extension.
+
+The request names files by their paths:
+
+```json
+{
+  "out": "/x/sets.dat", "report": "/x/sets.json",
+  "setRoom": {"unpacked": 67108864, "names": 1000000, "ranges": 200000, "patterns": 500},
+  "fileRoom": {"unpacked": 268435456, "names": 2000000, "ranges": 400000, "patterns": 2000},
+  "sets": [{"code": "SET0", "behavior": "domain", "format": "mrs", "file": "/x/0.mrs"}]
+}
+```
+
+`behavior` is `domain`, `ipcidr` or `classical`, `format` is `yaml`, `text` or
+`mrs`. Names go into the entry `<code>`, address ranges into `<code>-ip`.
+`setRoom` is what one set may come to, `fileRoom` what all of them may: the
+files come from strangers. A set that is broken or too large is left out, and
+the others are written.
+
+The report has `sets`, one for each asked in their order: `code`, `names`,
+`ranges`, `patterns`, `skipped` (entries nobody could read), `rest` (lines of a
+classical set that no entry can hold, such as `DST-PORT,443`, for the host to
+make rules of), `restDropped`, `resolve` (an address line lacked `no-resolve`)
+and `error`, why the set is not in the file, or null. Both files appear whole
+or not at all. Without one set that could be converted there is no `.dat`, and
+one that was there is gone.
+
+`ghostlane-engine convert-sets --session <request>` is the same for a host with
+the program.
 
 ## Optional TUN flow admission (ABI 1.11)
 

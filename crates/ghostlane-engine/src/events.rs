@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The version of the contract: the session file read and the events
 /// printed. `version` reports it and a session file names it.
@@ -203,6 +204,15 @@ events! {
         diagnostics: Vec<Diagnostic>,
     }
 
+    /// `convert-sets`: the request was carried out. What became of each set is
+    /// in the report it names.
+    ConvertSets = "convert_sets" {
+        /// Both files are written.
+        ok: bool,
+        /// Why they are not; `null` when they are.
+        error: Option<String>,
+    }
+
     /// The session's sockets leave by this interface from now on. Printed
     /// before `ready`, and again whenever the way out moves.
     Bound = "bound" {
@@ -256,6 +266,18 @@ events! {
         level: Level,
         /// The line, with no newline in it.
         line: String,
+    }
+
+    /// The answer to one command of the parent (`commands.rs`).
+    Reply = "reply" {
+        /// The command's own `id`; `null` for a line that had none.
+        id: Option<u64>,
+        /// It was done.
+        ok: bool,
+        /// Why it was not; `null` when it was.
+        error: Option<String>,
+        /// What it says, by the command; `null` when there is nothing to say.
+        result: Option<Value>,
     }
 
     /// `probe`: one request for a URL through the session's line.

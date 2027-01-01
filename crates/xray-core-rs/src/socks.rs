@@ -36,10 +36,11 @@ use xray_transport::{protect_udp_socket, TransportDialer};
 use crate::outbound::{
     absorb_udp_datagrams, absorb_udp_datagrams_until, final_rules,
     open_tcp_stream_with_resolvers_and_dialer, proxy_protocol, BlackholeOutbound, DnsOutbound,
-    DomainStrategyResolver, FreedomOutbound, InboundSource, TcpSessionOutbound, UdpSessionOutbound,
+    DomainStrategyResolver, FreedomOutbound, InboundSource, SelectedUdpSessionOutbound,
+    TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
-    connection::{wait_for_connection_close, CloseSignal, ConnectionLease},
+    connection::{wait_for_connection_close, CloseSignal, ConnectionLease, Origin},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
     open_vless_udp_stream_with_resolver_and_dialer,
@@ -925,7 +926,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             &route_target,
             &dial_target,
             true,
-            dns_resolvers.destination.as_ref(),
+            dns_resolvers.rules.as_ref(),
         ),
     )
     .await
@@ -946,10 +947,12 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             return None;
         }
     };
-    let connection = connection_registry.register(
+    let connection = connection_registry.register_from(
         inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target)
+            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
     );
     let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
@@ -2013,18 +2016,24 @@ async fn bridge_socks_udp_flow(
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
     };
-    let selected = match context
+    // Taken apart at once: what is used once is not kept for the flow's life.
+    let SelectedUdpSessionOutbound {
+        outbound,
+        tag,
+        path,
+        ..
+    } = match context
         .outbound_router
         .select_udp_session_outbound_with_tag_and_resolver(
             &route,
             &route_target,
             &dial_target,
             true,
-            context.dns_resolvers.destination.as_ref(),
+            context.dns_resolvers.rules.as_ref(),
         )
         .await
     {
-        Ok(outbound) => outbound,
+        Ok(selected) => selected,
         Err(error) => {
             if context.runtime_logger.access_enabled() {
                 let source = context.client_label();
@@ -2040,17 +2049,13 @@ async fn bridge_socks_udp_flow(
     };
 
     if context.runtime_logger.debug_enabled() {
-        let selected_outbound =
-            selected
-                .tag
-                .as_deref()
-                .unwrap_or_else(|| match &selected.outbound {
-                    UdpSessionOutbound::Transport(outbound) => {
-                        crate::debug_log::udp_outbound_label(outbound)
-                    }
-                    UdpSessionOutbound::Dns(_) => "dns",
-                    UdpSessionOutbound::Blackhole(_) => "blackhole",
-                });
+        let selected_outbound = tag.as_deref().unwrap_or_else(|| match &outbound {
+            UdpSessionOutbound::Transport(outbound) => {
+                crate::debug_log::udp_outbound_label(outbound)
+            }
+            UdpSessionOutbound::Dns(_) => "dns",
+            UdpSessionOutbound::Blackhole(_) => "blackhole",
+        });
         crate::debug_log::log_route_decision(
             &context.runtime_logger,
             crate::debug_log::RouteDecisionLog {
@@ -2065,14 +2070,16 @@ async fn bridge_socks_udp_flow(
         );
     }
 
-    let connection = context.connection_registry.register(
+    let connection = context.connection_registry.register_from(
         context.inbound_tag.clone(),
-        selected.tag.clone(),
+        tag,
         dial_target.clone(),
+        Origin::new(path, &route_target, &dial_target)
+            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
     );
     let connection_close = connection.close_signal().clone();
 
-    let outbound = match selected.outbound {
+    let outbound = match outbound {
         UdpSessionOutbound::Transport(outbound) => outbound,
         UdpSessionOutbound::Dns(outbound) => {
             if context.runtime_logger.access_enabled() {
@@ -2917,11 +2924,17 @@ mod tests {
         #[derive(Debug)]
         struct Owner(Mutex<Option<xray_config::ProcessImage>>);
         impl ProcessFinder for Owner {
-            fn find(&self, _: bool, _: SocketAddr) -> Option<xray_config::ProcessImage> {
+            fn find(
+                &self,
+                _: bool,
+                _: SocketAddr,
+                _: Option<SocketAddr>,
+            ) -> Option<xray_config::ProcessImage> {
                 self.0.lock().unwrap().clone()
             }
         }
         let program = |path: &str| xray_config::ProcessImage {
+            packages: Vec::new(),
             pid: 1,
             path: path.to_owned(),
         };
@@ -2942,6 +2955,7 @@ mod tests {
         let user = InboundUser::from_email("u").with_program_side(ProgramSide {
             udp: true,
             addr: "10.0.0.2:5000".parse().unwrap(),
+            far: None,
         });
         let mut watch = super::ProgramWatch::default();
         let step = |millis| tokio::time::advance(std::time::Duration::from_millis(millis));

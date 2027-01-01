@@ -14,7 +14,7 @@ use xray_routing::{Network, Target};
 
 use super::mux::NewSession;
 use super::{client_label, BridgeContext};
-use crate::connection::wait_for_connection_close;
+use crate::connection::{wait_for_connection_close, Origin};
 use crate::dns_outbound_runtime::FakeIpTargetProvenance;
 use crate::outbound::{
     final_rules, open_tcp_stream_with_resolvers_and_dialer, InboundSource, TcpSessionOutbound,
@@ -143,7 +143,7 @@ async fn serve_tcp(
             &route_target,
             &dial_target,
             true,
-            context.dns.destination.as_ref(),
+            context.dns.rules.as_ref(),
         )
         .await
     {
@@ -155,10 +155,11 @@ async fn serve_tcp(
             return true;
         }
     };
-    let connection = context.registry.register(
+    let connection = context.registry.register_from(
         Some(context.reverse.tag.clone()),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target),
     );
     let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();

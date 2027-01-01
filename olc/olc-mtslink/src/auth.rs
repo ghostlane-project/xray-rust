@@ -13,12 +13,30 @@
 //! participant's published media, whose private key is the publish
 //! ticket) and take a join token. The join itself is [`crate::signal`]'s.
 //!
+//! | request       | needs of the one before             |
+//! |---------------|-------------------------------------|
+//! | event         | nothing                             |
+//! | guestlogin    | the event's session                 |
+//! | configuration | the login's cookies                 |
+//! | conferences   | the login's cookies                 |
+//! | join-token    | the login's cookies                 |
+//! | SFU join, pin | the configuration, the two tickets  |
+//!
+//! The calls of a sign-in share their connections ([`olc_net::session`]).
+//! The three after the login need nothing of one another and go side by
+//! side on a connection that multiplexes (HTTP/2), one after another on one
+//! that does not. The SFU is dialled as soon as the configuration names it,
+//! and the credentials carry the connections on to the join.
+//!
 //! There is no cookie jar: the login's cookies are kept as one `Cookie`
 //! value and later replies' `Set-Cookie` are not read. The cookies are a
 //! live credential and reach no log and no error.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use olc_net::http::{HttpRequest, HttpResponse};
-use olc_net::{cookies, form, retry, stream};
+use olc_net::session::{Options, Session};
+use olc_net::{cookies, form, stream};
 use olc_vp8channel::wire::split_room_hint;
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -137,7 +155,34 @@ pub struct Credentials {
     /// `Extra["ice"]`: the link's hint or the caller's default; none when
     /// neither names a mode.
     pub ice: Option<Ice>,
+    /// The sign-in's connections, for the join; none in direct credentials.
+    pub http: SignIn,
 }
+
+/// The connections of a sign-in, until the join takes them. It says nothing
+/// of what the credentials are: any two are equal.
+#[derive(Clone, Default)]
+pub struct SignIn(Arc<Mutex<Option<Session>>>);
+
+impl SignIn {
+    fn of(session: Session) -> Self {
+        Self(Arc::new(Mutex::new(Some(session))))
+    }
+
+    /// The sign-in's connections, or none open when they were taken.
+    pub(crate) fn take(&self) -> Session {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.take().unwrap_or_default()
+    }
+}
+
+impl PartialEq for SignIn {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SignIn {}
 
 impl Credentials {
     /// Whether every part is within its bound ([`MAX_JOIN_URL`],
@@ -230,6 +275,7 @@ struct Call<'a> {
     form: Option<String>,
     want: u16,
     web: &'a Web<'a>,
+    http: &'a Session,
 }
 
 impl Call<'_> {
@@ -264,7 +310,19 @@ impl Call<'_> {
             max_body: REPLY_LIMIT,
             timeout: HTTP_TIMEOUT,
         };
-        let resp = retry::fetch(&target, &req)
+        // The login makes a guest and the conference a record: never sent
+        // twice.
+        let how = match self.name {
+            "guestlogin" => Options::new("mtslink guestlogin").once(),
+            "conferences" => Options::new("mtslink conferences").once(),
+            "event" => Options::new("mtslink event"),
+            "configuration" => Options::new("mtslink configuration"),
+            "join-token" => Options::new("mtslink join-token"),
+            _ => Options::new("mtslink leave"),
+        };
+        let resp = self
+            .http
+            .fetch(&target, &req, how.retried())
             .await
             .map_err(|e| transport(e.to_string()))?;
         match resp.status {
@@ -366,7 +424,12 @@ impl<'de> Deserialize<'de> for First {
 
 /// `eventSession`: the event's public record names its session. An
 /// endless meeting has one, started when the room was made.
-async fn event_session(web: &Web<'_>, gateway: &str, event: &str) -> Result<String, Error> {
+async fn event_session(
+    http: &Session,
+    web: &Web<'_>,
+    gateway: &str,
+    event: &str,
+) -> Result<String, Error> {
     #[derive(Deserialize, Default)]
     struct Reply {
         #[serde(rename = "eventSessions", default)]
@@ -379,6 +442,7 @@ async fn event_session(web: &Web<'_>, gateway: &str, event: &str) -> Result<Stri
         form: None,
         want: 200,
         web,
+        http,
     }
     .run("")
     .await?;
@@ -393,6 +457,7 @@ async fn event_session(web: &Web<'_>, gateway: &str, event: &str) -> Result<Stri
 /// carries no id (the guest's user sits under `participation`), and the
 /// cookies are every one the reply set: the web client presents them all.
 async fn guest_login(
+    http: &Session,
     web: &Web<'_>,
     gateway: &str,
     session: &str,
@@ -423,6 +488,7 @@ async fn guest_login(
         ])),
         want: 200,
         web,
+        http,
     }
     .run("")
     .await?;
@@ -450,6 +516,7 @@ async fn guest_login(
 
 /// `mediaServer`: the SFU the session lives on, out of its configuration.
 async fn media_server(
+    http: &Session,
     web: &Web<'_>,
     gateway: &str,
     session: &str,
@@ -467,6 +534,7 @@ async fn media_server(
         form: None,
         want: 200,
         web,
+        http,
     }
     .run(&guest.cookies)
     .await?;
@@ -486,6 +554,7 @@ struct Conference {
 /// `newConference`: the guest's conference, a camera and no microphone,
 /// which is all the engine publishes.
 async fn new_conference(
+    http: &Session,
     web: &Web<'_>,
     gateway: &str,
     session: &str,
@@ -506,6 +575,7 @@ async fn new_conference(
         form: Some(form::encode(&[("hasAudio", "false"), ("hasVideo", "true")])),
         want: 201,
         web,
+        http,
     }
     .run(&guest.cookies)
     .await?;
@@ -517,6 +587,7 @@ async fn new_conference(
 
 /// `joinToken`: the ticket the room join presents.
 async fn join_token(
+    http: &Session,
     web: &Web<'_>,
     gateway: &str,
     session: &str,
@@ -539,6 +610,7 @@ async fn join_token(
         form: None,
         want: 200,
         web,
+        http,
     }
     .run(&guest.cookies)
     .await?;
@@ -564,6 +636,17 @@ pub async fn leave(
     conference_id: &str,
     cookies: &str,
 ) -> Result<(), Error> {
+    leave_on(&Session::new(), web, gateway, conference_id, cookies).await
+}
+
+/// [`leave`] on a sign-in's connections.
+async fn leave_on(
+    http: &Session,
+    web: &Web<'_>,
+    gateway: &str,
+    conference_id: &str,
+    cookies: &str,
+) -> Result<(), Error> {
     if !is_id(conference_id) {
         return Err(Error::ConferenceId);
     }
@@ -574,6 +657,7 @@ pub async fn leave(
         form: None,
         want: 204,
         web,
+        http,
     }
     .run(cookies)
     .await
@@ -627,15 +711,87 @@ pub fn room_join_url(
     format!("https://{server}/rtc/room/{session}/join?{}", *query)
 }
 
+/// Dials the SFU the configuration names, for the join: for the service's
+/// own gateway, or an SFU on loopback. A test's gateway repeats the
+/// service's names, which a test must not dial.
+fn warm_sfu(http: &Session, gateway: &str, server: &str) {
+    if gateway != DEFAULT_GATEWAY && !server.starts_with("127.0.0.1:") {
+        return;
+    }
+    if let Ok(target) = stream::parse_url(&format!("https://{server}/")) {
+        http.warm(&target);
+    }
+}
+
+/// The configuration, the conference and the join token, one after another.
+async fn after_login_in_turn(
+    http: &Session,
+    web: &Web<'_>,
+    gateway: &str,
+    session: &str,
+    guest: &Guest,
+) -> Result<(String, Conference, Zeroizing<String>), Error> {
+    let server = media_server(http, web, gateway, session, guest).await?;
+    warm_sfu(http, gateway, &server);
+    let conference = new_conference(http, web, gateway, session, guest).await?;
+    match join_token(http, web, gateway, session, guest).await {
+        Ok(token) => Ok((server, conference, token)),
+        Err(e) => {
+            // The conference is made and nothing will join it: take it
+            // back rather than leave it in the room's list for good.
+            let _ = leave_on(http, web, gateway, &conference.id, &guest.cookies).await;
+            Err(e)
+        }
+    }
+}
+
+/// The three side by side; the error said is the first in the order of
+/// [`after_login_in_turn`].
+async fn after_login_at_once(
+    http: &Session,
+    web: &Web<'_>,
+    gateway: &str,
+    session: &str,
+    guest: &Guest,
+) -> Result<(String, Conference, Zeroizing<String>), Error> {
+    let server = async {
+        let server = media_server(http, web, gateway, session, guest).await;
+        if let Ok(server) = &server {
+            warm_sfu(http, gateway, server);
+        }
+        server
+    };
+    let done = tokio::join!(
+        server,
+        new_conference(http, web, gateway, session, guest),
+        join_token(http, web, gateway, session, guest),
+    );
+    match done {
+        (Ok(server), Ok(conference), Ok(token)) => Ok((server, conference, token)),
+        (server, conference, token) => {
+            let (failed, made) = match conference {
+                Ok(conference) => (None, Some(conference)),
+                Err(e) => (Some(e), None),
+            };
+            if let Some(made) = made {
+                let _ = leave_on(http, web, gateway, &made.id, &guest.cookies).await;
+            }
+            let first = server.err().or(failed).or_else(|| token.err());
+            Err(first.unwrap_or(Error::IncompleteReply("configuration")))
+        }
+    }
+}
+
 /// `Provider.Issue`: walks a guest into the room and returns what the
 /// engine joins with. Every call makes a new guest and a new conference:
 /// the cookies of one are of no use to the next process, and a guest that
 /// is gone leaves nothing behind in the room.
 ///
-/// The calls are the web client's, in its order: the event (skipped when
-/// the link names its session), the login, the configuration, the
-/// conference, the join token; and the conference taken back when the
-/// join token fails, since nothing will join it.
+/// The calls are the web client's: the event (skipped when the link names
+/// its session), the login, then the configuration, the conference and the
+/// join token (the module's table says which go side by side); and the
+/// conference taken back when another of them fails, since nothing will
+/// join it.
 ///
 /// # Errors
 /// [`Error::RoomRef`] for a link that is not the event join link, before
@@ -652,28 +808,23 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
     };
     let web = &req.web;
 
+    let http = Session::new();
     let session = match session {
         Some(session) => session,
-        None => event_session(web, gateway, &event).await?,
+        None => event_session(&http, web, gateway, &event).await?,
     };
     let nickname = if req.name.is_empty() {
         DEFAULT_NICKNAME
     } else {
         req.name
     };
-    let mut guest = guest_login(web, gateway, &session, nickname).await?;
-    let server = media_server(web, gateway, &session, &guest).await?;
-    let conference = new_conference(web, gateway, &session, &guest).await?;
-    let token = match join_token(web, gateway, &session, &guest).await {
-        Ok(token) => token,
-        Err(e) => {
-            // The conference is made and nothing will join it: take it
-            // back rather than leave it in the room's list for good.
-            let _ = leave(web, gateway, &conference.id, &guest.cookies).await;
-            return Err(e);
-        }
+    let mut guest = guest_login(&http, web, gateway, &session, nickname).await?;
+    let together = stream::parse_url(gateway).is_ok_and(|t| http.multiplexes(&t));
+    let (server, conference, token) = if together {
+        after_login_at_once(&http, web, gateway, &session, &guest).await?
+    } else {
+        after_login_in_turn(&http, web, gateway, &session, &guest).await?
     };
-
     let fresh;
     let did = match req.did {
         Some(did) => did,
@@ -698,6 +849,7 @@ pub async fn issue(req: &Request<'_>) -> Result<Credentials, Error> {
         user_id: guest.user_id,
         conference_id: conference.id,
         ice,
+        http: SignIn::of(http),
     })
 }
 
@@ -707,7 +859,7 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::testing::{bounded, Reply, Seen, Stub};
+    use crate::testing::{bounded, Proto, Reply, Seen, Stub};
 
     pub(crate) const EVENT: &str = "20300400500";
     pub(crate) const SESSION: &str = "20300400600";
@@ -831,9 +983,14 @@ pub(crate) mod tests {
 
     impl Gateway {
         pub(crate) async fn start() -> Self {
+            Self::start_as(Proto::Plain).await
+        }
+
+        /// The gateway reached in `proto`.
+        pub(crate) async fn start_as(proto: Proto) -> Self {
             let changes = Arc::new(Mutex::new(Changes::default()));
             let theirs = changes.clone();
-            let stub = Stub::start(move |seen| {
+            let stub = Stub::start_as(proto, move |seen| {
                 let mut changes = theirs.lock().unwrap();
                 match changes.answer.get(&seen.target) {
                     Some(reply) => reply.clone(),
@@ -1028,6 +1185,52 @@ pub(crate) mod tests {
         let shown = format!("{creds:?}");
         for secret in ["vcJOIN", "vcPRIVATE", "eyJguest", SESSION, "100200999"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+
+    /// One sign-in against a gateway 50 ms a round trip away over HTTP/1.1:
+    /// one connection, the calls in turn.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = std::time::Duration::from_millis(50);
+        let trips = olc_net::testfront::fewest_trips(7, || async {
+            let gw = Gateway::start().await;
+            let front = olc_net::testfront::Front::start(&gw.stub.base, rtt).await;
+            let req = Request {
+                room_url: LINK,
+                gateway: &front.base,
+                ..Request::default()
+            };
+            let began = std::time::Instant::now();
+            bounded(issue(&req)).await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("mtslink sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 5));
+            trips
+        })
+        .await;
+        assert!((6..=7).contains(&trips), "{trips}");
+    }
+
+    /// Over HTTP/2 the three calls after the login go side by side, and a
+    /// conference made beside a call that failed is taken back.
+    #[tokio::test]
+    async fn over_http2_the_calls_after_the_login_go_side_by_side() {
+        let gw = Gateway::start_as(Proto::TlsH2).await;
+        gw.issue(LINK, "n").await.unwrap();
+        let calls = gw.calls();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert!(calls.iter().all(|c| !c.starts_with("DELETE")), "{calls:?}");
+
+        let configuration = format!("/api/eventsession/{SESSION}/configuration");
+        for path in [configuration, join_token_path()] {
+            let gw = Gateway::start_as(Proto::TlsH2).await;
+            gw.status(&path, 500, "");
+            assert!(gw.issue(LINK, "n").await.is_err());
+            let calls = gw.calls();
+            assert_eq!(calls.len(), 6, "{calls:?}");
+            let last = calls.last().unwrap();
+            assert_eq!(last, "DELETE /api/conferences/395296501", "{calls:?}");
         }
     }
 
@@ -1597,6 +1800,7 @@ pub(crate) mod tests {
             user_id: "9".repeat(MAX_ID),
             conference_id: "9".repeat(MAX_ID),
             ice: None,
+            http: Default::default(),
         };
         assert!(most.fits());
         let over = Credentials {

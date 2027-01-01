@@ -528,6 +528,7 @@ fn program(path: &str) -> ProcessImage {
     ProcessImage {
         pid: 4242,
         path: path.to_owned(),
+        packages: Vec::new(),
     }
 }
 
@@ -618,4 +619,151 @@ fn process_combines_with_the_other_conditions() {
     };
     assert!(!combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Tcp), Some(443)));
     assert!(combined.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Udp), Some(443)));
+}
+
+/// Clash's `no-resolve`. Xray-core has no such field.
+#[test]
+fn resolve_says_whether_a_rule_has_names_looked_up() {
+    let looks_up = |raw: Value| {
+        let addresses = rule(raw).ip_matchers.expect("the rule's addresses");
+        addresses.looks_names_up()
+    };
+    let with =
+        |resolve: Value| json!({"ip": "10.0.0.0/8", "resolve": resolve, "outboundTag": "direct"});
+    assert!(looks_up(
+        json!({"ip": "10.0.0.0/8", "outboundTag": "direct"})
+    ));
+    assert!(looks_up(with(json!(null))));
+    assert!(looks_up(with(json!(true))));
+    assert!(!looks_up(with(json!(false))));
+
+    // It says how `ip` is held against a flow, and is no condition itself.
+    let by_port = rule(json!({"port": "53", "resolve": false, "outboundTag": "direct"}));
+    assert!(by_port.ip_matchers.is_none());
+    assert_eq!(
+        rejection(json!({"resolve": false, "outboundTag": "direct"})),
+        "$.routing.rules[0]"
+    );
+    assert_eq!(rejection(with(json!("no"))), "$.routing.rules[0].resolve");
+}
+
+fn packages(names: &[&str]) -> ProcessImage {
+    ProcessImage {
+        pid: 0,
+        path: String::new(),
+        packages: names.iter().map(|&name| name.to_owned()).collect(),
+    }
+}
+
+fn listed_by(entries: &[&str]) -> RoutingRule {
+    rule(json!({"process": entries, "outboundTag": "direct"}))
+}
+
+fn takes(rule: &RoutingRule, image: &ProcessImage) -> bool {
+    let route = RouteContext {
+        process: Some(image),
+        ..RouteContext::inbound(Some("socks-in"))
+    };
+    rule.matches_route(&route, None, Some(&LOOPBACK), Some(Network::Tcp), Some(443))
+}
+
+#[test]
+fn a_name_entry_ignores_case_and_exe_on_every_system() {
+    let listed = listed_by(&["name:Telegram.exe"]);
+    assert!(takes(&listed, &program(r"C:\Apps\TELEGRAM.EXE")));
+    assert!(takes(&listed, &program("/opt/tg/telegram")));
+    assert!(takes(&listed, &packages(&["Telegram"])));
+    assert!(!takes(&listed, &program("/opt/tg/telegram-desktop")));
+    assert!(!takes(&listed, &program("/opt/telegram/run")));
+}
+
+#[test]
+fn a_name_entry_is_an_android_package_too_and_any_of_a_flows_names_may_match() {
+    let listed = listed_by(&["name:com.google.android.youtube"]);
+    assert!(takes(
+        &listed,
+        &packages(&["com.other", "com.Google.Android.YouTube"])
+    ));
+    assert!(!takes(&listed, &packages(&["com.other"])));
+    assert!(!takes(&listed, &packages(&[])));
+    // The plain name Xray has is a package's name too, as it is written.
+    let plain = listed_by(&["com.google.android.youtube"]);
+    assert!(takes(
+        &plain,
+        &packages(&["com.other", "com.google.android.youtube"])
+    ));
+    assert!(!takes(&plain, &packages(&["com.google.android.YouTube"])));
+}
+
+#[test]
+fn a_regexp_entry_is_over_the_name_and_ignores_case() {
+    let listed = listed_by(&[r"regexp:^com\.google\."]);
+    assert!(takes(&listed, &packages(&["x.y", "COM.Google.maps"])));
+    assert!(!takes(&listed, &packages(&["org.com.google.maps"])));
+    // The folder is not the name.
+    assert!(!takes(&listed, &program("/com.google./app")));
+    let by_end = listed_by(&["regexp:gram\\.exe$"]);
+    assert!(takes(&by_end, &program(r"C:\A\Telegram.exe")));
+    let whole = listed_by(&["regexp:^telegram$"]);
+    assert!(takes(&whole, &program(r"C:\A\Telegram.exe")));
+}
+
+#[test]
+fn a_path_regexp_entry_is_over_the_path_as_the_system_gives_it() {
+    let listed = listed_by(&[r"path-regexp:\\telegram\\"]);
+    assert!(takes(&listed, &program(r"C:\Apps\Telegram\x.exe")));
+    assert!(!takes(&listed, &program("/opt/telegram/x")));
+    assert!(!takes(&listed, &packages(&["telegram"])));
+    let unix = listed_by(&["path-regexp:^/opt/.*/bin/"]);
+    assert!(takes(&unix, &program("/OPT/a/bin/x")));
+}
+
+#[test]
+fn the_entries_xray_has_match_as_before_beside_the_new_ones() {
+    let listed = listed_by(&["/usr/bin/curl", "/opt/app/", "wget", "name:Nc"]);
+    for path in ["/usr/bin/curl", "/opt/app/x", "/bin/wget", "/bin/nc"] {
+        assert!(takes(&listed, &program(path)), "{path}");
+    }
+    assert!(!takes(&listed, &program("/usr/bin/CURL")));
+    assert!(!takes(&listed, &program("/bin/WGET")) || cfg!(windows));
+}
+
+#[test]
+fn a_pattern_that_cannot_be_read_is_refused_at_its_path() {
+    for entry in [
+        "regexp:(",
+        "path-regexp:[",
+        "regexp:",
+        "path-regexp:",
+        "name:",
+    ] {
+        assert_eq!(
+            rejection(json!({"process": ["curl", entry], "outboundTag": "direct"})),
+            "$.routing.rules[0].process[1]",
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn patterns_are_bounded_as_the_parser_bounds_others() {
+    let long = format!("regexp:{}", "a".repeat(2000));
+    assert_eq!(
+        rejection(json!({"process": [long], "outboundTag": "direct"})),
+        "$.routing.rules[0].process[0]"
+    );
+    let many: Vec<String> = (0..1100).map(|at| format!("regexp:app{at}")).collect();
+    assert_eq!(
+        rejection(json!({"process": many, "outboundTag": "direct"})),
+        "$.routing.rules[0].process[1024]"
+    );
+    // A pattern whose program would be huge is refused, not built.
+    assert_eq!(
+        rejection(json!({"process": ["regexp:\\w{1000}{1000}"], "outboundTag": "direct"})),
+        "$.routing.rules[0].process[0]"
+    );
+    // Names are in a set: thousands of them are no walk and no limit.
+    let names: Vec<String> = (0..5000).map(|at| format!("name:app{at}.exe")).collect();
+    let listed = rule(json!({"process": names, "outboundTag": "direct"}));
+    assert!(takes(&listed, &program("/x/APP4999")));
 }

@@ -27,6 +27,8 @@ xray-transport = { path = "../../crates/xray-transport" }
 zeroize.workspace = true
 
 [dev-dependencies]
+# A server that keeps connections, delays and counts, in front of the fakes.
+olc-net = { path = "../olc-net", features = ["test-front"] }
 olc-interop = { path = "../interop/oracle-client" }
 sha1.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

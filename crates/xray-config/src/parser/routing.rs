@@ -1,7 +1,10 @@
 //! Routing configuration, selectors, and their bounded parser budgets.
 
 use super::xray_lists::ListEntry;
-use super::{parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIMEOUT};
+use super::{
+    groups, parse_xray_duration, Parser, U16SelectorKind, MAX_PROCESS_PATTERNS,
+    MAX_PROCESS_PATTERN_BYTES, MAX_PROCESS_PATTERN_COMPILED_BYTES, OBSERVATORY_PROBE_TIMEOUT,
+};
 use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,
@@ -77,11 +80,17 @@ impl Parser<'_> {
 
         let mut seen_tags = HashSet::with_capacity(balancers.len());
         let mut selector_count = 0usize;
-        balancers
+        let mut member_count = 0usize;
+        let parsed: Vec<RoutingBalancer> = balancers
             .iter()
             .enumerate()
             .filter_map(|(index, balancer)| {
-                let parsed = self.parse_routing_balancer(balancer, index, &mut selector_count)?;
+                let parsed = self.parse_routing_balancer(
+                    balancer,
+                    index,
+                    &mut selector_count,
+                    &mut member_count,
+                )?;
                 if !seen_tags.insert(parsed.tag.clone()) {
                     self.error(
                         format!("$.routing.balancers[{index}].tag"),
@@ -91,7 +100,12 @@ impl Parser<'_> {
                 }
                 Some(parsed)
             })
-            .collect()
+            .collect();
+        // With one missing, what names it would be told a second time.
+        if parsed.len() == balancers.len() {
+            self.check_groups(&parsed);
+        }
+        parsed
     }
 
     fn parse_routing_balancer(
@@ -99,6 +113,7 @@ impl Parser<'_> {
         balancer: &Value,
         index: usize,
         selector_count: &mut usize,
+        member_count: &mut usize,
     ) -> Option<RoutingBalancer> {
         let path = format!("$.routing.balancers[{index}]");
         if !balancer.is_object() {
@@ -112,6 +127,13 @@ impl Parser<'_> {
         if tag.is_empty() {
             self.error(tag_path, "routing balancer tag cannot be empty");
             return None;
+        }
+
+        if balancer
+            .get("members")
+            .is_some_and(|members| !members.is_null())
+        {
+            return self.parse_group(balancer, &path, tag, member_count);
         }
 
         let selector_path = format!("{path}.selector");
@@ -162,6 +184,8 @@ impl Parser<'_> {
         Some(RoutingBalancer {
             tag: tag.to_owned(),
             selectors,
+            members: Vec::new(),
+            first: None,
             strategy,
             fallback_tag,
         })
@@ -219,10 +243,12 @@ impl Parser<'_> {
         } else if kind.eq_ignore_ascii_case("leastping") {
             Some(RoutingBalancerStrategy::LeastPing)
         } else {
-            self.error(
-                format!("{strategy_path}.type"),
-                format!("unsupported routing balancer strategy `{kind}`"),
-            );
+            let problem = if groups::is_strategy(kind) {
+                format!("routing balancer strategy `{kind}` chooses among `members`")
+            } else {
+                format!("unsupported routing balancer strategy `{kind}`")
+            };
+            self.error(format!("{strategy_path}.type"), problem);
             None
         }
     }
@@ -596,6 +622,17 @@ impl Parser<'_> {
             ),
             _ => None,
         };
+        // Clash's `no-resolve`; Xray-core has no such field.
+        let ip_matchers = match rule.get("resolve") {
+            None | Some(Value::Null) => ip_matchers,
+            Some(_) => {
+                if self.optional_bool_at(rule, "resolve", format!("{rule_path}.resolve"))? {
+                    ip_matchers
+                } else {
+                    ip_matchers.map(IpMatcherSet::without_lookup)
+                }
+            }
+        };
         let local_os = self.parse_routing_local_os(rule, &rule_path)?;
         let origin = self.routing_rule_origin(rule, &rule_path)?;
         // As in Xray-core, any entry sets a condition, and empty names drop.
@@ -658,12 +695,8 @@ impl Parser<'_> {
             )?
             .map(|list| list.ranges);
         let users = self.routing_users(rule.get("user"), &format!("{rule_path}.user"))?;
-        let process = self
-            .string_list(rule.get("process"), &format!("{rule_path}.process"))?
-            .map(|entries| {
-                RoutingProcesses::new(entries.iter().map(|entry| entry.text), cfg!(windows))
-            })
-            .filter(|process| !process.is_empty());
+        let process =
+            self.routing_processes(rule.get("process"), &format!("{rule_path}.process"))?;
         Some(RoutingOrigin {
             source_ips,
             source_ports,
@@ -719,6 +752,70 @@ impl Parser<'_> {
         Some(Some(users))
     }
 
+    /// `process`: Xray-core's entries, and ours with `name:`, `regexp:` and
+    /// `path-regexp:`. One that cannot be read refuses the config, since a
+    /// rule without it would send its program elsewhere.
+    fn routing_processes(
+        &mut self,
+        raw: Option<&Value>,
+        path: &str,
+    ) -> Option<Option<RoutingProcesses>> {
+        let Some(entries) = self.string_list(raw, path)? else {
+            return Some(None);
+        };
+        let mut plain = Vec::new();
+        let mut ours = Vec::new();
+        for entry in &entries {
+            let text: &str = entry.text;
+            match ["name:", "regexp:", "path-regexp:"]
+                .into_iter()
+                .find_map(|kind| Some((kind, text.strip_prefix(kind)?)))
+            {
+                Some((kind, value)) => ours.push((kind, value, &entry.path)),
+                None => plain.push(text),
+            }
+        }
+        let mut processes = RoutingProcesses::new(plain, cfg!(windows));
+        for (kind, value, path) in ours {
+            if value.is_empty() {
+                self.error(path, format!("`{kind}` names nothing"));
+                return None;
+            }
+            if kind == "name:" {
+                processes.add_name(value);
+                continue;
+            }
+            if !self.selector_budget.consume_process_pattern() {
+                self.error(
+                    path,
+                    format!(
+                        "configuration exceeds the process pattern budget (maximum {MAX_PROCESS_PATTERNS})"
+                    ),
+                );
+                return None;
+            }
+            if value.len() > MAX_PROCESS_PATTERN_BYTES {
+                self.error(
+                    path,
+                    format!("a process pattern is at most {MAX_PROCESS_PATTERN_BYTES} bytes"),
+                );
+                return None;
+            }
+            match RegexMatcher::ignoring_case(value, MAX_PROCESS_PATTERN_COMPILED_BYTES) {
+                Ok(pattern) if kind == "regexp:" => processes.add_name_pattern(pattern),
+                Ok(pattern) => processes.add_path_pattern(pattern),
+                Err(error) => {
+                    self.error(
+                        path,
+                        format!("process pattern does not compile: {}", error.message),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(Some(processes).filter(|processes| !processes.is_empty()))
+    }
+
     /// `attrs`, Go's `map[string]string` of attribute names to regular
     /// expressions. As in Xray-core, `null` or `{}` sets no condition, a
     /// `null` pattern reads as an empty one, and a pattern that does not
@@ -766,7 +863,12 @@ impl Parser<'_> {
 
     /// `outboundTag` or `balancerTag`: a string, or empty when absent or
     /// `null`.
-    fn routing_tag<'v>(&mut self, rule: &'v Value, key: &str, rule_path: &str) -> Option<&'v str> {
+    pub(super) fn routing_tag<'v>(
+        &mut self,
+        rule: &'v Value,
+        key: &str,
+        rule_path: &str,
+    ) -> Option<&'v str> {
         match rule.get(key) {
             None | Some(Value::Null) => Some(""),
             Some(Value::String(tag)) => Some(tag),

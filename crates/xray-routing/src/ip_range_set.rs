@@ -421,11 +421,29 @@ pub struct IpMatcherSet {
     positive: IpRangeSet,
     inverse_custom: IpRangeSet,
     inverse_geoip: IpRangeSet,
+    /// See [`Self::without_lookup`].
+    known_only: bool,
 }
 
 impl IpMatcherSet {
     pub fn builder() -> IpMatcherSetBuilder {
         IpMatcherSetBuilder::default()
+    }
+
+    /// The same list for a rule that has no name looked up on its account: it
+    /// is held against the address a flow has, or one that was looked up for
+    /// another rule.
+    pub fn without_lookup(self) -> Self {
+        Self {
+            known_only: true,
+            ..self
+        }
+    }
+
+    /// Whether a flow that has only a name is to have it looked up for this
+    /// list.
+    pub fn looks_names_up(&self) -> bool {
+        !self.known_only
     }
 
     pub fn is_empty(&self) -> bool {
@@ -495,6 +513,7 @@ impl IpMatcherSetBuilder {
             positive: self.positive.build(),
             inverse_custom: self.inverse_custom.build(),
             inverse_geoip: self.inverse_geoip.build(),
+            known_only: false,
         }
     }
 

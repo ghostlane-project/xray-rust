@@ -8,10 +8,15 @@
 //! connector to join on. `CreateRoom` is the server's and is not ported.
 //!
 //! The password is a credential: no error here carries it or the reference.
+//!
+//! | request    | needs of the one before |
+//! |------------|-------------------------|
+//! | preconnect | nothing: it is the one  |
 
 use std::time::Duration;
 
 use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
 use serde::Serialize;
 
 use crate::session::{Error, WEB_ORIGIN, WEB_USER_AGENT};
@@ -161,7 +166,9 @@ pub async fn issue(api_base: &str, room_ref: &str) -> Result<Credentials, Error>
             timeout: PRECONNECT_TIMEOUT,
         };
         // A browser's fetch: h2 when the server picks it (Chrome's hello).
-        olc_net::fetch::fetch(&target, &req)
+        let how = Options::new("salutejazz preconnect").once();
+        Session::new()
+            .fetch(&target, &req, how)
             .await
             .map_err(|e| Error::Auth(format!("preconnect: {e}")))
     };
@@ -307,5 +314,33 @@ mod tests {
             .to_string();
         assert!(err.contains("status 403"), "{err}");
         assert!(!err.contains("passw0rd"), "{err}");
+    }
+
+    /// One sign-in against a service 50 ms a round trip away: one request,
+    /// as before.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = Duration::from_millis(50);
+        let trips = olc_net::testfront::fewest_trips(3, || async {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = format!("http://{}", ln.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = ln.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            });
+            let front = olc_net::testfront::Front::start(&upstream, rtt).await;
+            let began = std::time::Instant::now();
+            issue(&front.base, "abc123:passw0rd").await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("salutejazz sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 1));
+            trips
+        })
+        .await;
+        assert!((2..=3).contains(&trips), "{trips}");
     }
 }

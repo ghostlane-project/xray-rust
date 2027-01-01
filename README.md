@@ -43,6 +43,29 @@ Both run on one Tokio runtime, with one allocator that counts the heap and one
 budget for the bytes held in flight, because an iPhone packet tunnel extension
 gets about 50 MB.
 
+## Measured in the open
+
+<p align="center">
+  <a href="https://ghostlane-project.github.io/benchmarks/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://ghostlane-project.github.io/benchmarks-card/latest/card-en-dark.svg">
+      <img src="https://ghostlane-project.github.io/benchmarks-card/latest/card-en-light.svg" width="100%" alt="Four engines side by side: memory with a large list of sites, memory with eight downloads, speed of eight downloads, processor time for 1 GB.">
+    </picture>
+  </a>
+</p>
+
+Every release of the app measures this core beside sing-box, Xray-core and mihomo, and holds it to the
+release before: a number that got worse stops the release. The picture is of the newest one. The
+**[Benchmarks page](https://ghostlane-project.github.io/benchmarks/)** has the charts, every protocol and
+release after release, the numbers where another engine is ahead, and what is not measured.
+
+The script is in the app's repository and measures any commit of this one:
+[how it is measured, and how to repeat it](https://github.com/ghostlane-project/ghostlane/blob/main/docs/speed.md).
+
+What keeps the memory low: the names of a large list are held as short keyed hashes, a stream is encrypted
+and decrypted in the buffer it came in, and the bytes in flight have one budget for the whole process. What
+was done for speed is told change by change in the [changelog](CHANGELOG.md) and [`changelog.d/`](changelog.d).
+
 ## What it carries
 
 All of it is the client's side. "In the apps" is what a person connects with in
