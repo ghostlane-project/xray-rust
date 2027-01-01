@@ -126,6 +126,11 @@ impl Counter {
         let nonce = self.nonce();
         self.aead.0.seal_from(&nonce, &[], bytes, start)
     }
+    /// Encrypts `bytes` where they are; the tag belongs behind them.
+    pub(super) fn seal_apart(&mut self, bytes: &mut [u8]) -> io::Result<[u8; 16]> {
+        let nonce = self.nonce();
+        self.aead.0.seal_apart(&nonce, &[], bytes)
+    }
     pub(super) fn open(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let nonce = self.nonce();
         self.aead.open(&nonce, &[], bytes)

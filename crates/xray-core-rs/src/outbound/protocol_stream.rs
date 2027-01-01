@@ -1,5 +1,6 @@
 //! Adapter for protocol streams which never expose a Vision direct path.
 use super::*;
+use xray_proxy::SealInPlace;
 pub(super) struct ProtocolStream<S>(pub(super) S);
 impl<S: AsyncRead + Unpin> AsyncRead for ProtocolStream<S> {
     fn poll_read(
@@ -25,7 +26,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProtocolStream<S> {
         Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin + Send> TransportStream for ProtocolStream<S> {
+impl<S: AsyncRead + SealInPlace + Unpin + Send> TransportStream for ProtocolStream<S> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write_in_place(cx, buffer, len)
+    }
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

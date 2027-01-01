@@ -27,19 +27,22 @@ impl Key {
     ) -> io::Result<()> {
         // Protocol writers reserve the full frame before copying plaintext.
         // Other callers may grow here only after encryption has succeeded.
-        match self.0.seal(nonce, aad, &mut bytes[start..]) {
-            Ok(tag) => {
-                bytes.extend_from_slice(&tag);
-                Ok(())
-            }
-            Err(_) => {
-                bytes[start..].zeroize();
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "AEAD encryption failed",
-                ))
-            }
-        }
+        let tag = self.seal_apart(nonce, aad, &mut bytes[start..])?;
+        bytes.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Encrypts `bytes` where they are. The tag belongs behind them.
+    pub(crate) fn seal_apart(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        bytes: &mut [u8],
+    ) -> io::Result<[u8; 16]> {
+        self.0.seal(nonce, aad, bytes).map_err(|_| {
+            bytes.zeroize();
+            io::Error::new(io::ErrorKind::InvalidData, "AEAD encryption failed")
+        })
     }
 
     pub(crate) fn open(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut Vec<u8>) -> io::Result<()> {
@@ -110,6 +113,16 @@ impl XChaChaKey {
     ) -> io::Result<()> {
         let (key, nonce) = self.ietf(nonce);
         key.seal_from(&nonce, aad, bytes, start)
+    }
+
+    pub(crate) fn seal_apart(
+        &self,
+        nonce: &[u8; 24],
+        aad: &[u8],
+        bytes: &mut [u8],
+    ) -> io::Result<[u8; 16]> {
+        let (key, nonce) = self.ietf(nonce);
+        key.seal_apart(&nonce, aad, bytes)
     }
 
     pub(crate) fn open(&self, nonce: &[u8; 24], aad: &[u8], bytes: &mut Vec<u8>) -> io::Result<()> {

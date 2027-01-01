@@ -1,5 +1,6 @@
 use super::{records::Records, *};
 use crate::record_batch::{Next, OpenRecords, RecordBatch};
+use crate::write_batch::{Around, SealInPlace, LEAST_IN_PLACE, MOST_IN_PLACE};
 use std::{
     pin::Pin,
     task::{ready, Context, Poll},
@@ -502,6 +503,34 @@ impl WriteState {
             }
         }
     }
+    /// `poll_write` of `buffer[..len]`, which is sealed where it is.
+    fn poll_write_in_place<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        if len < LEAST_IN_PLACE || self.packet || !inner.is_write_vectored() {
+            return self.poll_write(inner, cx, &buffer[..len]);
+        }
+        if self.failed || self.closing {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(self.drain(inner, cx))?;
+        let each = self.writer.max_payload();
+        let len = len.min(MOST_IN_PLACE * each);
+        let payloads = &mut buffer[..len];
+        let mut around = Around::new();
+        let sent = self
+            .writer
+            .seal_in_place(payloads, &mut around)
+            .and_then(|()| around.send(inner, cx, payloads, each, &mut self.pending));
+        if sent.is_err() {
+            self.failed = true;
+        }
+        Poll::Ready(sent.map(|()| len))
+    }
     pub(super) fn poll_flush<S: AsyncWrite + Unpin>(
         &mut self,
         inner: &mut S,
@@ -585,6 +614,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         this.write.poll_shutdown(&mut this.inner, cx)
+    }
+}
+impl<S: AsyncWrite + Unpin> SealInPlace for ClientStream<S> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.read.failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        this.write
+            .poll_write_in_place(&mut this.inner, cx, buffer, len)
     }
 }
 #[cfg(test)]
@@ -1304,6 +1348,57 @@ mod tests {
                     wire = &wire[prefix + size..];
                 }
                 assert!(wire.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn vmess_sealed_in_place_it_opens_and_a_relays_read_is_one_write() {
+        use crate::write_batch::{wire, write_in_place};
+        for cipher in [Cipher::Aes128Gcm, Cipher::ChaCha20Poly1305] {
+            for auth in [false, true] {
+                for read in [LEAST_IN_PLACE - 1, LEAST_IN_PLACE, 64 * 1024, 200_000] {
+                    for takes in [
+                        vec![],
+                        vec![70, 0, 0, 9_000, 0, 1, 0],
+                        vec![40_000, 0, 30, 0],
+                    ] {
+                        let client = client(cipher, auth, Network::Tcp);
+                        let header = client.write.pending.len();
+                        let keys = client.read.keys.as_ref().unwrap();
+                        let mut reader = Records::new(
+                            cipher,
+                            &keys.request_key,
+                            &keys.request_iv,
+                            auth.then_some((&*keys.request_key, &*keys.request_iv)),
+                        );
+                        let mut client = ClientStream {
+                            inner: wire::Wire::default(),
+                            read: client.read,
+                            write: client.write,
+                        };
+                        let whole = takes.is_empty();
+                        client.inner.takes.extend(takes);
+                        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+                        write_in_place(&mut client, &data, read);
+                        if whole && read == 64 * 1024 {
+                            // The header, and a write for each read.
+                            assert_eq!(client.inner.writes.len(), 1 + data.len().div_ceil(read));
+                        }
+                        let (mut wire, mut out) = (&client.inner.taken[header..], Vec::new());
+                        while !wire.is_empty() {
+                            let prefix = reader.size_bytes();
+                            let mut length = wire[..prefix].to_vec();
+                            let (size, padding) = reader.decode_length(&mut length).unwrap();
+                            assert!(prefix + size <= 8192, "a record is as long as Xray's");
+                            let mut body = wire[prefix..prefix + size].to_vec();
+                            reader.open(&mut body, padding).unwrap();
+                            out.extend_from_slice(&body);
+                            wire = &wire[prefix + size..];
+                        }
+                        assert!(out == data, "{cipher:?} {auth} {read}");
+                    }
+                }
             }
         }
     }

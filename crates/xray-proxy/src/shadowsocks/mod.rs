@@ -109,6 +109,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> crate::SealInPlace for ClientStream<S> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Aead2017(s) => Pin::new(s).poll_write_in_place(cx, buffer, len),
+            Self::Shadowsocks2022(s) => Pin::new(s).poll_write_in_place(cx, buffer, len),
+        }
+    }
+}
+
 /// A native UDP association for either family. The SS2022 session carries
 /// two replay windows, so it is boxed rather than sizing every variant.
 pub enum UdpSession {

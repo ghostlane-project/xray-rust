@@ -103,6 +103,11 @@ impl Records {
         let nonce = self.next()?;
         self.aead.seal_from(&nonce, bytes, start)
     }
+    /// Encrypts `bytes` where they are; the tag belongs behind them.
+    pub(super) fn seal_apart(&mut self, bytes: &mut [u8]) -> io::Result<[u8; TAG_LENGTH]> {
+        let nonce = self.next()?;
+        self.aead.0.seal_apart(&nonce, &[], bytes)
+    }
     pub(super) fn open(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let nonce = self.next()?;
         self.aead.0.open_slice(&nonce, &[], bytes)

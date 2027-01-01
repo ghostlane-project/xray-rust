@@ -199,6 +199,14 @@ impl Records {
             Engine::X(key) => key.seal_from(&nonce, &[], bytes, start),
         }
     }
+    /// Encrypt `bytes` in place; the tag belongs behind them.
+    pub(super) fn seal_apart(&mut self, bytes: &mut [u8]) -> io::Result<[u8; TAG_LENGTH]> {
+        let nonce = self.next()?;
+        match &self.engine {
+            Engine::Ietf(key) => key.seal_apart(nonce[..12].try_into().unwrap(), &[], bytes),
+            Engine::X(key) => key.seal_apart(&nonce, &[], bytes),
+        }
+    }
     /// Authenticate and decrypt a sealed record in place; returns its length.
     /// The whole input is erased on failure.
     pub(super) fn open(&mut self, bytes: &mut [u8]) -> io::Result<usize> {

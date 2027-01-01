@@ -21,6 +21,8 @@ pub mod vless;
 pub mod vmess;
 pub mod wireguard;
 
+pub use write_batch::SealInPlace;
+
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

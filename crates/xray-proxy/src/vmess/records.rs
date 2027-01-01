@@ -1,4 +1,5 @@
 use super::*;
+use crate::write_batch::Around;
 use sha3::{
     digest::{ExtendableOutput, Update, XofReader},
     Shake128, Shake128Reader,
@@ -121,12 +122,39 @@ impl Records {
         self.body.seal_from(output, start)?;
         let start = output.len();
         output.resize(start + padding, 0);
-        if self.batch_padding {
-            padding::fill(&mut output[start..])?;
-        } else {
-            aes_padding(&mut output[start..])?;
+        self.pad(&mut output[start..])
+    }
+    /// Seals `payloads` where they are, each but the last of
+    /// [`Self::max_payload`] bytes: the records [`Self::seal_batch_into`]
+    /// makes of them, but that what goes around them is put into `around`.
+    pub(super) fn seal_in_place(
+        &mut self,
+        payloads: &mut [u8],
+        around: &mut Around,
+    ) -> io::Result<()> {
+        for payload in payloads.chunks_mut(self.max_payload()) {
+            let padding = (self.next_mask() % 64) as usize;
+            let size = payload.len() + 16 + padding;
+            if let Some(cipher) = &mut self.length {
+                let mut length = ((size - 16) as u16).to_be_bytes();
+                let tag = cipher.seal_apart(&mut length)?;
+                around.put(&length);
+                around.put(&tag);
+            } else {
+                around.put(&((size as u16) ^ self.next_mask()).to_be_bytes());
+            }
+            around.payload();
+            around.put(&self.body.seal_apart(payload)?);
+            self.pad(around.room(padding))?;
         }
         Ok(())
+    }
+    fn pad(&self, padding: &mut [u8]) -> io::Result<()> {
+        if self.batch_padding {
+            padding::fill(padding)
+        } else {
+            aes_padding(padding)
+        }
     }
     pub(super) fn decode_length(&mut self, bytes: &mut [u8]) -> io::Result<(usize, usize)> {
         let padding = (self.next_mask() % 64) as usize;
