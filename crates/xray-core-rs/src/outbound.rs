@@ -196,6 +196,15 @@ impl TransportStream for VlessOutboundStream {
         self.inner.get_ref().whole_write(most)
     }
 
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut **self.get_mut().inner.get_mut()).poll_write_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

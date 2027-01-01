@@ -13,6 +13,12 @@
 //! A direction whose writer cannot do that gathers whole segments itself
 //! ([`super::relay_buffer`]).
 
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::AsyncWrite;
+
 use super::shared::WriteSide;
 
 /// What a direction writes to.
@@ -23,12 +29,35 @@ pub(crate) trait KeepPieces {
     fn keep_pieces(&self, _keep: bool) -> bool {
         false
     }
+
+    /// `poll_write` of `buffer[..len]`, for which the relay has no more use:
+    /// see [`xray_transport::TransportStream::poll_write_in_place`].
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>>
+    where
+        Self: AsyncWrite,
+    {
+        self.poll_write(cx, &buffer[..len])
+    }
 }
 
 /// Half of any stream.
 impl<T> KeepPieces for tokio::io::WriteHalf<T> {}
 /// The outbound's stream, which seals what it is given.
-impl KeepPieces for WriteSide<'_, '_> {}
+impl KeepPieces for WriteSide<'_, '_> {
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut ***self.0.lock()).poll_write_in_place(cx, buffer, len)
+    }
+}
 /// The same, by itself.
 impl KeepPieces for xray_transport::ParallelWrite {}
 /// A program behind the system's tunnel, which takes any length.

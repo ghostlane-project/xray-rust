@@ -335,6 +335,34 @@ where
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(written)),
         }
     }
+
+    /// `poll_write` of `buffer[..len]`, which is encrypted where it is. Its
+    /// records are the same, and one write for the carrier too: what that
+    /// does not take the session keeps, in a copy.
+    fn poll_write_sealed_in_place(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        // The parts of a record are apart: a carrier that takes one at a time
+        // would be written a header of five bytes by itself.
+        if self.io.is_write_vectored() {
+            ready!(self.poll_write_queued(cx))?;
+            let mut carrier = CarrierWriter {
+                io: &mut self.io,
+                cx,
+            };
+            let taken = self.session.write_in_place(buffer, len, &mut carrier)?;
+            if taken > 0 {
+                return match self.poll_write_queued(cx) {
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(taken)),
+                };
+            }
+        }
+        Pin::new(self).poll_write(cx, &buffer[..len])
+    }
 }
 
 impl<IO> ClientTlsStream<IO> {
@@ -591,6 +619,15 @@ where
             0 => most,
             records => records * RECORD_PLAINTEXT,
         }
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_write_sealed_in_place(cx, buffer, len)
     }
 
     fn poll_read_direct(
@@ -972,6 +1009,64 @@ mod tests {
                 assert_eq!(client.whole_write(40_000), 2 * RECORD_PLAINTEXT);
             }
         }
+    }
+
+    /// What a relay uploads is encrypted in the relay's own buffer, and the
+    /// server reads the same as of any other write, whatever the carrier
+    /// takes of it at a time.
+    #[tokio::test]
+    async fn an_upload_is_encrypted_where_it_is() {
+        for (versions, pipe) in [
+            (TLS12_AND_TLS13, 1 << 20),
+            (TLS12_AND_TLS13, 10_000),
+            (TLS12, 1 << 20),
+        ] {
+            let (mut client, mut server) = connect_pair(versions, pipe).await;
+            for len in [1, 5_000, RECORD_PLAINTEXT, RECORD_PLAINTEXT + 1, 130_144] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut buffer = data.clone();
+                buffer.extend([7; 2]);
+                let mut came = vec![0; len];
+                let upload = async {
+                    let mut at = 0;
+                    while at < len {
+                        let rest = &mut buffer[at..];
+                        at += poll_fn(|cx| client.poll_write_sealed_in_place(cx, rest, len - at))
+                            .await
+                            .expect("write");
+                    }
+                    client.flush().await.expect("flush");
+                };
+                let download = server.read_exact(&mut came);
+                tokio::join!(upload, async { download.await.expect("read") });
+                assert!(came == data, "{len} bytes through a pipe of {pipe}");
+                assert_eq!(buffer[len..], [7; 2], "what is behind the data");
+                // Only TLS 1.3 does it there.
+                assert_eq!(buffer[..len] == data, versions.len() == 1, "{len}");
+            }
+        }
+    }
+
+    /// A carrier that takes one buffer a write is not given the parts of a
+    /// record one by one.
+    #[tokio::test]
+    async fn a_carrier_that_does_not_gather_gets_whole_records() {
+        let (client, server) = configs(TLS12_AND_TLS13);
+        let (client_io, server_io) = duplex(1 << 20);
+        let carrier = Segmented {
+            io: client_io,
+            segment: None,
+            written: Arc::default(),
+        };
+        let server = tokio::spawn(TlsAcceptor::from(server).accept(server_io));
+        let mut client = ClientTlsStream::connect(client, server_name(), carrier)
+            .await
+            .expect("client handshake");
+        let _server = server.await.expect("task").expect("server handshake");
+        let mut buffer = vec![9; 101];
+        let written = poll_fn(|cx| client.poll_write_sealed_in_place(cx, &mut buffer, 100));
+        assert_eq!(written.await.expect("write"), 100);
+        assert_eq!(buffer, [9; 101]);
     }
 
     /// A carrier that remembers what every read asked for and got.

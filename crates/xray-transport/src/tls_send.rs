@@ -48,12 +48,14 @@
 //! 16,406 B of it at most; a packet-up body, 1,000,000 B by default, waits
 //! in its uploader for the response, not also sealed in the session.
 //!
-//! Inside the write call, the session seals the write's records while the
-//! writer's buffer still holds the same bytes, which the budget counts once,
-//! as the buffer until the call returns. A worker thread makes one such call
-//! at a time, so a process holds at most one write that way per worker, for
-//! the length of the call: on a phone (one worker), its relay's largest
-//! write and their framing, 32,812 B.
+//! A relay's write is sealed in the relay's own buffer
+//! (`poll_write_in_place`): the session copies only what the carrier does not
+//! take of its records. Any other write, and all of TLS 1.2, it seals in
+//! buffers of its own while the writer's still holds the same bytes, which
+//! the budget counts once, as that buffer until the call returns. A worker
+//! thread makes one such call at a time, so a process holds at most one write
+//! that way per worker, for the length of the call: on a phone (one worker),
+//! its relay's largest write and their framing, 32,812 B.
 //!
 //! Records: a write that meets an empty queue is cut as rustls always cut
 //! one, into 16 KiB records and the rest, whatever its size (the old limit,

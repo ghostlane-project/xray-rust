@@ -287,27 +287,37 @@ fn seconds(value: u32) -> Duration {
     Duration::from_secs(u64::from(value))
 }
 
+/// A relay whose traffic nobody counts.
 #[cfg(test)]
-pub(crate) async fn copy_bidirectional_with_idle_timeout<A, B>(
-    a: &mut A,
-    b: &mut B,
+pub(crate) async fn copy_bidirectional_with_idle_timeout<A>(
+    client: &mut A,
+    mut outbound: xray_transport::BoxedTransportStream,
     timeouts: RelayTimeouts,
     buffer_size: usize,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
 {
-    let sizes = (buffer_size, buffer_size);
     let traffic = ConnectionTraffic::default();
-    copy_bidirectional_with_idle_timeout_inner(a, b, &timeouts, sizes, &traffic).await
+    copy_bidirectional_with_idle_timeout_and_traffic(
+        client,
+        &mut outbound,
+        &timeouts,
+        buffer_size,
+        &traffic,
+    )
+    .await
 }
 
 /// Relays between a client and the outbound's stream, which says how much of
 /// an upload it is given at a time.
 ///
 /// The relay itself, not a future around it: a second one would hold the
-/// arguments again for as long as the connection lives.
+/// arguments again for as long as the connection lives. Like every future
+/// here that lives that long, it is a block that uses its arguments where they
+/// are. An `async fn` moves them into variables of its own and keeps the room
+/// of both, and with a relay inside a relay's task inside a connection's that
+/// was half of what a quiet connection held.
 pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A>(
     client: &'a mut A,
     outbound: &'a mut xray_transport::BoxedTransportStream,
@@ -318,48 +328,34 @@ pub(crate) fn copy_bidirectional_with_idle_timeout_and_traffic<'a, A>(
 where
     A: AsyncRead + AsyncWrite + Unpin,
 {
-    let sizes = (outbound.whole_write(buffer_size), buffer_size);
-    copy_bidirectional_with_idle_timeout_inner(client, outbound, timeouts, sizes, traffic)
-}
-
-/// Like every future here that lives as long as its connection, a block that
-/// uses its arguments where they are. An `async fn` moves them into variables
-/// of its own and keeps the room of both, and with a relay inside a relay's
-/// task inside a connection's that was half of what a quiet connection held.
-fn copy_bidirectional_with_idle_timeout_inner<'a, A, B>(
-    a: &'a mut A,
-    b: &'a mut B,
-    timeouts: &'a RelayTimeouts,
-    (a_to_b_size, b_to_a_size): (usize, usize),
-    traffic: &'a ConnectionTraffic,
-) -> impl Future<Output = io::Result<(u64, u64)>> + 'a
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut a_read, mut a_write) = split(a);
-    let (mut b_read, mut b_write) = split(b);
+    let upload_size = outbound.whole_write(buffer_size);
+    let (mut client_read, mut client_write) = split(client);
+    // Its write side is asked to encrypt an upload where that is, which half
+    // of any stream cannot be.
+    let outbound = shared::SharedStream::new(outbound);
     async move {
         let activity = RelayActivity::default();
         let (up, down) = (&traffic.uplink_bytes, &traffic.downlink_bytes);
+        let mut write = shared::WriteSide(&outbound);
         let mut uplink = Delivered::new(up, &activity).beside(down);
-        let a_to_b = pin!(copy_direction_with_counter(
-            &mut a_read,
-            &mut b_write,
+        let upload = pin!(copy_direction_with_counter(
+            &mut client_read,
+            &mut write,
             &mut uplink,
-            a_to_b_size,
+            upload_size,
             to_the_end,
         ));
+        let mut read = shared::ReadSide(&outbound);
         let mut downlink = Delivered::new(down, &activity).beside(up);
-        let b_to_a = pin!(copy_direction_with_counter(
-            &mut b_read,
-            &mut a_write,
+        let download = pin!(copy_direction_with_counter(
+            &mut read,
+            &mut client_write,
             &mut downlink,
-            b_to_a_size,
+            buffer_size,
             to_the_end,
         ));
         let idle = pin!(tokio::time::sleep(timeouts.conn_idle));
-        relay_until_done_or_idle(a_to_b, b_to_a, idle, &activity, timeouts).await
+        relay_until_done_or_idle(upload, download, idle, &activity, timeouts).await
     }
 }
 
@@ -638,7 +634,7 @@ where
 
             let mut full = false;
             if len > 0 {
-                writer.write_all(buffer.filled(len)).await?;
+                write_out(writer, &mut buffer, len).await?;
                 let was_clean = buffer.unflushed() == 0;
                 buffer.written(len);
                 delivered.add(len);
@@ -677,6 +673,31 @@ where
             }
         }
     }
+}
+
+/// Writes the `len` bytes of the last read. The writer may have done something
+/// else with them where they are.
+fn write_out<'a, 'p, W>(
+    writer: &'a mut W,
+    buffer: &'a mut relay_buffer::RelayBuffer<'p>,
+    len: usize,
+) -> impl Future<Output = io::Result<()>> + use<'a, 'p, W>
+where
+    W: AsyncWrite + KeepPieces + Unpin,
+{
+    // A relay's task keeps the room of this for as long as it lives.
+    let (mut written, len) = (0, len as u32);
+    poll_fn(move |cx| {
+        while written < len {
+            let rest = &mut buffer.whole()[written as usize..];
+            let left = (len - written) as usize;
+            match ready!(Pin::new(&mut *writer).poll_write_in_place(cx, rest, left))? {
+                0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                took => written += took as u32,
+            }
+        }
+        Poll::Ready(Ok(()))
+    })
 }
 
 /// The next read of a direction, or the end of the time that what it read
@@ -1000,10 +1021,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_uses_downlink_only_after_client_finishes_sending() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            copy_bidirectional_with_idle_timeout(&mut left, &mut right, half_close_timeouts(), 4096)
-                .await
+            copy_bidirectional_with_idle_timeout(
+                &mut left,
+                Box::new(right),
+                half_close_timeouts(),
+                4096,
+            )
+            .await
         });
         client.write_all(b"request").await.unwrap();
         client.shutdown().await.unwrap();
@@ -1033,10 +1059,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_uses_uplink_only_after_server_finishes_sending() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
-            copy_bidirectional_with_idle_timeout(&mut left, &mut right, half_close_timeouts(), 4096)
-                .await
+            copy_bidirectional_with_idle_timeout(
+                &mut left,
+                Box::new(right),
+                half_close_timeouts(),
+                4096,
+            )
+            .await
         });
         server.write_all(b"banner").await.unwrap();
         server.shutdown().await.unwrap();
@@ -1065,11 +1096,11 @@ mod tests {
     #[tokio::test]
     async fn copy_bidirectional_returns_idle_timeout() {
         let (mut left, _right_peer) = tokio::io::duplex(64);
-        let (mut right, _left_peer) = tokio::io::duplex(64);
+        let (right, _left_peer) = tokio::io::duplex(64);
 
         let error = copy_bidirectional_with_idle_timeout(
             &mut left,
-            &mut right,
+            Box::new(right),
             RelayTimeouts::uniform(Duration::from_millis(1)),
             8 * 1024,
         )
@@ -1082,11 +1113,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn relay_activity_in_either_direction_extends_idle_deadline() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(64);
+        let (right, mut server) = tokio::io::duplex(64);
         let relay = tokio::spawn(async move {
             copy_bidirectional_with_idle_timeout(
                 &mut left,
-                &mut right,
+                Box::new(right),
                 RelayTimeouts::uniform(Duration::from_secs(10)),
                 4096,
             )
@@ -1153,14 +1184,123 @@ mod tests {
         assert_eq!(traffic.downlink_bytes.load(Ordering::Relaxed), 2048);
     }
 
+    /// A stream that encrypts where the bytes are: it leaves none of what it
+    /// took in the buffer, and takes no more than `most` at once.
+    struct InPlace {
+        took: Arc<Mutex<Vec<u8>>>,
+        most: usize,
+        roomy: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for InPlace {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for InPlace {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            panic!("an upload is written in place");
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl xray_transport::TransportStream for InPlace {
+        fn whole_write(&self, most: usize) -> usize {
+            most - 100
+        }
+
+        fn poll_write_in_place(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut [u8],
+            len: usize,
+        ) -> Poll<std::io::Result<usize>> {
+            let taken = len.min(self.most);
+            self.took
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buffer[..taken]);
+            buffer[..taken].fill(0xee);
+            if buffer.len() > len {
+                self.roomy.fetch_add(taken, Ordering::Relaxed);
+            }
+            Poll::Ready(Ok(taken))
+        }
+
+        fn poll_read_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.poll_read(cx, output)
+        }
+
+        fn poll_write_direct(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.poll_write(cx, input)
+        }
+    }
+
+    /// The outbound's stream has the relay's own buffer of an upload, with
+    /// room behind the bytes once the reads are as long as it takes them.
+    #[tokio::test]
+    async fn an_upload_is_the_streams_to_encrypt_where_it_is() {
+        for most in [70_000, usize::MAX] {
+            let (mut left, mut client) = tokio::io::duplex(1 << 20);
+            let (took, roomy) = <(Arc<Mutex<Vec<u8>>>, Arc<AtomicUsize>)>::default();
+            let stream = InPlace {
+                took: took.clone(),
+                most,
+                roomy: roomy.clone(),
+            };
+            let relay = tokio::spawn(async move {
+                let mut stream: xray_transport::BoxedTransportStream = Box::new(stream);
+                super::copy_bidirectional_with_idle_timeout_and_traffic(
+                    &mut left,
+                    &mut stream,
+                    &RelayTimeouts::uniform(Duration::from_secs(10)),
+                    128 * 1024,
+                    &crate::connection::ConnectionTraffic::default(),
+                )
+                .await
+            });
+            let data: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+            client.write_all(&data).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(relay.await.unwrap().unwrap().0, data.len() as u64);
+            assert!(*took.lock().unwrap() == data);
+            let roomy = roomy.load(Ordering::Relaxed);
+            assert!(roomy > 3_000_000, "{roomy} bytes had room behind them");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn relay_blocked_write_allows_reverse_traffic_then_times_out() {
         let (mut left, mut client) = tokio::io::duplex(64);
-        let (mut right, mut server) = tokio::io::duplex(1);
+        let (right, mut server) = tokio::io::duplex(1);
         let relay = tokio::spawn(async move {
             copy_bidirectional_with_idle_timeout(
                 &mut left,
-                &mut right,
+                Box::new(right),
                 RelayTimeouts::uniform(Duration::from_secs(10)),
                 4096,
             )
@@ -1427,11 +1567,16 @@ mod tests {
         const QUESTIONS: usize = 1000;
         for (pieces, size) in [(2, 600), (4, 1300), (3, 14_000)] {
             let (mut client, mut left) = tokio::io::duplex(1024 * 1024);
-            let (mut server, mut right) = tokio::io::duplex(1024 * 1024);
+            let (mut server, right) = tokio::io::duplex(1024 * 1024);
             let relay = tokio::spawn(async move {
                 let timeouts = RelayTimeouts::uniform(Duration::from_secs(60));
-                copy_bidirectional_with_idle_timeout(&mut left, &mut right, timeouts, 128 * 1024)
-                    .await
+                copy_bidirectional_with_idle_timeout(
+                    &mut left,
+                    Box::new(right),
+                    timeouts,
+                    128 * 1024,
+                )
+                .await
             });
             let answers = tokio::spawn(async move {
                 let answer = vec![1; size];

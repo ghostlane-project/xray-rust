@@ -261,6 +261,15 @@ where
         }
     }
 
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.get_mut().stream_mut()?).poll_write_in_place(cx, buffer, len)
+    }
+
     /// The carrier's socket, once the plaintext the session had already
     /// decrypted when the read side went direct has been read. The session
     /// stays for the write side, which Vision switches on its own.

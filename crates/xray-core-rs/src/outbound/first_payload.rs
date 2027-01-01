@@ -241,6 +241,21 @@ impl TransportStream for HeldHeader {
         self.inner.whole_write(most)
     }
 
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.capture || !this.merged {
+            // What goes with the header is copied behind it.
+            return Pin::new(this).poll_write(cx, &buffer[..len]);
+        }
+        ready!(this.poll_drain(cx))?;
+        Pin::new(&mut *this.inner).poll_write_in_place(cx, buffer, len)
+    }
+
     fn poll_read_direct(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -390,6 +405,19 @@ impl<S: TransportStream> TransportStream for FirstPayloadDeadline<S> {
 
     fn whole_write(&self, most: usize) -> usize {
         self.inner.whole_write(most)
+    }
+
+    fn poll_write_in_place(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+        len: usize,
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if len > 0 {
+            this.disarm();
+        }
+        Pin::new(&mut this.inner).poll_write_in_place(cx, buffer, len)
     }
 
     fn poll_read_direct(
@@ -747,6 +775,18 @@ mod tests {
     }
 
     impl TransportStream for Gatherer {
+        /// As TLS does, it leaves nothing of what it took in the buffer.
+        fn poll_write_in_place(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut [u8],
+            len: usize,
+        ) -> Poll<io::Result<usize>> {
+            let taken = std::task::ready!(self.accept(cx, &[&buffer[..len]]))?;
+            buffer[..taken].fill(0xee);
+            Poll::Ready(Ok(taken))
+        }
+
         fn poll_read_direct(
             self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -761,6 +801,39 @@ mod tests {
         ) -> Poll<io::Result<usize>> {
             self.poll_write(cx, input)
         }
+    }
+
+    /// The first payload leaves in a copy with the header, and the writes
+    /// after it are the carrier's to encrypt where they are.
+    #[tokio::test(start_paused = true)]
+    async fn writes_behind_the_header_are_the_carriers_where_they_are() {
+        let gatherer = Gatherer::default();
+        let writes = gatherer.writes.clone();
+        gatherer.state.lock().unwrap().cap = Some(9);
+        let stream = FirstPayloadDeadline::new(
+            HeldHeader::new(Box::new(gatherer), HEADER),
+            VLESS_FIRST_PAYLOAD_WAIT,
+            flush_header_alone,
+        );
+        let mut stream = VlessOutboundStream::new(VlessResponseStream::new(Box::new(stream)));
+        for (data, in_place) in [(b"first payload ", false), (b"second payload", true)] {
+            let mut buffer = data.to_vec();
+            buffer.push(1);
+            let mut at = 0;
+            while at < data.len() {
+                at += std::future::poll_fn(|cx| {
+                    let stream = Pin::new(&mut stream);
+                    stream.poll_write_in_place(cx, &mut buffer[at..], data.len() - at)
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(buffer[data.len()..], [1]);
+            assert_eq!(buffer[0] == 0xee, in_place);
+        }
+        let mut all = HEADER.to_vec();
+        all.extend(b"first payload second payload");
+        assert_eq!(writes.lock().unwrap().concat(), all);
     }
 
     /// A first payload written vectored to a carrier that gathers waits

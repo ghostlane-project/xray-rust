@@ -64,7 +64,8 @@ pub fn encode_client_frame(payload: &[u8]) -> Vec<u8> {
 
 /// Appends a whole message, whatever its length: no write is split.
 pub(crate) fn encode_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
-    out.reserve_exact(MAX_HEAD + payload.len());
+    // One more for a carrier that seals the frame where it is.
+    out.reserve_exact(MAX_HEAD + payload.len() + 1);
     out.push(FIN | opcode);
 
     let length = payload.len();

@@ -365,12 +365,12 @@ mod tests {
             443,
             RoutingNetwork::Tcp,
         );
-        let mut stream = held(sessions.open(Box::new(carrier), &target).unwrap());
+        let stream = held(sessions.open(Box::new(carrier), &target).unwrap());
         let (mut inbound, mut program) = tokio::io::duplex(1024);
         let relay = tokio::spawn(async move {
             crate::policy::copy_bidirectional_with_idle_timeout(
                 &mut inbound,
-                &mut stream,
+                stream,
                 crate::policy::RelayTimeouts::uniform(Duration::from_secs(5)),
                 64 * 1024,
             )
