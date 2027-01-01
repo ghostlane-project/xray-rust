@@ -84,6 +84,16 @@ pub(crate) fn accepted(stream: &tokio::net::TcpStream) {
 /// spent, megabytes later, and with a few of them at once whatever is asked
 /// for beside them would wait for all of that at every step.
 const TURN: usize = 512 * 1024;
+/// A lab's: the turn of a run, in KiB.
+pub(crate) fn lab(name: &'static str, usual: usize) -> usize {
+    static TOLD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, usize>>> = std::sync::OnceLock::new();
+    let told = TOLD.get_or_init(Default::default);
+    *told.lock().unwrap().entry(name).or_insert_with(|| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).map_or(usual, |v| v * 1024))
+}
+pub(crate) fn lab_turn() -> usize {
+    static IT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *IT.get_or_init(|| lab("GL_TURN", TURN))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectivePolicy {

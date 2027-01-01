@@ -988,7 +988,7 @@ impl<'p> RelayBuffer<'p> {
     /// connection, which another of those tasks fills, held up to a megabyte
     /// that nobody read.
     pub(super) fn turn_is_over(&mut self) -> bool {
-        let over = self.moved as usize >= super::TURN;
+        let over = self.moved as usize >= super::lab_turn();
         if over {
             self.moved = 0;
         }

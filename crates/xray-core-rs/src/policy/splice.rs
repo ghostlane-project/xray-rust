@@ -428,7 +428,8 @@ fn turn() -> usize {
     if let Some(turn) = tests::TURN_SEEN.with(std::cell::Cell::get) {
         return turn;
     }
-    TURN
+    static IT: OnceLock<usize> = OnceLock::new();
+    *IT.get_or_init(|| crate::policy::lab("GL_SPLICE_TURN", TURN))
 }
 
 /// Waits until the thread's other tasks, and its sockets, had their turn.
