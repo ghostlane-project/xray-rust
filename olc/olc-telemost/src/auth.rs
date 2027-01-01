@@ -8,14 +8,19 @@
 //!
 //! No error holds the room link, the URL or anything of the reply.
 //!
-//! Memory: one request at a time on a connection of its own; the reply is
+//! | request    | needs of the one before |
+//! |------------|-------------------------|
+//! | connection | nothing: it is the one  |
+//!
+//! Memory: one request on a connection of its own; the reply is
 //! read up to [`BODY_LIMIT`] and zeroed once decoded.
 
 use std::fmt;
 use std::time::Duration;
 
 use olc_net::http::HttpRequest;
-use olc_net::{retry, stream};
+use olc_net::session::{Options, Session};
+use olc_net::stream;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -168,7 +173,10 @@ pub async fn issue(base: &str, room: &str, name: &str) -> Result<Credentials, Au
         max_body: BODY_LIMIT,
         timeout: HTTP_TIMEOUT,
     };
-    let response = retry::fetch(&target, &request)
+    // The call makes a guest: never sent twice.
+    let how = Options::new("telemost connection").retried().once();
+    let response = Session::new()
+        .fetch(&target, &request, how)
         .await
         .map_err(|e| AuthError::Transport(e.to_string()))?;
     let body = Zeroizing::new(response.body);
@@ -284,6 +292,23 @@ mod tests {
             room_link(&"1".repeat(MAX_ROOM + 1)),
             Err(AuthError::RoomRequired)
         );
+    }
+
+    /// One sign-in against a service 50 ms a round trip away: one request,
+    /// as before.
+    #[tokio::test]
+    async fn a_sign_in_keeps_its_connections() {
+        let rtt = Duration::from_millis(50);
+        let (base, _head) = serve(200, REPLY).await;
+        let (upstream, path) = base.rsplit_once('/').unwrap();
+        let front = olc_net::testfront::Front::start(upstream, rtt).await;
+        let base = format!("{}/{path}", front.base);
+        let began = std::time::Instant::now();
+        issue(&base, "12 34", "A Name").await.unwrap();
+        let trips = began.elapsed().as_millis() / rtt.as_millis();
+        eprintln!("telemost sign-in: {trips} round trips");
+        assert_eq!((front.connections(), front.requests()), (1, 1));
+        assert!((2..=3).contains(&trips), "{trips}");
     }
 
     #[tokio::test]

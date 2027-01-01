@@ -9,7 +9,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use olc_net::http::HttpRequest;
-use olc_net::{fetch, stream};
+use olc_net::session::{Options, Session};
+use olc_net::stream;
 use serde_json::{json, Value};
 
 use crate::auth::{Credentials, CLIENT_VERSION, USER_AGENT};
@@ -100,7 +101,9 @@ pub(crate) async fn send(to: &Telemetry, event: &str, creds: &Credentials, name:
         max_body: 4096,
         timeout: TIMEOUT,
     };
-    let _ = fetch::fetch(&target, &request).await;
+    // Sent while the room is up: nothing of it stays open behind the room.
+    let how = Options::new("telemost report").once();
+    let _ = Session::new().fetch(&target, &request, how).await;
 }
 
 #[cfg(test)]
