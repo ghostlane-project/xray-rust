@@ -41,13 +41,17 @@ const HELD: usize = 1024;
 const SMALLEST_MSS: usize = 48;
 /// How many segments are sent before any of them is acknowledged.
 const START: u32 = 10;
-/// The window a connection has at first, and the least. It has twice as much
-/// every time a whole one was read, as long as its reader had to wait for more
-/// or reads that much within [`WINDOW_LASTS`]. It has half when a slower
-/// reader took more than twice that time and always found something: what
-/// nobody reads is not worth the memory.
+/// The window a connection has at first, and the least: this much and two
+/// segments, as a side with less than one of them left to send into waits
+/// before it does. It has twice as much every time a whole one was read, as
+/// long as its reader waited for some of it or reads that much within
+/// [`WINDOW_LASTS`]. It has half when a slower reader took more than twice
+/// that time and always found something: what nobody reads is not worth the
+/// memory.
 pub(crate) const FIRST_WINDOW: u32 = 64 * 1024;
 const WINDOW_LASTS: Duration = Duration::from_millis(10);
+/// How soon a reader that waits for something takes it.
+const AT_ONCE: Duration = Duration::from_millis(2);
 /// The largest payload of a segment that the system splits by itself.
 const LARGEST_SEGMENT: usize = u16::MAX as usize - IPV6_HEADER - TCP_HEADER;
 /// How large a payload is at least to stay in the buffer it was read into,
@@ -223,11 +227,14 @@ struct State {
 
     received: Received,
     /// What it takes now before its reader has taken it, how much of that was
-    /// read since when, and whether there was nothing to read for a while.
+    /// read since when, and whether the reader waited for some of it.
     window: u32,
     read: usize,
     read_since: Instant,
     waited: bool,
+    /// When something came and there was nothing else to read, until the
+    /// reader has seen it.
+    came: Option<Instant>,
     rcv_nxt: u32,
     /// The last acknowledgment sent, and the end of what they were told they
     /// may send.
@@ -433,10 +440,11 @@ impl State {
             our_shift: 0,
             sack: false,
             received: Received::default(),
-            window: window.min(FIRST_WINDOW),
+            window,
             read: 0,
             read_since: Instant::now(),
             waited: false,
+            came: None,
             rcv_nxt: 0,
             rcv_acked: 0,
             rcv_edge: 0,
@@ -740,7 +748,12 @@ impl Connection {
             header,
             window: stack.window(),
             heard: AtomicU64::new(0),
-            state: Mutex::new(State::new(stack.window(), stack.whole_flight(), mss, start)),
+            state: Mutex::new(State::new(
+                stack.least_window(),
+                stack.whole_flight(),
+                mss,
+                start,
+            )),
             stack: Arc::clone(stack),
         }
     }
@@ -1127,6 +1140,9 @@ impl Connection {
             self.send_ack(state);
             return;
         }
+        if state.received.len == 0 && !at.is_empty() {
+            state.came = Some(Instant::now());
+        }
         state.rcv_nxt = state.rcv_nxt.wrapping_add(at.len() as u32);
         if at.len() >= KEPT.max(packet.capacity() / 2) {
             let kept = packet.split_to(at.end).freeze().slice(at);
@@ -1225,12 +1241,14 @@ impl Connection {
     /// How much there is to take. Nothing is the end.
     fn arrived(state: &mut State, cx: &Context<'_>) -> Poll<io::Result<usize>> {
         if state.received.len > 0 || state.rcv_fin {
+            // It may look for more without a wait, and come back much later.
+            let came = state.came.take();
+            state.waited |= came.is_some_and(|came| came.elapsed() <= AT_ONCE);
             return Poll::Ready(Ok(state.received.len));
         }
         if let Some(gone) = state.gone {
             return Poll::Ready(Err(gone.into()));
         }
-        state.waited = true;
         keep(&mut state.reader, cx);
         Poll::Pending
     }
@@ -1258,7 +1276,7 @@ impl Connection {
             if std::mem::take(&mut state.waited) || took <= WINDOW_LASTS {
                 state.window = self.window.min(state.window * 2);
             } else if took > WINDOW_LASTS * 2 {
-                state.window = (state.window / 2).max(self.window.min(FIRST_WINDOW));
+                state.window = (state.window / 2).max(self.stack.least_window());
             }
         }
         // They may also have stopped at the window they were told.

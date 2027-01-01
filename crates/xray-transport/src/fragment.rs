@@ -455,29 +455,35 @@ impl FragmentStream {
             (self.writes + 1, Split::draw(config))
         };
         if !config.cuts(write) || split.rest {
-            let written = ready!(match input {
-                [only] => Pin::new(&mut *self.inner).poll_write(cx, only),
-                _ => Pin::new(&mut *self.inner).poll_write_vectored(cx, input),
-            })?;
+            let written = ready!(self.poll_pass(cx, input))?;
             self.finish_write(config, write, split, written < total);
             return Poll::Ready(Ok(written));
         }
-        let mut staged = Vec::with_capacity(total.min(MAX_STAGED_WRITE));
-        for part in input {
-            let length = part.len().min(MAX_STAGED_WRITE - staged.len());
-            staged.extend_from_slice(&part[..length]);
-            if staged.len() == MAX_STAGED_WRITE {
-                break;
-            }
-        }
         let mut split = split;
-        let pending = config.plan_pieces(staged, &mut split);
+        let pending = config.plan_pieces(join(input), &mut split);
         let taken = pending.wire.len();
         self.pending = Some(pending);
         self.finish_write(config, write, split, taken < total);
         // Start sending at once; a failure surfaces on the next call.
         let _ = self.poll_drain(cx, Side::Write);
         Poll::Ready(Ok(taken))
+    }
+
+    /// Hands `parts` on as they are. A stream that takes one of them at a time
+    /// would send each by itself, the header of a TLS record before the rest
+    /// of it: it gets them in one piece.
+    fn poll_pass(
+        &mut self,
+        cx: &mut Context<'_>,
+        parts: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let gathers = self.inner.is_write_vectored();
+        let inner = Pin::new(&mut *self.inner);
+        match parts {
+            [only] => inner.poll_write(cx, only),
+            _ if gathers => inner.poll_write_vectored(cx, parts),
+            _ => inner.poll_write(cx, &join(parts)),
+        }
     }
 
     fn finish_write(
@@ -494,6 +500,17 @@ impl FragmentStream {
             self.config = None;
         }
     }
+}
+
+/// The bytes of `parts` in one piece, [`MAX_STAGED_WRITE`] of them at most.
+fn join(parts: &[IoSlice<'_>]) -> Vec<u8> {
+    let total = parts.iter().map(|part| part.len()).sum::<usize>();
+    let mut joined = Vec::with_capacity(total.min(MAX_STAGED_WRITE));
+    for part in parts {
+        let length = part.len().min(MAX_STAGED_WRITE - joined.len());
+        joined.extend_from_slice(&part[..length]);
+    }
+    joined
 }
 
 impl AsyncRead for FragmentStream {
@@ -555,14 +572,7 @@ impl AsyncWrite for FragmentStream {
                 return Poll::Ready(Ok(0));
             };
             if first[0] == 22 {
-                let mut joined = Vec::new();
-                for part in input {
-                    let length = part.len().min(MAX_STAGED_WRITE - joined.len());
-                    joined.extend_from_slice(&part[..length]);
-                    if joined.len() == MAX_STAGED_WRITE {
-                        break;
-                    }
-                }
+                let joined = join(input);
                 if this.stage(&joined)? {
                     let _ = this.poll_drain(cx, Side::Write);
                     return Poll::Ready(Ok(joined.len()));
@@ -571,7 +581,7 @@ impl AsyncWrite for FragmentStream {
                 this.config = None;
             }
         }
-        Pin::new(&mut *this.inner).poll_write_vectored(cx, input)
+        this.poll_pass(cx, input)
     }
     fn is_write_vectored(&self) -> bool {
         self.config.is_some() || self.inner.is_write_vectored()
@@ -927,6 +937,32 @@ mod tests {
             writes(&capture),
             [&b"a"[..], b"bcdef", b"g", b"h"].map(<[u8]>::to_vec)
         );
+    }
+
+    /// A TLS session writes a record in parts when it is told that they leave
+    /// together.
+    #[tokio::test]
+    async fn the_parts_of_a_write_that_is_not_cut_leave_together() {
+        let record = [&[23, 3, 3, 0, 117][..], &[7; 100], &[9; 17]];
+        for config in [
+            // Another write is the one that is cut, or the hello was.
+            cutting(FragmentPackets::Writes(9..=9), 1..=1, 0..=0, 0..=0),
+            cutting(FragmentPackets::TlsHello, 1..=1, 0..=0, 0..=0),
+        ] {
+            let (mut stream, capture) = stream(config, usize::MAX);
+            assert!(stream.is_write_vectored());
+            let parts = record.map(IoSlice::new);
+            assert_eq!(stream.write_vectored(&parts).await.unwrap(), 122);
+            assert_eq!(writes(&capture), [record.concat()]);
+        }
+        // The last piece of one that is cut takes the rest.
+        let config = cutting(FragmentPackets::AllWrites, 3..=3, 0..=0, 2..=2);
+        let (mut stream, capture) = stream(config, usize::MAX);
+        let parts = record.map(IoSlice::new);
+        assert_eq!(stream.write_vectored(&parts).await.unwrap(), 122);
+        stream.flush().await.unwrap();
+        let lengths: Vec<_> = writes(&capture).iter().map(Vec::len).collect();
+        assert_eq!(lengths, [3, 119]);
     }
 
     #[tokio::test]

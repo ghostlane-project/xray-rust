@@ -1041,8 +1041,10 @@ mod tests {
                 tokio::join!(upload, async { download.await.expect("read") });
                 assert!(came == data, "{len} bytes through a pipe of {pipe}");
                 assert_eq!(buffer[len..], [7; 2], "what is behind the data");
-                // Only TLS 1.3 does it there.
-                assert_eq!(buffer[..len] == data, versions.len() == 1, "{len}");
+                // Only TLS 1.3 does it there. One byte may come out the same.
+                if len > 1 {
+                    assert_eq!(buffer[..len] == data, versions.len() == 1, "{len}");
+                }
             }
         }
     }

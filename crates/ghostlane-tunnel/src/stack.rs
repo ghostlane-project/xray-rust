@@ -183,6 +183,11 @@ impl Stack {
         self.window
     }
 
+    /// What a connection takes before it is read at first, and at least.
+    pub(crate) fn least_window(&self) -> u32 {
+        self.window.min(FIRST_WINDOW.max(2 * self.mtu as u32))
+    }
+
     /// The most a connection ever has on its way to its program.
     pub(crate) fn whole_flight(&self) -> u32 {
         self.flight
@@ -206,7 +211,7 @@ impl Stack {
         let free = self
             .unread
             .saturating_sub(self.held.load(Ordering::Relaxed));
-        let parts = if window > FIRST_WINDOW {
+        let parts = if window > self.least_window() {
             self.unfinished.load(Ordering::Relaxed) + 1
         } else {
             self.many.load(Ordering::Relaxed)

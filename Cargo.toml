@@ -178,4 +178,4 @@ turn-client-proto = { path = "olc/vendor/turn-client-proto-0.8.0" }
 # server chose named in the error, reads into a buffer the caller lends, from
 # which it takes the plaintext where it was decrypted, and writes that are
 # encrypted in the caller's buffer.
-shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "000a6f0c5fe38f51bc2532cb3cd5c018a88d2516" }
+shaped-rustls = { git = "https://github.com/ghostlane-project/shaped-rustls", rev = "2b67e9c870ed9c4a6225dac7d430c4fb9cd5b1f6" }

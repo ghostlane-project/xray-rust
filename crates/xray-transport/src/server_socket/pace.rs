@@ -57,7 +57,9 @@ const SHARE: i64 = 256 * 1024;
 /// a small page would wait for the turn of every download at every step.
 const BURST: i64 = 512 * 1024;
 
-/// The longest rest, for what the server leaves in the socket when it stops.
+/// The longest rest. A server that stops when its queue has just run out
+/// leaves what it sent last in the socket for a few of them, as long as it
+/// takes to make a [`RESERVE`]: 6 ms at the slowest pace.
 const LONGEST: Duration = Duration::from_millis(1);
 
 /// The time in which the pace doubles while the server keeps it, about: a
