@@ -131,7 +131,9 @@ async fn a_generation(session: &Arc<Session>) -> Arc<Generation> {
         (held.token.clone(), held.api.clone())
     };
     let id = uuid::Uuid::new_v4().hyphenated().to_string();
-    let url = signal::connect_wss(&api, &token, &id).await.unwrap();
+    let url = signal::connect_wss(&Default::default(), &api, &token, &id)
+        .await
+        .unwrap();
     let (socket, _events) = Signal::dial(&url, &session.waits).await.unwrap();
     Generation::new(Arc::downgrade(session), socket, id, session.waits).0
 }

@@ -711,6 +711,7 @@ impl FakeDion {
             event_id: zeroize::Zeroizing::new("ev-0001".to_owned()),
             slug: zeroize::Zeroizing::new(SLUG.to_owned()),
             api: self.api.base.clone(),
+            http: Default::default(),
         }
     }
 

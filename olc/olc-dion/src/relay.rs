@@ -75,7 +75,8 @@ impl std::fmt::Debug for DionPass {
 pub async fn relay_pass(room: &str, api: Option<&str>, waits: &Waits) -> Result<DionPass, Error> {
     let guest = auth::issue(room, DEFAULT_NAME, api).await?;
     let id = uuid::Uuid::new_v4().hyphenated().to_string();
-    let url = Zeroizing::new(signal::connect_wss(&guest.api, &guest.token, &id).await?);
+    let url =
+        Zeroizing::new(signal::connect_wss(&guest.http, &guest.api, &guest.token, &id).await?);
     let (socket, mut events) = Signal::dial(&url, waits).await?;
     let joined = async {
         socket

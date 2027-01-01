@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use olc_net::fetch;
 use olc_net::http::HttpRequest;
+use olc_net::session::{Options, Session};
 use olc_net::stream::{self, BoxStream};
 use olc_net::ws::{self, Message, Reader, Writer};
 use serde::Deserialize;
@@ -57,14 +57,20 @@ pub const SIGNAL_HELD: usize = (EVENTS_BUFFER + 1) * EVENT_MAX;
 /// version of the socket protocol (`socket_version`).
 const SOCKET_VERSION: &str = "socket_version=2.0";
 
-/// `connectWSS`: the address of the call's signalling socket.
+/// `connectWSS`: the address of the call's signalling socket, asked on the
+/// sign-in's connections `http`.
 ///
 /// # Errors
 /// [`Error::WssRefused`] with Go's text for any status but 200,
 /// [`Error::NoSignalUrl`] for an answer without an address,
 /// [`Error::Signal`] for a call that did not go through or an answer that
 /// is no JSON. No text names the API's URL, the token or the session.
-pub async fn connect_wss(api: &str, token: &str, session_id: &str) -> Result<String, Error> {
+pub async fn connect_wss(
+    http: &Session,
+    api: &str,
+    token: &str,
+    session_id: &str,
+) -> Result<String, Error> {
     #[derive(serde::Serialize)]
     struct Body<'a> {
         session_id: &'a str,
@@ -92,7 +98,8 @@ pub async fn connect_wss(api: &str, token: &str, session_id: &str) -> Result<Str
         max_body: BODY_LIMIT,
         timeout: HTTP_TIMEOUT,
     };
-    let resp = fetch::fetch(&target, &req)
+    let resp = http
+        .fetch(&target, &req, Options::new("dion connect"))
         .await
         .map_err(|e| transport(e.to_string()))?;
     if resp.status != 200 {
@@ -705,9 +712,14 @@ mod tests {
     #[tokio::test]
     async fn connect_wss_asks_as_chrome_with_the_bearer() {
         let stub = wss(200, r#"{"url":"wss://signal.example/ws?token=x"}"#).await;
-        let url = bounded(connect_wss(&stub.base, "tok-1", "s-0001"))
-            .await
-            .unwrap();
+        let url = bounded(connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-1",
+            "s-0001",
+        ))
+        .await
+        .unwrap();
         assert_eq!(url, "wss://signal.example/ws?token=x");
         let seen = stub.seen();
         assert_eq!(seen.len(), 1);
@@ -728,9 +740,14 @@ mod tests {
     #[tokio::test]
     async fn connect_wss_refusal_is_an_error() {
         let stub = wss(403, "x").await;
-        let err = bounded(connect_wss(&stub.base, "tok-1", "s-0001"))
-            .await
-            .unwrap_err();
+        let err = bounded(connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-1",
+            "s-0001",
+        ))
+        .await
+        .unwrap_err();
         assert_eq!(
             err,
             Error::WssRefused(
@@ -738,16 +755,26 @@ mod tests {
             )
         );
         let stub = wss(200, "{}").await;
-        let err = bounded(connect_wss(&stub.base, "tok-1", "s-0001"))
-            .await
-            .unwrap_err();
+        let err = bounded(connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-1",
+            "s-0001",
+        ))
+        .await
+        .unwrap_err();
         assert_eq!(err, Error::NoSignalUrl);
         assert_eq!(err.to_string(), "dion: connect/wss gave no url");
         // A body that is no JSON names the fault, not the body.
         let stub = wss(200, "SECRET-BODY").await;
-        let err = bounded(connect_wss(&stub.base, "tok-1", "s-0001"))
-            .await
-            .unwrap_err();
+        let err = bounded(connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-1",
+            "s-0001",
+        ))
+        .await
+        .unwrap_err();
         assert_eq!(
             err,
             Error::Signal("dion: decode connect/wss: invalid JSON".to_owned())
@@ -757,14 +784,20 @@ mod tests {
     #[tokio::test]
     async fn connect_wss_errors_hold_no_token_and_no_address() {
         let stub = wss(401, "Bearer tok-SECRET and more").await;
-        let err = bounded(connect_wss(&stub.base, "tok-SECRET", "s-0001"))
-            .await
-            .unwrap_err();
+        let err = bounded(connect_wss(
+            &Default::default(),
+            &stub.base,
+            "tok-SECRET",
+            "s-0001",
+        ))
+        .await
+        .unwrap_err();
         let text = err.to_string();
         assert!(!text.contains("tok-SECRET"), "{text}");
         assert!(text.contains("<redacted>"), "{text}");
         let port = closed_port().await;
         let err = bounded(connect_wss(
+            &Default::default(),
             &format!("http://127.0.0.1:{port}"),
             "tok-SECRET",
             "s-0001",
