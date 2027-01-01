@@ -1,2 +1,4 @@
-- A download over Hysteria 2, TUIC and MASQUE is acknowledged as browsers do
-  it: every twentieth packet once a hundred have come, and not every second.
+- A running download over Hysteria 2, TUIC and MASQUE is acknowledged every
+  twentieth packet, as browsers do it, and not every second: at the speed of a
+  home line it costs a fifth less of the processor. After a pause, as before a
+  new page, every second one is again.

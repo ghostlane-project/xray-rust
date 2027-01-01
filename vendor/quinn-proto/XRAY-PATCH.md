@@ -155,18 +155,29 @@ correction must not be advertised as a measured speed gain.
 ## Seldom ACKs once a transfer runs
 
 Upstream acknowledges every second ack-eliciting packet, and each
-acknowledgment of a download is a datagram of its own. From packet number 100
-on `PendingAcks` asks for one at every twentieth packet, and after a quarter of
-the smallest round trip for what is left, 1 ms at least and never past
-`max_ack_delay` (`SELDOM_ACKS_FROM`, `SELDOM_ACKS`, `ack_wait`). Google's QUIC
-has the same rule and the same numbers (`quic_constants.h`:
-`kMinReceivedBeforeAckDecimation` 100, `kMaxRetransmittablePacketsBeforeAck` 20,
-`kPeerAckDecimationDelay` 0.25, read on 2027-01-01). The
-first hundred packets keep upstream's rule: a sender's window opens by what is
-acknowledged. A packet out of order is still acknowledged at once, and an
-ACK_FREQUENCY frame of the peer goes before the rule. The unit tests
-`every_twentieth_packet_is_acknowledged_once_a_transfer_runs` and
-`the_end_of_a_burst_waits_a_quarter_of_the_round_trip` hold it.
+acknowledgment of a download is a datagram of its own. Here one goes at every
+twentieth packet once a hundred have come one after another, and at the end of
+a transfer after a quarter of the smallest round trip in place of
+`max_ack_delay` (`SELDOM_ACKS_FROM`, `SELDOM_ACKS`, `ack_wait`). The numbers
+are Google's QUIC's (`kMinReceivedBeforeAckDecimation`,
+`kMaxRetransmittablePacketsBeforeAck`, `kPeerAckDecimationDelay`), and so the
+browsers'.
+
+Two things are not. Google counts the hundred from the connection's first
+packet; here the count starts again after a pause of a quarter of the round
+trip, as the one connection of a tunnel carries every page, and a sender that
+pauses waits for its window to be acknowledged. And behind a missing packet the
+third one past it is acknowledged at once, with which the peer takes the missing
+one for lost (RFC 9002, 6.1.1), where Google acknowledges each of the next four.
+Over 300 Mbit/s and 40 ms with one packet of two hundred lost, a download from
+Hysteria's server came at 257 Mbit/s by Google's count and comes at 285 by this
+one, as with every second packet acknowledged, for a fifth less processor time.
+
+A packet out of order is still acknowledged at once, and an ACK_FREQUENCY frame
+of the peer goes before all of this. The tests are
+`every_twentieth_packet_is_acknowledged_once_a_transfer_runs`,
+`packets_far_apart_are_acknowledged_as_ever` and
+`the_end_of_a_transfer_waits_a_quarter_of_the_round_trip`.
 
 ## Resizing the stream receive window
 
