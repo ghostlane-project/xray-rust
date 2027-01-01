@@ -968,7 +968,9 @@ impl Session {
         // What the SFU's words, and the words about its answer, are
         // cleared of before they are an error: the join's ids and tickets.
         let held = held_of(creds, Some(target.as_str()));
-        let answer = signal::join_offer_holding(&target, &offer.sdp, &sfu, &held)
+        // The sign-in's connections, dropped with this exchange.
+        let http = creds.http.take();
+        let answer = signal::join_offer_on(&http, &target, &offer.sdp, &sfu, &held)
             .await
             .map_err(|e| cleared(&held, e))?;
         // The answer of a join that was closed under it is acted on no
@@ -991,7 +993,7 @@ impl Session {
         peer.remote_described(&answer);
         self.media_ready(peer, gen, publish);
         self.still_joining(gen)?;
-        if let Err(e) = signal::pin_peer(&target, peer_id, &sfu).await {
+        if let Err(e) = signal::pin_peer_on(&http, &target, peer_id, &sfu).await {
             olc_net::debug!("mtslink: {}", cleared(&held, e));
         }
         Ok(())
@@ -1594,6 +1596,7 @@ fn direct(j: &Join<'_>) -> Credentials {
         user_id: extra("userId"),
         conference_id: extra("conferenceId"),
         ice: Ice::from_word(&extra("ice")),
+        http: Default::default(),
     }
 }
 
@@ -1850,6 +1853,7 @@ mod tests {
                 user_id: "100200999".to_owned(),
                 conference_id: CONFERENCE.to_owned(),
                 ice: None,
+                http: Default::default(),
             }
         }
 
@@ -1956,6 +1960,7 @@ mod tests {
                     user_id: String::new(),
                     conference_id: String::new(),
                     ice: None,
+                    http: Default::default(),
                 })
             })
             .unwrap();
@@ -1976,6 +1981,7 @@ mod tests {
             user_id: String::new(),
             conference_id: String::new(),
             ice: None,
+            http: Default::default(),
         };
         let err = Session::new(settings(none)).unwrap_err();
         assert_eq!(err, Error::NoEndpoint);
@@ -3104,6 +3110,7 @@ mod tests {
             user_id: "100200999".to_owned(),
             conference_id: CONFERENCE.to_owned(),
             ice: None,
+            http: Default::default(),
         };
         let (s, mut news) = Session::new(settings(creds)).unwrap();
         s.add_video_track();

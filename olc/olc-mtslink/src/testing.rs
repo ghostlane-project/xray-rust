@@ -183,20 +183,30 @@ async fn write_reply(s: &mut TcpStream, reply: &Reply) {
     let _ = s.shutdown().await;
 }
 
-/// One HTTP/2 connection: its first request, kept and answered. The header
+/// One HTTP/2 connection: every request on it, kept and answered. The header
 /// names are HTTP/2's (lower case).
-async fn serve_h2<F>(s: TcpStream, seen: &Mutex<Vec<Seen>>, answer: &F)
+async fn serve_h2<F>(s: TcpStream, seen: Arc<Mutex<Vec<Seen>>>, answer: Arc<F>)
 where
-    F: Fn(&Seen) -> Reply,
+    F: Fn(&Seen) -> Reply + Send + Sync + 'static,
 {
     let Ok(mut conn) = h2::server::handshake(s).await else {
         return;
     };
-    let Some(Ok((request, mut respond))) = conn.accept().await else {
-        return;
-    };
-    // The connection is driven while the body is read and the reply goes.
-    let drive = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+    // Accepting drives the connection while each body is read and reply goes.
+    while let Some(Ok((request, respond))) = conn.accept().await {
+        let (seen, answer) = (seen.clone(), answer.clone());
+        tokio::spawn(async move { answer_h2(request, respond, &seen, &*answer).await });
+    }
+}
+
+async fn answer_h2<F>(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<bytes::Bytes>,
+    seen: &Mutex<Vec<Seen>>,
+    answer: &F,
+) where
+    F: Fn(&Seen) -> Reply,
+{
     let (parts, mut rx) = request.into_parts();
     let mut body = Vec::new();
     while let Some(Ok(chunk)) = rx.data().await {
@@ -234,8 +244,6 @@ where
             let _ = tx.send_data(bytes::Bytes::from(reply.body), true);
         }
     }
-    // The reply is on its way once the client ends the connection.
-    let _ = drive.await;
 }
 
 impl Stub {
@@ -276,7 +284,7 @@ impl Stub {
                 let (seen, answer) = (theirs.clone(), answer.clone());
                 tokio::spawn(async move {
                     if proto == Proto::TlsH2 {
-                        serve_h2(s, &seen, &*answer).await;
+                        serve_h2(s, seen, answer).await;
                         return;
                     }
                     let Some(req) = read_request(&mut s).await else {

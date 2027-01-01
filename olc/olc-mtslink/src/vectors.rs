@@ -11,8 +11,8 @@
 //! are the method, the target, the body and the headers the Go code names,
 //! in their wire order. Not compared: `Host` (the listener's), the
 //! `Content-Length` line's place, `Accept-Encoding: gzip` (not sent here:
-//! `olc_net` reads no coded body) and `Connection: close` (one request per
-//! connection here, where Go keeps one alive).
+//! `olc_net` reads no coded body). No `Connection` header goes, as Go writes
+//! none.
 
 use olc_interop::{load, unhex};
 use serde_json::Value;
@@ -252,7 +252,7 @@ fn named_in_go(request: &Value, host: &str) -> Vec<String> {
 /// own.
 fn named_here(seen: &Seen, host: &str) -> Vec<String> {
     assert_eq!(seen.header("Host"), Some(host));
-    assert_eq!(seen.header("Connection"), Some("close"));
+    assert_eq!(seen.header("Connection"), None);
     assert_eq!(seen.header("Accept-Encoding"), None);
     seen.headers
         .iter()
