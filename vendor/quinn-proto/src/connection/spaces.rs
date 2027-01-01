@@ -677,7 +677,7 @@ impl PendingAcks {
 
     /// Whether acknowledgments are sent seldom now ([`SELDOM_ACKS_FROM`])
     fn seldom(&self) -> bool {
-        self.ack_eliciting_threshold.is_none() && self.running > SELDOM_ACKS_FROM
+        self.ack_eliciting_threshold.is_none() && self.running > SELDOM_ACKS_FROM && lab_acks() > 2
     }
 
     /// How long a packet may wait for its acknowledgment: `max_ack_delay`, or less where they are
@@ -754,7 +754,7 @@ impl PendingAcks {
         let seldom = self.seldom();
         let threshold = self
             .ack_eliciting_threshold
-            .unwrap_or(if seldom { SELDOM_ACKS - 1 } else { 1 });
+            .unwrap_or(if seldom { lab_acks() - 1 } else { 1 });
         self.immediate_ack_required |= self.ack_eliciting_since_last_ack_sent > threshold;
 
         // Handle out-of-order packets
@@ -978,6 +978,12 @@ const MAX_ACK_BLOCKS: usize = 64;
 /// The connection of a tunnel carries every page, and each one starts with such a window.
 const SELDOM_ACKS_FROM: u64 = 100;
 const SELDOM_ACKS: u64 = 20;
+
+/// Lab: how many packets one acknowledgment stands for.
+fn lab_acks() -> u64 {
+    static ACKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ACKS.get_or_init(|| std::env::var("GL_ACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(SELDOM_ACKS))
+}
 
 /// How long nothing comes while a sender waits for acknowledgments
 fn pause(rtt: Duration) -> Duration {
