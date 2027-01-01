@@ -5,15 +5,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use xray_ffi::{
     xray_core_cancel_inflight_outbound_probes, xray_core_cancel_outbound_probes,
-    xray_core_clear_outbound_selector_override, xray_core_close_connection,
-    xray_core_config_warnings, xray_core_connection_snapshot_json, xray_core_free,
-    xray_core_load_config_json, xray_core_new, xray_core_outbound_accounting_snapshot_json,
-    xray_core_outbound_health_snapshot_json, xray_core_outbound_selection_snapshot_json,
-    xray_core_preflight_startup_probe, xray_core_probe_outbound_url,
-    xray_core_replace_routing_policy_json, xray_core_routing_policy_snapshot_json,
-    xray_core_set_dns_bootstrap_mode, xray_core_set_file_logging, xray_core_set_geodata_search_dir,
+    xray_core_check_balancer, xray_core_clear_outbound_selector_override,
+    xray_core_close_balancer_connections, xray_core_close_connection, xray_core_config_warnings,
+    xray_core_connection_snapshot_json, xray_core_free, xray_core_load_config_json, xray_core_new,
+    xray_core_outbound_accounting_snapshot_json, xray_core_outbound_health_snapshot_json,
+    xray_core_outbound_selection_snapshot_json, xray_core_preflight_startup_probe,
+    xray_core_probe_outbound_url, xray_core_replace_routing_policy_json,
+    xray_core_routing_policy_snapshot_json, xray_core_set_dns_bootstrap_mode,
+    xray_core_set_file_logging, xray_core_set_geodata_search_dir,
     xray_core_set_geodata_search_dir_exclusive, xray_core_set_log_callback,
     xray_core_set_outbound_selector_override, xray_core_set_socket_protect_callback,
     xray_core_set_startup_probe, xray_core_set_tun_collect_tcp_timings, xray_core_set_tun_fd,
@@ -1099,6 +1101,134 @@ fn ffi_exposes_atomic_selector_override_and_versioned_snapshot() {
     assert!(cleared["groups"][0]["overrideTag"].is_null());
 
     unsafe { xray_core_free(core) };
+}
+
+/// A group of servers over the C ABI: who it goes by, a question to all of
+/// them, a choice, and the end of the connections that went by it.
+#[test]
+fn ffi_shows_a_group_asks_its_members_and_moves_its_connections() {
+    let site = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let site_port = site.local_addr().unwrap().port();
+    // Two questions, one from each member, then the client's own connection,
+    // which is held.
+    let site = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = site.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            assert_ne!(stream.read(&mut request).unwrap(), 0);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+        let (mut held, _) = site.accept().unwrap();
+        let _ = held.read(&mut [0_u8; 1]);
+    });
+    let (core, inbound_port) = start_core_on_fresh_port(|port| {
+        json!({
+            "inbounds": [{
+                "tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": port
+            }],
+            "outbounds": [
+                {"tag": "one", "protocol": "freedom"},
+                {"tag": "two", "protocol": "freedom"},
+            ],
+            "routing": {
+                "balancers": [{
+                    "tag": "sites",
+                    "members": ["one", "two"],
+                    "strategy": {
+                        "type": "select",
+                        "settings": {"url": format!("http://127.0.0.1:{site_port}/")},
+                    },
+                }],
+                "rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "sites"}],
+            },
+        })
+        .to_string()
+    });
+    let mut err = std::ptr::null_mut();
+    let sites = CString::new("sites").unwrap();
+    let shown = |err: &mut *mut xray_ffi::XrayError| {
+        read_snapshot_json(core, xray_core_outbound_selection_snapshot_json, err)["groups"][0]
+            .clone()
+    };
+    let before = shown(&mut err);
+    assert_eq!(before["strategy"], "select");
+    assert_eq!(before["current"], "one");
+    assert_eq!(
+        before["members"][1],
+        json!({"tag": "two", "outbound": "two", "delayMs": null, "silent": false})
+    );
+
+    assert_eq!(
+        unsafe { xray_core_check_balancer(core, sites.as_ptr(), &mut err) },
+        XrayStatus::Ok,
+        "{}",
+        error_message(err)
+    );
+    for member in shown(&mut err)["members"].as_array().unwrap() {
+        assert!(member["delayMs"].is_u64(), "{member}");
+    }
+    let nobody = CString::new("nobody").unwrap();
+    assert_eq!(
+        unsafe { xray_core_check_balancer(core, nobody.as_ptr(), &mut err) },
+        XrayStatus::InvalidArgument
+    );
+    assert_error(&mut err, XrayStatus::InvalidArgument, "has this tag");
+
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, inbound_port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client.write_all(&[5, 1, 0]).unwrap();
+    client.read_exact(&mut [0_u8; 2]).unwrap();
+    let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    connect.extend_from_slice(&site_port.to_be_bytes());
+    client.write_all(&connect).unwrap();
+    client.read_exact(&mut [0_u8; 10]).unwrap();
+    let connections = read_snapshot_json(core, xray_core_connection_snapshot_json, &mut err);
+    let connection = &connections["connections"][0];
+    assert_eq!(connection["outboundTag"], "one");
+    assert_eq!(connection["groups"], json!(["sites"]));
+    assert_eq!(connection["rule"], 0);
+    assert_eq!(connections["ended"], json!([]));
+
+    let two = CString::new("two").unwrap();
+    assert_eq!(
+        unsafe {
+            xray_core_set_outbound_selector_override(core, sites.as_ptr(), two.as_ptr(), &mut err)
+        },
+        XrayStatus::Ok
+    );
+    assert_eq!(shown(&mut err)["current"], "two");
+    let mut closed = 9;
+    assert_eq!(
+        unsafe {
+            xray_core_close_balancer_connections(core, sites.as_ptr(), &mut closed, &mut err)
+        },
+        XrayStatus::Ok
+    );
+    assert_eq!(closed, 1);
+    assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+    assert_eq!(
+        unsafe {
+            xray_core_close_balancer_connections(core, nobody.as_ptr(), &mut closed, &mut err)
+        },
+        XrayStatus::InvalidArgument
+    );
+    assert_error(&mut err, XrayStatus::InvalidArgument, "nobody");
+    assert_eq!(closed, 0);
+    site.join().unwrap();
+
+    assert_eq!(unsafe { xray_core_stop(core, &mut err) }, XrayStatus::Ok);
+    assert_eq!(
+        unsafe { xray_core_check_balancer(core, sites.as_ptr(), &mut err) },
+        XrayStatus::RuntimeError
+    );
+    unsafe {
+        xray_error_free(err);
+        xray_core_free(core);
+    }
 }
 
 #[test]

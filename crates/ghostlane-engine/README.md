@@ -170,6 +170,30 @@ The process is gone within two seconds of being told to stop: it closes what
 it holds, prints `ended`, and exits; if a half does not stop in time the
 process ends anyway.
 
+## Commands
+
+While `run` serves, the parent may write commands to its stdin, one JSON object
+a line, at most 64 KiB. Each has an `id`, a whole number of the parent's own,
+and is answered by one `reply` event with that `id`, when the answer is ready
+and not always in the order asked. A session without a core half refuses them
+all. A parent that writes nothing loses nothing.
+
+| `command` | Beside it | What it does, and `result` |
+|---|---|---|
+| `groups` | | The balancers, what each goes by, and what its members answered: the document of `xray_core_outbound_selection_snapshot_json` |
+| `select` | `group`, `member` | New flows of the balancer go through this member; without `member`, as its strategy has it. Its connections are closed: `closed`, how many |
+| `test` | `group` | Every member of a balancer with `members` is asked whether it answers; replied to when all have, or had their time. `groups` shows the answers meanwhile. Several tests run one after another |
+| `stopTests` | | Ends them; each is replied to with an error |
+| `connections` | | The open connections and the last that ended: the document of `xray_core_connection_snapshot_json` |
+| `close` | `connection` | Closes the one with this `id`: `closed` |
+| `closeGroup` | `group` | Closes those that went by the balancer: `closed` |
+
+```json
+{"id": 7, "command": "select", "group": "video", "member": "nl-1"}
+```
+
+The two documents are described in [the C ABI](../../docs/ffi.md).
+
 ## Another network
 
 A computer changes networks under a running line: another Wi-Fi, a cable, a
@@ -224,6 +248,7 @@ is for people and is no part of the contract.
 | `warning` | `run` | `source`, `path`, `message`: the session is accepted with a remark |
 | `ready` | `run` | `inbounds`: each `tag` and `address` as bound. Printed once, when every listener is bound and a room is joined |
 | `session_opened` | `run` | `room`, `session_id`: a room session opened, the first and each one after a hop or a reconnect |
+| `reply` | `run` | `id`, `ok`, `error`, `result`: the answer to a command of the parent. `id` is `null` for a line that had none |
 | `log` | `run` | `source`, `level` (`debug`, `info`, `warning`, `error`, `access`), `line` |
 | `probe` | `probe` | `ok`, `millis`, `error` |
 | `olc_check` | `olc-check` | `ok`, `millis`, `error` |

@@ -2066,6 +2066,15 @@ so after a long idle the first flows are routed by results older than one
 interval. Both are described under
 [Observatory and outbound health](config-compatibility.md#observatory-and-outbound-health).
 
+## Groups of servers
+
+A balancer may have `members` in place of `selector`: exact tags in an order of
+their own, of outbounds or of other balancers, with the strategies `select`,
+`fastest`, `firstAlive`, `bySite` and `inTurn`. None of it is Xray-core's. A
+configuration without `members` is read, and its flows are routed, as before.
+Described under [Groups of
+servers](config-compatibility.md#groups-of-servers).
+
 ## burstObservatory
 
 xray-rust reads `burstObservatory` as Xray-core v26.11.9 does and feeds the

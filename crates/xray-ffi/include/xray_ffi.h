@@ -422,6 +422,30 @@ XrayStatus xray_core_close_connection(
     XrayCoreHandle *handle,
     uint64_t connection_id,
     XrayError **error);
+/* ABI 1.23, no capability bit. Requests cancellation of every connection that
+ * went by balancer tag, the one its rule names or one further on: what makes a
+ * choice in a balancer hold for the connections there are. closed is required
+ * and receives how many were asked. An unknown tag: INVALID_ARGUMENT. A shared
+ * call like xray_core_close_connection. */
+XrayStatus xray_core_close_balancer_connections(
+    XrayCoreHandle *handle,
+    const char *tag,
+    uint64_t *closed,
+    XrayError **error);
+/* ABI 1.23, no capability bit. Asks every member of balancer tag, one with
+ * members in the config, whether it answers and how fast, four at a time on a
+ * phone and ten elsewhere, and blocks until all have answered or had their
+ * time. The answers stand in xray_core_outbound_selection_snapshot_json as
+ * they come, and a balancer that chooses by answers goes by them. No such
+ * balancer: INVALID_ARGUMENT. Not running, or ended by
+ * xray_core_cancel_inflight_outbound_probes or
+ * xray_core_cancel_outbound_probes: RUNTIME_ERROR. Concurrent with
+ * data-path/snapshot calls, but not lifecycle/free; never call it from the
+ * socket-protect callback. */
+XrayStatus xray_core_check_balancer(
+    XrayCoreHandle *handle,
+    const char *tag,
+    XrayError **error);
 /* ABI 1.6. Queue fresh protected WireGuard carrier sockets after an OS network
  * change. Retains sessions, pending packets, endpoints and inner flows; no DNS
  * refresh. accepted is required and counts coalesced requests, not completed

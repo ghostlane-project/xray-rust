@@ -4678,7 +4678,9 @@ Supported routing configuration:
   or empty, as in Xray-core;
 - `routing.balancers` with `tag`, prefix-based `selector`, optional
   `fallbackTag`, and `random` (the default), `roundRobin`, `leastPing`, or the
-  bounded `leastLoad` strategy.
+  bounded `leastLoad` strategy;
+- balancers with `members`, a form of our own: [groups of
+  servers](#groups-of-servers).
 
 Rule fields read as Xray-core v26.10.31 reads them:
 
@@ -4871,6 +4873,78 @@ must name loaded outbounds. Balancer targets may be reused only with the exact
 loaded balancer definitions because group membership, strategies, fallback
 edges, and handler pools remain part of the immutable graph. Other top-level
 config fields and full topology replacement require a new core handle.
+
+### Groups of servers
+
+A balancer with `members` in place of `selector` names its outbounds one by
+one, keeps their order, and may hold other balancers with `members`. Xray-core
+has no such form and would read a balancer without candidates.
+
+```json
+"routing": {
+  "balancers": [
+    {"tag": "fast", "members": ["de-1", "de-2"],
+     "strategy": {"type": "fastest", "settings": {"tolerance": "50ms"}}},
+    {"tag": "video", "members": ["fast", "nl-1", "direct"],
+     "strategy": {"type": "select", "settings": {"first": "nl-1"}}}
+  ],
+  "rules": [{"domain": ["geosite:youtube"], "balancerTag": "video"}]
+}
+```
+
+`members` holds exact tags. A tag is an outbound's before it is a balancer's.
+A tag nobody has, a balancer with a `selector`, `fallbackTag` beside `members`,
+a circle, and more than eight groups one in another are refused; so are more
+than 16,384 members in all and more than 255 balancers in a configuration that
+has one with `members`. A member named twice counts once.
+
+| `strategy.type` | Where a new flow goes |
+| --- | --- |
+| `select` (the default) | The member the application chose, `settings.first` until it does, or the first of `members`. Whether it answers does not matter |
+| `fastest` | The member that answers soonest. The one in use stays while it answers and is slower by no more than `tolerance` |
+| `firstAlive` | The first of `members` that answers |
+| `bySite` | Of the members that answer, always the same one for a site: for the last two labels of its name, or three under a name such as `co.uk`, or for the address when there is no name. When a member falls silent only its own sites move |
+| `inTurn` | The members that answer, one after another |
+
+The strategies but `select` ask their members. Their settings:
+
+| Field | Meaning and default |
+| --- | --- |
+| `first` | The member in use until the members are asked. The first of `members`. `bySite` and `inTurn` have no use for it |
+| `url` | What is asked for through each member, by `GET` over HTTP or HTTPS. `https://www.gstatic.com/generate_204` |
+| `timeout` | How long a member may take, `100ms` to `60s`. `5s` |
+| `status` | The statuses that count as an answer, such as `200-299,404`. Any |
+| `interval` | How often all members are asked while flows go by the group, `10s` to `24h`; `0s` for only at the first flow and after failures. `300s` |
+| `lazy` | Whether nobody is asked while no flow goes by the group. `true` |
+| `tolerance` | Of `fastest` alone, up to `60s`. `0s` |
+
+`select` takes `url`, `timeout` and `status` too, for an application that wants
+to know who answers; nobody is asked without it. Other fields are refused.
+
+A flow never waits for a question: it goes by what is known, and before the
+first answers through the first member.
+
+- All members are asked at the first flow through the group, four at a time on
+  a phone and ten elsewhere, and then every `interval`. Groups that ask alike
+  share the answers.
+- When a flow fails through a member, that member alone is asked at once. If it
+  does not answer, flows go by the best of the others, and that one is asked as
+  well, with the two after it. In a question that flows wait for, a member
+  silent for 1.5 seconds makes way already, and is taken back when its answer
+  comes after all.
+- When nobody answers the choice stays as it was and the next questions come
+  after 10 seconds, then twice as long each time, up to `interval`.
+- After a change of network all are asked again.
+
+The application chooses a member of any group by its tag, as it overrides a
+balancer. In a group that chooses by itself the choice holds while the member
+answers. A choice holds for new flows; the C ABI and `ghostlane-engine` can
+close those there are. They also say what each group goes by and what every
+member answered, and ask all members on demand: see [the C
+ABI](ffi.md#outbound-selection-and-health).
+
+`observatory` and `burstObservatory` do not watch for groups and need not be
+there.
 
 ## Observatory and outbound health
 

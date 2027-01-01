@@ -375,6 +375,9 @@ loaded selector group and one of its configured members, then atomically
 redirects new flows. Existing flows and compiled/shared outbound handlers are
 unchanged. `xray_core_clear_outbound_selector_override` restores the group's
 configured strategy. Both calls are valid before or after `xray_core_start`.
+In a balancer with `members` a member may be another balancer: give its tag.
+In one that chooses by answers the member of an override is left for the
+others while it does not answer, and taken again when it does.
 
 `xray_core_outbound_selection_snapshot_json` and
 `xray_core_outbound_health_snapshot_json` use the same two-pass UTF-8 buffer
@@ -389,11 +392,31 @@ from the C ABI so fields can be evolved deliberately. Schema version 1 is:
     {
       "tag": "automatic",
       "candidates": ["proxy-a", "proxy-b"],
-      "overrideTag": "proxy-b"
+      "overrideTag": "proxy-b",
+      "strategy": "fastest",
+      "current": "proxy-b",
+      "outbound": "proxy-b",
+      "members": [
+        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "silent": true},
+        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 84, "silent": false}
+      ]
     }
   ]
 }
 ```
+
+ABI 1.23 added the last four fields. `strategy` is the name of the config. Of a
+balancer with `members`, `current` is the member its flows go by, `outbound`
+the outbound that is, or the one it leads to through the balancers in it, and
+each member has what it said the last time it was asked: `delayMs`, or `silent`
+when it gave no answer, or neither when nobody has asked it. Both are `null`
+for `bySite` and `inTurn` while no member was chosen: their flows are spread
+over those that answer. A balancer in Xray's form has `null` in all three.
+
+`xray_core_check_balancer` (ABI 1.23) has every member of a balancer with
+`members` asked now, as the settings of its strategy say, and returns when all
+have answered or had their time. Read the snapshot meanwhile to show the
+answers as they come. `xray_core_cancel_inflight_outbound_probes` ends it.
 
 ```json
 {
@@ -629,11 +652,27 @@ The connection document is an ID-sorted point-in-time inventory:
       "addressType": "ip",
       "address": "127.0.0.1",
       "port": 53,
-      "startedUnixMs": 1788220800000
+      "startedUnixMs": 1788220800000,
+      "rule": 4,
+      "groups": ["sites", "automatic"],
+      "site": "example.com",
+      "program": null,
+      "uplinkBytes": 64,
+      "downlinkBytes": 96,
+      "endedUnixMs": null
     }
-  ]
+  ],
+  "ended": []
 }
 ```
+
+ABI 1.23 added the fields from `rule` on, and `ended`. `rule` is the place of
+the matched rule in `routing.rules`, from 0, and `null` for the default
+outbound; `groups` are the balancers it was led by, the rule's first. `site` is
+the name the rules were asked for when `address` is not it, and `program` the
+program it came from where the rules ask for that. `ended` holds the last 200
+connections that are over, the newest last, with `endedUnixMs`; they are kept
+only while the document is asked for at least every 30 seconds.
 
 States are `opening` and `active`; networks are `tcp` and `udp`; address types
 are `ip` and `domain`. Tags are nullable. Targets are intentionally visible to
@@ -700,6 +739,11 @@ outbound, with the query's and the answer's bytes, and closing it cancels the
 query. A DNS-over-TCP flow of the TUN and a query the TUN answers without a
 `dns` outbound have no entry.
 
+`xray_core_close_balancer_connections` (ABI 1.23) asks every connection that
+went by a balancer to close, whatever its place among the balancers of the
+connection, and says how many there were. A choice in a balancer holds for new
+connections; this has the programs dial again by the new one.
+
 ## Threading
 
 Serialize all configuration and lifecycle calls for a handle:
@@ -709,9 +753,9 @@ Serialize all configuration and lifecycle calls for a handle:
 - every pre-load `xray_core_set_*` call;
 - `xray_core_free`.
 
-Routing-policy replacement, selector override/clear, connection close, the
-carrier rebinds, the network reset and the on-demand outbound probe are the
-exceptions: they use the shared runtime gate and may overlap packet/statistics
+Routing-policy replacement, selector override/clear, connection and balancer
+close, the carrier rebinds, the network reset, the on-demand outbound probe and
+the question of a balancer are the exceptions: they use the shared runtime gate and may overlap packet/statistics
 calls, snapshot reads, and each other. All five snapshot calls have the same
 shared-call behavior. None of these shared calls may overlap
 load/start/stop/free.

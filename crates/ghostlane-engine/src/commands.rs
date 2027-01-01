@@ -264,6 +264,39 @@ mod tests {
         assert_eq!(lines(b""), []);
     }
 
+    /// A room alone has no groups and no list of connections.
+    #[tokio::test]
+    async fn a_session_without_a_core_says_so() {
+        #[derive(Clone, Default)]
+        struct Printed(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Printed {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let printed = Printed::default();
+        let events = Events::to(Box::new(printed.clone()));
+        let (reader, mut commands) = channel();
+        reader.read(&b"{\"id\":9,\"command\":\"groups\"}\n"[..]);
+        drop(reader);
+        // It has nothing more to say, and does not end for that.
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            commands.answer(None, &events),
+        );
+        assert!(waited.await.is_err());
+        let printed = String::from_utf8(printed.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            printed,
+            "{\"event\":\"reply\",\"id\":9,\"ok\":false,\
+             \"error\":\"the session has no core\",\"result\":null}\n"
+        );
+    }
+
     fn refusal(line: &str) -> (Option<u64>, String) {
         read(Some(line.as_bytes().to_vec())).expect_err(line)
     }
