@@ -54,6 +54,13 @@ impl Device for Memory {
         Poll::Ready(Ok(start..buffer.len()))
     }
 
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        let packet = self.back.try_lock().ok()?.try_recv().ok()?;
+        let start = buffer.len();
+        buffer.put_slice(&packet);
+        Some(start..buffer.len())
+    }
+
     fn write(&self, headers: &[u8], payload: &[IoSlice<'_>], _: Option<Offload>) -> io::Result<()> {
         let mut packet = headers.to_vec();
         for bytes in payload {

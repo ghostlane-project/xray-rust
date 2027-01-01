@@ -194,8 +194,6 @@ pub(crate) struct Connection {
     header: IpHeader,
     /// The most it takes before its reader has taken it.
     pub(crate) window: u32,
-    /// The most it has on its way to the other side.
-    most: u32,
     /// Which of the tunnel's segments was the last of this connection.
     pub(crate) heard: AtomicU64,
     state: Mutex<State>,
@@ -741,9 +739,8 @@ impl Connection {
             flow,
             header,
             window: stack.window(),
-            most: stack.flight(),
             heard: AtomicU64::new(0),
-            state: Mutex::new(State::new(stack.window(), stack.flight(), mss, start)),
+            state: Mutex::new(State::new(stack.window(), stack.whole_flight(), mss, start)),
             stack: Arc::clone(stack),
         }
     }
@@ -944,7 +941,7 @@ impl Connection {
                 } else if state.recovering.is_none() {
                     // A segment more for every window that arrives.
                     let grow = u64::from(mss) * u64::from(acked) / u64::from(state.cwnd);
-                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.most);
+                    state.cwnd = (state.cwnd + (grow as u32).max(1)).min(self.stack.whole_flight());
                 }
             }
         } else if sent != 0
@@ -1002,9 +999,10 @@ impl Connection {
         // for every segment that is acknowledged. Unless the way is what holds
         // it back: what is sent as the acknowledgments come does not come to
         // it all at once.
-        let limit = state.snd_window.min(self.most);
+        let most = self.stack.flight();
+        let limit = state.snd_window.min(most);
         let enough = if state.cwnd < limit { mss } else { limit / 2 };
-        if state.blocked && (state.snd_una == state.snd_nxt || state.space(self.most) >= enough) {
+        if state.blocked && (state.snd_una == state.snd_nxt || state.space(most) >= enough) {
             state.blocked = false;
             wakes.writer(state);
         }
@@ -1303,17 +1301,33 @@ impl Connection {
     ) -> Poll<io::Result<(MutexGuard<'a, State>, usize)>> {
         let mut state = self.lock();
         self.writable(&state)?;
-        // Not a part of a segment when all of it can go later, with what is
-        // acknowledged by then.
-        let room = state.space(self.most).saturating_sub(state.unsent()) as usize;
-        let idle = state.snd_una == state.snd_end;
-        if state.phase != Phase::Open || room < size.min(state.mss) && !(idle && room > 0) {
+        let mut room = self.room(&state, size);
+        if room.is_none() {
+            drop(state);
+            self.stack.look();
+            state = self.lock();
+            self.writable(&state)?;
+            room = self.room(&state, size);
+        }
+        let Some(room) = room else {
             state.blocked = true;
             keep(&mut state.writer, cx);
             self.arm(&mut state);
             return Poll::Pending;
-        }
+        };
         Poll::Ready(Ok((state, room)))
+    }
+
+    /// How much can be written now, when it is worth a segment.
+    fn room(&self, state: &State, size: usize) -> Option<usize> {
+        // Not a part of a segment when all of it can go later, with what is
+        // acknowledged by then.
+        let room = state
+            .space(self.stack.flight())
+            .saturating_sub(state.unsent()) as usize;
+        let idle = state.snd_una == state.snd_end;
+        let waits = room < size.min(state.mss) && !(idle && room > 0);
+        (state.phase == Phase::Open && !waits).then_some(room)
     }
 
     fn writable(&self, state: &State) -> io::Result<()> {
@@ -1413,7 +1427,7 @@ impl Connection {
     /// one now.
     fn next(&self, state: &State) -> usize {
         let left = state.unsent() as usize;
-        let space = state.space(self.most) as usize;
+        let space = state.space(self.stack.flight()) as usize;
         if left == 0
             || space < left.min(state.mss) && !(space > 0 && state.snd_una == state.snd_nxt)
         {

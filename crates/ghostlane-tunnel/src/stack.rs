@@ -42,6 +42,8 @@ const TURN: usize = 64;
 /// How many bytes are taken before the tasks they are for have a turn: what
 /// they find is still near the processor, and its buffers are soon free.
 pub(crate) const BULK: usize = 256 * 1024;
+/// What a connection has on its way to its program when there are many.
+const LEAST_FLIGHT: u32 = 128 * 1024;
 /// How many buffers whose packets were kept are read into again.
 const BUFFERS: usize = 16;
 /// How long no packet is kept until these are given up.
@@ -57,6 +59,7 @@ pub(crate) struct Stack {
     segments: bool,
     window: u32,
     flight: u32,
+    flights: usize,
     /// What the connections together take before it is read, about, and how
     /// much of it there is.
     unread: usize,
@@ -89,6 +92,13 @@ pub(crate) struct Stack {
     secret: RandomState,
     clock: Instant,
     traffic: Arc<Traffic>,
+    intake: Mutex<Intake>,
+}
+
+/// What the packets are read into.
+struct Intake {
+    buffer: BytesMut,
+    used: Used,
 }
 
 impl Stack {
@@ -99,6 +109,7 @@ impl Stack {
         datagrams: mpsc::Sender<Datagram>,
     ) -> Self {
         let secret = RandomState::new();
+        let room = device.room();
         Self {
             segments: device.segments(),
             device,
@@ -106,6 +117,7 @@ impl Stack {
             packet: options.packet.min(options.mtu),
             window: options.window,
             flight: options.flight,
+            flights: options.flights,
             unread: options.unread,
             held: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(0),
@@ -126,6 +138,10 @@ impl Stack {
             secret,
             clock: Instant::now(),
             traffic: Arc::default(),
+            intake: Mutex::new(Intake {
+                buffer: BytesMut::with_capacity(room),
+                used: Used::new(room),
+            }),
         }
     }
 
@@ -167,8 +183,16 @@ impl Stack {
         self.window
     }
 
-    pub(crate) fn flight(&self) -> u32 {
+    /// The most a connection ever has on its way to its program.
+    pub(crate) fn whole_flight(&self) -> u32 {
         self.flight
+    }
+
+    /// The most a connection has on its way to its program now: less the more
+    /// of them there are, as all of it is held here.
+    pub(crate) fn flight(&self) -> u32 {
+        let part = self.flights / self.many.load(Ordering::Relaxed).max(1);
+        u32::try_from(part).map_or(self.flight, |part| part.max(LEAST_FLIGHT).min(self.flight))
     }
 
     /// What of `window` a connection is given: all of it while there is room,
@@ -241,12 +265,6 @@ impl Stack {
 
     /// Takes the packets of the device until it is closed.
     pub(crate) async fn read(self: &Arc<Self>) -> io::Result<()> {
-        // A packet has a buffer of its own: it may stay in it. The one that
-        // came free last is the next to be read into, as its memory is still
-        // near the processor.
-        let room = self.device.room();
-        let mut buffer = BytesMut::with_capacity(room);
-        let mut used = Used::new(room);
         let mut left = BULK;
         loop {
             for _ in 0..TURN {
@@ -254,29 +272,64 @@ impl Stack {
                     left = BULK;
                     give_way().await;
                 }
-                let at = poll_fn(|cx| {
-                    let at = self.device.poll_read(cx, &mut buffer);
+                let size = poll_fn(|cx| {
+                    let intake = &mut *self.intake();
+                    let at = self.device.poll_read(cx, &mut intake.buffer);
                     if at.is_pending() {
-                        used.rest(cx);
+                        intake.used.rest(cx);
                     }
-                    at
+                    at.map_ok(|at| self.take_in(intake, at))
                 })
                 .await?;
-                left = left.saturating_sub(at.len());
-                // Nobody else counts these.
-                for (count, more) in [(&self.traffic.packets, 1), (&self.traffic.sent, at.len())] {
-                    let so_far = count.load(Ordering::Relaxed);
-                    count.store(so_far + more as u64, Ordering::Relaxed);
-                }
-                self.input(&mut buffer, at);
-                // What was kept is no longer in it.
-                buffer.clear();
-                if buffer.capacity() < room {
-                    buffer = used.instead_of(buffer);
-                }
+                left = left.saturating_sub(size);
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Takes the packets that are there already, for who waits for what one of
+    /// them says: on Linux a system answers while it is written to. That is
+    /// before whoever reads the packets is told of them and has its turn.
+    pub(crate) fn look(self: &Arc<Self>) {
+        // Else it is being read.
+        let Ok(mut intake) = self.intake.try_lock() else {
+            return;
+        };
+        let mut left = BULK;
+        for _ in 0..TURN {
+            let Some(at) = self.device.read_now(&mut intake.buffer) else {
+                return;
+            };
+            left = left.saturating_sub(self.take_in(&mut intake, at));
+            if left == 0 {
+                return;
+            }
+        }
+    }
+
+    fn intake(&self) -> MutexGuard<'_, Intake> {
+        self.intake.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the packet that lies at `at` in the buffer, and says how large it
+    /// is.
+    fn take_in(self: &Arc<Self>, intake: &mut Intake, at: Range<usize>) -> usize {
+        let size = at.len();
+        // Who has the buffer is the only one that counts these.
+        for (count, more) in [(&self.traffic.packets, 1), (&self.traffic.sent, size)] {
+            let so_far = count.load(Ordering::Relaxed);
+            count.store(so_far + more as u64, Ordering::Relaxed);
+        }
+        self.input(&mut intake.buffer, at);
+        // A packet has a buffer of its own: it may stay in it. What was kept
+        // is no longer in this one. The one that came free last is the next to
+        // be read into, as its memory is still near the processor.
+        intake.buffer.clear();
+        if intake.buffer.capacity() < intake.used.room {
+            let full = std::mem::take(&mut intake.buffer);
+            intake.buffer = intake.used.instead_of(full);
+        }
+        size
     }
 
     fn fragments(&self) -> MutexGuard<'_, Reassembly> {
@@ -723,7 +776,7 @@ pub(crate) struct Used {
     buffers: Vec<BytesMut>,
     /// Whether a packet was kept since the last look.
     lately: bool,
-    look: Pin<Box<Sleep>>,
+    look: Option<Pin<Box<Sleep>>>,
 }
 
 impl Used {
@@ -732,7 +785,7 @@ impl Used {
             room,
             buffers: Vec::new(),
             lately: false,
-            look: Box::pin(tokio::time::sleep(QUIET)),
+            look: None,
         }
     }
 
@@ -757,11 +810,17 @@ impl Used {
     /// For as long as there is nothing to read: gives all of them up once
     /// nothing was kept from one look to the next.
     pub(crate) fn rest(&mut self, cx: &mut Context<'_>) {
-        while !self.buffers.is_empty() && self.look.as_mut().poll(cx).is_ready() {
+        while !self.buffers.is_empty() {
+            let look = self
+                .look
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(QUIET)));
+            if look.as_mut().poll(cx).is_pending() {
+                return;
+            }
+            look.as_mut().reset(Instant::now() + QUIET);
             if !std::mem::take(&mut self.lately) {
                 self.buffers = Vec::new();
             }
-            self.look.as_mut().reset(Instant::now() + QUIET);
         }
     }
 

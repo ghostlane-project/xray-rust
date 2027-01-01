@@ -67,6 +67,15 @@ struct Link {
 }
 
 impl Way {
+    /// The next packet, if it has come.
+    fn take(&mut self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        let (_, packet) = self.packets.pop_front_if(|(at, _)| *at <= Instant::now())?;
+        let start = buffer.len();
+        buffer.put_slice(&[0; 10]);
+        buffer.put_slice(&packet);
+        Some(start + 10..buffer.len())
+    }
+
     fn send(&mut self, packet: Vec<u8>) {
         let now = Instant::now();
         let fate = self
@@ -149,26 +158,25 @@ impl Device for Link {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         loop {
+            if let Some(at) = way.take(buffer) {
+                return Poll::Ready(Ok(at));
+            }
             let Some((at, _)) = way.packets.front() else {
                 way.sleep = None;
                 way.reader = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            if *at > Instant::now() {
-                let mut sleep = Box::pin(sleep_until(*at));
-                if sleep.as_mut().poll(cx).is_pending() {
-                    way.sleep = Some(sleep);
-                    way.reader = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                continue;
+            let mut sleep = Box::pin(sleep_until(*at));
+            if sleep.as_mut().poll(cx).is_pending() {
+                way.sleep = Some(sleep);
+                way.reader = Some(cx.waker().clone());
+                return Poll::Pending;
             }
-            let (_, packet) = way.packets.pop_front().unwrap();
-            let start = buffer.len();
-            buffer.put_slice(&[0; 10]);
-            buffer.put_slice(&packet);
-            return Poll::Ready(Ok(start + 10..buffer.len()));
         }
+    }
+
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        self.back.lock().unwrap().take(buffer)
     }
 
     fn write(
@@ -1310,13 +1318,17 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
 
 /// The other side takes 1 MiB, and what it has acknowledged is news of 100 ms
 /// ago: without a limit all of that would be held here.
-#[tokio::test(start_paused = true)]
-async fn what_is_on_its_way_is_held_to_its_limit() {
+/// The most a connection has on its way when there are `many`.
+async fn on_its_way(many: usize) -> usize {
     let mut pair = Pair::new(SPLIT);
     pair.slow(Duration::from_millis(50), None);
+    let mut others = Vec::new();
+    for _ in 1..many {
+        others.push(pair.open().await);
+    }
     let (mut client, server) = pair.open().await;
     let held = Arc::new(Mutex::new(0));
-    let data = Dice(17).bytes(12 << 20);
+    let data = Dice(17).bytes(6 << 20);
     let out = data.clone();
     let writer = tokio::spawn(async move {
         let mut most = 0;
@@ -1333,10 +1345,38 @@ async fn what_is_on_its_way_is_held_to_its_limit() {
     let mut came = Vec::new();
     client.read_to_end(&mut came).await.unwrap();
     assert!(came == data);
-    let (_server, most) = writer.await.unwrap();
-    // A piece is held until the last of it has arrived.
-    let flight = Options::new(SPLIT.mtu).flight as usize;
-    assert!(most > flight * 9 / 10 && most <= flight + 20_000, "{most}");
+    writer.await.unwrap().1
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_on_its_way_is_held_to_its_limit() {
+    for (many, limit) in [(1, 512), (2, 512), (4, 256), (8, 128), (20, 128)] {
+        let most = on_its_way(many).await;
+        // A piece is held until the last of it has arrived.
+        let limit = limit * 1024;
+        assert!(
+            most > limit * 9 / 10 && most <= limit + 20_000,
+            "{most} of one in {many}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn who_has_no_room_takes_the_answers_that_are_there() {
+    let mut pair = Pair::new(SMALL);
+    let (hand, server) = ByHand::open(&mut pair, 5555).await;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut sent = 0;
+    while server.poll_room(&mut cx).is_ready() {
+        server.send(Bytes::from_static(&[7; 1460])).unwrap();
+        sent += 1460;
+    }
+    assert!(sent > 0);
+    // What the interface brings, and nobody had a turn since.
+    let answer = hand.segment(1001, sent, 16, u16::MAX, &[]);
+    pair.up.lock().unwrap().send(answer);
+    assert!(server.poll_room(&mut cx).is_ready());
+    assert_eq!(pair.server.traffic().packets(), 1);
 }
 
 #[tokio::test(start_paused = true)]

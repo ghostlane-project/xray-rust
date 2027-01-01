@@ -396,6 +396,12 @@ impl Device for Wintun {
         Poll::Ready(Ok(start..buffer.len()))
     }
 
+    fn read_now(&self, buffer: &mut BytesMut) -> Option<Range<usize>> {
+        let start = buffer.len();
+        let came = self.receive(buffer).unwrap_or(false);
+        came.then(|| start..buffer.len())
+    }
+
     fn write(
         &self,
         headers: &[u8],
