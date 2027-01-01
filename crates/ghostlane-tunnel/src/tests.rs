@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout, Instant, Sleep};
 
@@ -1318,6 +1318,68 @@ async fn bytes_are_sent_from_where_they_are_and_held_until_they_arrive() {
 
 /// The other side takes 1 MiB, and what it has acknowledged is news of 100 ms
 /// ago: without a limit all of that would be held here.
+/// A relay looks for more as long as its buffer has room, and has much to do
+/// when there is no more.
+#[tokio::test(start_paused = true)]
+async fn who_looks_for_more_does_not_wait_for_it() {
+    let kind = Kind {
+        window: 2 << 20,
+        ..WHOLE
+    };
+    let mut pair = Pair::new(kind);
+    let (mut client, mut server) = pair.open().await;
+    tokio::spawn(async move { while client.write_all(&[1; 64 * 1024]).await.is_ok() {} });
+    let mut buffer = vec![0; 128 * 1024];
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut came, mut held) = (0, 0);
+    while came < 8 << 20 {
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        if came > 1 << 20 {
+            held = held.max(pair.server.0.held());
+        }
+        let mut read = ReadBuf::new(&mut buffer);
+        while read.remaining() > 16 * 1024
+            && Pin::new(&mut server)
+                .poll_read(&mut cx, &mut read)
+                .is_ready()
+        {}
+        came += read.filled().len();
+    }
+    assert!(held <= 128 * 1024, "{held} bytes waited to be read");
+}
+
+/// A system with less than a segment of its window left sends nothing until it
+/// is told of more, or a timer ends.
+#[tokio::test(start_paused = true)]
+async fn who_has_read_all_leaves_room_for_a_segment() {
+    const SEGMENT: usize = 65_535 - 40;
+    let mut pair = Pair::new(Kind {
+        mtu: 65_535,
+        ..SMALL
+    });
+    // A window scale, as every system has one.
+    let (hand, mut server) = ByHand::with(&mut pair, 5555, &[1, 3, 3, 7]).await;
+    let (data, mut came) = (vec![7; SEGMENT], vec![0; SEGMENT]);
+    let (mut seq, mut edge) = (1001_u32, 0);
+    for number in 0..60 {
+        hand.give(seq, 0, 16, u16::MAX, &data);
+        seq += SEGMENT as u32;
+        if number >= 20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // In parts, as a relay's buffer may be a small one.
+        let (first, rest) = came.split_at_mut(32 * 1024);
+        server.read_exact(first).await.unwrap();
+        server.read_exact(rest).await.unwrap();
+        for packet in std::mem::take(&mut pair.down.lock().unwrap().seen) {
+            let window = u32::from(u16_at(&packet, hand.tcp + 14)) << 5;
+            edge = packet::u32_at(&packet, hand.tcp + 8) + window;
+        }
+        let left = edge - seq;
+        assert!(left as usize >= SEGMENT, "{left} bytes after {number}");
+    }
+}
+
 /// The most a connection has on its way when there are `many`.
 async fn on_its_way(many: usize) -> usize {
     let mut pair = Pair::new(SPLIT);
@@ -1567,6 +1629,8 @@ async fn an_end_is_said_once_and_answered() {
 struct ByHand {
     tunnel: Tunnel,
     port: u16,
+    /// What its SYN says beside.
+    options: &'static [u8],
     /// Where the other side's first byte is.
     ack: u32,
     /// Where TCP begins in a packet.
@@ -1576,12 +1640,17 @@ struct ByHand {
 
 impl ByHand {
     async fn open(pair: &mut Pair, port: u16) -> (Self, Stream) {
+        Self::with(pair, port, &[]).await
+    }
+
+    async fn with(pair: &mut Pair, port: u16, options: &'static [u8]) -> (Self, Stream) {
         // The tunnel at the other end knows nothing of it, and would say so.
         pair.rule(|_| Fate::Passes, |_| Fate::Lost);
         pair.down.lock().unwrap().keeps = true;
         let mut one = Self {
             tunnel: pair.server.clone(),
             port,
+            options,
             ack: 0,
             tcp: 20,
             down: Arc::clone(&pair.down),
@@ -1612,6 +1681,10 @@ impl ByHand {
         tcp[12] = 5 << 4;
         tcp[13] = flags;
         tcp[14..16].copy_from_slice(&window.to_be_bytes());
+        if flags & 2 != 0 {
+            tcp[12] += (self.options.len() as u8 / 4) << 4;
+            tcp.extend_from_slice(self.options);
+        }
         tcp.extend_from_slice(payload);
         let check = checksum(sum(&tcp, header.pseudo(tcp.len())));
         tcp[16..18].copy_from_slice(&check.to_ne_bytes());
@@ -1619,7 +1692,7 @@ impl ByHand {
         header.write(&mut whole, tcp.len());
         packet::finish(&mut whole, tcp.len());
         whole.extend_from_slice(&tcp);
-        sound(&whole, 1500);
+        sound(&whole, usize::from(u16::MAX));
         whole
     }
 

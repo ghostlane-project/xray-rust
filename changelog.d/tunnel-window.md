@@ -7,5 +7,8 @@
   768 KiB, one acknowledgment for each, where there was one for 128 KiB: a tenth
   to a quarter less of the processor.
 - An upload to a slow server waits in the program: the tunnel takes of it what
-  the server does in 10 to 20 ms, 64 KiB at least, where it took all it could.
+  the server does in 10 to 20 ms, and 64 KiB or two packets at least, where it
+  took all it could. With a large MTU, as on Windows and macOS, the first
+  window has room for two packets too: a system that was left with less than
+  one waited a fifth of a second before it sent on.
   The buffers of an upload are given back a moment after it is over.
