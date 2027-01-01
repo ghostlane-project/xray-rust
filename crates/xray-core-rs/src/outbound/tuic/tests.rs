@@ -76,7 +76,20 @@ fn settings_reach_the_connection() {
             windows.connection_receive
         );
         assert_eq!(built.max_idle_timeout, Duration::from_secs(30));
+        // They grow as far as the host's memory class lets them.
+        assert_eq!(built.max_stream_receive_window, None);
+        assert_eq!(built.max_connection_receive_window, None);
     }
+    // A bound of the configuration's is offered from the start, and stays.
+    let mut bounded = configured();
+    bounded.stream.quic_params = Some(QuicParamsSettings {
+        max_stream_receive_window: 5 << 20,
+        ..QuicParamsSettings::default()
+    });
+    let bounded = quic(&bounded);
+    assert_eq!(bounded.initial_stream_receive_window, 5 << 20);
+    assert_eq!(bounded.max_stream_receive_window, Some(5 << 20));
+    assert_eq!(bounded.max_connection_receive_window, None);
     // The idle timeout outlasts the heartbeats.
     let slow = quic(&settings(|s| s.heartbeat_secs = 60));
     assert_eq!(slow.max_idle_timeout, Duration::from_secs(180));

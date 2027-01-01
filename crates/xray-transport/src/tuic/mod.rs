@@ -4,6 +4,7 @@
 mod client;
 mod tcp;
 mod udp;
+mod window;
 
 pub use client::{TuicClient, TuicConfig, TuicError, TuicUdpRelayMode};
 pub use tcp::TuicTcpStream;

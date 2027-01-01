@@ -366,6 +366,14 @@ fn tuic_quic_config(
     settings: &xray_config::TuicOutboundSettings,
 ) -> Result<H3QuicConfig, CoreError> {
     let (mut quic, _) = super::hysteria::hysteria_quic_config(params, windows)?;
+    // That one offers from the start what a configuration lets a window grow
+    // to. Without a word there they grow here on their own.
+    if params.is_some_and(|params| params.max_stream_receive_window != 0) {
+        quic.max_stream_receive_window = Some(quic.initial_stream_receive_window);
+    }
+    if params.is_some_and(|params| params.max_connection_receive_window != 0) {
+        quic.max_connection_receive_window = Some(quic.initial_connection_receive_window);
+    }
     quic.chrome_parrot = false;
     quic.congestion = match settings.congestion {
         xray_config::TuicCongestion::Bbr => H3Congestion::BbrStandard,
