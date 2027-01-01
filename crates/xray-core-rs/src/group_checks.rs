@@ -552,6 +552,46 @@ pub(crate) async fn run_group_checks(
     }
 }
 
+/// Asks every member of group `index` now, as `check` has it, for a host that
+/// shows them. What is heard is written to the selection as it comes, and
+/// the groups that go by the same check make of it what they make of a round
+/// of their own. Dropped, it asks nobody any more.
+pub(crate) async fn ask_group(runtime: Arc<GroupChecksRuntime>, index: usize, check: usize) {
+    let selection = runtime.outbound_router.selection_handle();
+    let Some(spec) = selection.group_checks().get(check) else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let mut waiting: VecDeque<usize> = selection
+        .leaves_of_group(index)
+        .into_iter()
+        .filter(|leaf| seen.insert(*leaf))
+        .collect();
+    let mut asks = JoinSet::new();
+    loop {
+        while asks.len() < asks_at_once() {
+            let Some(leaf) = waiting.pop_front() else {
+                break;
+            };
+            if !selection.leaf_answers(leaf) {
+                selection.record_answer(check, leaf, Answer::Nothing);
+                continue;
+            }
+            let (runtime, spec) = (Arc::clone(&runtime), spec.clone());
+            asks.spawn(async move { (leaf, ask_leaf(&runtime, &spec, leaf).await) });
+        }
+        let Some(joined) = asks.join_next().await else {
+            break;
+        };
+        if let Ok((leaf, delay)) = joined {
+            let answer = delay.map_or(Answer::Nothing, Answer::In);
+            selection.record_answer(check, leaf, answer);
+            selection.decide_groups(false);
+        }
+    }
+    selection.decide_groups(true);
+}
+
 /// Asks outbound `leaf` as `spec` has it: how long its answer took, or `None`
 /// for none or one that does not count.
 pub(crate) async fn ask_leaf(

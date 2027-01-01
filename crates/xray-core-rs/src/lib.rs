@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,6 +33,7 @@ mod dns_forward;
 mod dns_outbound;
 mod dns_outbound_runtime;
 mod dns_servers;
+pub mod documents;
 mod fake_dns;
 mod group_checks;
 mod health;
@@ -74,11 +76,12 @@ pub use outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_tcp_stream,
     open_vless_tcp_stream_with_resolver, open_vless_tcp_stream_with_resolver_and_dialer,
     open_vless_udp_stream_with_resolver_and_dialer, DnsOutbound, OutboundFactory, OutboundGraph,
-    OutboundHealthFailure, OutboundHealthSnapshot, OutboundHealthState,
-    OutboundHealthStatusSnapshot, OutboundNode, OutboundNodeId, OutboundNodeKind,
-    OutboundProxyGraphError, OutboundRouter, OutboundSelectionOverlay, OutboundSelectionSnapshot,
-    OutboundSelectorGroup, OutboundSelectorGroupSnapshot, RoutingPolicySnapshot, TcpOutbound,
-    UdpOutbound, VlessTcpOutbound, VlessUdpFraming,
+    OutboundGroupAnswer, OutboundGroupMember, OutboundGroupSnapshot, OutboundHealthFailure,
+    OutboundHealthSnapshot, OutboundHealthState, OutboundHealthStatusSnapshot, OutboundNode,
+    OutboundNodeId, OutboundNodeKind, OutboundProxyGraphError, OutboundRouter,
+    OutboundSelectionOverlay, OutboundSelectionSnapshot, OutboundSelectorGroup,
+    OutboundSelectorGroupSnapshot, RoutePath, RoutingPolicySnapshot, TcpOutbound, UdpOutbound,
+    VlessTcpOutbound, VlessUdpFraming,
 };
 pub use policy::tunnel_options;
 pub use runtime_log::{
@@ -1200,6 +1203,19 @@ impl Core {
         self.connection_registry.close(id)
     }
 
+    /// Asks every connection that went by balancer `tag` to close, and
+    /// returns how many were asked: what a choice within it has to do to hold
+    /// for the connections there are.
+    pub fn close_balancer_connections(&self, tag: &str) -> Result<u64, CoreError> {
+        let place = self
+            .outbound_graph()
+            .selector_groups()
+            .iter()
+            .position(|group| group.tag() == tag)
+            .ok_or_else(|| CoreError::OutboundSelectorGroupNotFound(tag.to_owned()))?;
+        Ok(self.connection_registry.close_group(place))
+    }
+
     /// Queues fresh protected carrier sockets for live Hysteria connections.
     /// Retains QUIC state and endpoints; count denotes acceptance, not recovery.
     pub fn rebind_hysteria(&self) -> u64 {
@@ -1388,9 +1404,7 @@ impl Core {
             _ => return Err(OutboundProbeError::NotRunning),
         };
         startup_probe::validate_outbound_probe(&options, self.outbound_graph())?;
-        let mut cancellation = self.probe_shutdown.subscribe();
-        let mut generation = self.probe_generation.subscribe();
-        let started_generation = *generation.borrow_and_update();
+        let cancelled = self.probes_cancelled();
 
         let probe_url = startup_probe::diagnostic_probe_url(&options.url);
         let timeout_ms = options.timeout.as_millis();
@@ -1406,16 +1420,7 @@ impl Core {
         });
         let result = tokio::select! {
             biased;
-            _ = async {
-                while !*cancellation.borrow_and_update() {
-                    if cancellation.changed().await.is_err() {
-                        break;
-                    }
-                }
-            } => return Err(OutboundProbeError::Cancelled),
-            _ = generation.wait_for(|current| *current != started_generation) => {
-                return Err(OutboundProbeError::CancelledInFlight)
-            }
+            why = cancelled => return Err(why),
             result = startup_probe::run_outbound_url_probe(
                 self.outbound_router.as_ref(),
                 options,
@@ -1451,6 +1456,61 @@ impl Core {
             }
         };
         Ok(outcome)
+    }
+
+    /// Asks every member of balancer `group_tag` at once whether it answers
+    /// and how fast, for a person who looks at them, and returns when all
+    /// have answered or had their time.
+    ///
+    /// The balancer is one with `members`. It is asked as its strategy has
+    /// it, a `select` as one that says nothing of it. The answers stand in
+    /// [`Self::outbound_selection_snapshot`] as they come, and a balancer
+    /// that chooses by answers goes by these too. Only a running core asks.
+    /// [`Self::cancel_outbound_probes`] and
+    /// [`Self::cancel_inflight_outbound_probes`] end it as they end a probe.
+    pub async fn check_outbound_group(&self, group_tag: &str) -> Result<(), OutboundProbeError> {
+        let dns = match (self.state, self.runtime.as_ref()) {
+            (CoreState::Running, Some(runtime)) => runtime.probe_dns.clone(),
+            _ => return Err(OutboundProbeError::NotRunning),
+        };
+        let (index, check) = self
+            .outbound_selection()
+            .group_to_ask(group_tag)
+            .ok_or(OutboundProbeError::UnknownGroup)?;
+        let cancelled = self.probes_cancelled();
+        let runtime = Arc::new(group_checks::GroupChecksRuntime {
+            outbound_router: Arc::clone(&self.outbound_router),
+            destination_resolver: dns.destination,
+            bootstrap_resolver: dns.bootstrap,
+            transport_dialer: Arc::clone(&self.transport_dialer),
+        });
+        tokio::select! {
+            biased;
+            why = cancelled => Err(why),
+            () = group_checks::ask_group(runtime, index, check) => Ok(()),
+        }
+    }
+
+    /// Resolves when the host cancels the probes that run at this moment.
+    fn probes_cancelled(&self) -> impl Future<Output = OutboundProbeError> {
+        let mut teardown = self.probe_shutdown.subscribe();
+        let mut generation = self.probe_generation.subscribe();
+        let started = *generation.borrow_and_update();
+        async move {
+            tokio::select! {
+                biased;
+                _ = async {
+                    while !*teardown.borrow_and_update() {
+                        if teardown.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => OutboundProbeError::Cancelled,
+                _ = generation.wait_for(|current| *current != started) => {
+                    OutboundProbeError::CancelledInFlight
+                }
+            }
+        }
     }
 
     fn runtime_dns_resolvers(
@@ -1976,7 +2036,7 @@ impl Core {
             }
         }
 
-        if !outbound_router.selection().group_checks().is_empty() {
+        if outbound_router.selection().has_checks() {
             let runtime = Arc::new(group_checks::GroupChecksRuntime {
                 outbound_router: Arc::clone(&outbound_router),
                 destination_resolver: Arc::clone(&runtime_dns_resolvers.destination),

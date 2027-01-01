@@ -818,7 +818,15 @@ async fn freedom_udp_first_enobufs_preserves_the_shared_socket() {
         assert_eq!(stats.udp_remote_open_events, 1);
         assert_eq!(stats.udp_remote_write_errors, 1);
         assert_eq!(stats.udp_remote_written_bytes, written);
-        assert_eq!(core.connection_snapshot().connections, connections);
+        // The same two connections, whatever they have carried by now.
+        let same = |connections: &[crate::ConnectionInfo]| {
+            connections
+                .iter()
+                .map(|info| (info.id, info.target.clone(), info.started_unix_ms))
+                .collect::<Vec<_>>()
+        };
+        let now = core.connection_snapshot().connections;
+        assert_eq!(same(&now), same(&connections));
         let accounting = core.outbound_accounting_snapshot();
         assert_eq!(accounting.outbounds[0].active_uplink_bytes, written);
         core.stop().await.unwrap();

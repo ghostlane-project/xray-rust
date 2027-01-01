@@ -48,7 +48,9 @@ mod xhttp;
 mod xudp;
 pub(crate) use carrier::direct_udp_masks;
 use carrier::{ResolvedDownload, StreamCarrier};
-use groups::FlowSite;
+pub(crate) use groups::RoutedNode;
+use groups::{FlowSite, GroupPath};
+pub use groups::{OutboundGroupAnswer, OutboundGroupMember, OutboundGroupSnapshot, RoutePath};
 mod freedom_udp;
 pub(crate) use freedom_udp::FreedomUdpSocket;
 
@@ -506,6 +508,7 @@ pub(crate) struct SelectedTcpOutbound {
     pub(crate) tag: Option<String>,
     /// The leaf the flow goes through, to report a failed open by.
     pub(crate) node: OutboundNodeId,
+    pub(crate) path: RoutePath,
 }
 
 #[derive(Debug, Clone)]
@@ -777,6 +780,7 @@ pub(crate) struct SelectedTcpSessionOutbound {
     pub(crate) tag: Option<String>,
     /// The leaf the flow goes through, to report a failed open by.
     pub(crate) node: OutboundNodeId,
+    pub(crate) path: RoutePath,
 }
 
 /// One configured handler selected for a UDP session. Keeping this combined
@@ -796,6 +800,7 @@ pub(crate) struct SelectedUdpSessionOutbound {
     pub(crate) tag: Option<String>,
     /// The leaf the flow goes through, to report a failed open by.
     pub(crate) node: OutboundNodeId,
+    pub(crate) path: RoutePath,
 }
 
 /// The servers of an outbound with `rewriteFallbacks`: they need an address
@@ -2189,6 +2194,10 @@ pub struct OutboundSelectorGroupSnapshot {
     pub tag: String,
     pub candidates: Vec<String>,
     pub override_tag: Option<String>,
+    /// The name of its strategy, as a configuration has it.
+    pub strategy: &'static str,
+    /// What one with `members` does now; `None` in Xray's form.
+    pub group: Option<OutboundGroupSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3117,6 +3126,8 @@ impl OutboundSelectionOverlay {
                     tag: group.tag().to_owned(),
                     candidates,
                     override_tag,
+                    strategy: group.strategy().name(),
+                    group: self.group_snapshot(index),
                 }
             })
             .collect();
@@ -3370,16 +3381,19 @@ impl OutboundSelectionOverlay {
     /// its members at the next scheduled round.
     ///
     /// A balancer with `members` chooses as [`groups`] has it, for a flow to
-    /// `site`, and always picks one.
+    /// `site`, and always picks one. The balancers the flow goes by are added
+    /// to `path`.
     pub(crate) fn select(
         &self,
         group_tag: &str,
         site: FlowSite<'_>,
+        path: &mut GroupPath,
     ) -> Result<Option<OutboundNodeId>, CoreError> {
         let (group_index, group) = self.group_for_tag(group_tag)?;
         if self.has_members(group_index) {
-            return self.select_in_group(group_index, site).map(Some);
+            return self.select_in_group(group_index, site, path).map(Some);
         }
+        path.push(group_index);
         self.balancer_use.record(group_index);
         let state = &self.groups[group_index];
         if let Some(member_index) = state.override_member.load(Ordering::Acquire).checked_sub(1) {
@@ -3399,7 +3413,7 @@ impl OutboundSelectionOverlay {
             RoutingBalancerStrategy::LeastPing => self.select_least_ping(group),
             RoutingBalancerStrategy::LeastLoad(settings) => self.select_least_load(group, settings),
             // Only a balancer with `members` has these.
-            RoutingBalancerStrategy::Select
+            RoutingBalancerStrategy::Select { .. }
             | RoutingBalancerStrategy::Fastest { .. }
             | RoutingBalancerStrategy::FirstAlive { .. }
             | RoutingBalancerStrategy::BySite { .. }
@@ -4138,7 +4152,9 @@ impl OutboundRouter {
     }
 
     pub fn select_tcp_outbound(&self) -> Result<TcpOutbound, CoreError> {
-        let node = self.select_configured_node(&RouteContext::default(), None, None, None, None)?;
+        let node = self
+            .select_configured_node(&RouteContext::default(), None, None, None, None)?
+            .node;
         self.factory.cached_tcp_outbound(node)
     }
 
@@ -4155,13 +4171,15 @@ impl OutboundRouter {
         inbound_tag: Option<&str>,
         target: &Target,
     ) -> Result<TcpOutbound, CoreError> {
-        let node = self.select_configured_node(
-            &RouteContext::inbound(inbound_tag),
-            target_domain(target),
-            target_ip(target),
-            Some(target_network(target)),
-            Some(target.port),
-        )?;
+        let node = self
+            .select_configured_node(
+                &RouteContext::inbound(inbound_tag),
+                target_domain(target),
+                target_ip(target),
+                Some(target_network(target)),
+                Some(target.port),
+            )?
+            .node;
         self.factory.cached_tcp_outbound(node)
     }
 
@@ -4178,7 +4196,7 @@ impl OutboundRouter {
         target: &Target,
         include_tag: bool,
     ) -> Result<SelectedTcpOutbound, CoreError> {
-        let node = self.select_configured_node(
+        let RoutedNode { node, path } = self.select_configured_node(
             route,
             target_domain(target),
             target_ip(target),
@@ -4193,6 +4211,7 @@ impl OutboundRouter {
             outbound,
             tag,
             node,
+            path,
         })
     }
 
@@ -4204,7 +4223,7 @@ impl OutboundRouter {
         resolved_ip: Option<&IpAddr>,
         include_tag: bool,
     ) -> Result<SelectedTcpOutbound, CoreError> {
-        let node = self.select_configured_node_with_resolved_ip(
+        let RoutedNode { node, path } = self.select_configured_node_with_resolved_ip(
             &RouteContext::inbound(inbound_tag),
             target,
             resolved_ip,
@@ -4217,6 +4236,7 @@ impl OutboundRouter {
             outbound,
             tag,
             node,
+            path,
         })
     }
 
@@ -4232,7 +4252,8 @@ impl OutboundRouter {
                 target,
                 dns_resolver,
             )
-            .await?;
+            .await?
+            .node;
         self.factory.cached_tcp_outbound(node)
     }
 
@@ -4247,15 +4268,15 @@ impl OutboundRouter {
         include_tag: bool,
         dns_resolver: &dyn DnsResolver,
     ) -> Result<SelectedTcpSessionOutbound, CoreError> {
-        let node = self
+        let routed = self
             .select_session_node_with_resolver(route, target, dial_target, dns_resolver)
             .await?;
-        self.tcp_session_outbound_for_node(node, include_tag)
+        self.tcp_session_outbound_for_node(routed, include_tag)
     }
 
     pub(crate) fn tcp_session_outbound_for_node(
         &self,
-        node: OutboundNodeId,
+        RoutedNode { node, path }: RoutedNode,
         include_tag: bool,
     ) -> Result<SelectedTcpSessionOutbound, CoreError> {
         let tag = include_tag
@@ -4279,6 +4300,7 @@ impl OutboundRouter {
             outbound,
             tag,
             node,
+            path,
         })
     }
 
@@ -4290,7 +4312,7 @@ impl OutboundRouter {
         include_tag: bool,
         dns_resolver: &dyn DnsResolver,
     ) -> Result<SelectedTcpOutbound, CoreError> {
-        let node = self
+        let RoutedNode { node, path } = self
             .select_configured_node_with_resolver(
                 &RouteContext::inbound(inbound_tag),
                 target,
@@ -4305,6 +4327,7 @@ impl OutboundRouter {
             outbound,
             tag,
             node,
+            path,
         })
     }
 
@@ -4313,13 +4336,15 @@ impl OutboundRouter {
         inbound_tag: Option<&str>,
         target: &Target,
     ) -> Result<UdpOutbound, CoreError> {
-        let node = self.select_configured_node(
-            &RouteContext::inbound(inbound_tag),
-            target_domain(target),
-            target_ip(target),
-            Some(target_network(target)),
-            Some(target.port),
-        )?;
+        let node = self
+            .select_configured_node(
+                &RouteContext::inbound(inbound_tag),
+                target_domain(target),
+                target_ip(target),
+                Some(target_network(target)),
+                Some(target.port),
+            )?
+            .node;
         self.factory.cached_udp_outbound(node)
     }
 
@@ -4343,14 +4368,16 @@ impl OutboundRouter {
         if !self.may_select_dns_outbound_in_policy(&policy, route.inbound_tag, target) {
             return Ok(None);
         }
-        let node = self.select_configured_node_in_policy(
-            &policy,
-            route,
-            target_domain(target),
-            target_ip(target),
-            Some(target_network(target)),
-            Some(target.port),
-        )?;
+        let node = self
+            .select_configured_node_in_policy(
+                &policy,
+                route,
+                target_domain(target),
+                target_ip(target),
+                Some(target_network(target)),
+                Some(target.port),
+            )?
+            .node;
         if !self
             .graph()
             .node(node)
@@ -4397,7 +4424,8 @@ impl OutboundRouter {
                 dial_target,
                 dns_resolver,
             )
-            .await?;
+            .await?
+            .node;
         if !self
             .graph()
             .node(node)
@@ -4426,7 +4454,7 @@ impl OutboundRouter {
         policy: &RoutingPolicyState,
         route: &RouteContext<'_>,
         target: &Target,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         debug_assert!(target_ip(target).is_some());
         self.select_configured_node_in_policy(
             policy,
@@ -4485,7 +4513,8 @@ impl OutboundRouter {
                 target,
                 dns_resolver,
             )
-            .await?;
+            .await?
+            .node;
         self.factory.cached_udp_outbound(node)
     }
 
@@ -4500,15 +4529,15 @@ impl OutboundRouter {
         include_tag: bool,
         dns_resolver: &dyn DnsResolver,
     ) -> Result<SelectedUdpSessionOutbound, CoreError> {
-        let node = self
+        let routed = self
             .select_session_node_with_resolver(route, target, dial_target, dns_resolver)
             .await?;
-        self.udp_session_outbound_for_node(node, include_tag)
+        self.udp_session_outbound_for_node(routed, include_tag)
     }
 
     pub(crate) fn udp_session_outbound_for_node(
         &self,
-        node: OutboundNodeId,
+        RoutedNode { node, path }: RoutedNode,
         include_tag: bool,
     ) -> Result<SelectedUdpSessionOutbound, CoreError> {
         let tag = include_tag
@@ -4532,6 +4561,7 @@ impl OutboundRouter {
             outbound,
             tag,
             node,
+            path,
         })
     }
 
@@ -4542,7 +4572,7 @@ impl OutboundRouter {
         target_ip: Option<&IpAddr>,
         target_network: Option<Network>,
         target_port: Option<u16>,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         let policy = self.routing_policy_state();
         self.select_configured_node_in_policy(
             &policy,
@@ -4562,8 +4592,8 @@ impl OutboundRouter {
         target_ip: Option<&IpAddr>,
         target_network: Option<Network>,
         target_port: Option<u16>,
-    ) -> Result<OutboundNodeId, CoreError> {
-        let node = self.route_once_in_policy(
+    ) -> Result<RoutedNode, CoreError> {
+        let routed = self.route_once_in_policy(
             policy,
             route,
             target_domain,
@@ -4573,7 +4603,7 @@ impl OutboundRouter {
         )?;
         self.follow_loopbacks(
             policy,
-            node,
+            routed,
             route,
             target_domain,
             target_ip,
@@ -4590,7 +4620,7 @@ impl OutboundRouter {
         target_ip: Option<&IpAddr>,
         target_network: Option<Network>,
         target_port: Option<u16>,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         let routed_target = select_routed_target(
             &policy.routing,
             route,
@@ -4600,14 +4630,14 @@ impl OutboundRouter {
             target_port,
         );
         match routed_target {
-            Some(target) => self.node_for_target(
-                target,
+            Some(rule) => self.node_for_rule(
+                rule,
                 FlowSite {
                     domain: target_domain,
                     ip: target_ip,
                 },
             ),
-            None => self.select_default_configured_node(),
+            None => self.default_route(),
         }
     }
 
@@ -4627,16 +4657,16 @@ impl OutboundRouter {
     fn follow_loopbacks(
         &self,
         policy: &RoutingPolicyState,
-        mut node: OutboundNodeId,
+        mut routed: RoutedNode,
         route: &RouteContext<'_>,
         target_domain: Option<&str>,
         target_ip: Option<&IpAddr>,
         target_network: Option<Network>,
         target_port: Option<u16>,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         for _ in 0..MAX_LOOPBACK_HOPS {
-            let Some(inbound_tag) = self.graph().loopback_inbound_tag(node) else {
-                return Ok(node);
+            let Some(inbound_tag) = self.graph().loopback_inbound_tag(routed.node) else {
+                return Ok(routed);
             };
             let again = RouteContext {
                 process: None,
@@ -4645,7 +4675,7 @@ impl OutboundRouter {
                 attributes: None,
                 ..*route
             };
-            node = self.route_once_in_policy(
+            routed = self.route_once_in_policy(
                 policy,
                 &again,
                 target_domain,
@@ -4654,9 +4684,9 @@ impl OutboundRouter {
                 target_port,
             )?;
         }
-        match self.graph().loopback_inbound_tag(node) {
+        match self.graph().loopback_inbound_tag(routed.node) {
             Some(_) => Err(CoreError::LoopbackChainTooLong(MAX_LOOPBACK_HOPS)),
-            None => Ok(node),
+            None => Ok(routed),
         }
     }
 
@@ -4666,7 +4696,7 @@ impl OutboundRouter {
         route: &RouteContext<'_>,
         target: &Target,
         resolved_ip: Option<&IpAddr>,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         let policy = self.routing_policy_state();
         if let Some(routed_target) = select_routed_target(
             &policy.routing,
@@ -4676,7 +4706,7 @@ impl OutboundRouter {
             Some(target_network(target)),
             Some(target.port),
         ) {
-            return self.node_for_target(routed_target, flow_site(target, target));
+            return self.node_for_rule(routed_target, flow_site(target, target));
         }
 
         if policy.routing.domain_strategy == RoutingDomainStrategy::IpIfNonMatch {
@@ -4689,12 +4719,12 @@ impl OutboundRouter {
                     Some(target_network(target)),
                     Some(target.port),
                 ) {
-                    return self.node_for_target(routed_target, flow_site(target, target));
+                    return self.node_for_rule(routed_target, flow_site(target, target));
                 }
             }
         }
 
-        self.select_default_configured_node()
+        self.default_route()
     }
 
     async fn select_configured_node_with_resolver(
@@ -4702,7 +4732,7 @@ impl OutboundRouter {
         route: &RouteContext<'_>,
         target: &Target,
         dns_resolver: &dyn DnsResolver,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         self.select_session_node_with_resolver(route, target, target, dns_resolver)
             .await
     }
@@ -4719,7 +4749,7 @@ impl OutboundRouter {
         target: &Target,
         dial_target: &Target,
         dns_resolver: &dyn DnsResolver,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         // Retain one immutable policy snapshot across any DNS await so a flow
         // never observes rules from two revisions.
         let policy = self.routing_policy_state();
@@ -4740,11 +4770,11 @@ impl OutboundRouter {
         target: &Target,
         dial_target: &Target,
         dns_resolver: &dyn DnsResolver,
-    ) -> Result<OutboundNodeId, CoreError> {
+    ) -> Result<RoutedNode, CoreError> {
         // A `routeOnly` sniffed domain routes with the IP still dialed, as
         // Xray-core keeps `ob.Target` beside `ob.RouteTarget`. A fake IP has
         // already given way to its domain in `dial_target`, as there.
-        let node = match select_routed_target_with_resolver(
+        let routed = match select_routed_target_with_resolver(
             &policy.routing,
             route,
             target,
@@ -4753,14 +4783,14 @@ impl OutboundRouter {
         )
         .await?
         {
-            Some(routed) => self.node_for_target(routed, flow_site(target, dial_target))?,
-            None => self.select_default_configured_node()?,
+            Some(rule) => self.node_for_rule(rule, flow_site(target, dial_target))?,
+            None => self.default_route()?,
         };
         // A loopback's connection is the same Xray-core outbound session, so
         // the `routeOnly` domain in `ob.RouteTarget` routes it again too.
         self.follow_loopbacks(
             policy,
-            node,
+            routed,
             route,
             target_domain(target).or(target_domain(dial_target)),
             target_ip(dial_target),
@@ -4791,18 +4821,31 @@ impl OutboundRouter {
             .ok_or(CoreError::NoSupportedOutbound)
     }
 
-    fn node_for_target(
+    /// The way of a flow that no rule fitted.
+    fn default_route(&self) -> Result<RoutedNode, CoreError> {
+        self.select_default_configured_node().map(RoutedNode::from)
+    }
+
+    /// The way of a flow to `site` by the rule at place `rule`.
+    fn node_for_rule(
         &self,
-        target: &RoutingRuleTarget,
+        (rule, target): (usize, &RoutingRuleTarget),
         site: FlowSite<'_>,
-    ) -> Result<OutboundNodeId, CoreError> {
-        match target {
-            RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag),
-            RoutingRuleTarget::Balancer(tag) => match self.selection().select(tag, site)? {
-                Some(node) => Ok(node),
-                None => self.select_default_configured_node(),
-            },
-        }
+    ) -> Result<RoutedNode, CoreError> {
+        let mut groups = GroupPath::default();
+        let node = match target {
+            RoutingRuleTarget::Outbound(tag) => self.node_for_tag(tag)?,
+            RoutingRuleTarget::Balancer(tag) => {
+                match self.selection().select(tag, site, &mut groups)? {
+                    Some(node) => node,
+                    None => self.select_default_configured_node()?,
+                }
+            }
+        };
+        Ok(RoutedNode {
+            node,
+            path: RoutePath::new(rule, groups),
+        })
     }
 }
 

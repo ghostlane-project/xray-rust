@@ -8,6 +8,7 @@
 //!   JSON config), a room half, or both.
 //! - [`events`]: the lines printed on stdout, one JSON object each, and the
 //!   one writer of them.
+//! - [`commands`]: what a parent asks of a running session over stdin.
 //! - [`core_run`]: the core half, a line run by `xray-core-rs`, and told when
 //!   the computer moves to another network (`moves.rs`).
 //! - [`tunnel`]: the system's tunnel, served by the core half; [`interface`]:
@@ -22,6 +23,7 @@
 #![warn(missing_docs)]
 
 pub mod args;
+pub mod commands;
 pub mod core_run;
 pub mod escape;
 #[cfg(target_os = "linux")]

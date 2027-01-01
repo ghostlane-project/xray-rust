@@ -15,7 +15,8 @@ use crate::CoreError;
 // silently truncate the answer: a discarded address could change the route.
 const MAX_IP_ON_DEMAND_ADDRESSES: usize = 256;
 
-/// Routes `target`. `original_ip` is the destination IP a `routeOnly`
+/// Routes `target`: the rule that fits, by its place, and where it leads.
+/// `original_ip` is the destination IP a `routeOnly`
 /// sniffed domain stands in for: as Xray-core keeps it in `ob.Target` beside
 /// `ob.RouteTarget`, rules see both the domain and that IP. Under
 /// `IPOnDemand` the addresses of the domain replace it, and it is left only
@@ -27,7 +28,7 @@ pub(super) async fn select_routed_target_with_resolver<'a>(
     target: &Target,
     original_ip: Option<&IpAddr>,
     dns_resolver: &dyn DnsResolver,
-) -> Result<Option<&'a RoutingRuleTarget>, CoreError> {
+) -> Result<Option<(usize, &'a RoutingRuleTarget)>, CoreError> {
     let original_ip = target_domain(target).and(original_ip);
     if routing.domain_strategy == RoutingDomainStrategy::IpOnDemand {
         if let Some(domain) = target_domain(target) {
@@ -71,14 +72,14 @@ async fn select_on_demand<'a>(
     target: &Target,
     original_ip: Option<&IpAddr>,
     dns_resolver: &dyn DnsResolver,
-) -> Result<Option<&'a RoutingRuleTarget>, CoreError> {
+) -> Result<Option<(usize, &'a RoutingRuleTarget)>, CoreError> {
     // None means not attempted; Some(None) remembers a failed lookup so later
     // IP rules cannot trigger a retry storm. The lookup stays on this future:
     // cancellation drops it and the caller retains one policy revision. A
     // failed lookup leaves the original IP of a `routeOnly` flow, as
     // Xray-core's `ResolvableContext` falls back to the target's own IPs.
     let mut resolution = None;
-    for rule in &routing.rules {
+    for (place, rule) in routing.rules.iter().enumerate() {
         // Xray-core v26.10.31's BuildCondition checks these before the
         // destination IP, then the source and local IPs, then the domain. A
         // later mismatch in a combined rule must not suppress its DNS lookup.
@@ -115,7 +116,7 @@ async fn select_on_demand<'a>(
             }
         }
         if rule.origin.matches_ips(route) && rule.matches_domain(Some(domain)) {
-            return Ok(Some(&rule.target));
+            return Ok(Some((place, &rule.target)));
         }
     }
     Ok(None)
@@ -128,14 +129,15 @@ pub(super) fn select_routed_target<'a>(
     target_ip: Option<&IpAddr>,
     target_network: Option<Network>,
     target_port: Option<u16>,
-) -> Option<&'a RoutingRuleTarget> {
+) -> Option<(usize, &'a RoutingRuleTarget)> {
     routing
         .rules
         .iter()
-        .find(|rule| {
+        .enumerate()
+        .find(|(_, rule)| {
             rule.matches_route(route, target_domain, target_ip, target_network, target_port)
         })
-        .map(|rule| &rule.target)
+        .map(|(place, rule)| (place, &rule.target))
 }
 
 pub(super) fn select_routed_target_with_resolved_ips<'a>(
@@ -145,11 +147,12 @@ pub(super) fn select_routed_target_with_resolved_ips<'a>(
     target_addrs: &[SocketAddr],
     target_network: Option<Network>,
     target_port: Option<u16>,
-) -> Option<&'a RoutingRuleTarget> {
+) -> Option<(usize, &'a RoutingRuleTarget)> {
     routing
         .rules
         .iter()
-        .find(|rule| {
+        .enumerate()
+        .find(|(_, rule)| {
             target_addrs.iter().any(|target_addr| {
                 rule.matches_route(
                     route,
@@ -160,5 +163,5 @@ pub(super) fn select_routed_target_with_resolved_ips<'a>(
                 )
             })
         })
-        .map(|rule| &rule.target)
+        .map(|(place, rule)| (place, &rule.target))
 }

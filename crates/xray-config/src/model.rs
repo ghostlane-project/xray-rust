@@ -222,8 +222,12 @@ pub enum RoutingBalancerStrategy {
     RoundRobin,
     LeastPing,
     LeastLoad(RoutingLeastLoadSettings),
-    /// Of a group: the member the application chose.
-    Select,
+    /// Of a group: the member the application chose. Nobody's answer counts;
+    /// `check` is for an application that shows who answers, and its
+    /// `interval` and `lazy` mean nothing.
+    Select {
+        check: RoutingGroupCheck,
+    },
     /// Of a group: the member that answers fastest. One that is slower by no
     /// more than `tolerance` stays.
     Fastest {
@@ -246,15 +250,37 @@ pub enum RoutingBalancerStrategy {
 }
 
 impl RoutingBalancerStrategy {
-    /// How the members are asked, for a strategy that goes by their answers.
+    /// The name a configuration gives it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::RoundRobin => "roundRobin",
+            Self::LeastPing => "leastPing",
+            Self::LeastLoad(_) => "leastLoad",
+            Self::Select { .. } => "select",
+            Self::Fastest { .. } => "fastest",
+            Self::FirstAlive { .. } => "firstAlive",
+            Self::BySite { .. } => "bySite",
+            Self::InTurn { .. } => "inTurn",
+        }
+    }
+
+    /// How the members of a group are asked whether they answer; `None` for
+    /// one of Xray's strategies.
     pub fn check(&self) -> Option<&RoutingGroupCheck> {
         match self {
-            Self::Fastest { check, .. }
+            Self::Select { check }
+            | Self::Fastest { check, .. }
             | Self::FirstAlive { check }
             | Self::BySite { check }
             | Self::InTurn { check } => Some(check),
-            _ => None,
+            Self::Random | Self::RoundRobin | Self::LeastPing | Self::LeastLoad(_) => None,
         }
+    }
+
+    /// Whether the answers of the members decide where flows go.
+    pub fn goes_by_answers(&self) -> bool {
+        self.check().is_some() && !matches!(self, Self::Select { .. })
     }
 }
 
@@ -270,6 +296,19 @@ pub struct RoutingGroupCheck {
     pub status: Vec<(u16, u16)>,
     /// Nothing is asked while no flow goes by the group.
     pub lazy: bool,
+}
+
+impl Default for RoutingGroupCheck {
+    /// How a group is asked that says nothing of it.
+    fn default() -> Self {
+        Self {
+            url: "https://www.gstatic.com/generate_204".to_owned(),
+            interval: Duration::from_secs(300),
+            timeout: Duration::from_secs(5),
+            status: Vec::new(),
+            lazy: true,
+        }
+    }
 }
 
 /// Bounded subset of Xray's `leastLoad` strategy settings.

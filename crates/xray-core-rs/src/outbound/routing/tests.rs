@@ -89,7 +89,8 @@ async fn selected_tag(
             resolver,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .node;
     router.graph().node(node).unwrap().tag().unwrap().to_owned()
 }
 
@@ -172,7 +173,8 @@ async fn route_only_tag(router: &OutboundRouter, original: &str, resolver: &Reso
             resolver,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .node;
     router.graph().node(node).unwrap().tag().unwrap().to_owned()
 }
 
@@ -567,7 +569,8 @@ async fn ip_on_demand_checks_origin_conditions_in_xray_core_order() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -622,7 +625,8 @@ async fn ip_on_demand_checks_the_sniffed_protocol() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -655,7 +659,8 @@ async fn ip_on_demand_checks_attributes_before_the_lookup() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &resolver)
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             (
                 router.graph().node(node).unwrap().tag().unwrap().to_owned(),
                 resolver.calls.load(Ordering::SeqCst),
@@ -720,7 +725,15 @@ async fn loopback_selection(
     let node = router
         .select_session_node_with_resolver(route, target, dial_target, &resolver)
         .await
-        .map(|node| router.graph().node(node).unwrap().tag().unwrap().to_owned());
+        .map(|routed| {
+            router
+                .graph()
+                .node(routed.node)
+                .unwrap()
+                .tag()
+                .unwrap()
+                .to_owned()
+        });
     (node, resolver.calls.load(Ordering::SeqCst))
 }
 
@@ -1015,7 +1028,8 @@ async fn a_process_rule_routes_by_the_program_the_lookup_finds() {
             let node = router
                 .select_configured_node_with_resolver(&route, &target(), &Resolver::new(Vec::new()))
                 .await
-                .unwrap();
+                .unwrap()
+                .node;
             router.graph().node(node).unwrap().tag().unwrap().to_owned()
         }
     };

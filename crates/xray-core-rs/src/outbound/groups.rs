@@ -26,6 +26,72 @@ pub(crate) struct FlowSite<'a> {
     pub(crate) ip: Option<&'a IpAddr>,
 }
 
+/// How many groups may stand one in another: the parser refuses more.
+const DEPTH: usize = 8;
+
+/// The balancers a flow went by, the rule's own first, each as its place in
+/// the configuration counted from one; then zeros.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GroupPath([u8; DEPTH]);
+
+impl GroupPath {
+    pub(crate) fn push(&mut self, index: usize) {
+        if let Some(free) = self.0.iter_mut().find(|place| **place == 0) {
+            *free = u8::try_from(index + 1).unwrap_or(0);
+        }
+    }
+}
+
+/// How a flow came to its outbound.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoutePath {
+    /// The rule that decided, counted from one; zero when none did.
+    rule: u32,
+    groups: GroupPath,
+}
+
+impl RoutePath {
+    pub(crate) fn new(rule: usize, groups: GroupPath) -> Self {
+        Self {
+            rule: u32::try_from(rule + 1).unwrap_or(0),
+            groups,
+        }
+    }
+
+    /// The place among the routing rules of the one that decided, or `None`
+    /// for a flow none fitted, which takes the default outbound.
+    pub fn rule(&self) -> Option<usize> {
+        usize::try_from(self.rule).ok()?.checked_sub(1)
+    }
+
+    /// The places among `routing.balancers` of those the flow went by, the
+    /// rule's own first.
+    pub fn groups(&self) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .0
+            .iter()
+            .take_while(|place| **place != 0)
+            .map(|place| usize::from(*place) - 1)
+    }
+}
+
+/// The outbound a flow goes to, and how it came to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RoutedNode {
+    pub(crate) node: OutboundNodeId,
+    pub(crate) path: RoutePath,
+}
+
+impl From<OutboundNodeId> for RoutedNode {
+    /// For a flow that no rule led there.
+    fn from(node: OutboundNodeId) -> Self {
+        Self {
+            node,
+            path: RoutePath::default(),
+        }
+    }
+}
+
 /// What a leaf said the last time it was asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -77,6 +143,45 @@ impl Answer {
     }
 }
 
+/// What a balancer with `members` does now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundGroupSnapshot {
+    /// The member its flows go by; `None` where they are spread over those
+    /// that answer.
+    pub current: Option<String>,
+    /// The outbound `current` is, or the one it leads to as a group itself.
+    pub outbound: Option<String>,
+    /// All its members, in their order.
+    pub members: Vec<OutboundGroupMember>,
+}
+
+/// A member of a group and what is known of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundGroupMember {
+    pub tag: String,
+    /// The outbound it is, or the one it leads to now as a group itself.
+    pub outbound: Option<String>,
+    pub answer: OutboundGroupAnswer,
+}
+
+/// What a member said the last time it was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundGroupAnswer {
+    NotAsked,
+    Silent,
+    In(Duration),
+}
+
+impl From<Answer> for OutboundGroupAnswer {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Unknown => Self::NotAsked,
+            Answer::Late | Answer::Nothing => Self::Silent,
+            Answer::In(delay) => Self::In(delay),
+        }
+    }
+}
+
 /// What the configuration says of its groups, beside their members in
 /// [`super::OutboundSelectorGroup`]. Empty without groups.
 #[derive(Debug, Default)]
@@ -96,7 +201,10 @@ struct Group {
     /// configuration named it.
     first: (usize, bool),
     /// How its members are asked, as an index into the checks.
-    check: Option<usize>,
+    asked: usize,
+    /// Whether their answers decide where flows go: then they are asked
+    /// without the host, too.
+    goes_by_answers: bool,
     /// What tells its members apart to `bySite`: a hash of each one's tag.
     hashes: Box<[u64]>,
 }
@@ -147,18 +255,21 @@ impl GroupPlan {
                 .first
                 .as_deref()
                 .and_then(|first| tags.iter().position(|tag| *tag == first));
-            let check = balancer.strategy.check().map(|check| {
-                checks
-                    .iter()
-                    .position(|known| known == check)
-                    .unwrap_or_else(|| {
-                        checks.push(check.clone());
-                        checks.len() - 1
-                    })
-            });
+            let Some(check) = balancer.strategy.check() else {
+                groups.push(None);
+                continue;
+            };
+            let asked = checks
+                .iter()
+                .position(|known| known == check)
+                .unwrap_or_else(|| {
+                    checks.push(check.clone());
+                    checks.len() - 1
+                });
             groups.push(Some(Group {
                 first: (named.unwrap_or(0), named.is_some()),
-                check,
+                asked,
+                goes_by_answers: balancer.strategy.goes_by_answers(),
                 hashes: tags.iter().map(|tag| hash(tag.as_bytes())).collect(),
             }));
         }
@@ -303,17 +414,20 @@ impl OutboundSelectionOverlay {
         node.index.checked_sub(self.graph.leaf_count)
     }
 
-    /// The outbound the group sends a flow to `site` through.
+    /// The outbound the group sends a flow to `site` through. Every group on
+    /// the way is added to `path`.
     pub(super) fn select_in_group(
         &self,
         index: usize,
         site: FlowSite<'_>,
+        path: &mut GroupPath,
     ) -> Result<OutboundNodeId, CoreError> {
         let mut index = index;
         loop {
+            path.push(index);
             // No group leads back to itself: `GroupPlan::new`.
             let group = self.group(index).ok_or(CoreError::NoSupportedOutbound)?;
-            if group.check.is_some() {
+            if group.goes_by_answers {
                 self.note_use(index);
             }
             let member = match self.strategy(index) {
@@ -366,11 +480,11 @@ impl OutboundSelectionOverlay {
     /// spread over.
     fn standing_member(&self, index: usize, group: &Group) -> usize {
         match self.strategy(index) {
-            RoutingBalancerStrategy::Fastest { .. } | RoutingBalancerStrategy::FirstAlive { .. } => {
-                self.living_choice(index)
-                    .or_else(|| self.present_member(index))
-                    .unwrap_or(group.first.0)
-            }
+            RoutingBalancerStrategy::Fastest { .. }
+            | RoutingBalancerStrategy::FirstAlive { .. } => self
+                .living_choice(index)
+                .or_else(|| self.present_member(index))
+                .unwrap_or(group.first.0),
             RoutingBalancerStrategy::BySite { .. } | RoutingBalancerStrategy::InTurn { .. } => self
                 .living_choice(index)
                 .or_else(|| {
@@ -391,13 +505,49 @@ impl OutboundSelectionOverlay {
         Some(node)
     }
 
-    /// What a member said to the questions of the group's check.
+    /// What a member said the last time it was asked as the group has it.
     fn member_answer(&self, index: usize, member: usize) -> Answer {
-        let Some(check) = self.group(index).and_then(|group| group.check) else {
+        let Some(group) = self.group(index) else {
             return Answer::Unknown;
         };
         self.end_of(self.members(index)[member])
-            .map_or(Answer::Nothing, |leaf| self.answer(check, leaf.index))
+            .map_or(Answer::Nothing, |leaf| self.answer(group.asked, leaf.index))
+    }
+
+    /// What a host is shown of group `index`; `None` for a balancer in
+    /// Xray's form.
+    pub(super) fn group_snapshot(&self, index: usize) -> Option<OutboundGroupSnapshot> {
+        let group = self.group(index)?;
+        let tag = |node: OutboundNodeId| {
+            self.graph
+                .nodes
+                .get(node.index)
+                .and_then(|node| node.tag())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let current = match self.strategy(index) {
+            RoutingBalancerStrategy::BySite { .. } | RoutingBalancerStrategy::InTurn { .. } => {
+                self.living_choice(index)
+            }
+            _ => Some(self.standing_member(index, group)),
+        };
+        let members = self.members(index);
+        Some(OutboundGroupSnapshot {
+            current: current.map(|member| tag(members[member])),
+            outbound: current
+                .and_then(|member| self.end_of(members[member]))
+                .map(tag),
+            members: members
+                .iter()
+                .enumerate()
+                .map(|(member, node)| OutboundGroupMember {
+                    tag: tag(*node),
+                    outbound: self.end_of(*node).map(tag),
+                    answer: self.member_answer(index, member).into(),
+                })
+                .collect(),
+        })
     }
 
     pub(crate) fn answer(&self, check: usize, leaf: usize) -> Answer {
@@ -457,7 +607,8 @@ impl OutboundSelectionOverlay {
     /// The member that group `index` should go by, if the answers name one.
     fn decide(&self, index: usize, finally: bool) -> Option<usize> {
         let present = self.present_member(index);
-        let answers = || (0..self.members(index).len()).map(|member| self.member_answer(index, member));
+        let answers =
+            || (0..self.members(index).len()).map(|member| self.member_answer(index, member));
         match self.strategy(index) {
             RoutingBalancerStrategy::FirstAlive { .. } => {
                 // One that was not asked yet is no worse than the next.
@@ -488,12 +639,29 @@ impl OutboundSelectionOverlay {
         &self.graph.groups.checks
     }
 
-    /// The groups that go by `check`.
+    /// Whether a group goes by answers, so that somebody has to ask.
+    pub(crate) fn has_checks(&self) -> bool {
+        self.graph
+            .groups
+            .groups
+            .iter()
+            .flatten()
+            .any(|group| group.goes_by_answers)
+    }
+
+    /// The group called `tag`, and the check its members are asked by; `None`
+    /// for a balancer in Xray's form.
+    pub(crate) fn group_to_ask(&self, tag: &str) -> Option<(usize, usize)> {
+        let (index, _) = self.group_for_tag(tag).ok()?;
+        Some((index, self.group(index)?.asked))
+    }
+
+    /// The groups that go by the answers to `check`.
     pub(crate) fn groups_of_check(&self, check: usize) -> Vec<usize> {
         (0..self.graph.groups.groups.len())
             .filter(|index| {
                 self.group(*index)
-                    .is_some_and(|group| group.check == Some(check))
+                    .is_some_and(|group| group.goes_by_answers && group.asked == check)
             })
             .collect()
     }
@@ -538,7 +706,10 @@ impl OutboundSelectionOverlay {
             .map(|(member, node)| (self.member_answer(index, member), *node))
             .filter(|(answer, _)| !answer.is_dead())
             .collect();
-        if matches!(self.strategy(index), RoutingBalancerStrategy::Fastest { .. }) {
+        if matches!(
+            self.strategy(index),
+            RoutingBalancerStrategy::Fastest { .. }
+        ) {
             living.sort_by_key(|(answer, _)| answer.delay().unwrap_or(Duration::MAX));
         }
         living
@@ -604,7 +775,7 @@ impl OutboundSelectionOverlay {
     /// The application chose another member somewhere: what stands for a
     /// group may be an outbound nobody asked yet.
     pub(super) fn choice_changed(&self) {
-        if !self.graph.groups.checks.is_empty() {
+        if self.has_checks() {
             self.group_state.wake.notify_one();
         }
     }
@@ -648,7 +819,11 @@ fn site_of(domain: &str) -> &str {
     };
     let country = domain.len() - last - 1 == 2;
     let under = &domain[second + 1..last];
-    if country && REGISTRIES.iter().any(|name| name.eq_ignore_ascii_case(under)) {
+    if country
+        && REGISTRIES
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(under))
+    {
         return dots.next().map_or(domain, |third| &domain[third + 1..]);
     }
     &domain[second + 1..]

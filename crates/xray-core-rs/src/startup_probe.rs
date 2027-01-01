@@ -189,6 +189,8 @@ pub enum OutboundProbeError {
     UnknownOutbound,
     #[error("no default outbound is configured")]
     NoDefaultOutbound,
+    #[error("no balancer with `members` has this tag")]
+    UnknownGroup,
 }
 
 /// Validates an on-demand probe without touching the network: the URL must be

@@ -1628,7 +1628,10 @@ pub(crate) mod tests {
 
         /// A flow routed to the `auto` balancer.
         fn use_balancer(&self) {
-            self.router.selection().select("auto", Default::default()).unwrap();
+            self.router
+                .selection()
+                .select("auto", Default::default(), &mut Default::default())
+                .unwrap();
         }
 
         /// Ends a probe of `node` as the observatory does, recording its
@@ -2678,7 +2681,10 @@ pub(crate) mod tests {
 
         /// A flow routed to the `auto` balancer.
         fn use_balancer(&self) {
-            self.router.selection().select("auto", Default::default()).unwrap();
+            self.router
+                .selection()
+                .select("auto", Default::default(), &mut Default::default())
+                .unwrap();
         }
 
         async fn stop(self) {

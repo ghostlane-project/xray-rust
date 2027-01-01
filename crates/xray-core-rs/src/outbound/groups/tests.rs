@@ -39,7 +39,7 @@ impl Groups {
         let node = self
             .0
             .selection()
-            .select(group, site)
+            .select(group, site, &mut GroupPath::default())
             .unwrap()
             .expect("a group always picks a member");
         self.0.graph().node(node).unwrap().tag().unwrap().to_owned()
@@ -79,20 +79,33 @@ fn group(tag: &str, kind: &str, members: &[&str], settings: Value) -> Value {
 fn a_group_goes_by_its_first_member_until_one_is_chosen() {
     let groups = Groups::new(json!([
         group("plain", "select", &["s3", "s1"], json!({})),
-        group("named", "select", &["s3", "s1", "s2"], json!({"first": "s1"})),
+        group(
+            "named",
+            "select",
+            &["s3", "s1", "s2"],
+            json!({"first": "s1"})
+        ),
     ]));
     assert_eq!(groups.end("plain"), "s3");
     assert_eq!(groups.end("named"), "s1");
 
     groups.choose("plain", "s1");
     assert_eq!(groups.end("plain"), "s1");
-    assert_eq!(groups.end("named"), "s1", "each group has a choice of its own");
+    assert_eq!(
+        groups.end("named"),
+        "s1",
+        "each group has a choice of its own"
+    );
     groups.0.selection().clear_override("plain").unwrap();
     assert_eq!(groups.end("plain"), "s3");
 
     for stranger in ["s2", "named", "nobody"] {
         assert!(
-            groups.0.selection().set_override("plain", stranger).is_err(),
+            groups
+                .0
+                .selection()
+                .set_override("plain", stranger)
+                .is_err(),
             "{stranger} is no member"
         );
     }
@@ -101,13 +114,22 @@ fn a_group_goes_by_its_first_member_until_one_is_chosen() {
 #[test]
 fn a_group_in_a_group_leads_on_to_where_it_goes_itself() {
     let groups = Groups::new(json!([
-        group("sites", "select", &["country", "direct", "block"], json!({})),
+        group(
+            "sites",
+            "select",
+            &["country", "direct", "block"],
+            json!({})
+        ),
         group("country", "select", &["city", "s1"], json!({})),
         group("city", "select", &["s2", "s3"], json!({})),
     ]));
     assert_eq!(groups.end("sites"), "s2");
     groups.choose("city", "s3");
-    assert_eq!(groups.end("sites"), "s3", "the change inside is seen outside");
+    assert_eq!(
+        groups.end("sites"),
+        "s3",
+        "the change inside is seen outside"
+    );
     groups.choose("country", "s1");
     assert_eq!(groups.end("sites"), "s1");
     for end in ["direct", "block"] {
@@ -133,7 +155,11 @@ fn the_fastest_carries_and_stays_within_the_tolerance() {
     groups.round_ends(&[("s1", Some(300)), ("s2", Some(200)), ("s3", Some(210))]);
     assert_eq!(groups.end("auto"), "s2");
     groups.round_ends(&[("s2", Some(200)), ("s3", Some(150))]);
-    assert_eq!(groups.end("auto"), "s2", "slower by 50 ms is not worth a move");
+    assert_eq!(
+        groups.end("auto"),
+        "s2",
+        "slower by 50 ms is not worth a move"
+    );
     groups.round_ends(&[("s2", Some(201)), ("s3", Some(150))]);
     assert_eq!(groups.end("auto"), "s3");
     groups.round_ends(&[("s1", None), ("s2", None), ("s3", None), ("block", None)]);
@@ -142,15 +168,28 @@ fn the_fastest_carries_and_stays_within_the_tolerance() {
 
 #[test]
 fn before_a_round_is_over_only_a_dead_member_is_left() {
-    let groups = Groups::new(json!([group("auto", "fastest", &["s1", "s2", "s3"], json!({}))]));
+    let groups = Groups::new(json!([group(
+        "auto",
+        "fastest",
+        &["s1", "s2", "s3"],
+        json!({})
+    )]));
     let decide = || groups.0.selection().decide_groups(false);
 
     groups.heard(&[("s2", Some(200))]);
     decide();
-    assert_eq!(groups.end("auto"), "s2", "the first answer is better than none");
+    assert_eq!(
+        groups.end("auto"),
+        "s2",
+        "the first answer is better than none"
+    );
     groups.heard(&[("s3", Some(100))]);
     decide();
-    assert_eq!(groups.end("auto"), "s2", "flows are not moved at every answer");
+    assert_eq!(
+        groups.end("auto"),
+        "s2",
+        "flows are not moved at every answer"
+    );
     groups.heard(&[("s2", None)]);
     decide();
     assert_eq!(groups.end("auto"), "s3");
@@ -159,13 +198,22 @@ fn before_a_round_is_over_only_a_dead_member_is_left() {
     groups.heard(&[("s1", Some(400))]);
     groups.0.selection().record_answer(0, leaf, Answer::Late);
     decide();
-    assert_eq!(groups.end("auto"), "s1", "one that keeps silent is left too");
+    assert_eq!(
+        groups.end("auto"),
+        "s1",
+        "one that keeps silent is left too"
+    );
 }
 
 #[test]
 fn a_member_named_as_the_first_stays_until_it_is_asked() {
     let settings = json!({"first": "s3"});
-    let groups = Groups::new(json!([group("auto", "fastest", &["s1", "s2", "s3"], settings)]));
+    let groups = Groups::new(json!([group(
+        "auto",
+        "fastest",
+        &["s1", "s2", "s3"],
+        settings
+    )]));
     assert_eq!(groups.end("auto"), "s3");
     groups.heard(&[("s1", Some(10))]);
     groups.0.selection().decide_groups(false);
@@ -187,7 +235,11 @@ fn the_first_alive_is_the_first_in_order_that_is_not_dead() {
     groups.round_ends(&[("s2", None)]);
     assert_eq!(groups.end("reserve"), "s2", "with nobody alive it stays");
     groups.round_ends(&[("s3", Some(900))]);
-    assert_eq!(groups.end("reserve"), "s3", "the first is back, however slow");
+    assert_eq!(
+        groups.end("reserve"),
+        "s3",
+        "the first is back, however slow"
+    );
 }
 
 #[test]
@@ -255,7 +307,13 @@ fn addresses_without_a_name_are_spread_too() {
                 domain: None,
                 ip: Some(&ip),
             };
-            let select = || groups.0.selection().select("spread", site).unwrap();
+            let select = || {
+                groups
+                    .0
+                    .selection()
+                    .select("spread", site, &mut GroupPath::default())
+                    .unwrap()
+            };
             assert_eq!(select(), select());
             select()
         })
@@ -278,7 +336,12 @@ fn in_turn_passes_over_the_dead() {
 #[test]
 fn a_group_answers_as_the_outbound_it_leads_to() {
     let groups = Groups::new(json!([
-        group("best", "fastest", &["germany", "finland", "spread"], json!({})),
+        group(
+            "best",
+            "fastest",
+            &["germany", "finland", "spread"],
+            json!({})
+        ),
         group("germany", "select", &["s1", "s2"], json!({})),
         group("finland", "select", &["s3"], json!({})),
         group("spread", "bySite", &["s4", "s5"], json!({})),
@@ -335,9 +398,15 @@ fn a_use_is_told_once_until_it_is_taken() {
     assert!(!selection.take_use(1));
     groups.end("outer");
     groups.end("outer");
-    assert!(selection.take_use(1), "a flow by the outer group goes by the inner");
+    assert!(
+        selection.take_use(1),
+        "a flow by the outer group goes by the inner"
+    );
     assert!(!selection.take_use(1));
-    assert!(!selection.take_use(0), "a group nobody is asked for has no use");
+    assert!(
+        !selection.take_use(0),
+        "a group nobody is asked for has no use"
+    );
 }
 
 /// A configuration built without the parser may say anything.
@@ -350,7 +419,10 @@ fn a_circle_made_by_hand_closes_flows_and_does_not_hang() {
     config.routing.balancers[0].members = vec!["b".to_owned()];
     config.routing.balancers[1].members = vec!["a".to_owned(), "nobody".to_owned()];
     let router = OutboundRouter::new(Arc::new(config));
-    assert!(router.selection().select("a", FlowSite::default()).is_err());
+    assert!(router
+        .selection()
+        .select("a", FlowSite::default(), &mut GroupPath::default())
+        .is_err());
 }
 
 #[test]
@@ -397,4 +469,94 @@ fn answers_survive_their_encoding() {
     ] {
         assert_eq!(Answer::decode(answer.encode()), answer);
     }
+}
+
+/// `tag>outbound answer` of every member, and what the group goes by.
+fn shown(groups: &Groups, tag: &str) -> (Option<String>, Option<String>, Vec<String>) {
+    let snapshot = groups.0.selection().snapshot();
+    let found = snapshot.groups.into_iter().find(|group| group.tag == tag);
+    let group = found.unwrap().group.expect("it has members");
+    let members = group
+        .members
+        .into_iter()
+        .map(|member| {
+            let answer = match member.answer {
+                OutboundGroupAnswer::NotAsked => "?".to_owned(),
+                OutboundGroupAnswer::Silent => "silent".to_owned(),
+                OutboundGroupAnswer::In(delay) => delay.as_millis().to_string(),
+            };
+            format!("{}>{} {answer}", member.tag, member.outbound.unwrap())
+        })
+        .collect();
+    (group.current, group.outbound, members)
+}
+
+#[test]
+fn a_host_sees_where_a_group_leads_and_what_its_members_said() {
+    let groups = Groups::new(json!([
+        group("sites", "select", &["auto", "s3", "direct"], json!({})),
+        group("auto", "fastest", &["s1", "s2"], json!({})),
+        group("spread", "bySite", &["s1", "s2"], json!({})),
+    ]));
+    let some = |tag: &str| Some(tag.to_owned());
+    assert_eq!(
+        shown(&groups, "sites"),
+        (
+            some("auto"),
+            some("s1"),
+            vec![
+                "auto>s1 ?".into(),
+                "s3>s3 ?".into(),
+                "direct>direct ?".into()
+            ]
+        )
+    );
+
+    // All three ask alike: nobody said otherwise.
+    groups.round_ends(&[("s1", None), ("s2", Some(40)), ("s3", Some(90))]);
+    assert_eq!(
+        shown(&groups, "sites"),
+        (
+            some("auto"),
+            some("s2"),
+            vec![
+                "auto>s2 40".into(),
+                "s3>s3 90".into(),
+                "direct>direct ?".into()
+            ]
+        )
+    );
+    assert_eq!(
+        shown(&groups, "auto"),
+        (
+            some("s2"),
+            some("s2"),
+            vec!["s1>s1 silent".into(), "s2>s2 40".into()]
+        )
+    );
+    let (current, outbound, _) = shown(&groups, "spread");
+    assert_eq!((current, outbound), (None, None), "it goes by both");
+
+    groups.choose("sites", "s3");
+    groups.choose("spread", "s2");
+    assert_eq!(shown(&groups, "sites").1, some("s3"));
+    assert_eq!(shown(&groups, "spread").0, some("s2"));
+}
+
+#[test]
+fn a_balancer_in_xray_s_form_has_its_name_and_nothing_more() {
+    let groups = Groups::new(json!([
+        {"tag": "old", "selector": ["s"], "strategy": {"type": "roundRobin"}},
+        group("sites", "select", &["s1"], json!({})),
+    ]));
+    let snapshot = groups.0.selection().snapshot();
+    assert_eq!(snapshot.groups[0].strategy, "roundRobin");
+    assert_eq!(snapshot.groups[0].group, None);
+    assert_eq!(snapshot.groups[1].strategy, "select");
+    assert!(
+        !groups.0.selection().has_checks(),
+        "a choice by hand has nobody asked"
+    );
+    assert_eq!(groups.0.selection().group_to_ask("old"), None);
+    assert_eq!(groups.0.selection().group_to_ask("sites"), Some((1, 0)));
 }

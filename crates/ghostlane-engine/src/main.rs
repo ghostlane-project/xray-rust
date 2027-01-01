@@ -1,8 +1,8 @@
 //! `ghostlane-engine`, the program. It reads its command, and for `run`
 //! starts the session's halves in order (the room, the front, the core),
 //! prints `ready`, and serves until SIGTERM or until its stdin closes: a
-//! parent that dies closes it, so an engine never outlives its parent. There
-//! is no command channel; what is read from stdin is ignored.
+//! parent that dies closes it, so an engine never outlives its parent. What is
+//! read from stdin before are commands (`commands.rs`).
 //!
 //! Exit status: 0 after a stop that was asked for or an answer that is a
 //! yes, 1 after a failure or an answer that is a no, 2 when the command
@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use ghostlane_engine::args::{self, Command, Flags, Invocation};
+use ghostlane_engine::commands::{self, Commands};
 use ghostlane_engine::core_run::{self, CoreLine};
 use ghostlane_engine::escape::Escape;
 use ghostlane_engine::events::{
@@ -206,8 +207,9 @@ struct Up {
 impl Up {
     /// Resolves when a half ends on its own. A line never does: it is
     /// watched meanwhile for the computer's moves to another network. The
-    /// system's tunnel is served for as long as this is polled.
-    async fn ended(&mut self) -> Failure {
+    /// system's tunnel is served and the parent is answered for as long as
+    /// this is polled.
+    async fn ended(&mut self, commands: &mut Commands, events: &Events) -> Failure {
         let Self { room, core } = self;
         let half = async {
             match (room, &core) {
@@ -222,9 +224,11 @@ impl Up {
                 None => std::future::pending().await,
             }
         };
+        let answers = commands.answer(core.as_ref().map(CoreLine::core), events);
         tokio::select! {
             failure = half => failure,
             never = tunnel => match never {},
+            never = answers => match never {},
         }
     }
 
@@ -247,7 +251,7 @@ async fn keep(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
             let why = format!("the stop cannot be watched for: {error}");
             Failure::new(FailureCode::Internal, why)
         })
-        .and_then(|stop| Ok((stop, Interface::load(path)?.make()?)));
+        .and_then(|(stop, _)| Ok((stop, Interface::load(path)?.make()?)));
     let (mut stop, _made) = match started {
         Ok(started) => started,
         Err(failure) => return (EndReason::Failed, Some(failure)),
@@ -263,8 +267,8 @@ async fn keep(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
 /// process is gone [`STOP_DEADLINE`] after the end began even if a half does
 /// not stop.
 async fn serve(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
-    let mut stop = match Stop::watch() {
-        Ok(stop) => stop,
+    let (mut stop, mut commands) = match Stop::watch() {
+        Ok(watched) => watched,
         Err(error) => {
             let failure = Failure::new(
                 FailureCode::Internal,
@@ -286,7 +290,7 @@ async fn serve(path: &Path, events: &Events) -> (EndReason, Option<Failure>) {
         Ok(()) => tokio::select! {
             biased;
             reason = stop.asked() => (reason, None),
-            failure = up.ended() => (EndReason::Failed, Some(failure)),
+            failure = up.ended(&mut commands, events) => (EndReason::Failed, Some(failure)),
         },
     };
     let last = ended(reason, failure.as_ref());
@@ -347,8 +351,9 @@ struct Stop {
 
 impl Stop {
     /// Starts watching. Called on the runtime: the signal handlers are in
-    /// place when this returns.
-    fn watch() -> std::io::Result<Self> {
+    /// place when this returns. The commands are what stdin carries until it
+    /// closes.
+    fn watch() -> std::io::Result<(Self, Commands)> {
         let (tell, asked) = watch::channel(None);
         let tell = Arc::new(tell);
         let signals = Signals::install()?;
@@ -357,13 +362,14 @@ impl Stop {
             signals.wait().await;
             Self::tell(&on_signal, EndReason::Signal);
         });
+        let (reader, commands) = commands::channel();
         std::thread::Builder::new()
             .name("ghostlane-stdin".to_owned())
             .spawn(move || {
-                wait_for_stdin_to_close();
+                reader.read(std::io::stdin().lock());
                 Self::tell(&tell, EndReason::StdinClosed);
             })?;
-        Ok(Self { asked })
+        Ok((Self { asked }, commands))
     }
 
     /// The first reason stays.
@@ -388,22 +394,6 @@ impl Stop {
                 // Nobody is left to ask: only a failure ends the session.
                 return std::future::pending().await;
             }
-        }
-    }
-}
-
-/// Reads stdin to its end. What is read is ignored: there is no command
-/// channel.
-fn wait_for_stdin_to_close() {
-    use std::io::Read;
-    let mut stdin = std::io::stdin().lock();
-    let mut ignored = [0_u8; 256];
-    loop {
-        match stdin.read(&mut ignored) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
         }
     }
 }

@@ -1,13 +1,15 @@
 use ghostlane_atomic64::AtomicU64;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tokio::sync::Notify;
-use xray_routing::{Network, Target};
+use xray_routing::{Network, Target, TargetAddr};
+
+use crate::outbound::RoutePath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
@@ -41,12 +43,56 @@ pub struct ConnectionInfo {
     pub network: Network,
     pub target: Target,
     pub started_unix_ms: u64,
+    /// The rule and the balancers that led it to its outbound.
+    pub path: RoutePath,
+    /// The name it was routed by, where `target` is an address.
+    pub site: Option<Box<str>>,
+    /// The program it comes from, where that is known: its file's path.
+    pub program: Option<Box<str>>,
+    /// Payload bytes from the client to the target so far.
+    pub uplink_bytes: u64,
+    /// Payload bytes from the target to the client so far.
+    pub downlink_bytes: u64,
+    /// When it ended, for one of [`ConnectionSnapshot::ended`].
+    pub ended_unix_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionSnapshot {
     pub revision: u64,
     pub connections: Vec<ConnectionInfo>,
+    /// The last connections that ended, the oldest first. They are kept only
+    /// for a host that asked lately: see [`ConnectionRegistry::snapshot`].
+    pub ended: Vec<ConnectionInfo>,
+}
+
+/// Where a connection comes from and how it was routed, beside its tags.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Origin {
+    pub(crate) path: RoutePath,
+    pub(crate) site: Option<Box<str>>,
+    pub(crate) program: Option<Box<str>>,
+}
+
+impl Origin {
+    /// One routed as `path` has it, by the name in `route_target` if that
+    /// has one and `dial_target`, where it goes, does not.
+    pub(crate) fn new(path: RoutePath, route_target: &Target, dial_target: &Target) -> Self {
+        let site = match (&route_target.addr, &dial_target.addr) {
+            (TargetAddr::Domain(name), TargetAddr::Ip(_)) => Some(name.as_str().into()),
+            _ => None,
+        };
+        Self {
+            path,
+            site,
+            program: None,
+        }
+    }
+
+    pub(crate) fn by_program(mut self, program: Option<&str>) -> Self {
+        self.program = program.map(Into::into);
+        self
+    }
 }
 
 /// Per-outbound connection and payload byte accounting.
@@ -161,11 +207,50 @@ impl ConnectionTraffic {
     }
 }
 
+/// How many of the connections that ended are kept for a host that looks.
+const KEPT: usize = 200;
+/// A host that has not asked for so long does not look any more.
+const LOOKS_FOR: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Default)]
 struct ConnectionRegistryState {
     revision: u64,
     active: BTreeMap<ConnectionId, ConnectionEntry>,
     accounting: BTreeMap<Option<String>, OutboundAccounting>,
+    ended: VecDeque<ConnectionInfo>,
+    /// When the host last asked for the connections.
+    looked: Option<Instant>,
+}
+
+impl ConnectionRegistryState {
+    /// Keeps what ended at `now` if the host looks, and nothing otherwise.
+    fn keep(&mut self, entry: &ConnectionEntry, now: Instant) {
+        let looks = self
+            .looked
+            .is_some_and(|looked| now.saturating_duration_since(looked) < LOOKS_FOR);
+        if !looks {
+            self.looked = None;
+            self.ended = VecDeque::new();
+            return;
+        }
+        if self.ended.len() >= KEPT {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(ConnectionInfo {
+            ended_unix_ms: Some(unix_millis()),
+            ..entry.info_now()
+        });
+    }
+}
+
+impl ConnectionEntry {
+    fn info_now(&self) -> ConnectionInfo {
+        ConnectionInfo {
+            uplink_bytes: self.traffic.uplink_bytes.load(Ordering::Acquire),
+            downlink_bytes: self.traffic.downlink_bytes.load(Ordering::Acquire),
+            ..self.info.clone()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -182,18 +267,23 @@ impl ConnectionRegistry {
         }
     }
 
+    /// The connections there are, and the last ones that ended. Those are
+    /// kept from a call on for half a minute, and dropped when no other call
+    /// follows: a host that shows connections asks every second or so.
     pub fn snapshot(&self) -> ConnectionSnapshot {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.looked = Some(Instant::now());
         ConnectionSnapshot {
             revision: state.revision,
             connections: state
                 .active
                 .values()
-                .map(|entry| entry.info.clone())
+                .map(ConnectionEntry::info_now)
                 .collect(),
+            ended: state.ended.iter().cloned().collect(),
         }
     }
 
@@ -274,6 +364,17 @@ impl ConnectionRegistry {
     /// the revision as it is. A connection registered after the call is
     /// left alone.
     pub fn close_all(&self) -> u64 {
+        self.close_those(|_| true)
+    }
+
+    /// As [`Self::close_all`], of the connections that went by the balancer
+    /// at place `index` of `routing.balancers`, be it the one their rule
+    /// names or one further on.
+    pub fn close_group(&self, index: usize) -> u64 {
+        self.close_those(|info| info.path.groups().any(|group| group == index))
+    }
+
+    fn close_those(&self, which: impl Fn(&ConnectionInfo) -> bool) -> u64 {
         let closes = {
             let mut state = self
                 .state
@@ -282,7 +383,7 @@ impl ConnectionRegistry {
             let closes = state
                 .active
                 .values_mut()
-                .filter(|entry| !entry.host_close_requested)
+                .filter(|entry| !entry.host_close_requested && which(&entry.info))
                 .map(|entry| {
                     entry.host_close_requested = true;
                     entry.close.0.clone()
@@ -299,11 +400,22 @@ impl ConnectionRegistry {
         closes.len() as u64
     }
 
+    #[cfg(test)]
     pub(crate) fn register(
         self: &Arc<Self>,
         inbound_tag: Option<String>,
         outbound_tag: Option<String>,
         target: Target,
+    ) -> ConnectionLease {
+        self.register_from(inbound_tag, outbound_tag, target, Origin::default())
+    }
+
+    pub(crate) fn register_from(
+        self: &Arc<Self>,
+        inbound_tag: Option<String>,
+        outbound_tag: Option<String>,
+        target: Target,
+        origin: Origin,
     ) -> ConnectionLease {
         let id = loop {
             let value = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -321,6 +433,12 @@ impl ConnectionRegistry {
             network: target.network,
             target,
             started_unix_ms: unix_millis(),
+            path: origin.path,
+            site: origin.site,
+            program: origin.program,
+            uplink_bytes: 0,
+            downlink_bytes: 0,
+            ended_unix_ms: None,
         };
         let mut state = self
             .state
@@ -392,6 +510,7 @@ impl ConnectionRegistry {
             accounting.uplink_bytes = accounting.uplink_bytes.saturating_add(uplink_bytes);
             accounting.downlink_bytes = accounting.downlink_bytes.saturating_add(downlink_bytes);
         }
+        state.keep(&entry, Instant::now());
         state.revision = state.revision.saturating_add(1);
     }
 }
@@ -480,7 +599,9 @@ mod tests {
 
     use xray_routing::{Network, Target, TargetAddr};
 
-    use super::{ConnectionCloseError, ConnectionRegistry, ConnectionState};
+    use super::{ConnectionCloseError, ConnectionRegistry, ConnectionState, Origin, KEPT};
+    use crate::outbound::groups::GroupPath;
+    use crate::RoutePath;
 
     fn target() -> Target {
         Target::new(
@@ -723,5 +844,79 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(totals, [(3, 0, 0, 0), (0, 7, 0, 0), (11, 120, 0, 0)]);
+    }
+
+    /// One that went by rule `rule` and these balancers.
+    fn by(rule: usize, groups: &[usize]) -> Origin {
+        let mut path = GroupPath::default();
+        for group in groups {
+            path.push(*group);
+        }
+        let address = Target::new(
+            TargetAddr::Ip("192.0.2.7".parse().unwrap()),
+            443,
+            Network::Tcp,
+        );
+        Origin::new(RoutePath::new(rule, path), &target(), &address).by_program(Some("/bin/app"))
+    }
+
+    #[test]
+    fn a_connection_keeps_how_it_was_routed() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let _routed = registry.register_from(None, Some("s1".to_owned()), target(), by(4, &[2, 0]));
+        let _plain = registry.register(None, None, target());
+        let shown = registry.snapshot().connections;
+        assert_eq!(shown[0].path.rule(), Some(4));
+        assert_eq!(shown[0].path.groups().collect::<Vec<_>>(), [2, 0]);
+        assert_eq!(shown[0].site.as_deref(), Some("example.test"));
+        assert_eq!(shown[0].program.as_deref(), Some("/bin/app"));
+        assert_eq!(shown[1].path.rule(), None);
+        assert_eq!(shown[1].path.groups().count(), 0);
+        assert_eq!(shown[1].site, None, "its target has the name");
+    }
+
+    #[test]
+    fn a_choice_in_a_group_closes_what_went_by_it_and_nothing_else() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let inner = registry.register_from(None, None, target(), by(0, &[1, 3]));
+        let outer = registry.register_from(None, None, target(), by(0, &[1]));
+        let other = registry.register_from(None, None, target(), by(1, &[3, 2]));
+        let plain = registry.register(None, None, target());
+        assert_eq!(registry.close_group(1), 2);
+        assert_eq!(registry.close_group(1), 0, "they are asked already");
+        let asked = |lease: &super::ConnectionLease| {
+            registry
+                .state
+                .lock()
+                .unwrap()
+                .active
+                .get(&lease.id)
+                .unwrap()
+                .host_close_requested
+        };
+        assert!(asked(&inner) && asked(&outer));
+        assert!(!asked(&other) && !asked(&plain));
+        assert_eq!(registry.close_group(3), 1);
+    }
+
+    #[test]
+    fn what_ended_is_kept_for_a_host_that_looks_and_not_for_ever() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        drop(registry.register(None, None, target()));
+        assert_eq!(registry.snapshot().ended.len(), 0, "nobody looked");
+
+        for _ in 0..KEPT + 5 {
+            drop(registry.register(None, None, target()));
+        }
+        let ended = registry.snapshot().ended;
+        assert_eq!(ended.len(), KEPT);
+        assert!(ended.iter().all(|info| info.ended_unix_ms.is_some()));
+        assert!(ended.windows(2).all(|pair| pair[0].id < pair[1].id));
+
+        // The host closed its page half a minute ago.
+        registry.state.lock().unwrap().looked =
+            std::time::Instant::now().checked_sub(super::LOOKS_FOR);
+        drop(registry.register(None, None, target()));
+        assert!(registry.state.lock().unwrap().ended.is_empty());
     }
 }

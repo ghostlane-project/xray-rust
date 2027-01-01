@@ -13,11 +13,9 @@ use std::time::Duration;
 const MAX_GROUP_MEMBERS: usize = 16_384;
 /// How many groups may stand one in another.
 const MAX_GROUP_DEPTH: usize = 8;
+/// The most balancers beside groups: a flow notes each it went by in a byte.
+const MAX_GROUP_BALANCERS: usize = 255;
 const MAX_CHECK_STATUS_RANGES: usize = 28;
-
-const DEFAULT_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
-const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(300);
-const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether `kind` is a way to choose that only a balancer with `members` has.
 pub(super) fn is_strategy(kind: &str) -> bool {
@@ -175,9 +173,6 @@ impl Parser<'_> {
                 return None;
             }
         };
-        if kind == Kind::Select {
-            return Some((RoutingBalancerStrategy::Select, first));
-        }
         let check = self.parse_group_check(settings, &path)?;
         let strategy = match kind {
             Kind::Fastest => RoutingBalancerStrategy::Fastest {
@@ -191,19 +186,21 @@ impl Parser<'_> {
                     "must be at most 60s",
                 )?,
             },
+            Kind::Select => RoutingBalancerStrategy::Select { check },
+            Kind::FirstAlive => RoutingBalancerStrategy::FirstAlive { check },
             Kind::BySite => RoutingBalancerStrategy::BySite { check },
             Kind::InTurn => RoutingBalancerStrategy::InTurn { check },
-            Kind::Select | Kind::FirstAlive => RoutingBalancerStrategy::FirstAlive { check },
         };
         Some((strategy, first))
     }
 
     fn parse_group_check(&mut self, settings: &Value, path: &str) -> Option<RoutingGroupCheck> {
+        let usual = RoutingGroupCheck::default();
         let url = match self.nullable_string_at(settings, "url", format!("{path}.url"))? {
-            "" => DEFAULT_CHECK_URL,
-            url => url,
+            "" => usual.url,
+            url => url.to_owned(),
         };
-        if !is_check_url(url) {
+        if !is_check_url(&url) {
             self.error(
                 format!("{path}.url"),
                 "the address a group asks must be an http:// or https:// URL",
@@ -214,7 +211,7 @@ impl Parser<'_> {
             settings,
             path,
             "interval",
-            DEFAULT_CHECK_INTERVAL,
+            usual.interval,
             Duration::from_secs(10)..=Duration::from_secs(24 * 3600),
             "must be 0s, or between 10s and 24h",
         )?;
@@ -222,7 +219,7 @@ impl Parser<'_> {
             settings,
             path,
             "timeout",
-            DEFAULT_CHECK_TIMEOUT,
+            usual.timeout,
             Duration::from_millis(100)..=Duration::from_secs(60),
             "must be between 100ms and 60s",
         )?;
@@ -248,11 +245,11 @@ impl Parser<'_> {
         };
         let lazy_path = format!("{path}.lazy");
         let lazy = match settings.get("lazy") {
-            None | Some(Value::Null) => true,
+            None | Some(Value::Null) => usual.lazy,
             Some(_) => self.optional_bool_at(settings, "lazy", lazy_path)?,
         };
         Some(RoutingGroupCheck {
-            url: url.to_owned(),
+            url,
             interval,
             timeout,
             status,
@@ -293,6 +290,13 @@ impl Parser<'_> {
     /// itself. All balancers of the configuration, in its order.
     pub(super) fn check_groups(&mut self, balancers: &[RoutingBalancer]) {
         if balancers.iter().all(|balancer| balancer.members.is_empty()) {
+            return;
+        }
+        if balancers.len() > MAX_GROUP_BALANCERS {
+            self.error(
+                "$.routing.balancers",
+                format!("with `members` in one of them there may be {MAX_GROUP_BALANCERS} balancers at most"),
+            );
             return;
         }
         let root = self.root;

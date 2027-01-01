@@ -23,6 +23,8 @@ ghostlane-tunnel = { path = "../ghostlane-tunnel" }
 hkdf.workspace = true
 libc.workspace = true
 rand.workspace = true
+# What a host is told of the balancers and the connections (documents.rs).
+serde_json.workspace = true
 sha2.workspace = true
 # A TUN socket keeps this many out-of-order ranges of what arrives around
 # what was lost (smoltcp's default is 4).
@@ -51,6 +53,5 @@ http.workspace = true
 loom.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true

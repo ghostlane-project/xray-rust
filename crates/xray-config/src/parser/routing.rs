@@ -1,9 +1,7 @@
 //! Routing configuration, selectors, and their bounded parser budgets.
 
 use super::xray_lists::ListEntry;
-use super::{
-    groups, parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIMEOUT,
-};
+use super::{groups, parse_xray_duration, Parser, U16SelectorKind, OBSERVATORY_PROBE_TIMEOUT};
 use crate::surface;
 use crate::{
     DomainNameMode, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy, RoutingConfig,

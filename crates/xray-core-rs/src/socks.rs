@@ -39,7 +39,7 @@ use crate::outbound::{
     DomainStrategyResolver, FreedomOutbound, InboundSource, TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
-    connection::{wait_for_connection_close, CloseSignal, ConnectionLease},
+    connection::{wait_for_connection_close, CloseSignal, ConnectionLease, Origin},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
     open_vless_udp_stream_with_resolver_and_dialer,
@@ -946,10 +946,12 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             return None;
         }
     };
-    let connection = connection_registry.register(
+    let connection = connection_registry.register_from(
         inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target)
+            .by_program(program.as_deref().map(|program| program.path.as_str())),
     );
     let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
@@ -2065,10 +2067,12 @@ async fn bridge_socks_udp_flow(
         );
     }
 
-    let connection = context.connection_registry.register(
+    let connection = context.connection_registry.register_from(
         context.inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+        Origin::new(selected.path, &route_target, &dial_target)
+            .by_program(program.as_deref().map(|program| program.path.as_str())),
     );
     let connection_close = connection.close_signal().clone();
 
