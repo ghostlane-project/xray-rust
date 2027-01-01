@@ -36,7 +36,8 @@ use xray_transport::{protect_udp_socket, TransportDialer};
 use crate::outbound::{
     absorb_udp_datagrams, absorb_udp_datagrams_until, final_rules,
     open_tcp_stream_with_resolvers_and_dialer, proxy_protocol, BlackholeOutbound, DnsOutbound,
-    DomainStrategyResolver, FreedomOutbound, InboundSource, TcpSessionOutbound, UdpSessionOutbound,
+    DomainStrategyResolver, FreedomOutbound, InboundSource, SelectedUdpSessionOutbound,
+    TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
     connection::{wait_for_connection_close, CloseSignal, ConnectionLease, Origin},
@@ -2015,7 +2016,10 @@ async fn bridge_socks_udp_flow(
             .protocol
             .map(crate::sniffing::SniffedProtocol::name),
     };
-    let selected = match context
+    // Taken apart at once: what is used once is not kept for the flow's life.
+    let SelectedUdpSessionOutbound {
+        outbound, tag, path, ..
+    } = match context
         .outbound_router
         .select_udp_session_outbound_with_tag_and_resolver(
             &route,
@@ -2026,7 +2030,7 @@ async fn bridge_socks_udp_flow(
         )
         .await
     {
-        Ok(outbound) => outbound,
+        Ok(selected) => selected,
         Err(error) => {
             if context.runtime_logger.access_enabled() {
                 let source = context.client_label();
@@ -2042,17 +2046,13 @@ async fn bridge_socks_udp_flow(
     };
 
     if context.runtime_logger.debug_enabled() {
-        let selected_outbound =
-            selected
-                .tag
-                .as_deref()
-                .unwrap_or_else(|| match &selected.outbound {
-                    UdpSessionOutbound::Transport(outbound) => {
-                        crate::debug_log::udp_outbound_label(outbound)
-                    }
-                    UdpSessionOutbound::Dns(_) => "dns",
-                    UdpSessionOutbound::Blackhole(_) => "blackhole",
-                });
+        let selected_outbound = tag.as_deref().unwrap_or_else(|| match &outbound {
+            UdpSessionOutbound::Transport(outbound) => {
+                crate::debug_log::udp_outbound_label(outbound)
+            }
+            UdpSessionOutbound::Dns(_) => "dns",
+            UdpSessionOutbound::Blackhole(_) => "blackhole",
+        });
         crate::debug_log::log_route_decision(
             &context.runtime_logger,
             crate::debug_log::RouteDecisionLog {
@@ -2069,14 +2069,14 @@ async fn bridge_socks_udp_flow(
 
     let connection = context.connection_registry.register_from(
         context.inbound_tag.clone(),
-        selected.tag.clone(),
+        tag,
         dial_target.clone(),
-        Origin::new(selected.path, &route_target, &dial_target)
+        Origin::new(path, &route_target, &dial_target)
             .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
     );
     let connection_close = connection.close_signal().clone();
 
-    let outbound = match selected.outbound {
+    let outbound = match outbound {
         UdpSessionOutbound::Transport(outbound) => outbound,
         UdpSessionOutbound::Dns(outbound) => {
             if context.runtime_logger.access_enabled() {
