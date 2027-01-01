@@ -299,15 +299,19 @@ mod tests {
     #[tokio::test]
     async fn a_sign_in_keeps_its_connections() {
         let rtt = Duration::from_millis(50);
-        let (base, _head) = serve(200, REPLY).await;
-        let (upstream, path) = base.rsplit_once('/').unwrap();
-        let front = olc_net::testfront::Front::start(upstream, rtt).await;
-        let base = format!("{}/{path}", front.base);
-        let began = std::time::Instant::now();
-        issue(&base, "12 34", "A Name").await.unwrap();
-        let trips = began.elapsed().as_millis() / rtt.as_millis();
-        eprintln!("telemost sign-in: {trips} round trips");
-        assert_eq!((front.connections(), front.requests()), (1, 1));
+        let trips = olc_net::testfront::fewest_trips(3, || async {
+            let (base, _head) = serve(200, REPLY).await;
+            let (upstream, path) = base.rsplit_once('/').unwrap();
+            let front = olc_net::testfront::Front::start(upstream, rtt).await;
+            let base = format!("{}/{path}", front.base);
+            let began = std::time::Instant::now();
+            issue(&base, "12 34", "A Name").await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("telemost sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 1));
+            trips
+        })
+        .await;
         assert!((2..=3).contains(&trips), "{trips}");
     }
 

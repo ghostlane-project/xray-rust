@@ -1193,18 +1193,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_keeps_its_connections() {
         let rtt = std::time::Duration::from_millis(50);
-        let gw = Gateway::start().await;
-        let front = olc_net::testfront::Front::start(&gw.stub.base, rtt).await;
-        let req = Request {
-            room_url: LINK,
-            gateway: &front.base,
-            ..Request::default()
-        };
-        let began = std::time::Instant::now();
-        bounded(issue(&req)).await.unwrap();
-        let trips = began.elapsed().as_millis() / rtt.as_millis();
-        eprintln!("mtslink sign-in: {trips} round trips");
-        assert_eq!((front.connections(), front.requests()), (1, 5));
+        let trips = olc_net::testfront::fewest_trips(7, || async {
+            let gw = Gateway::start().await;
+            let front = olc_net::testfront::Front::start(&gw.stub.base, rtt).await;
+            let req = Request {
+                room_url: LINK,
+                gateway: &front.base,
+                ..Request::default()
+            };
+            let began = std::time::Instant::now();
+            bounded(issue(&req)).await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("mtslink sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 5));
+            trips
+        })
+        .await;
         assert!((6..=7).contains(&trips), "{trips}");
     }
 

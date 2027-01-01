@@ -653,21 +653,25 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_keeps_its_connections() {
         let rtt = std::time::Duration::from_millis(50);
-        let api = Api::start().await;
-        let front = olc_net::testfront::Front::start(&api.stub.base, rtt).await;
-        let began = std::time::Instant::now();
-        let guest = bounded(issue(SLUG, "n", Some(&front.base))).await.unwrap();
-        // The fake has no signalling: the call is made and refused.
-        let _ = bounded(crate::signal::connect_wss(
-            &guest.http,
-            &guest.api,
-            &guest.token,
-            "s-0001",
-        ))
+        let trips = olc_net::testfront::fewest_trips(5, || async {
+            let api = Api::start().await;
+            let front = olc_net::testfront::Front::start(&api.stub.base, rtt).await;
+            let began = std::time::Instant::now();
+            let guest = bounded(issue(SLUG, "n", Some(&front.base))).await.unwrap();
+            // The fake has no signalling: the call is made and refused.
+            let _ = bounded(crate::signal::connect_wss(
+                &guest.http,
+                &guest.api,
+                &guest.token,
+                "s-0001",
+            ))
+            .await;
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("dion sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 3));
+            trips
+        })
         .await;
-        let trips = began.elapsed().as_millis() / rtt.as_millis();
-        eprintln!("dion sign-in: {trips} round trips");
-        assert_eq!((front.connections(), front.requests()), (1, 3));
         assert!((4..=5).contains(&trips), "{trips}");
     }
 

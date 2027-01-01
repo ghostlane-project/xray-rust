@@ -678,13 +678,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_keeps_its_connections() {
         let rtt = std::time::Duration::from_millis(50);
-        let fake = Fake::start().await;
-        let front = olc_net::testfront::Front::start(&fake.base(), rtt).await;
-        let began = std::time::Instant::now();
-        bounded(issue(LINK, "n", Some(&front.base))).await.unwrap();
-        let trips = began.elapsed().as_millis() / rtt.as_millis();
-        eprintln!("ktalk sign-in: {trips} round trips");
-        assert_eq!((front.connections(), front.requests()), (1, 3));
+        let trips = olc_net::testfront::fewest_trips(5, || async {
+            let fake = Fake::start().await;
+            let front = olc_net::testfront::Front::start(&fake.base(), rtt).await;
+            let began = std::time::Instant::now();
+            bounded(issue(LINK, "n", Some(&front.base))).await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("ktalk sign-in: {trips} round trips");
+            assert_eq!((front.connections(), front.requests()), (1, 3));
+            trips
+        })
+        .await;
         assert!((4..=5).contains(&trips), "{trips}");
     }
 

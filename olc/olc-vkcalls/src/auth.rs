@@ -1999,20 +1999,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_keeps_its_connections() {
         let rtt = std::time::Duration::from_millis(50);
-        let vk = FakeVk::start().await;
-        let api = olc_net::testfront::Front::start(&vk.api.base, rtt).await;
-        let fb = olc_net::testfront::Front::start(&vk.fb.base, rtt).await;
-        let req = Request {
-            api_base: &api.base,
-            fb_base: &fb.base,
-            ..vk.request(TEST_ROOM, "Test")
-        };
-        let began = std::time::Instant::now();
-        bounded(issue(&req)).await.unwrap();
-        let trips = began.elapsed().as_millis() / rtt.as_millis();
-        eprintln!("vkcalls sign-in: {trips} round trips");
-        assert_eq!((api.connections(), api.requests()), (1, 3));
-        assert_eq!((fb.connections(), fb.requests()), (1, 2));
+        let trips = olc_net::testfront::fewest_trips(6, || async {
+            let vk = FakeVk::start().await;
+            let api = olc_net::testfront::Front::start(&vk.api.base, rtt).await;
+            let fb = olc_net::testfront::Front::start(&vk.fb.base, rtt).await;
+            let req = Request {
+                api_base: &api.base,
+                fb_base: &fb.base,
+                ..vk.request(TEST_ROOM, "Test")
+            };
+            let began = std::time::Instant::now();
+            bounded(issue(&req)).await.unwrap();
+            let trips = began.elapsed().as_millis() / rtt.as_millis();
+            eprintln!("vkcalls sign-in: {trips} round trips");
+            assert_eq!((api.connections(), api.requests()), (1, 3));
+            assert_eq!((fb.connections(), fb.requests()), (1, 2));
+            trips
+        })
+        .await;
         assert!((5..=6).contains(&trips), "{trips}");
     }
 
