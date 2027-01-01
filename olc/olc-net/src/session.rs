@@ -531,7 +531,10 @@ impl Session {
         share: bool,
     ) -> io::Result<Conn> {
         let key = Key::of(t);
-        while !fresh {
+        loop {
+            if fresh {
+                break;
+            }
             let mut conn = match self.take_idle(&key) {
                 Some(conn) => conn,
                 None => {

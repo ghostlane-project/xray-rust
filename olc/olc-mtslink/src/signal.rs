@@ -109,6 +109,7 @@ pub fn offer_url(join: &str, audio_player_mid: &str) -> Result<String, Error> {
 /// connection speaks: the sender's User-Agent for that protocol, then
 /// `rest`. The join is written at most once. The whole call, dials and
 /// waits included, ends within `limit`.
+#[allow(clippy::too_many_arguments)]
 async fn send(
     http: &Session,
     call: &'static str,
