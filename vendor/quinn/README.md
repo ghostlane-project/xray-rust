@@ -8,7 +8,7 @@ or endorsed by the Quinn project: please report its bugs
 The library is still named `quinn`:
 
 ```toml
-quinn = { package = "xray-quinn", version = "0.11.1200" }
+quinn = { package = "xray-quinn", version = "0.11.1201" }
 ```
 
 Its protocol state machine is `xray-quinn-proto` and its TLS is
@@ -16,7 +16,7 @@ Its protocol state machine is `xray-quinn-proto` and its TLS is
 where upstream uses quinn-proto and rustls.
 
 The patch number of a version is quinn's patch release times 100 plus the
-fork's release: `0.11.1200` is quinn 0.11.12, fork release 0.
+fork's release: `0.11.1201` is quinn 0.11.12, fork release 1.
 `XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 is the whole difference from the crates.io archive of quinn 0.11.12.
 

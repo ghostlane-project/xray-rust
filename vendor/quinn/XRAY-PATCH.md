@@ -6,7 +6,7 @@ SHA256: `4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11`. Upst
 
 ## Package
 
-The copy is the package `xray-quinn` 0.11.1200: quinn 0.11.12, fork release 0
+The copy is the package `xray-quinn` 0.11.1201: quinn 0.11.12, fork release 1
 (`docs/vendored-forks.md`). The library is still named `quinn`.
 `XRAY-PATCH.diff` carries that in the manifest, the lockfile and a notice
 above upstream's README. The manifest changes the name, version, description
