@@ -159,7 +159,7 @@ async fn serve_tcp(
         Some(context.reverse.tag.clone()),
         selected.tag.clone(),
         dial_target.clone(),
-        Origin::new(selected.path, &route_target, &dial_target),
+        Origin::new(selected.path, &route_target, &dial_target).of_client(context.user(), None),
     );
     let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();

@@ -242,7 +242,7 @@ impl Up {
                 None => std::future::pending().await,
             }
         };
-        let answers = commands.answer(core.as_ref().map(CoreLine::core), events);
+        let answers = commands.answer(core.as_ref(), events);
         tokio::select! {
             failure = half => failure,
             never = tunnel => match never {},

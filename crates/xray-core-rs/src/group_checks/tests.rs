@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::health::tests::{parse, socks, socks_connect, socks_server};
 use crate::outbound::groups::{FlowSite, GroupPath};
-use crate::{Core, OutboundGroupAnswer, OutboundProbeError};
+use crate::{Core, OutboundGroupAnswer, OutboundGroupMember, OutboundProbeError};
 
 /// A network of five servers, `direct` and `block` in which time is told,
 /// not waited for.
@@ -88,6 +88,8 @@ impl Lab {
             self.now = self.now.max(next);
             if let Some(at) = self.asked.iter().position(|(at, _, _)| *at <= self.now) {
                 let (_, ask, answer) = self.asked.remove(at);
+                let round_trip = Duration::ZERO;
+                let answer = answer.map(|delay| ProbeTimes { delay, round_trip });
                 self.schedule.hear(ask, answer, self.now);
             }
         }
@@ -647,11 +649,16 @@ async fn a_question_under_way_does_not_keep_a_core_from_stopping() {
         .expect("stop core");
 }
 
-/// What the members of `auto` said, in their order.
-fn said(core: &Core) -> Vec<OutboundGroupAnswer> {
+/// The members of `auto`, in their order.
+fn members(core: &Core) -> Vec<OutboundGroupMember> {
     let snapshot = core.outbound_selection_snapshot();
-    let group = snapshot.groups[0].group.as_ref().expect("it has members");
-    group.members.iter().map(|member| member.answer).collect()
+    let group = snapshot.groups.into_iter().next().unwrap().group;
+    group.expect("it has members").members
+}
+
+/// What they said.
+fn said(core: &Core) -> Vec<OutboundGroupAnswer> {
+    members(core).iter().map(|member| member.answer).collect()
 }
 
 /// A person opens the group and has it asked: everybody is, whatever the
@@ -697,6 +704,55 @@ async fn a_host_has_every_member_asked_when_it_wants() {
     assert!(matches!(said(&core)[1], OutboundGroupAnswer::In(_)));
     assert_eq!(quick_hits.load(Ordering::Acquire), before + 1);
     goes_by(&core, "slow").await;
+    core.stop().await.expect("stop core");
+}
+
+/// What is at `port`, `opening` later than a connection to it is made.
+async fn late(port: u16, opening: Duration) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(opening).await;
+                let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+                tokio::io::copy_bidirectional(&mut near, &mut far).await
+            });
+        }
+    });
+    front
+}
+
+/// Both take as long all in all: one to open, the other to answer.
+#[tokio::test]
+async fn the_round_trip_of_an_answer_is_told_apart_from_the_opening() {
+    let (quick, _, _quick) = socks_server(Duration::ZERO).await;
+    let (slow, _, server) = socks_server(ms(300)).await;
+    let servers = [("opens", late(quick, ms(300)).await), ("answers", slow)];
+    let mut core = core_with_group("select", &servers).await;
+    let round_trips = |core: &Core| members(core).iter().map(|one| one.round_trip).collect();
+    let nobody: Vec<_> = round_trips(&core);
+    assert_eq!(nobody, [None; 2]);
+
+    core.check_outbound_group("auto").await.expect("asked");
+    let asked = members(&core);
+    let times = |at: usize| match (asked[at].answer, asked[at].round_trip) {
+        (OutboundGroupAnswer::In(delay), Some(round_trip)) => (delay, round_trip),
+        other => panic!("{other:?}"),
+    };
+    let ((opens, quick), (answers, slow)) = (times(0), times(1));
+    assert!(opens >= quick + ms(300), "{quick:?} of {opens:?}");
+    assert!(
+        answers >= slow && slow >= ms(300),
+        "{slow:?} of {answers:?}"
+    );
+
+    server.abort();
+    let _ = server.await;
+    core.check_outbound_group("auto").await.expect("asked");
+    assert_eq!(said(&core)[1], OutboundGroupAnswer::Silent);
+    let after: Vec<_> = round_trips(&core);
+    assert!(after[0].is_some() && after[1].is_none(), "{after:?}");
     core.stop().await.expect("stop core");
 }
 

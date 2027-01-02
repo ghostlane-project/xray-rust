@@ -111,7 +111,8 @@ pub(crate) async fn forward_plain_request(
         context.inbound_tag.map(ToOwned::to_owned),
         selected.tag.clone(),
         dial_target.clone(),
-        Origin::new(selected.path, &route_target, &dial_target),
+        Origin::new(selected.path, &route_target, &dial_target)
+            .of_client(user.map(InboundUser::as_str), None),
     );
     let connection_close = connection.close_signal().clone();
     let traffic = connection.traffic();

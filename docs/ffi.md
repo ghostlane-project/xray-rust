@@ -8,7 +8,7 @@ source of truth for declarations and enum values.
 ## ABI version
 
 Call `xray_ffi_version_major()` and `xray_ffi_version_minor()` before creating a
-handle. The current ABI version is `1.22`. The checked-in Swift and JNI adapters
+handle. The current ABI version is `1.24`. The checked-in Swift and JNI adapters
 reject any major other than `1` and require minor `1` or newer. Their selector
 and health methods require the corresponding ABI 1.2 capability bits; their
 connection-management methods require the ABI 1.3 capability bit, and routing
@@ -41,6 +41,9 @@ new bit marks it. The [log callback](#runtime-log-abi-121) requires minor >=21;
 it has no capability bit.
 Serving the system's tunnel with one call requires minor >=22 and `TUNNEL`
 (bit 33); see [the system's tunnel](#the-systems-tunnel).
+Asking the members of a balancer, closing its connections and naming the program
+of a flow require minor >=23, and closing the connections that new rules lead
+another way minor >=24; no new bit marks them.
 
 An incompatible function signature, enum representation, ownership rule, or
 required struct layout requires a major version change. Consumers should
@@ -397,8 +400,8 @@ from the C ABI so fields can be evolved deliberately. Schema version 1 is:
       "current": "proxy-b",
       "outbound": "proxy-b",
       "members": [
-        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "silent": true},
-        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 84, "silent": false}
+        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "roundTripMs": null, "silent": true},
+        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 184, "roundTripMs": 41, "silent": false}
       ]
     }
   ]
@@ -412,6 +415,12 @@ each member has what it said the last time it was asked: `delayMs`, or `silent`
 when it gave no answer, or neither when nobody has asked it. Both are `null`
 for `bySite` and `inTurn` while no member was chosen: their flows are spread
 over those that answer. A balancer in Xray's form has `null` in all three.
+
+`delayMs` is all that the answer took, the opening of a connection through the
+member included, and what the balancers choose by. `roundTripMs` (ABI 1.24) is
+the part of it from the request written to the first bytes of the answer, over
+what was open by then: what a person sees as the member's delay. It is `null`
+whenever `delayMs` is.
 
 `xray_core_check_balancer` (ABI 1.23) has every member of a balancer with
 `members` asked now, as the settings of its strategy say, and returns when all
@@ -612,6 +621,11 @@ topology. Unknown outbound/balancer tags, changed topology, malformed geodata,
 or an out-of-scope top-level member return `XRAY_STATUS_CONFIG_ERROR` without
 advancing the active revision.
 
+`xray_core_close_rerouted_connections` (ABI 1.24) makes the new rules hold for
+the connections there are: it asks those to close that the rules of now lead
+another way than they went, and says how many there were. See
+[connection management](#connection-management).
+
 `xray_core_routing_policy_snapshot_json` uses the standard two-pass UTF-8
 contract. Schema version 1 is redacted and exposes no matcher contents:
 
@@ -745,6 +759,31 @@ went by a balancer to close, whatever its place among the balancers of the
 connection, and says how many there were. A choice in a balancer holds for new
 connections; this has the programs dial again by the new one.
 
+`xray_core_close_rerouted_connections` (ABI 1.24) does the same after new
+routing rules, for the connections that these would send by another first
+balancer, or to another outbound where no balancer leads them. Every TCP and
+UDP connection that older rules led is asked about by what is kept of it:
+inbound, login, network, target, the name it was routed by, an address of that
+name if the rules had it looked up, and the program where the rules of then
+asked for it. Of several addresses that is the one by which a rule took the
+name, or else the first. A rule by program takes no connection whose program is
+not known. No name is looked up for the call, and that a rule may take a
+connection does not leave it on a way that was taken back: where the way goes
+by the address of a name that was never looked up, the connection stays only if
+every address leads the way it went. The client's address and port, those the
+connection arrived on and what sniffing found are not kept. A rule by one of
+them may still hold what a rule by the same thing led before, and takes nothing
+else. A connection whose name was still being looked up during the call is
+asked about when it opens. Queries of the core to its own DNS servers stay. The
+`rule` of those that stay is the place in the new rules. Call it after
+`xray_core_replace_routing_policy_json`; a second call finds nothing.
+
+None of these calls tells the client of a UDP flow that it was closed. It sends
+on, which opens another flow, and only the first datagrams of a QUIC connection
+say the name of a site. So what they said is kept for a minute, of the last 256
+flows that were closed so: the next flow from the same client to the same
+address goes by it, unless its own first datagrams say something.
+
 ## Threading
 
 Serialize all configuration and lifecycle calls for a handle:
@@ -754,9 +793,10 @@ Serialize all configuration and lifecycle calls for a handle:
 - every pre-load `xray_core_set_*` call;
 - `xray_core_free`.
 
-Routing-policy replacement, selector override/clear, connection and balancer
-close, the carrier rebinds, the network reset, the on-demand outbound probe and
-the question of a balancer are the exceptions: they use the shared runtime gate and may overlap packet/statistics
+Routing-policy replacement, selector override/clear, the three calls that close
+connections, the carrier rebinds, the network reset, the on-demand outbound
+probe and the question of a balancer are the exceptions: they use the shared
+runtime gate and may overlap packet/statistics
 calls, snapshot reads, and each other. All five snapshot calls have the same
 shared-call behavior. None of these shared calls may overlap
 load/start/stop/free.

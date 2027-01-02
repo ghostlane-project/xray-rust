@@ -162,6 +162,174 @@ async fn one_port() -> (TcpListener, UdpSocket) {
     }
 }
 
+/// A port that says `name` to whoever connects or sends to it, and again
+/// whenever more comes.
+async fn says(name: &'static [u8; 3]) -> u16 {
+    let (tcp, udp) = one_port().await;
+    let port = tcp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                let mut more = [0; 64];
+                while stream.write_all(name).await.is_ok() {
+                    if !matches!(stream.read(&mut more).await, Ok(1..)) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((_, peer)) = udp.recv_from(&mut [0; 64]).await {
+            let _ = udp.send_to(name, peer).await;
+        }
+    });
+    port
+}
+
+/// What is open goes on by the old rules until it is held to the new ones.
+/// Then a connection of another way ends, and a socket's next datagram takes
+/// its new way.
+#[tokio::test]
+async fn open_connections_are_held_to_new_rules() {
+    let (one, two) = (says(b"one").await, says(b"two").await);
+    let by = |way: &str| {
+        let to = |tag: &str, port: u16| {
+            format!(
+                r#"{{"tag":"{tag}","protocol":"freedom","settings":{{"redirect":"127.0.0.1:{port}"}}}}"#
+            )
+        };
+        let (one, two) = (to("one", one), to("two", two));
+        format!(
+            r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":[{two},{one}],
+                "routing":{{"rules":[{{"port":443,"outboundTag":"{way}"}}]}}}}"#
+        )
+    };
+    let mut system = system_of(true, &by("one")).await;
+    let to = |port| SocketAddr::from(([203, 0, 113, 7], port));
+    async fn heard(stream: &mut ghostlane_tunnel::Stream) -> std::io::Result<[u8; 3]> {
+        let mut said = [0; 3];
+        let read = stream.read_exact(&mut said);
+        timeout(LIMIT, read).await.expect("in time").map(|_| said)
+    }
+    let mut moves = system.tunnel.connect(PROGRAM, to(443)).await.unwrap();
+    let mut stays = system.tunnel.connect(PROGRAM, to(80)).await.unwrap();
+    assert_eq!(heard(&mut moves).await.unwrap(), *b"one");
+    assert_eq!(heard(&mut stays).await.unwrap(), *b"two");
+    async fn ask(system: &mut System, to: SocketAddr) -> Option<Vec<u8>> {
+        let socket = SocketAddr::new(PROGRAM, 5000);
+        system.tunnel.send_datagram(socket, to, b"?").unwrap();
+        let answer = timeout(Duration::from_millis(500), system.answers.datagrams.recv());
+        Some(answer.await.ok()??.payload.to_vec())
+    }
+    assert_eq!(ask(&mut system, to(443)).await.unwrap(), b"one");
+
+    let routing = parse_xray_json(&by("two")).unwrap().config.routing;
+    system.core.replace_routing_policy(routing).unwrap();
+    moves.write_all(b"?").await.unwrap();
+    assert_eq!(heard(&mut moves).await.unwrap(), *b"one");
+    assert_eq!(ask(&mut system, to(443)).await.unwrap(), b"one");
+
+    assert_eq!(system.core.close_rerouted_connections(), 2);
+    assert!(heard(&mut moves).await.is_err());
+    stays.write_all(b"?").await.unwrap();
+    assert_eq!(heard(&mut stays).await.unwrap(), *b"two");
+    // As programs do, again: the first may meet the end of the old flow.
+    let mut answers = Vec::new();
+    while answers
+        .last()
+        .is_none_or(|answer: &Vec<u8>| answer != b"two")
+    {
+        assert!(answers.len() < 20, "{answers:?}");
+        answers.extend(ask(&mut system, to(443)).await);
+    }
+    assert_eq!(system.core.close_rerouted_connections(), 0);
+    system.core.stop().await.unwrap();
+}
+
+/// A port that answers every datagram with `name` and what came.
+async fn answers(name: &'static str) -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut came = [0; 2048];
+        while let Ok((size, peer)) = socket.recv_from(&mut came).await {
+            let answer = [name.as_bytes(), &came[..size]].concat();
+            let _ = socket.send_to(&answer, peer).await;
+        }
+    });
+    port
+}
+
+/// The way that `datagrams` of one socket go to one site. They are sent again
+/// until the last is answered, as one that comes while a flow ends is lost.
+async fn way_of(system: &mut System, datagrams: &[Vec<u8>]) -> String {
+    let site = "203.0.113.7:443".parse().unwrap();
+    let socket = SocketAddr::new(PROGRAM, 5000);
+    loop {
+        for datagram in datagrams {
+            system.tunnel.send_datagram(socket, site, datagram).unwrap();
+        }
+        let wait = Duration::from_millis(200);
+        while let Ok(answer) = timeout(wait, system.answers.datagrams.recv()).await {
+            let answer = answer.unwrap().payload;
+            if let Some(way) = answer.strip_suffix(&datagrams.last().unwrap()[..]) {
+                return String::from_utf8(way.to_vec()).unwrap();
+            }
+        }
+    }
+}
+
+/// A socket that began a QUIC connection with the name of a site sends on when
+/// the host has closed it, and what it sends then does not say the name.
+#[tokio::test]
+async fn what_is_left_of_a_closed_flow_goes_by_the_name_it_began_with() {
+    let ways = [
+        ("one", answers("one").await),
+        ("two", answers("two").await),
+        ("out", answers("out").await),
+    ];
+    let by = |way: &str| {
+        let to = |(tag, port): (&str, u16)| {
+            format!(
+                r#"{{"tag":"{tag}","protocol":"freedom","settings":{{"redirect":"127.0.0.1:{port}"}}}}"#
+            )
+        };
+        format!(
+            r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun","sniffing":{{
+                    "enabled":true,"destOverride":["quic"],"routeOnly":true}}}}],
+                "outbounds":[{}],
+                "routing":{{"rules":[
+                    {{"domain":["full:chrome-parrot.example"],"outboundTag":"{way}"}},
+                    {{"network":"udp","outboundTag":"out"}}]}}}}"#,
+            ways.map(to).join(",")
+        )
+    };
+    // The name is in two datagrams.
+    let begins =
+        include_str!("../../../tests/fixtures/quic/xray-chrome-parrot-client-initials.hex");
+    let begins = begins.lines().map(|line| {
+        let bytes = (0..line.len()).step_by(2);
+        let bytes = bytes.map(|at| u8::from_str_radix(&line[at..at + 2], 16).unwrap());
+        bytes.collect::<Vec<_>>()
+    });
+    let begins: Vec<_> = begins.collect();
+    // A short header: whose the packet is, its two ends know.
+    let goes_on = |number: u8| [vec![0x40, number, 3, 4, 5, 6, 7, 8]];
+    let scenario = async {
+        let mut system = system_of(true, &by("one")).await;
+        assert_eq!(way_of(&mut system, &begins).await, "one");
+        assert_eq!(way_of(&mut system, &goes_on(0)).await, "one");
+        for (number, way) in [(1, "two"), (2, "one")] {
+            let routing = parse_xray_json(&by(way)).unwrap().config.routing;
+            system.core.replace_routing_policy(routing).unwrap();
+            assert_eq!(system.core.close_rerouted_connections(), 1);
+            assert_eq!(way_of(&mut system, &goes_on(number)).await, way);
+        }
+    };
+    timeout(LIMIT, scenario).await.expect("in time");
+}
+
 /// The host is asked about each flow once, before anything of it leaves.
 #[tokio::test]
 async fn a_flow_that_the_host_refuses_goes_nowhere() {

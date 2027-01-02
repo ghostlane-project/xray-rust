@@ -713,6 +713,7 @@ async fn burst_request(
         ProbeStatusPolicy::AnyResponse,
     )
     .await
+    .map(|times| times.delay)
 }
 
 pub(crate) async fn sleep_until_due(due: Option<tokio::time::Instant>) {

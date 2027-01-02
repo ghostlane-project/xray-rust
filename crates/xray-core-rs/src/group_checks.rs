@@ -24,7 +24,7 @@ use crate::health::{network_changed, sleep_until_due, wait_for_shutdown};
 use crate::outbound::groups::Answer;
 use crate::outbound::{OutboundRouter, OutboundSelectionOverlay};
 use crate::startup_probe::{
-    run_health_probe, ProbePath, ProbeRequest, ProbeStatusPolicy, StartupProbeOptions,
+    run_health_probe, ProbePath, ProbeRequest, ProbeStatusPolicy, ProbeTimes, StartupProbeOptions,
 };
 
 /// How long a member that flows are waiting for may keep silent before they
@@ -304,7 +304,7 @@ impl Schedule {
     }
 
     /// Takes the answer to `ask`, or `None` for none.
-    fn hear(&mut self, ask: Ask, delay: Option<Duration>, now: Instant) {
+    fn hear(&mut self, ask: Ask, answer: Option<ProbeTimes>, now: Instant) {
         let Ask { check, leaf, .. } = ask;
         let carries = self.carries(check, leaf);
         let Some(round) = self.checks[check]
@@ -315,11 +315,8 @@ impl Schedule {
             return;
         };
         round.asked.retain(|(asked, _)| *asked != leaf);
-        let answer = match delay {
-            Some(delay) => {
-                round.somebody_answered = true;
-                Answer::In(delay)
-            }
+        match answer {
+            Some(_) => round.somebody_answered = true,
             None => {
                 // No flow complained of it, and a phone that wakes up may not
                 // have its network yet.
@@ -329,12 +326,11 @@ impl Schedule {
                     round.waiting.push_back(leaf);
                     return;
                 }
-                Answer::Nothing
             }
-        };
+        }
         round.heard.insert(leaf);
         self.checks[check].failed.remove(&leaf);
-        self.selection.record_answer(check, leaf, answer);
+        self.selection.record_heard(check, leaf, answer);
         self.go_on(check, now);
     }
 
@@ -537,12 +533,12 @@ pub(crate) async fn run_group_checks(
                 schedule.change_network(Instant::now());
             }
             Some(joined) = asks.join_next_with_id(), if !asks.is_empty() => {
-                let (id, delay) = match joined {
+                let (id, answer) = match joined {
                     Ok(answered) => answered,
                     Err(error) => (error.id(), None),
                 };
                 if let Some(ask) = questions.remove(&id) {
-                    schedule.hear(ask, delay, Instant::now());
+                    schedule.hear(ask, answer, Instant::now());
                 }
             }
             () = selection.group_failures().notified() => {}
@@ -583,9 +579,8 @@ pub(crate) async fn ask_group(runtime: Arc<GroupChecksRuntime>, index: usize, ch
         let Some(joined) = asks.join_next().await else {
             break;
         };
-        if let Ok((leaf, delay)) = joined {
-            let answer = delay.map_or(Answer::Nothing, Answer::In);
-            selection.record_answer(check, leaf, answer);
+        if let Ok((leaf, answer)) = joined {
+            selection.record_heard(check, leaf, answer);
             selection.decide_groups(false);
         }
     }
@@ -598,7 +593,7 @@ pub(crate) async fn ask_leaf(
     runtime: &GroupChecksRuntime,
     spec: &RoutingGroupCheck,
     leaf: usize,
-) -> Option<Duration> {
+) -> Option<ProbeTimes> {
     let tag = runtime.outbound_router.selection().leaf_tag(leaf)?;
     run_health_probe(
         &runtime.outbound_router,

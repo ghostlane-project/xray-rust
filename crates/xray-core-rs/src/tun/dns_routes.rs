@@ -221,7 +221,14 @@ pub(super) async fn process(
             budget.record_udp_channel_drop();
         }
         return done();
-    } else if let Some(choice) = budget.dns_routes.choices.take(key, TokioInstant::now()) {
+    } else if let Some(choice) = budget
+        .dns_routes
+        .choices
+        .take(key, TokioInstant::now())
+        // One made by the rules from before the connections were held to
+        // newer ones is made again.
+        .filter(|choice| !context.connection_registry.is_outdated(choice.routed.path))
+    {
         Route::Selected(choice)
     } else {
         let router = &context.outbound_router;
@@ -231,16 +238,19 @@ pub(super) async fn process(
             Route::Ordinary(policy)
         } else {
             let restored = context.dns_outbound_runtime.restore_client_target(&raw);
+            let client = key.client.socket_addr();
             let sniff = crate::sniffing::should_sniff_udp(
                 context.sniffing.as_ref(),
                 policy.sniffed_routing.protocol,
-            ) && crate::sniffing::may_sniff_udp_payload(&packet.payload);
+            ) && (crate::sniffing::may_sniff_udp_payload(&packet.payload)
+                // It may be the rest of a flow that said its name.
+                || context
+                    .connection_registry
+                    .said(Some(client), &raw, None)
+                    .is_some());
             if matches!(restored.target.addr, RoutingTargetAddr::Ip(_)) && !sniff {
-                match router.select_ip_session_node(
-                    &policy,
-                    &context.app_route(Some(key.client.socket_addr())),
-                    &raw,
-                ) {
+                match router.select_ip_session_node(&policy, &context.app_route(Some(client)), &raw)
+                {
                     Ok(routed) => Route::Selected(Choice::ip(routed)),
                     Err(_) => Route::Failed,
                 }
@@ -266,8 +276,8 @@ pub(super) async fn process(
                     let mut shutdown = shutdown;
                     let (sniffed, rest) = sniff_tun_udp_target(
                         &context,
-                        &restored.target,
-                        restored.provenance,
+                        client,
+                        &restored,
                         &first,
                         rx.into(),
                         &mut shutdown,

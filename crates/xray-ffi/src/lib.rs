@@ -45,8 +45,10 @@ pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
 /// `xray_core_serve_tunnel` and `xray_core_tunnel_traffic`. 1.23 adds
 /// `xray_core_check_balancer` and `xray_core_close_balancer_connections`, and
 /// to the snapshots what a balancer with `members` goes by and how each
-/// connection was routed, and `xray_core_set_program_callback`.
-pub const XRAY_FFI_ABI_MINOR: u32 = 23;
+/// connection was routed, and `xray_core_set_program_callback`. 1.24 adds
+/// `xray_core_close_rerouted_connections`, and to what the members answered
+/// the time of the round trip.
+pub const XRAY_FFI_ABI_MINOR: u32 = 24;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -1768,6 +1770,40 @@ pub unsafe extern "C" fn xray_core_close_balancer_connections(
                     Err(XrayStatus::InvalidArgument)
                 }
             }
+        })
+    }
+}
+
+/// Requests cancellation of every connection that the routing rules of now
+/// lead another way than it went (ABI 1.24, no capability bit: check the
+/// minor). `xray_core_replace_routing_policy_json` is for new flows; this is
+/// what makes the new rules hold for those there are. Another way is another
+/// first balancer, or another outbound where there is none.
+///
+/// Connections are asked about by what is known of them, and no name is looked
+/// up. One whose way goes by the address of a name that was never looked up
+/// stays only if every address leads the way it went. `closed` receives how
+/// many were asked to close.
+///
+/// # Safety
+///
+/// `handle` must either be null or a live core handle, and `closed` must be
+/// null or writable. This function may run concurrently with data-path and
+/// snapshot calls, but not lifecycle calls or `xray_core_free`.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_close_rerouted_connections(
+    handle: *mut XrayCoreHandle,
+    closed: *mut u64,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_result_status(error, || {
+            clear_error(error);
+            ensure_non_null(closed, error, "closed connections output is null")?;
+            *closed = 0;
+            let handle = shared_handle(handle, error)?;
+            *closed = loaded_core(handle, error)?.close_rerouted_connections();
+            Ok(XrayStatus::Ok)
         })
     }
 }

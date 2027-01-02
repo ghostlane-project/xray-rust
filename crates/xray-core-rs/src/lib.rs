@@ -1236,6 +1236,28 @@ impl Core {
         self.outbound_router.replace_routing_policy(routing)
     }
 
+    /// Closes the connections that the rules of now would lead another way
+    /// than they went, and returns how many there were: what has to follow
+    /// [`Self::replace_routing_policy`] for the new rules to hold for the
+    /// connections there are, too.
+    ///
+    /// Every TCP and UDP connection that older rules led is asked about once
+    /// more, by what is known of it: its inbound, the user it logged in as,
+    /// its network and target, the name it was routed by, the address by
+    /// which rules took that name and its program. Nothing is looked up.
+    /// Another way is another first balancer, or another outbound where there
+    /// is none. Where that goes by the address of a name that was never looked
+    /// up, the connection stays only if every address leads the way it went.
+    /// Its program is known if there was a rule by program when it opened; a
+    /// rule by program takes no other connection. The client's address and
+    /// what sniffing found are not known, and a rule by one of them holds only
+    /// what such a rule led before. The core's own questions for names stay,
+    /// whatever the rules say.
+    pub fn close_rerouted_connections(&self) -> u64 {
+        self.connection_registry
+            .close_rerouted(&self.outbound_router)
+    }
+
     pub fn routing_policy_snapshot(&self) -> RoutingPolicySnapshot {
         self.outbound_router.routing_policy_snapshot()
     }
