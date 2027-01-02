@@ -57,6 +57,7 @@ pub(crate) use freedom_udp::FreedomUdpSocket;
 
 use xhttp::*;
 
+use reroute::Unkept;
 use routing::{select_routed_target, select_routed_target_with_resolver};
 
 use ghostlane_atomic64::AtomicU64;
@@ -4682,6 +4683,7 @@ impl OutboundRouter {
         target_port: Option<u16>,
     ) -> Result<RoutedNode, CoreError> {
         for _ in 0..MAX_LOOPBACK_HOPS {
+            let before = routed.path;
             let Some(inbound_tag) = self.graph().loopback_inbound_tag(routed.node) else {
                 return Ok(routed);
             };
@@ -4700,6 +4702,7 @@ impl OutboundRouter {
                 target_network,
                 target_port,
             )?;
+            routed.path = routed.path.behind(&before);
         }
         match self.graph().loopback_inbound_tag(routed.node) {
             Some(_) => Err(CoreError::LoopbackChainTooLong(MAX_LOOPBACK_HOPS)),
@@ -4791,18 +4794,19 @@ impl OutboundRouter {
         // A `routeOnly` sniffed domain routes with the IP still dialed, as
         // Xray-core keeps `ob.Target` beside `ob.RouteTarget`. A fake IP has
         // already given way to its domain in `dial_target`, as there.
-        let routed = match select_routed_target_with_resolver(
+        let (taken, address) = select_routed_target_with_resolver(
             &policy.routing,
             route,
             target,
             target_ip(dial_target),
             dns_resolver,
         )
-        .await?
-        {
+        .await?;
+        let mut routed = match taken {
             Some(rule) => self.node_for_rule(rule, flow_site(target, dial_target))?,
             None => self.default_route()?,
         };
+        routed.path.learned.address = address;
         // A loopback's connection is the same Xray-core outbound session, so
         // the `routeOnly` domain in `ob.RouteTarget` routes it again too.
         self.follow_loopbacks(
@@ -4844,18 +4848,17 @@ impl OutboundRouter {
         self.select_default_configured_node().map(RoutedNode::from)
     }
 
-    /// The way of a flow to `site` by the rule at place `rule`.
+    /// The way of a flow to `site` by `rule`, which is at `place`.
     fn node_for_rule(
         &self,
-        (rule, target): (usize, &RoutingRuleTarget),
+        (place, rule): (usize, &RoutingRule),
         site: FlowSite<'_>,
     ) -> Result<RoutedNode, CoreError> {
         let mut groups = GroupPath::default();
-        let node = self.node_by(target, site, &mut groups)?;
-        Ok(RoutedNode {
-            node,
-            path: RoutePath::new(rule, groups),
-        })
+        let node = self.node_by(&rule.target, site, &mut groups)?;
+        let mut path = RoutePath::new(place, groups);
+        path.learned.unkept = Unkept::of(rule);
+        Ok(RoutedNode { node, path })
     }
 
     /// The outbound `target` leads a flow to `site` to. The balancers on the

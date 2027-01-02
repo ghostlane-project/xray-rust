@@ -103,6 +103,8 @@ mod loopback_outbound;
 mod masque_tun;
 #[path = "runtime_data_path_tests/network_change.rs"]
 mod network_change;
+#[path = "runtime_data_path_tests/new_rules.rs"]
+mod new_rules;
 #[path = "runtime_data_path_tests/proxy_protocol.rs"]
 mod proxy_protocol;
 #[path = "runtime_data_path_tests/routing_attributes.rs"]

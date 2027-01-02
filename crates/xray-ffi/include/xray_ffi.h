@@ -488,9 +488,9 @@ XrayStatus xray_core_close_balancer_connections(
  * the routing rules of now lead another way than it went, by another first
  * balancer or, where there is none, to another outbound: what makes
  * xray_core_replace_routing_policy_json hold for the connections there are. No
- * name is looked up; a connection whose way depends on something that is not
- * known stays if it may still go the way it went. closed is required and
- * receives how many were asked. A shared call like
+ * name is looked up; a connection whose way goes by the address of a name that
+ * was never looked up stays only if every address leads the way it went.
+ * closed is required and receives how many were asked. A shared call like
  * xray_core_close_connection. */
 XrayStatus xray_core_close_rerouted_connections(
     XrayCoreHandle *handle,

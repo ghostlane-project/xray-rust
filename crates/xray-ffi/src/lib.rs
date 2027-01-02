@@ -1781,8 +1781,8 @@ pub unsafe extern "C" fn xray_core_close_balancer_connections(
 /// first balancer, or another outbound where there is none.
 ///
 /// Connections are asked about by what is known of them, and no name is looked
-/// up. One whose way depends on something unknown, such as the address behind
-/// a name, stays if it may still go the way it went. `closed` receives how
+/// up. One whose way goes by the address of a name that was never looked up
+/// stays only if every address leads the way it went. `closed` receives how
 /// many were asked to close.
 ///
 /// # Safety

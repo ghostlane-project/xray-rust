@@ -355,6 +355,135 @@ async fn a_rule_without_lookup_asks_for_no_address_and_takes_a_known_one() {
     );
 }
 
+/// What new rules are held against, for a connection that is open then: of a
+/// name that was looked up, the address by which a rule took it, or else the
+/// first. Whether there was none is another thing than whether nobody asked.
+#[tokio::test]
+async fn the_address_by_which_rules_took_a_name_is_told() {
+    let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+    let inside = json!({"ip": ["203.0.113.0/24"], "outboundTag": "ip"});
+    let unasked = json!({"ip": ["203.0.113.0/24"], "resolve": false, "outboundTag": "ip"});
+    let elsewhere = json!({"ip": ["192.0.2.0/24"], "outboundTag": "second"});
+    let named = json!({"domain": ["full:example.test"], "outboundTag": "domain"});
+    let two = Some(vec![ip("198.51.100.1"), ip("203.0.113.7")]);
+    let none = Some(vec![]);
+    let own = Some("203.0.113.9");
+    let (first, second) = (
+        Some(two.as_ref().unwrap()[0]),
+        Some(two.as_ref().unwrap()[1]),
+    );
+    for (strategy, rules, own, answer, taken) in [
+        (
+            "IPOnDemand",
+            json!([elsewhere, inside]),
+            None,
+            &two,
+            (Some(1), Some(second)),
+        ),
+        (
+            "IPOnDemand",
+            json!([elsewhere, named]),
+            None,
+            &two,
+            (Some(1), Some(first)),
+        ),
+        (
+            "IPOnDemand",
+            json!([elsewhere]),
+            None,
+            &two,
+            (None, Some(first)),
+        ),
+        (
+            "IPOnDemand",
+            json!([named, inside]),
+            None,
+            &two,
+            (Some(0), None),
+        ),
+        (
+            "IPOnDemand",
+            json!([unasked, named]),
+            own,
+            &two,
+            (Some(0), None),
+        ),
+        (
+            "IPOnDemand",
+            json!([elsewhere, unasked]),
+            None,
+            &two,
+            (Some(1), Some(second)),
+        ),
+        (
+            "IPOnDemand",
+            json!([inside]),
+            own,
+            &None,
+            (Some(0), Some(own.map(ip))),
+        ),
+        (
+            "IPOnDemand",
+            json!([inside]),
+            None,
+            &None,
+            (None, Some(None)),
+        ),
+        (
+            "IPOnDemand",
+            json!([inside]),
+            own,
+            &none,
+            (None, Some(None)),
+        ),
+        (
+            "IPIfNonMatch",
+            json!([elsewhere, inside]),
+            None,
+            &two,
+            (Some(1), Some(second)),
+        ),
+        (
+            "IPIfNonMatch",
+            json!([elsewhere]),
+            None,
+            &two,
+            (None, Some(first)),
+        ),
+        ("IPIfNonMatch", json!([inside]), own, &two, (Some(0), None)),
+        (
+            "IPIfNonMatch",
+            json!([elsewhere]),
+            own,
+            &None,
+            (None, Some(own.map(ip))),
+        ),
+        (
+            "IPIfNonMatch",
+            json!([elsewhere]),
+            own,
+            &none,
+            (None, Some(None)),
+        ),
+        ("AsIs", json!([elsewhere]), own, &two, (None, None)),
+    ] {
+        let case = format!("{strategy}, {own:?}, {answer:?}: {rules}");
+        let config = config(json!({"domainStrategy": strategy, "rules": rules}));
+        let mut resolver = Resolver::new(answer.clone().unwrap_or_default());
+        resolver.fail = answer.is_none();
+        let (rule, address) = select_routed_target_with_resolver(
+            &config.routing,
+            &RouteContext::inbound(None),
+            &target(),
+            own.map(ip).as_ref(),
+            &resolver,
+        )
+        .await
+        .unwrap();
+        assert_eq!((rule.map(|(place, _)| place), address), taken, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn ip_on_demand_empty_success_does_not_retry_or_skip_later_domain_rules() {
     let mut config = on_demand_config();

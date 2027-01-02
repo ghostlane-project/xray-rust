@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::sync::{futures::Notified, Notify};
 use xray_config::{RoutingBalancer, RoutingBalancerStrategy, RoutingGroupCheck};
 
+use super::reroute::Learned;
 use super::{OutboundNode, OutboundNodeId, OutboundNodeKind, OutboundSelectionOverlay};
 use crate::health::{reaches_its_own_server, FailureReports};
 use crate::startup_probe::ProbeTimes;
@@ -51,6 +52,8 @@ pub struct RoutePath {
     /// Which rules those were: the revision of the routing policy.
     revision: u32,
     groups: GroupPath,
+    /// What the next rules are told of it.
+    pub(super) learned: Learned,
 }
 
 impl RoutePath {
@@ -77,6 +80,16 @@ impl RoutePath {
             revision: u32::try_from(revision).unwrap_or(u32::MAX),
             ..self
         }
+    }
+
+    /// The same, behind the loopback that `before` led to.
+    pub(super) fn behind(self, before: &Self) -> Self {
+        let learned = Learned {
+            address: before.learned.address,
+            unkept: before.learned.unkept.and(self.learned.unkept),
+            by_choice: before.learned.by_choice || before.groups().next().is_some(),
+        };
+        Self { learned, ..self }
     }
 
     /// Whether the rules of `revision` came after those that decided.
@@ -544,11 +557,12 @@ impl OutboundSelectionOverlay {
         Some(node)
     }
 
-    /// Whether a flow may leave balancer `index` by a loopback outbound, from
-    /// which the rules lead it on.
-    pub(super) fn may_loop(&self, index: usize) -> bool {
+    /// The loopback outbounds by which a flow may leave balancer `index`, and
+    /// from which the rules lead it on.
+    pub(super) fn loopbacks(&self, index: usize) -> Vec<OutboundNodeId> {
         let graph = &self.graph;
         let mut balancers = vec![index];
+        let mut loopbacks = Vec::new();
         let mut at = 0;
         while let Some(&index) = balancers.get(at) {
             at += 1;
@@ -560,7 +574,7 @@ impl OutboundSelectionOverlay {
             };
             for node in balancer.members().iter().copied().chain(fallback) {
                 if graph.nodes[node.index].kind() == OutboundNodeKind::Loopback {
-                    return true;
+                    loopbacks.push(node);
                 }
                 if let Some(inner) = self.inner_group(node) {
                     if !balancers.contains(&inner) {
@@ -569,7 +583,7 @@ impl OutboundSelectionOverlay {
                 }
             }
         }
-        false
+        loopbacks
     }
 
     /// What a member said the last time it was asked as the group has it.

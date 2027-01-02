@@ -218,11 +218,11 @@ half's own with other rules in it:
 - New connections go by the new rules at once. Of those that are open, the ones
   that would now go by another balancer, or to another outbound where no
   balancer leads them, are closed, so that the programs dial again. Nothing is
-  looked up for it: where the rules go by something that is not known of a
-  connection, such as the address behind a name, it stays if it may still go
-  the way it went. The program of a connection is known if the session had a
-  rule by program when it opened; a rule by program leaves the others alone.
-  The core's own questions for names stay.
+  looked up for it: where the rules go by the address of a name that was not
+  looked up when the connection opened, it stays only if every address leads the
+  way it went. The program of a connection is known if the session had a rule by
+  program when it opened; a rule by program leaves the others alone. The core's
+  own questions for names stay.
 - A file that cannot be read, or that the core refuses, is answered with an
   error, and the rules stay as they were.
 

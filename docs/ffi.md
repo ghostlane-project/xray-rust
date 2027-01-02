@@ -761,16 +761,21 @@ connections; this has the programs dial again by the new one.
 
 `xray_core_close_rerouted_connections` (ABI 1.24) does the same after new
 routing rules, for the connections that these would send by another first
-balancer, or to another outbound where no balancer leads them. Every TCP and UDP
-connection that older rules led is asked about by what is kept of it: inbound,
-login, network, target, the name it was routed by, and the program where the
-rules of then asked for it. A rule by program takes no connection whose program
-is not known. No name is looked up, and the client's address and what sniffing
-found are not kept: where the way depends on such a thing, a connection stays if
-it may still go the way it went, and is closed if it can not. A connection whose
-name was still being looked up during the call is asked about when it opens.
-Queries of the core to its own DNS servers stay. The `rule` of those that stay is
-the place in the new rules. Call it after
+balancer, or to another outbound where no balancer leads them. Every TCP and
+UDP connection that older rules led is asked about by what is kept of it:
+inbound, login, network, target, the name it was routed by, an address of that
+name if the rules had it looked up, and the program where the rules of then
+asked for it. Of several addresses that is the one by which a rule took the
+name, or else the first. A rule by program takes no connection whose program is
+not known. No name is looked up for the call, and that a rule may take a
+connection does not leave it on a way that was taken back: where the way goes
+by the address of a name that was never looked up, the connection stays only if
+every address leads the way it went. The client's address and port, those the
+connection arrived on and what sniffing found are not kept. A rule by one of
+them may still hold what a rule by the same thing led before, and takes nothing
+else. A connection whose name was still being looked up during the call is
+asked about when it opens. Queries of the core to its own DNS servers stay. The
+`rule` of those that stay is the place in the new rules. Call it after
 `xray_core_replace_routing_policy_json`; a second call finds nothing.
 
 ## Threading
