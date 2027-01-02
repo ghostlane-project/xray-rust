@@ -8437,8 +8437,10 @@ async fn send_tun_dns_udp_query(
     ipv4_udp_payload(&reply).unwrap().to_vec()
 }
 
-#[tokio::test]
-async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
+/// What two sockets are told about a name: the first before and after the DNS
+/// rule is taken away, then the second. With `held` the open connections are
+/// held to the new rules in between.
+async fn tun_dns_rcodes_around_a_policy_replacement(held: bool) -> [u8; 3] {
     let config = r#"{
         "inbounds":[{"protocol":"tun","tag":"tun-in"}],
         "outbounds":[
@@ -8452,12 +8454,13 @@ async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
 
     let client = Ipv4Addr::new(10, 10, 0, 2);
     let anchor = Ipv4Addr::new(198, 18, 0, 1);
-    // Removing the DNS rule also clears the router's DNS prefilter. The
-    // existing socket must still reach dns-out (NXDOMAIN). A new socket
-    // reaches the unconfigured local DNS anchor (SERVFAIL).
-    for (id, port, rcode) in [(1, 49_371, 3), (2, 49_371, 3), (3, 49_372, 2)] {
+    let mut rcodes = [0; 3];
+    for (id, port) in [(1, 49_371), (2, 49_371), (3, 49_372)] {
         if id == 2 {
             core.replace_routing_policy(Default::default()).unwrap();
+            if held {
+                assert_eq!(core.close_rerouted_connections(), 0, "no query runs");
+            }
         }
         let query = build_dns_a_query(id, "policy.example");
         core.tun()
@@ -8470,9 +8473,25 @@ async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
         let payload = ipv4_udp_payload(&reply).unwrap();
         assert_ipv4_udp_packet(&reply, anchor, 53, client, port, payload);
         assert_eq!(payload[..2], id.to_be_bytes());
-        assert_eq!(payload[3] & 15, rcode, "query {id}");
+        rcodes[usize::from(id) - 1] = payload[3] & 15;
     }
     core.stop().await.unwrap();
+    rcodes
+}
+
+#[tokio::test]
+async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
+    // Removing the DNS rule also clears the router's DNS prefilter. The
+    // existing socket must still reach dns-out (NXDOMAIN). A new socket
+    // reaches the unconfigured local DNS anchor (SERVFAIL).
+    let rcodes = tun_dns_rcodes_around_a_policy_replacement(false).await;
+    assert_eq!(rcodes, [3, 3, 2]);
+}
+
+#[tokio::test]
+async fn tun_dns_sockets_go_by_new_rules_that_open_connections_are_held_to() {
+    let rcodes = tun_dns_rcodes_around_a_policy_replacement(true).await;
+    assert_eq!(rcodes, [3, 2, 2]);
 }
 
 async fn run_tun_dns_proxy_udp_to_routed_tcp_scenario() {
@@ -10207,6 +10226,40 @@ async fn run_tun_dns_proxy_tcp_transparent_scenarios() {
         assert_eq!(probe.snapshot().received_queries, vec![query]);
         server.stop().await;
     }
+}
+
+/// The rules led it by the tag of the DNS server it goes to, and not as the
+/// connection of a program that it is shown as.
+#[tokio::test]
+async fn a_question_that_the_core_passes_on_stays_whatever_the_new_rules_say() {
+    let query = build_dns_query(0x2327, "axfr-transfer.example", 252, 1);
+    let server = spawn_scripted_dns_tcp_server(vec![ScriptedDnsTcpConnection {
+        expected_queries: vec![query.clone()],
+        actions: vec![
+            ScriptedDnsTcpAction::Reply {
+                query_index: 0,
+                flags: 0x8180,
+            },
+            ScriptedDnsTcpAction::Hang,
+        ],
+    }])
+    .await;
+    let mut config = runtime_tun_config_with_dns_proxy_servers(vec![server.addr()]);
+    config.outbounds.push(OutboundConfig {
+        tag: Some("other".to_owned()),
+        ..freedom_outbound()
+    });
+    let (mut core, mut client) = start_tun_dns_tcp_session_with_config(config).await;
+    client.send_payload(&dns_tcp_stream_for_messages(&[query]));
+    receive_dns_tcp_frames(&mut client, core.tun(), 1, Duration::from_secs(1)).await;
+    assert_eq!(core.connection_snapshot().connections.len(), 1);
+
+    let rules = r#"{"routing":{"rules":[{"network":"tcp,udp","outboundTag":"other"}]}}"#;
+    let routing = parse_xray_json(rules).unwrap().config.routing;
+    core.replace_routing_policy(routing).unwrap();
+    assert_eq!(core.close_rerouted_connections(), 0);
+    core.stop().await.unwrap();
+    server.stop().await;
 }
 
 async fn run_tun_dns_proxy_tcp_vless_scenario() {
@@ -14332,6 +14385,70 @@ async fn socks_without_user_carries_source_takes_the_whole_login() {
             0xff
         );
         core.stop().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// The name of a login is kept with what comes in by it, for when the rules
+/// are asked about it again: a connection, a plain request and datagrams.
+#[tokio::test]
+async fn new_rules_are_told_who_logged_in() {
+    timeout(Duration::from_secs(5), async {
+        let (echo_addr, echo_handle) = spawn_echo_server().await;
+        let (udp_addr, udp_handle) = spawn_udp_echo_server().await;
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let by = |way: &str| {
+            let rule = serde_json::json!({"user": ["synthetic-user"], "outboundTag": way});
+            let rules = serde_json::json!({"routing": {"rules": [rule]}}).to_string();
+            parse_xray_json(&rules).unwrap().config.routing
+        };
+        let mut config = runtime_config_with_password_socks_inbound();
+        config.outbounds.push(OutboundConfig {
+            tag: Some("other".to_owned()),
+            ..freedom_outbound()
+        });
+        config.routing = by("other");
+        let mut core = Core::new(config).unwrap();
+        core.start().await.unwrap();
+        let socks_addr = core.inbound_addr(Some("socks-in")).unwrap();
+
+        let mut client = TcpStream::connect(socks_addr).await.unwrap();
+        socks5_password_login(&mut client, b"synthetic-user", b"synthetic-pass").await;
+        assert_eq!(socks5_connect_reply(&mut client, echo_addr).await, Some(0));
+
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut control = TcpStream::connect(socks_addr).await.unwrap();
+        socks5_password_login(&mut control, b"synthetic-user", b"synthetic-pass").await;
+        let mut associate = vec![5, 3, 0, 1, 127, 0, 0, 1];
+        associate.extend_from_slice(&socket.local_addr().unwrap().port().to_be_bytes());
+        control.write_all(&associate).await.unwrap();
+        let mut reply = [0; 10];
+        control.read_exact(&mut reply).await.unwrap();
+        let target = RoutingTargetAddr::Ip(udp_addr.ip());
+        let target = Target::new(target, udp_addr.port(), RoutingNetwork::Udp);
+        let datagram = encode_socks5_udp_datagram(&target, b"datagram").unwrap();
+        let relay = socks5_ipv4_reply_addr(reply);
+        socket.send_to(&datagram, relay).await.unwrap();
+        socket.recv(&mut [0; 2048]).await.unwrap();
+
+        let mut request = TcpStream::connect(socks_addr).await.unwrap();
+        let login = "Basic c3ludGhldGljLXVzZXI6c3ludGhldGljLXBhc3M=";
+        let site = silent.local_addr().unwrap();
+        let head = format!(
+            "GET http://{site}/ HTTP/1.1\r\nHost: {site}\r\nProxy-Authorization: {login}\r\n\r\n"
+        );
+        request.write_all(head.as_bytes()).await.unwrap();
+        let _held = silent.accept().await.unwrap();
+
+        assert_eq!(core.connection_snapshot().connections.len(), 3);
+        core.replace_routing_policy(by("other")).unwrap();
+        assert_eq!(core.close_rerouted_connections(), 0);
+        core.replace_routing_policy(by("direct")).unwrap();
+        assert_eq!(core.close_rerouted_connections(), 3);
+        core.stop().await.unwrap();
+        echo_handle.abort();
+        udp_handle.abort();
     })
     .await
     .unwrap();

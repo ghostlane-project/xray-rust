@@ -162,6 +162,91 @@ async fn one_port() -> (TcpListener, UdpSocket) {
     }
 }
 
+/// A port that says `name` to whoever connects or sends to it, and again
+/// whenever more comes.
+async fn says(name: &'static [u8; 3]) -> u16 {
+    let (tcp, udp) = one_port().await;
+    let port = tcp.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                let mut more = [0; 64];
+                while stream.write_all(name).await.is_ok() {
+                    if !matches!(stream.read(&mut more).await, Ok(1..)) {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((_, peer)) = udp.recv_from(&mut [0; 64]).await {
+            let _ = udp.send_to(name, peer).await;
+        }
+    });
+    port
+}
+
+/// What is open goes on by the old rules until it is held to the new ones.
+/// Then a connection of another way ends, and a socket's next datagram takes
+/// its new way.
+#[tokio::test]
+async fn open_connections_are_held_to_new_rules() {
+    let (one, two) = (says(b"one").await, says(b"two").await);
+    let by = |way: &str| {
+        let to = |tag: &str, port: u16| {
+            format!(
+                r#"{{"tag":"{tag}","protocol":"freedom","settings":{{"redirect":"127.0.0.1:{port}"}}}}"#
+            )
+        };
+        let (one, two) = (to("one", one), to("two", two));
+        format!(
+            r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":[{two},{one}],
+                "routing":{{"rules":[{{"port":443,"outboundTag":"{way}"}}]}}}}"#
+        )
+    };
+    let mut system = system_of(true, &by("one")).await;
+    let to = |port| SocketAddr::from(([203, 0, 113, 7], port));
+    async fn heard(stream: &mut ghostlane_tunnel::Stream) -> std::io::Result<[u8; 3]> {
+        let mut said = [0; 3];
+        let read = stream.read_exact(&mut said);
+        timeout(LIMIT, read).await.expect("in time").map(|_| said)
+    }
+    let mut moves = system.tunnel.connect(PROGRAM, to(443)).await.unwrap();
+    let mut stays = system.tunnel.connect(PROGRAM, to(80)).await.unwrap();
+    assert_eq!(heard(&mut moves).await.unwrap(), *b"one");
+    assert_eq!(heard(&mut stays).await.unwrap(), *b"two");
+    async fn ask(system: &mut System, to: SocketAddr) -> Option<Vec<u8>> {
+        let socket = SocketAddr::new(PROGRAM, 5000);
+        system.tunnel.send_datagram(socket, to, b"?").unwrap();
+        let answer = timeout(Duration::from_millis(500), system.answers.datagrams.recv());
+        Some(answer.await.ok()??.payload.to_vec())
+    }
+    assert_eq!(ask(&mut system, to(443)).await.unwrap(), b"one");
+
+    let routing = parse_xray_json(&by("two")).unwrap().config.routing;
+    system.core.replace_routing_policy(routing).unwrap();
+    moves.write_all(b"?").await.unwrap();
+    assert_eq!(heard(&mut moves).await.unwrap(), *b"one");
+    assert_eq!(ask(&mut system, to(443)).await.unwrap(), b"one");
+
+    assert_eq!(system.core.close_rerouted_connections(), 2);
+    assert!(heard(&mut moves).await.is_err());
+    stays.write_all(b"?").await.unwrap();
+    assert_eq!(heard(&mut stays).await.unwrap(), *b"two");
+    // As programs do, again: the first may meet the end of the old flow.
+    let mut answers = Vec::new();
+    while answers
+        .last()
+        .is_none_or(|answer: &Vec<u8>| answer != b"two")
+    {
+        assert!(answers.len() < 20, "{answers:?}");
+        answers.extend(ask(&mut system, to(443)).await);
+    }
+    assert_eq!(system.core.close_rerouted_connections(), 0);
+    system.core.stop().await.unwrap();
+}
+
 /// The host is asked about each flow once, before anything of it leaves.
 #[tokio::test]
 async fn a_flow_that_the_host_refuses_goes_nowhere() {

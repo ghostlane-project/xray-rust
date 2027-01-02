@@ -151,6 +151,31 @@ fn every_way_to_choose_has_its_settings() {
     assert_eq!(parsed.len(), 6);
 }
 
+/// What replaces the rules of a running core: its `routing` and no more.
+#[test]
+fn a_document_of_routing_alone_has_the_groups_it_was_started_with() {
+    let routing = json!({
+        "balancers": [
+            {"tag": "sites", "members": ["country", "de"]},
+            {"tag": "country", "members": ["nl", "de"], "strategy": {"type": "fastest"}},
+        ],
+        "rules": [{"domain": ["a.test"], "balancerTag": "sites"}],
+    });
+    let outbounds = json!([
+        {"tag": "de", "protocol": "freedom"},
+        {"tag": "nl", "protocol": "freedom"},
+    ]);
+    let of = |document: Value| {
+        parse_xray_json(&document.to_string())
+            .unwrap()
+            .config
+            .routing
+    };
+    let whole = of(json!({"outbounds": outbounds, "routing": routing}));
+    assert_eq!(of(json!({"routing": routing})), whole);
+    assert_eq!(whole.balancers.len(), 2);
+}
+
 #[test]
 fn a_group_that_cannot_work_is_refused_where_it_is_wrong() {
     let group = |fields: Value| {

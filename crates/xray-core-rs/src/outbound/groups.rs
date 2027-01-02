@@ -47,15 +47,40 @@ impl GroupPath {
 pub struct RoutePath {
     /// The rule that decided, counted from one; zero when none did.
     rule: u32,
+    /// Which rules those were: the revision of the routing policy.
+    revision: u32,
     groups: GroupPath,
 }
 
 impl RoutePath {
     pub(crate) fn new(rule: usize, groups: GroupPath) -> Self {
         Self {
-            rule: u32::try_from(rule + 1).unwrap_or(0),
             groups,
+            ..Self::default()
         }
+        .led_by(Some(rule), 0)
+    }
+
+    /// The same balancers, led to by the rule at place `rule` of the rules of
+    /// `revision`, or by none of them.
+    pub(crate) fn led_by(self, rule: Option<usize>, revision: u64) -> Self {
+        Self {
+            rule: rule.map_or(0, |rule| u32::try_from(rule + 1).unwrap_or(0)),
+            ..self
+        }
+        .by_rules_of(revision)
+    }
+
+    fn by_rules_of(self, revision: u64) -> Self {
+        Self {
+            revision: u32::try_from(revision).unwrap_or(u32::MAX),
+            ..self
+        }
+    }
+
+    /// Whether the rules of `revision` came after those that decided.
+    pub(crate) fn is_before(&self, revision: u64) -> bool {
+        u64::from(self.revision) < revision
     }
 
     /// The place among the routing rules of the one that decided, or `None`
@@ -80,6 +105,16 @@ impl RoutePath {
 pub(crate) struct RoutedNode {
     pub(crate) node: OutboundNodeId,
     pub(crate) path: RoutePath,
+}
+
+impl RoutedNode {
+    /// Notes that the rules of `revision` led there.
+    pub(crate) fn by_rules_of(self, revision: u64) -> Self {
+        Self {
+            path: self.path.by_rules_of(revision),
+            ..self
+        }
+    }
 }
 
 impl From<OutboundNodeId> for RoutedNode {
@@ -503,6 +538,34 @@ impl OutboundSelectionOverlay {
             node = self.members(index)[self.standing_member(index, self.group(index)?)];
         }
         Some(node)
+    }
+
+    /// Whether a flow may leave balancer `index` by a loopback outbound, from
+    /// which the rules lead it on.
+    pub(super) fn may_loop(&self, index: usize) -> bool {
+        let graph = &self.graph;
+        let mut balancers = vec![index];
+        let mut at = 0;
+        while let Some(&index) = balancers.get(at) {
+            at += 1;
+            let balancer = &graph.selector_groups[index];
+            // Where nobody is chosen.
+            let fallback = match balancer.fallback_tag() {
+                Some(tag) => graph.node_for_tag(tag),
+                None => graph.default_node(),
+            };
+            for node in balancer.members().iter().copied().chain(fallback) {
+                if graph.nodes[node.index].kind() == OutboundNodeKind::Loopback {
+                    return true;
+                }
+                if let Some(inner) = self.inner_group(node) {
+                    if !balancers.contains(&inner) {
+                        balancers.push(inner);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// What a member said the last time it was asked as the group has it.

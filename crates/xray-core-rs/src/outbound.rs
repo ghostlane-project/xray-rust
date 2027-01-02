@@ -40,6 +40,7 @@ pub(crate) mod proxy_protocol;
 pub(crate) use domain_strategy::DomainStrategyResolver;
 mod mux;
 mod preconnect;
+pub(crate) mod reroute;
 mod routing;
 mod server_udp;
 pub(crate) mod socket_options;
@@ -3880,6 +3881,12 @@ pub(crate) struct SniffedRouting {
     pub process: bool,
 }
 
+impl RoutingPolicyState {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 impl SniffedRouting {
     fn of(routing: &RoutingConfig) -> Self {
         Self {
@@ -4619,6 +4626,7 @@ impl OutboundRouter {
             target_network,
             target_port,
         )
+        .map(|routed| routed.by_rules_of(policy.revision))
     }
 
     fn route_once_in_policy(
@@ -4806,6 +4814,7 @@ impl OutboundRouter {
             Some(target_network(dial_target)),
             Some(dial_target.port),
         )
+        .map(|routed| routed.by_rules_of(policy.revision))
     }
 
     fn select_configured_node_direct(

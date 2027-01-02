@@ -4730,11 +4730,16 @@ async fn open_tcp_bridge(
                 .map_err(|error| error.to_string())
         };
         let origin = |path| {
-            Origin::new(
+            let origin = Origin::new(
                 path,
                 route_target.as_ref().unwrap_or(&client_target),
                 &client_target,
-            )
+            );
+            if is_dns_proxy {
+                origin.own()
+            } else {
+                origin
+            }
         };
         let (outbound, outbound_tag, outbound_node, path) = match outbound_result {
             Ok((TcpSessionOutbound::Transport(outbound), tag, node, path)) => {

@@ -952,7 +952,7 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         selected.tag.clone(),
         dial_target.clone(),
         Origin::new(selected.path, &route_target, &dial_target)
-            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
+            .of_client(user.as_ref().map(InboundUser::as_str), program),
     );
     let connection_close = connection.close_signal().clone();
     let connection_traffic = connection.traffic();
@@ -2075,7 +2075,7 @@ async fn bridge_socks_udp_flow(
         tag,
         dial_target.clone(),
         Origin::new(path, &route_target, &dial_target)
-            .by_program(program.as_deref().map(xray_config::ProcessImage::shown)),
+            .of_client(context.user.as_ref().map(InboundUser::as_str), program),
     );
     let connection_close = connection.close_signal().clone();
 

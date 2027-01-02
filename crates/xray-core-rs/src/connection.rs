@@ -7,9 +7,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tokio::sync::Notify;
+use xray_config::ProcessImage;
+use xray_proxy::inbound::InboundUser;
 use xray_routing::{Network, Target, TargetAddr};
 
-use crate::outbound::RoutePath;
+use crate::outbound::reroute::KnownFlow;
+use crate::outbound::{OutboundRouter, RoutePath, RoutingPolicyState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
@@ -45,7 +48,7 @@ pub struct ConnectionInfo {
     pub started_unix_ms: u64,
     /// The rule and the balancers that led it to its outbound.
     pub path: RoutePath,
-    /// The name it was routed by, where `target` is an address.
+    /// The name it was routed by, where that is not `target`'s.
     pub site: Option<Box<str>>,
     /// The program it comes from, where that is known: its file's path, or on
     /// Android its first package.
@@ -72,26 +75,56 @@ pub struct ConnectionSnapshot {
 pub(crate) struct Origin {
     pub(crate) path: RoutePath,
     pub(crate) site: Option<Box<str>>,
-    pub(crate) program: Option<Box<str>>,
+    client: Option<Box<Client>>,
+    /// It is a question of the core itself.
+    own: bool,
+}
+
+/// Who is at the other end of a connection, where anything is known of it.
+#[derive(Debug, Clone)]
+struct Client {
+    /// The name it logged in by.
+    user: Option<InboundUser>,
+    program: Option<Arc<ProcessImage>>,
 }
 
 impl Origin {
-    /// One routed as `path` has it, by the name in `route_target` if that
-    /// has one and `dial_target`, where it goes, does not.
+    /// One routed as `path` has it, by the name in `route_target` if that is
+    /// not where it goes, `dial_target`.
     pub(crate) fn new(path: RoutePath, route_target: &Target, dial_target: &Target) -> Self {
-        let site = match (&route_target.addr, &dial_target.addr) {
-            (TargetAddr::Domain(name), TargetAddr::Ip(_)) => Some(name.as_str().into()),
+        let site = match &route_target.addr {
+            TargetAddr::Domain(name) if route_target.addr != dial_target.addr => {
+                Some(name.as_str().into())
+            }
             _ => None,
         };
         Self {
             path,
             site,
-            program: None,
+            ..Self::default()
         }
     }
 
-    pub(crate) fn by_program(mut self, program: Option<&str>) -> Self {
-        self.program = program.map(Into::into);
+    /// From a client that logged in as `user`, if it did, and is `program`,
+    /// if that is known.
+    pub(crate) fn of_client(
+        mut self,
+        user: Option<&str>,
+        program: Option<Arc<ProcessImage>>,
+    ) -> Self {
+        let user = user
+            .filter(|user| !user.is_empty())
+            .map(InboundUser::from_email);
+        if user.is_some() || program.is_some() {
+            self.client = Some(Box::new(Client { user, program }));
+        }
+        self
+    }
+
+    /// A question of the core itself, such as one for a name. The rules were
+    /// not asked about it as about a connection that came in by its inbound.
+    pub(crate) fn own(mut self) -> Self {
+        self.own = true;
         self
     }
 }
@@ -139,7 +172,10 @@ pub enum ConnectionCloseError {
 
 #[derive(Debug)]
 struct ConnectionEntry {
+    /// Without its program, which `client` has.
     info: ConnectionInfo,
+    client: Option<Box<Client>>,
+    own: bool,
     close: CloseSender,
     host_close_requested: bool,
     traffic: Arc<ConnectionTraffic>,
@@ -221,6 +257,9 @@ struct ConnectionRegistryState {
     ended: VecDeque<ConnectionInfo>,
     /// When the host last asked for the connections.
     looked: Option<Instant>,
+    /// Whose rules the connections were last held to, and the revision of
+    /// those rules. `None` until the host asks for it.
+    held_to: Option<(Weak<OutboundRouter>, u64)>,
 }
 
 impl ConnectionRegistryState {
@@ -249,7 +288,25 @@ impl ConnectionEntry {
         ConnectionInfo {
             uplink_bytes: self.traffic.uplink_bytes.load(Ordering::Acquire),
             downlink_bytes: self.traffic.downlink_bytes.load(Ordering::Acquire),
+            program: self.program().map(|program| program.shown().into()),
             ..self.info.clone()
+        }
+    }
+
+    fn program(&self) -> Option<&ProcessImage> {
+        self.client.as_deref()?.program.as_deref()
+    }
+
+    /// What the rules are told of it when they are asked again.
+    fn known(&self) -> KnownFlow<'_> {
+        let client = self.client.as_deref();
+        let user = client.and_then(|client| client.user.as_ref());
+        KnownFlow {
+            inbound_tag: self.info.inbound_tag.as_deref(),
+            user: user.map(InboundUser::as_str),
+            program: self.program(),
+            target: &self.info.target,
+            site: self.info.site.as_deref(),
         }
     }
 }
@@ -401,6 +458,73 @@ impl ConnectionRegistry {
         closes.len() as u64
     }
 
+    /// Closes the connections that the rules `router` has now lead another
+    /// way than they went ([`OutboundRouter::still_leads`]), and returns how
+    /// many there were. One that older rules led and that is not here yet, as
+    /// its name was still being looked up, is held to them when it comes.
+    pub(crate) fn close_rerouted(&self, router: &Arc<OutboundRouter>) -> u64 {
+        let policy = router.routing_policy_state();
+        let ids: Vec<ConnectionId> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.held_to = Some((Arc::downgrade(router), policy.revision()));
+            state.active.keys().copied().collect()
+        };
+        // One at a time, so that no flow waits for all the others.
+        let rerouted = ids.into_iter().filter(|id| self.hold(*id, router, &policy));
+        rerouted.count() as u64
+    }
+
+    /// Holds connection `id` to the rules of `policy` if older ones led it.
+    /// Whether it had to be closed.
+    fn hold(&self, id: ConnectionId, router: &OutboundRouter, policy: &RoutingPolicyState) -> bool {
+        let close = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = state.active.get_mut(&id) else {
+                return false;
+            };
+            let path = entry.info.path;
+            if entry.own || entry.host_close_requested || !path.is_before(policy.revision()) {
+                return false;
+            }
+            let outbound = entry.info.outbound_tag.as_deref();
+            let close = match router.still_leads(policy, entry.known(), path, outbound) {
+                Some(path) => {
+                    entry.info.path = path;
+                    None
+                }
+                None => {
+                    entry.host_close_requested = true;
+                    Some(entry.close.0.clone())
+                }
+            };
+            // A rule may have another place now, which the snapshot tells.
+            if close.is_some() || entry.info.path.rule() != path.rule() {
+                state.revision = state.revision.saturating_add(1);
+            }
+            close
+        };
+        if let Some(close) = &close {
+            close.ask();
+        }
+        close.is_some()
+    }
+
+    /// Whether what went by `path` was led by rules older than those the
+    /// connections were held to.
+    pub(crate) fn is_outdated(&self, path: RoutePath) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(state.held_to, Some((_, revision)) if path.is_before(revision))
+    }
+
     #[cfg(test)]
     pub(crate) fn register(
         self: &Arc<Self>,
@@ -436,7 +560,7 @@ impl ConnectionRegistry {
             started_unix_ms: unix_millis(),
             path: origin.path,
             site: origin.site,
-            program: origin.program,
+            program: None,
             uplink_bytes: 0,
             downlink_bytes: 0,
             ended_unix_ms: None,
@@ -449,6 +573,8 @@ impl ConnectionRegistry {
             id,
             ConnectionEntry {
                 info,
+                client: origin.client,
+                own: origin.own,
                 close: CloseSender(close.clone()),
                 host_close_requested: false,
                 traffic: Arc::clone(&traffic),
@@ -469,7 +595,14 @@ impl ConnectionRegistry {
             });
         accounting.opened_connections = accounting.opened_connections.saturating_add(1);
         state.revision = state.revision.saturating_add(1);
+        let late = match &state.held_to {
+            Some((router, revision)) if origin.path.is_before(*revision) => router.upgrade(),
+            _ => None,
+        };
         drop(state);
+        if let Some(router) = late {
+            self.hold(id, &router, &router.routing_policy_state());
+        }
         ConnectionLease {
             id,
             registry: Arc::downgrade(self),
@@ -598,6 +731,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
+    use xray_config::ProcessImage;
     use xray_routing::{Network, Target, TargetAddr};
 
     use super::{ConnectionCloseError, ConnectionRegistry, ConnectionState, Origin, KEPT};
@@ -858,7 +992,12 @@ mod tests {
             443,
             Network::Tcp,
         );
-        Origin::new(RoutePath::new(rule, path), &target(), &address).by_program(Some("/bin/app"))
+        let program = ProcessImage {
+            path: "/bin/app".to_owned(),
+            ..ProcessImage::default()
+        };
+        Origin::new(RoutePath::new(rule, path), &target(), &address)
+            .of_client(Some("alice"), Some(Arc::new(program)))
     }
 
     #[test]
@@ -874,6 +1013,15 @@ mod tests {
         assert_eq!(shown[1].path.rule(), None);
         assert_eq!(shown[1].path.groups().count(), 0);
         assert_eq!(shown[1].site, None, "its target has the name");
+
+        // It was asked for by one name, and another was found in what it said.
+        let found = Target::new(
+            TargetAddr::Domain("said.test".to_owned()),
+            443,
+            Network::Tcp,
+        );
+        let origin = Origin::new(RoutePath::default(), &found, &target());
+        assert_eq!(origin.site.as_deref(), Some("said.test"));
     }
 
     #[test]

@@ -484,6 +484,18 @@ XrayStatus xray_core_close_balancer_connections(
     const char *tag,
     uint64_t *closed,
     XrayError **error);
+/* ABI 1.24, no capability bit. Requests cancellation of every connection that
+ * the routing rules of now lead another way than it went, by another first
+ * balancer or, where there is none, to another outbound: what makes
+ * xray_core_replace_routing_policy_json hold for the connections there are. No
+ * name is looked up; a connection whose way depends on something that is not
+ * known stays if it may still go the way it went. closed is required and
+ * receives how many were asked. A shared call like
+ * xray_core_close_connection. */
+XrayStatus xray_core_close_rerouted_connections(
+    XrayCoreHandle *handle,
+    uint64_t *closed,
+    XrayError **error);
 /* ABI 1.23, no capability bit. Asks every member of balancer tag, one with
  * members in the config, whether it answers and how fast, four at a time on a
  * phone and ten elsewhere, and blocks until all have answered or had their

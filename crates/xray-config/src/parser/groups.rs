@@ -288,6 +288,10 @@ impl Parser<'_> {
 
     /// Every member is an outbound or a balancer, and no group leads back to
     /// itself. All balancers of the configuration, in its order.
+    ///
+    /// A document without outbounds is one of routing alone, which changes the
+    /// rules of a running core. Nobody here can say whom its members name, and
+    /// the core takes no other balancers than it was started with.
     pub(super) fn check_groups(&mut self, balancers: &[RoutingBalancer]) {
         if balancers.iter().all(|balancer| balancer.members.is_empty()) {
             return;
@@ -300,9 +304,11 @@ impl Parser<'_> {
             return;
         }
         let root = self.root;
-        let outbounds: HashSet<&str> = root
-            .get("outbounds")
-            .and_then(Value::as_array)
+        let Some(outbounds) = root.get("outbounds") else {
+            return;
+        };
+        let outbounds: HashSet<&str> = outbounds
+            .as_array()
             .into_iter()
             .flatten()
             .filter_map(|outbound| outbound.get("tag")?.as_str())

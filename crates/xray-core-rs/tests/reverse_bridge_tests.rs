@@ -625,16 +625,13 @@ async fn a_tunnel_through_a_freedom_waits_for_its_final_rules_to_allow_the_porta
 async fn routing_sees_the_tag_the_portals_client_and_the_email() {
     let portal = Portal::start().await;
     let (service, _) = tcp_echo().await;
-    let mut core = start(bridge_config(
-        portal.addr(),
-        allow(&[service]),
-        json!([
-            {"inboundTag": [TAG], "source": ["198.51.100.7"], "user": ["bridge@example.com"],
-             "outboundTag": "direct"},
-            {"inboundTag": [TAG], "outboundTag": "block"}
-        ]),
-    ))
-    .await;
+    let rules = json!([
+        {"inboundTag": [TAG], "source": ["198.51.100.7"], "user": ["bridge@example.com"],
+         "outboundTag": "direct"},
+        {"inboundTag": [TAG], "outboundTag": "block"}
+    ]);
+    let config = bridge_config(portal.addr(), allow(&[service]), rules.clone());
+    let mut core = start(config).await;
     let mut tunnel = portal.accept(TUNNEL_WAIT).await.expect("a tunnel");
     tunnel.open_control().await;
     tunnel
@@ -651,6 +648,12 @@ async fn routing_sees_the_tag_the_portals_client_and_the_email() {
         (id, status, payload.as_slice()),
         (3, Status::Keep, &b"friend"[..])
     );
+
+    // The email is kept for when the rules are asked about the session again.
+    let same = json!({"routing": {"rules": rules}}).to_string();
+    let routing = xray_config::parse_xray_json(&same).unwrap().config.routing;
+    core.replace_routing_policy(routing).unwrap();
+    assert_eq!(core.close_rerouted_connections(), 0);
     core.stop().await.unwrap();
 }
 

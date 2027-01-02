@@ -49,6 +49,7 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_outbound_accounting_snapshot_json",
         "xray_core_close_connection",
         "xray_core_close_balancer_connections",
+        "xray_core_close_rerouted_connections",
         "xray_core_check_balancer",
         "xray_core_rebind_wireguard",
         "xray_core_rebind_hysteria",
@@ -1347,6 +1348,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_outbound_accounting_snapshot_json",
     "xray_core_close_connection",
     "xray_core_close_balancer_connections",
+    "xray_core_close_rerouted_connections",
     "xray_core_check_balancer",
     "xray_core_set_program_callback",
     "xray_core_rebind_wireguard",
@@ -1521,6 +1523,7 @@ static void use_xray_ffi_api(void) {
   (void)xray_core_outbound_accounting_snapshot_json(
       handle, message, sizeof(message), &message_written, &error);
   (void)xray_core_close_connection(handle, 1, &error);
+  (void)xray_core_close_rerouted_connections(handle, &stats_probe, &error);
   (void)xray_core_rebind_wireguard(handle, &stats_probe, &error);
   (void)xray_core_rebind_hysteria(handle, &stats_probe, &error);
   (void)xray_core_reset_network(handle, &stats_probe, &error);

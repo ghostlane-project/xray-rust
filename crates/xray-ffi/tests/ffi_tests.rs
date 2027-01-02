@@ -9,7 +9,8 @@ use serde_json::json;
 use xray_ffi::{
     xray_core_cancel_inflight_outbound_probes, xray_core_cancel_outbound_probes,
     xray_core_check_balancer, xray_core_clear_outbound_selector_override,
-    xray_core_close_balancer_connections, xray_core_close_connection, xray_core_config_warnings,
+    xray_core_close_balancer_connections, xray_core_close_connection,
+    xray_core_close_rerouted_connections, xray_core_config_warnings,
     xray_core_connection_snapshot_json, xray_core_free, xray_core_load_config_json, xray_core_new,
     xray_core_outbound_accounting_snapshot_json, xray_core_outbound_health_snapshot_json,
     xray_core_outbound_selection_snapshot_json, xray_core_preflight_startup_probe,
@@ -1229,6 +1230,64 @@ fn ffi_shows_a_group_asks_its_members_and_moves_its_connections() {
         xray_error_free(err);
         xray_core_free(core);
     }
+}
+
+/// New rules over the C ABI, and the end of a connection that they lead
+/// another way.
+#[test]
+fn ffi_holds_open_connections_to_new_rules() {
+    let site = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let site_port = site.local_addr().unwrap().port();
+    let (core, inbound_port) = start_core_on_fresh_port(|port| {
+        json!({
+            "inbounds": [{
+                "tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": port
+            }],
+            "outbounds": [
+                {"tag": "one", "protocol": "freedom"},
+                {"tag": "two", "protocol": "freedom"},
+            ],
+        })
+        .to_string()
+    });
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, inbound_port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client.write_all(&[5, 1, 0]).unwrap();
+    client.read_exact(&mut [0_u8; 2]).unwrap();
+    let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    connect.extend_from_slice(&site_port.to_be_bytes());
+    client.write_all(&connect).unwrap();
+    client.read_exact(&mut [0_u8; 10]).unwrap();
+    let _held = site.accept().unwrap();
+
+    let mut err = std::ptr::null_mut();
+    for (way, rerouted) in [("one", 0), ("two", 1)] {
+        let rules = json!({"routing": {"rules": [{"port": site_port, "outboundTag": way}]}});
+        let rules = CString::new(rules.to_string()).unwrap();
+        assert_eq!(
+            unsafe { xray_core_replace_routing_policy_json(core, rules.as_ptr(), &mut err) },
+            XrayStatus::Ok,
+            "{}",
+            error_message(err)
+        );
+        let mut closed = 9;
+        assert_eq!(
+            unsafe { xray_core_close_rerouted_connections(core, &mut closed, &mut err) },
+            XrayStatus::Ok
+        );
+        assert_eq!(closed, rerouted, "{way}");
+    }
+    assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+
+    let nowhere = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { xray_core_close_rerouted_connections(core, nowhere, &mut err) },
+        XrayStatus::NullArgument
+    );
+    assert_error(&mut err, XrayStatus::NullArgument, "output is null");
+    unsafe { xray_core_free(core) };
 }
 
 #[test]

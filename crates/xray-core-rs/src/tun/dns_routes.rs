@@ -221,7 +221,14 @@ pub(super) async fn process(
             budget.record_udp_channel_drop();
         }
         return done();
-    } else if let Some(choice) = budget.dns_routes.choices.take(key, TokioInstant::now()) {
+    } else if let Some(choice) = budget
+        .dns_routes
+        .choices
+        .take(key, TokioInstant::now())
+        // One made by the rules from before the connections were held to
+        // newer ones is made again.
+        .filter(|choice| !context.connection_registry.is_outdated(choice.routed.path))
+    {
         Route::Selected(choice)
     } else {
         let router = &context.outbound_router;
