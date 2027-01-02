@@ -222,7 +222,8 @@ half's own with other rules in it:
   looked up when the connection opened, it stays only if every address leads the
   way it went. The program of a connection is known if the session had a rule by
   program when it opened; a rule by program leaves the others alone. The core's
-  own questions for names stay.
+  own questions for names stay. Nobody tells a program that its UDP flow was
+  closed: what it sends on goes by the name that the flow began with.
 - A file that cannot be read, or that the core refuses, is answered with an
   error, and the rules stay as they were.
 

@@ -40,7 +40,7 @@ use crate::outbound::{
     TcpSessionOutbound, UdpSessionOutbound,
 };
 use crate::{
-    connection::{wait_for_connection_close, CloseSignal, ConnectionLease, Origin},
+    connection::{wait_for_connection_close, CloseSignal, ConnectionLease, Origin, Said},
     dns::RuntimeDnsResolvers,
     dns_outbound_runtime::{DnsOutboundRuntime, FakeIpTargetProvenance},
     open_vless_udp_stream_with_resolver_and_dialer,
@@ -1989,7 +1989,17 @@ async fn bridge_socks_udp_flow(
     let effective_target = restored_target.target;
     let client_visible_target =
         (provenance == FakeIpTargetProvenance::Mapped).then(|| target.clone());
-    let (sniffed_target, from_client) = Box::pin(sniff_socks_udp_target(
+    // Taken apart at once: what is used once is not kept for the flow's life.
+    let (
+        SocksUdpSniffedTarget {
+            route_target,
+            dial_target,
+            sniffed_protocol,
+            protocol,
+            said,
+        },
+        from_client,
+    ) = Box::pin(sniff_socks_udp_target(
         &context,
         &effective_target,
         provenance,
@@ -1998,9 +2008,6 @@ async fn bridge_socks_udp_flow(
         &mut shutdown,
     ))
     .await;
-    let sniffed_protocol = sniffed_target.sniffed_protocol;
-    let route_target = sniffed_target.route_target;
-    let dial_target = sniffed_target.dial_target;
     let program = context
         .outbound_router
         .program_of(context.user.as_ref(), &context.runtime_logger)
@@ -2012,11 +2019,9 @@ async fn bridge_socks_udp_flow(
         source: context.source(),
         local: context.local_addr,
         user: context.user.as_ref().map(InboundUser::as_str),
-        protocol: sniffed_target
-            .protocol
-            .map(crate::sniffing::SniffedProtocol::name),
+        protocol: protocol.map(crate::sniffing::SniffedProtocol::name),
     };
-    // Taken apart at once: what is used once is not kept for the flow's life.
+    // Taken apart for the same reason.
     let SelectedUdpSessionOutbound {
         outbound,
         tag,
@@ -2075,7 +2080,8 @@ async fn bridge_socks_udp_flow(
         tag,
         dial_target.clone(),
         Origin::new(path, &route_target, &dial_target)
-            .of_client(context.user.as_ref().map(InboundUser::as_str), program),
+            .of_client(context.user.as_ref().map(InboundUser::as_str), program)
+            .said(said),
     );
     let connection_close = connection.close_signal().clone();
 
@@ -2415,6 +2421,7 @@ struct SocksUdpSniffedTarget {
     sniffed_protocol: Option<xray_config::SniffingDestination>,
     /// The protocol routing sees.
     protocol: Option<crate::sniffing::SniffedProtocol>,
+    said: Option<Box<Said>>,
 }
 
 impl SocksUdpSniffedTarget {
@@ -2424,6 +2431,7 @@ impl SocksUdpSniffedTarget {
             dial_target: target.clone(),
             sniffed_protocol: None,
             protocol: None,
+            said: None,
         }
     }
 
@@ -2449,6 +2457,7 @@ impl SocksUdpSniffedTarget {
             dial_target: sniffed.dial_target,
             sniffed_protocol,
             protocol,
+            said: None,
         }
     }
 }
@@ -2491,11 +2500,21 @@ async fn sniff_socks_udp_target(
         .as_ref()
         .filter(|_| fake_ip_allows_content_sniffing(provenance) || routes_by_protocol)
         .filter(|config| crate::sniffing::should_sniff_udp(Some(config), routes_by_protocol));
-    let (sniffed, from_client) = match config {
-        Some(config) => sniff_udp_flow(config, target, first_payload, from_client, shutdown).await,
+    let (said, from_client) = match config {
+        Some(config) => {
+            let (sniffed, from_client) =
+                sniff_udp_flow(config, target, first_payload, from_client, shutdown).await;
+            let registry = &context.connection_registry;
+            (
+                registry.said(context.source(), target, sniffed),
+                from_client,
+            )
+        }
         None => (None, from_client.into()),
     };
+    let sniffed = said.as_ref().map(|said| said.sniffed.clone());
     let mut sniffed = SocksUdpSniffedTarget::from_sniffed(target, provenance, sniffed);
+    sniffed.said = said;
     sniffed.protocol = crate::sniffing::routing_protocol(
         sniffed.protocol,
         provenance == FakeIpTargetProvenance::Mapped,

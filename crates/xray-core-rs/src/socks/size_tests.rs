@@ -8,7 +8,7 @@ use crate::size_guard::{never, size_of_returned};
 /// One UDP flow's task future lives for the flow. Formula: the flow holds its
 /// own state (target, `SocksUdpFlowContext` 400 B, the queue receiver, the
 /// shutdown receiver, the open permit) plus one pointer for the boxed arm it
-/// awaits. Base 36,192 B, reached 2,576 B, of which 16 are the pointer to the
+/// awaits. Base 36,192 B, reached 2,592 B, of which 16 are the pointer to the
 /// tunnel's admission, kept twice as every argument is. Ceiling 2,688 B: with
 /// the task's 128 bytes the block stays in malloc's class of 3,072 on Apple's
 /// systems.

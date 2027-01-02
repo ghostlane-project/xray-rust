@@ -5,6 +5,10 @@
   by the address of a name that was never looked up, a connection stays only if
   every address leads the way it went: one that a rule by its name sent past
   the tunnel does not stay there because another rule may fit.
+- What is left of a UDP flow that the host closed goes by the name it began
+  with. Only the first datagrams of a QUIC connection say the name of a site.
+  The next one of a closed connection was routed by its bare address, and could
+  go past the tunnel.
 - `ghostlane-engine` takes new rules while it runs: the command `rules` names a
   file with the session's `routing`. The engine reads it beside its other work
   and closes the connections that the rules lead another way.

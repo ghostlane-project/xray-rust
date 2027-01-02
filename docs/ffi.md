@@ -778,6 +778,12 @@ asked about when it opens. Queries of the core to its own DNS servers stay. The
 `rule` of those that stay is the place in the new rules. Call it after
 `xray_core_replace_routing_policy_json`; a second call finds nothing.
 
+None of these calls tells the client of a UDP flow that it was closed. It sends
+on, which opens another flow, and only the first datagrams of a QUIC connection
+say the name of a site. So what they said is kept for a minute, of the last 256
+flows that were closed so: the next flow from the same client to the same
+address goes by it, unless its own first datagrams say something.
+
 ## Threading
 
 Serialize all configuration and lifecycle calls for a handle:

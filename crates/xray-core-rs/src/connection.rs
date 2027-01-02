@@ -1,6 +1,7 @@
 use ghostlane_atomic64::AtomicU64;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use xray_routing::{Network, Target, TargetAddr};
 
 use crate::outbound::reroute::KnownFlow;
 use crate::outbound::{OutboundRouter, RoutePath, RoutingPolicyState};
+use crate::sniffing::Sniffed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(u64);
@@ -76,8 +78,24 @@ pub(crate) struct Origin {
     pub(crate) path: RoutePath,
     pub(crate) site: Option<Box<str>>,
     client: Option<Box<Client>>,
+    said: Option<Box<Said>>,
     /// It is a question of the core itself.
     own: bool,
+}
+
+/// What the first datagrams of a flow said, and the later ones do not say
+/// again. Nobody tells the client when the host closes the flow: it sends on.
+#[derive(Debug, Clone)]
+pub(crate) struct Said {
+    client: Option<SocketAddr>,
+    target: Target,
+    pub(crate) sniffed: Sniffed,
+}
+
+impl Said {
+    fn is_of(&self, client: Option<SocketAddr>, target: &Target) -> bool {
+        self.client == client && self.target == *target
+    }
 }
 
 /// Who is at the other end of a connection, where anything is known of it.
@@ -118,6 +136,12 @@ impl Origin {
         if user.is_some() || program.is_some() {
             self.client = Some(Box::new(Client { user, program }));
         }
+        self
+    }
+
+    /// A flow of datagrams, by what its first ones said.
+    pub(crate) fn said(mut self, said: Option<Box<Said>>) -> Self {
+        self.said = said;
         self
     }
 
@@ -175,6 +199,7 @@ struct ConnectionEntry {
     /// Without its program, which `client` has.
     info: ConnectionInfo,
     client: Option<Box<Client>>,
+    said: Option<Box<Said>>,
     own: bool,
     close: CloseSender,
     host_close_requested: bool,
@@ -248,6 +273,10 @@ impl ConnectionTraffic {
 const KEPT: usize = 200;
 /// A host that has not asked for so long does not look any more.
 const LOOKS_FOR: Duration = Duration::from_secs(30);
+/// Of how many flows that the host closed it is kept what they said, and for
+/// how long: as long as a flow lives on which nobody says anything.
+const SAID: usize = 256;
+const SAID_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct ConnectionRegistryState {
@@ -260,6 +289,8 @@ struct ConnectionRegistryState {
     /// Whose rules the connections were last held to, and the revision of
     /// those rules. `None` until the host asks for it.
     held_to: Option<(Weak<OutboundRouter>, u64)>,
+    /// What flows said that the host closed, and when, the oldest first.
+    said: VecDeque<(Instant, Box<Said>)>,
 }
 
 impl ConnectionRegistryState {
@@ -291,6 +322,19 @@ impl ConnectionEntry {
             program: self.program().map(|program| program.shown().into()),
             ..self.info.clone()
         }
+    }
+
+    /// Marks it as closed by the host. What its flow said is in `said` before
+    /// anybody hears of it, and the client's next datagram finds it there.
+    fn close(&mut self, said: &mut VecDeque<(Instant, Box<Said>)>) -> CloseSignal {
+        self.host_close_requested = true;
+        if let Some(its) = self.said.take() {
+            if said.len() >= SAID {
+                said.pop_front();
+            }
+            said.push_back((Instant::now(), its));
+        }
+        self.close.0.clone()
     }
 
     fn program(&self) -> Option<&ProcessImage> {
@@ -397,17 +441,43 @@ impl ConnectionRegistry {
         }
     }
 
+    /// What is known of a flow from `client` to `target` whose first datagrams
+    /// say `sniffed`. Where they say nothing, it may be the rest of a flow that
+    /// the host closed, and then it is what the first ones of that said.
+    pub(crate) fn said(
+        &self,
+        client: Option<SocketAddr>,
+        target: &Target,
+        sniffed: Option<Sniffed>,
+    ) -> Option<Box<Said>> {
+        if let Some(sniffed) = sniffed {
+            let target = target.clone();
+            return Some(Box::new(Said {
+                client,
+                target,
+                sniffed,
+            }));
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, said) = state.said.iter().rev().find(|(at, said)| {
+            client.is_some() && said.is_of(client, target) && at.elapsed() < SAID_FOR
+        })?;
+        Some(said.clone())
+    }
+
     pub fn close(&self, id: ConnectionId) -> Result<u64, ConnectionCloseError> {
         let close = {
-            let mut state = self
+            let state = &mut *self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(entry) = state.active.get_mut(&id) else {
                 return Err(ConnectionCloseError::NotFound(id.get()));
             };
-            entry.host_close_requested = true;
-            let close = entry.close.0.clone();
+            let close = entry.close(&mut state.said);
             state.revision = state.revision.saturating_add(1);
             (close, state.revision)
         };
@@ -434,7 +504,7 @@ impl ConnectionRegistry {
 
     fn close_those(&self, which: impl Fn(&ConnectionInfo) -> bool) -> u64 {
         let closes = {
-            let mut state = self
+            let state = &mut *self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -442,10 +512,7 @@ impl ConnectionRegistry {
                 .active
                 .values_mut()
                 .filter(|entry| !entry.host_close_requested && which(&entry.info))
-                .map(|entry| {
-                    entry.host_close_requested = true;
-                    entry.close.0.clone()
-                })
+                .map(|entry| entry.close(&mut state.said))
                 .collect::<Vec<_>>();
             if !closes.is_empty() {
                 state.revision = state.revision.saturating_add(1);
@@ -481,7 +548,7 @@ impl ConnectionRegistry {
     /// Whether it had to be closed.
     fn hold(&self, id: ConnectionId, router: &OutboundRouter, policy: &RoutingPolicyState) -> bool {
         let close = {
-            let mut state = self
+            let state = &mut *self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -498,10 +565,7 @@ impl ConnectionRegistry {
                     entry.info.path = path;
                     None
                 }
-                None => {
-                    entry.host_close_requested = true;
-                    Some(entry.close.0.clone())
-                }
+                None => Some(entry.close(&mut state.said)),
             };
             // A rule may have another place now, which the snapshot tells.
             if close.is_some() || entry.info.path.rule() != path.rule() {
@@ -569,11 +633,17 @@ impl ConnectionRegistry {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // What this flow says itself is instead of what was kept for it.
+        let its = origin.said.as_ref();
+        state.said.retain(|(at, said)| {
+            at.elapsed() < SAID_FOR && !its.is_some_and(|its| said.is_of(its.client, &its.target))
+        });
         state.active.insert(
             id,
             ConnectionEntry {
                 info,
                 client: origin.client,
+                said: origin.said,
                 own: origin.own,
                 close: CloseSender(close.clone()),
                 host_close_requested: false,
@@ -728,14 +798,18 @@ pub(crate) fn wait_for_connection_close(close: &CloseSignal) -> impl Future<Outp
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    use xray_config::ProcessImage;
+    use xray_config::{ProcessImage, SniffingDestination};
     use xray_routing::{Network, Target, TargetAddr};
 
-    use super::{ConnectionCloseError, ConnectionRegistry, ConnectionState, Origin, KEPT};
+    use super::{
+        ConnectionCloseError, ConnectionRegistry, ConnectionState, Origin, KEPT, SAID, SAID_FOR,
+    };
     use crate::outbound::groups::GroupPath;
+    use crate::sniffing::{Sniffed, SniffedProtocol, SniffedTarget};
     use crate::RoutePath;
 
     fn target() -> Target {
@@ -1046,6 +1120,84 @@ mod tests {
         assert!(asked(&inner) && asked(&outer));
         assert!(!asked(&other) && !asked(&plain));
         assert_eq!(registry.close_group(3), 1);
+    }
+
+    /// A program sends from a port of its own to one address, and only its
+    /// first datagram says the name of the site.
+    #[test]
+    fn what_a_closed_flow_said_is_there_for_the_rest_of_it() {
+        let client = |port| Some(SocketAddr::from(([10, 0, 0, 2], port)));
+        let to = |port| Target::new(TargetAddr::Ip([203, 0, 113, 7].into()), port, Network::Udp);
+        let says = |name: &str| {
+            let site = Target::new(TargetAddr::Domain(name.to_owned()), 443, Network::Udp);
+            Some(Sniffed {
+                protocol: SniffedProtocol::Quic,
+                target: Some(SniffedTarget {
+                    route_target: site,
+                    dial_target: to(443),
+                    protocol: SniffingDestination::Quic,
+                }),
+            })
+        };
+        let registry = Arc::new(ConnectionRegistry::new());
+        let open = |port, sniffed| {
+            let said = registry.said(client(port), &to(443), sniffed);
+            registry.register_from(None, None, to(443), Origin::default().said(said))
+        };
+        let known = |client, target: &Target| {
+            let said = registry.said(client, target, None)?;
+            match said.sniffed.target.unwrap().route_target.addr {
+                TargetAddr::Domain(name) => Some(name),
+                TargetAddr::Ip(_) => None,
+            }
+        };
+        let kept = || registry.state.lock().unwrap().said.len();
+
+        let first = open(1, says("a.test"));
+        let _silent = open(2, None);
+        assert_eq!(known(client(1), &to(443)), None, "it lives");
+        registry.close(first.id).unwrap();
+        assert_eq!(known(client(1), &to(443)).as_deref(), Some("a.test"));
+        assert_eq!(known(client(2), &to(443)), None);
+        assert_eq!(known(client(1), &to(80)), None);
+        assert_eq!(known(None, &to(443)), None);
+
+        // The rest of it is a flow like the first, and closed like it.
+        let rest = open(1, None);
+        assert_eq!(kept(), 0);
+        assert_eq!(registry.close_all(), 2);
+        assert_eq!(known(client(1), &to(443)).as_deref(), Some("a.test"));
+        assert_eq!(kept(), 1, "of the silent one there is nothing to keep");
+        drop(rest);
+
+        // Another connection of that port says another name, and ends.
+        drop(open(1, says("b.test")));
+        assert_eq!(known(client(1), &to(443)), None);
+        // One may still be ending when the next one is there.
+        let _two = [open(1, says("a.test")), open(1, says("b.test"))];
+        registry.close_all();
+        assert_eq!(known(client(1), &to(443)).as_deref(), Some("b.test"));
+
+        // Two clients of whom nobody knows the address are not one.
+        let said = registry.said(None, &to(443), says("a.test"));
+        let _unknown = registry.register_from(None, None, to(443), Origin::default().said(said));
+        assert_eq!(registry.close_all(), 1);
+        assert_eq!(known(None, &to(443)), None);
+
+        // So many are kept, and for so long.
+        let all: Vec<_> = (0..=SAID as u16)
+            .map(|port| open(port, says("c.test")))
+            .collect();
+        assert_eq!(registry.close_all(), all.len() as u64);
+        assert_eq!(kept(), SAID);
+        assert_eq!(known(client(0), &to(443)), None, "the oldest");
+        assert!(known(client(1), &to(443)).is_some());
+        for (at, _) in &mut registry.state.lock().unwrap().said {
+            *at -= SAID_FOR;
+        }
+        assert_eq!(known(client(1), &to(443)), None);
+        let _next = registry.register(None, None, target());
+        assert_eq!(kept(), 0);
     }
 
     #[test]
