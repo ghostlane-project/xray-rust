@@ -41,7 +41,12 @@ impl Scratch {
 
     /// Writes `session` as a session file of mode `mode` (Unix).
     fn session(&self, session: &Value, mode: u32) -> String {
-        let path = self.0.join("session.json");
+        self.file("session.json", &session.to_string(), mode)
+    }
+
+    /// Writes `text` as a new file `name` of mode `mode` (Unix).
+    fn file(&self, name: &str, text: &str, mode: u32) -> String {
+        let path = self.0.join(name);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -52,7 +57,7 @@ impl Scratch {
         options
             .open(&path)
             .unwrap()
-            .write_all(session.to_string().as_bytes())
+            .write_all(text.as_bytes())
             .unwrap();
         #[cfg(unix)]
         {
@@ -640,6 +645,163 @@ fn a_parent_sees_the_groups_and_chooses_over_stdin() {
     assert_eq!(engine.ask(7, "\"stopTests\""), Ok(Value::Null));
     assert_eq!(fetch(proxy, origin), body());
 
+    drop(engine.stdin.take());
+    assert!(engine.exit(GONE_WITHIN).success());
+}
+
+/// A session in which everything goes straight out, by the balancer `rest`,
+/// and what writes its `routing` with other rules in front of that. The
+/// balancer `line` goes by the far end.
+fn ruled(line: &LineServer, lists: &Scratch) -> (Value, impl Fn(Value) -> Value) {
+    let group = |tag: &str, members: [&str; 2]| json!({"tag": tag, "members": members});
+    let balancers = json!([
+        group("line", ["proxy", "direct"]),
+        group("rest", ["direct", "proxy"]),
+    ]);
+    let routing = move |rules: Value| {
+        let mut rules = rules.as_array().unwrap().clone();
+        rules.push(json!({"network": "tcp,udp", "balancerTag": "rest"}));
+        json!({"domainStrategy": "IPOnDemand", "balancers": balancers, "rules": rules})
+    };
+    // `example.com` under the code `a`, as a geosite file has it.
+    let list = "\x0a\x14\x0a\x01A\x12\x0f\x08\x02\x12\x0bexample.com";
+    lists.file("sets.dat", list, 0o600);
+    let mut session = core_line(line.address, &Value::Null);
+    session["geodata_dir"] = json!(lists.0);
+    session["core"]["routing"] = routing(json!([]));
+    let outbounds = session["core"]["outbounds"].as_array_mut().unwrap();
+    outbounds.push(json!({"tag": "direct", "protocol": "freedom"}));
+    (session, routing)
+}
+
+/// A page of an application gives a site another way while the engine runs:
+/// the site's connection ends, its next one goes the new way, and the others
+/// are left alone. Rules that are refused change nothing.
+#[test]
+fn a_parent_changes_the_rules_while_it_runs() {
+    let scratch = Scratch::new("rules");
+    let (site, other) = (origin(), origin());
+    let line = LineServer::start();
+    let (session, routing) = ruled(&line, &scratch);
+    let mut engine = Engine::spawn(&["run", "--session", &scratch.session(&session, 0o600)]);
+    let proxy = engine.ready();
+    let by_line = || line.carried.load(Ordering::SeqCst);
+
+    let mut moves = socks_connect(proxy, site);
+    let mut stays = socks_connect(proxy, other);
+    let moved = json!([
+        {"domain": ["ext:sets.dat:a"], "outboundTag": "direct"},
+        {"port": site.port(), "balancerTag": "line"},
+    ]);
+    let rules = json!({"routing": routing(moved.clone())}).to_string();
+    let file = scratch.file("rules.json", &rules, 0o600);
+    let take = |file: &str| format!(r#""rules","file":{}"#, json!(file));
+    assert_eq!(engine.ask(1, &take(&file)), Ok(json!({"closed": 1})));
+    assert_eq!(moves.read(&mut [0; 1]).unwrap_or(0), 0, "it is closed");
+    assert_eq!(by_line(), 0);
+    assert_eq!(fetch(proxy, site), body());
+    assert_eq!(by_line(), 1, "its next one goes by the line");
+    assert_eq!(fetch(proxy, other), body());
+    assert_eq!(by_line(), 1);
+    // The same once more, with a field that the parser remarks on.
+    let mut again = json!({"routing": routing(moved.clone())});
+    again["routing"]["domainMatcher"] = json!("hybrid");
+    let again = scratch.file("again.json", &again.to_string(), 0o600);
+    assert_eq!(engine.ask(2, &take(&again)), Ok(json!({"closed": 0})));
+    let remarks = |engine: &Engine| {
+        let remark = |line: &String| match Event::from_line(line) {
+            Ok(Event::Warning { path, .. }) => path,
+            _ => None,
+        };
+        engine.seen.iter().filter_map(remark).collect::<Vec<_>>()
+    };
+    assert_eq!(remarks(&engine), ["$.routing.domainMatcher"]);
+
+    let with = |rule: Value| json!({"routing": routing(json!([rule]))});
+    let mut balancers = json!({"routing": routing(moved.clone())});
+    balancers["routing"]["balancers"][0]["members"] = json!(["direct", "proxy"]);
+    let nobody = with(json!({"port": 1, "outboundTag": "nobody"}));
+    let unknown = with(json!({"domain": ["ext:sets.dat:b"], "outboundTag": "direct"}));
+    let more = json!({"routing": routing(json!([])), "outbounds": []});
+    for (name, text, says) in [
+        ("broken", &rules[..rules.len() / 2], "routing"),
+        ("balancers", &balancers.to_string(), "balancer"),
+        ("nobody", &nobody.to_string(), "nobody"),
+        ("unknown", &unknown.to_string(), "sets.dat"),
+        ("more", &more.to_string(), "outbounds"),
+        ("null", r#"{"routing":null}"#, "object"),
+    ] {
+        let file = scratch.file(name, text, 0o600);
+        let why = engine.ask(3, &take(&file)).expect_err(name);
+        assert!(why.contains(says), "{name}: {why}");
+    }
+    let missing = scratch.0.join("missing").display().to_string();
+    let why = engine.ask(4, &take(&missing)).unwrap_err();
+    assert!(why.contains("the rules file cannot be read"), "{why}");
+    assert_eq!(fetch(proxy, site), body());
+    assert_eq!(by_line(), 2, "the rules are those that were taken");
+
+    stays
+        .write_all(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = Vec::new();
+    stays.read_to_end(&mut answer).unwrap();
+    assert!(answer.ends_with(&body()), "it was open all the time");
+    drop(engine.stdin.take());
+    assert!(engine.exit(GONE_WITHIN).success());
+}
+
+/// Lists may take a while to read. Everything else is answered meanwhile,
+/// and the rules of the file that came last hold.
+#[test]
+fn files_of_rules_are_taken_in_turn_and_hold_nobody_up() {
+    let scratch = Scratch::new("many-rules");
+    let site = origin();
+    let line = LineServer::start();
+    let (session, routing) = ruled(&line, &scratch);
+    let mut engine = Engine::spawn(&["run", "--session", &scratch.session(&session, 0o600)]);
+    let proxy = engine.ready();
+
+    let names: Vec<String> = (0..300_000).map(|at| format!("full:{at}.test")).collect();
+    let long = json!([{"domain": names, "outboundTag": "direct"}]);
+    let last = json!([{"port": site.port(), "balancerTag": "line"}]);
+    let mut commands = Vec::new();
+    for (id, rules) in [(1, long), (2, last)] {
+        let text = json!({"routing": routing(rules)}).to_string();
+        let file = scratch.file(&format!("{id}.json"), &text, 0o600);
+        commands.push(json!({"id": id, "command": "rules", "file": file}).to_string());
+    }
+    commands.extend((3..9).map(|id| json!({"id": id, "command": "connections"}).to_string()));
+    engine.write(&commands.join("\n"));
+    let answered = [(); 8].map(|()| {
+        engine.until(SOON, |event| match event {
+            Event::Reply {
+                id: Some(id),
+                ok: true,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+    });
+    assert_eq!(answered, [3, 4, 5, 6, 7, 8, 1, 2]);
+    assert_eq!(fetch(proxy, site), body());
+    assert_eq!(line.carried.load(Ordering::SeqCst), 1);
+    drop(engine.stdin.take());
+    assert!(engine.exit(GONE_WITHIN).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rules_file_open_to_other_users_is_refused() {
+    let scratch = Scratch::new("open-rules");
+    let line = LineServer::start();
+    let (session, routing) = ruled(&line, &scratch);
+    let mut engine = Engine::spawn(&["run", "--session", &scratch.session(&session, 0o600)]);
+    engine.ready();
+    let rules = json!({"routing": routing(json!([]))}).to_string();
+    let file = scratch.file("rules.json", &rules, 0o640);
+    let why = engine.ask(1, &format!(r#""rules","file":"{file}""#));
+    assert!(why.unwrap_err().contains("0600"));
     drop(engine.stdin.take());
     assert!(engine.exit(GONE_WITHIN).success());
 }

@@ -190,12 +190,41 @@ all. A parent that writes nothing loses nothing.
 | `connections` | | The open connections and the last that ended: the document of `xray_core_connection_snapshot_json` |
 | `close` | `connection` | Closes the one with this `id`: `closed` |
 | `closeGroup` | `group` | Closes those that went by the balancer: `closed` |
+| `rules` | `file` | The core goes by the routing rules in the file, and the connections that they lead another way are closed: `closed`, how many. See "New rules" |
 
 ```json
 {"id": 7, "command": "select", "group": "video", "member": "nl-1"}
 ```
 
 The two documents are described in [the C ABI](../../docs/ffi.md).
+
+### New rules
+
+The `file` of `rules` is a JSON object with nothing but `routing`, the core
+half's own with other rules in it:
+
+```json
+{ "routing": { "domainStrategy": "IPOnDemand", "balancers": [], "rules": [] } }
+```
+
+- It is written as the session file is, with mode 0600, and may be deleted once
+  it is answered for. Lists are read from the session's `geodata_dir`. The
+  tunnel and the other commands do not wait for it, and several files are taken
+  one after another, so that the last one holds.
+- The balancers stay as the session started with them, choices and answers
+  included. The file has the same ones, field for field: a member chosen since
+  then is not written into `first`. A core half with other balancers, outbounds
+  or listeners is another session.
+- New connections go by the new rules at once. Of those that are open, the ones
+  that would now go by another balancer, or to another outbound where no
+  balancer leads them, are closed, so that the programs dial again. Nothing is
+  looked up for it: where the rules go by something that is not known of a
+  connection, such as the address behind a name, it stays if it may still go
+  the way it went. The program of a connection is known if the session had a
+  rule by program when it opened; a rule by program leaves the others alone.
+  The core's own questions for names stay.
+- A file that cannot be read, or that the core refuses, is answered with an
+  error, and the rules stay as they were.
 
 ## Another network
 
@@ -249,7 +278,7 @@ is for people and is no part of the contract.
 | `convert_sets` | `convert-sets` | `ok`, `error`: both files are written, or why not. What became of each set is in the report |
 | `bound` | `run` | `interface`: the session's sockets leave by it. Before `ready`, and again whenever the way out moves |
 | `tunnel` | `run` | `interface`, `taken`: whether the engine has the session's tunnel. After `ready`, each time it takes it and each time it is gone |
-| `warning` | `run` | `source`, `path`, `message`: the session is accepted with a remark |
+| `warning` | `run` | `source`, `path`, `message`: the session, or new rules for it, are accepted with a remark |
 | `ready` | `run` | `inbounds`: each `tag` and `address` as bound. Printed once, when every listener is bound and a room is joined |
 | `session_opened` | `run` | `room`, `session_id`: a room session opened, the first and each one after a hop or a reconnect |
 | `reply` | `run` | `id`, `ok`, `error`, `result`: the answer to a command of the parent. `id` is `null` for a line that had none |

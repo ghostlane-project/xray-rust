@@ -115,40 +115,39 @@ fn refused(message: impl Into<String>) -> Failure {
 /// or write it (Unix), or it is not a session of this protocol. The message
 /// never quotes the file.
 pub fn load(path: &Path) -> Result<Session, Failure> {
-    parse(&read(path)?)
+    parse(&read("session file", path)?)
 }
 
 /// The text of the file at `path`, which other users cannot read or write.
+/// `name` is what a refusal calls it.
 ///
 /// # Errors
 /// [`FailureCode::Session`], as [`load`].
-pub fn read(path: &Path) -> Result<String, Failure> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| refused(format!("the session file cannot be read: {error}")))?;
+pub fn read(name: &str, path: &Path) -> Result<String, Failure> {
+    let unread = |error| refused(format!("the {name} cannot be read: {error}"));
+    let metadata = std::fs::metadata(path).map_err(unread)?;
     if !metadata.is_file() {
-        return Err(refused("the session file is not a regular file"));
+        return Err(refused(format!("the {name} is not a regular file")));
     }
-    check_mode(&metadata)?;
-    std::fs::read_to_string(path)
-        .map_err(|error| refused(format!("the session file cannot be read: {error}")))
+    if open_to_others(&metadata) {
+        return Err(refused(format!(
+            "the {name} is open to other users: its mode must be 0600"
+        )));
+    }
+    std::fs::read_to_string(path).map_err(unread)
 }
 
 #[cfg(unix)]
-fn check_mode(metadata: &std::fs::Metadata) -> Result<(), Failure> {
+fn open_to_others(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(refused(
-            "the session file is open to other users: its mode must be 0600",
-        ));
-    }
-    Ok(())
+    metadata.permissions().mode() & 0o077 != 0
 }
 
 // Elsewhere the file's protection is its place: the parent writes it under
 // the user's own profile.
 #[cfg(not(unix))]
-fn check_mode(_metadata: &std::fs::Metadata) -> Result<(), Failure> {
-    Ok(())
+fn open_to_others(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn object_or_absent(name: &str, half: Option<Value>) -> Result<Option<Value>, Failure> {

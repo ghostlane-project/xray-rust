@@ -52,7 +52,7 @@ impl Interface {
     /// # Errors
     /// [`FailureCode::Session`], as [`session::load`].
     pub fn load(path: &Path) -> Result<Self, Failure> {
-        Self::parse(&session::read(path)?)
+        Self::parse(&session::read("session file", path)?)
     }
 
     fn parse(text: &str) -> Result<Self, Failure> {

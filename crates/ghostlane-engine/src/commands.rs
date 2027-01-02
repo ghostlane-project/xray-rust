@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::{BufRead, Read};
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use serde::Deserialize;
@@ -16,10 +17,13 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use xray_core_rs::{documents, ConnectionId, Core, OutboundProbeError};
 
+use crate::core_run::{CoreLine, Rules};
 use crate::events::{Event, Events};
 
 /// The longest line read as a command, its newline counted.
 const LONGEST: usize = 64 * 1024;
+/// The answer of a room alone.
+const NO_CORE: &str = "the session has no core";
 
 /// What a parent may ask. The `id` beside it is not part of it.
 #[derive(Debug, Deserialize)]
@@ -49,12 +53,15 @@ enum Command {
     Close { connection: u64 },
     /// Closes the connections that went by `group`.
     CloseGroup { group: String },
+    /// Has the core go by the rules in `file`, for the connections there are
+    /// too: those that they lead another way are closed.
+    Rules { file: PathBuf },
 }
 
-/// A test under way, and the `id` it answers.
-type Running<'a> = (
+/// What takes its time, and the `id` of the command it is for.
+type Running<'a, T> = (
     u64,
-    Pin<Box<dyn Future<Output = Result<(), OutboundProbeError>> + Send + 'a>>,
+    Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>,
 );
 
 /// One line of stdin, or `None` for one that is too long to be a command.
@@ -111,39 +118,53 @@ impl Reader {
 }
 
 impl Commands {
-    /// Answers them out of `core` for as long as this is polled. `None` is a
+    /// Answers them out of `line` for as long as this is polled. `None` is a
     /// session with no core: a room alone.
-    pub async fn answer(&mut self, core: Option<&Core>, events: &Events) -> Infallible {
+    pub async fn answer(&mut self, line: Option<&CoreLine>, events: &Events) -> Infallible {
         // Members are asked ten at a time within a group, and the groups one
         // after another.
         let mut waiting: VecDeque<(u64, String)> = VecDeque::new();
-        let mut running: Option<Running<'_>> = None;
+        let mut running: Option<Running<'_, ()>> = None;
+        // Files of rules are taken one after another too, so that those of
+        // the last one hold.
+        let mut unread: VecDeque<(u64, PathBuf)> = VecDeque::new();
+        let mut reading: Option<Running<'_, Rules>> = None;
         let mut open = true;
         loop {
-            if running.is_none() {
-                running = core.and_then(|core| {
-                    let (id, group) = waiting.pop_front()?;
-                    let test = async move { core.check_outbound_group(&group).await };
-                    Some((id, Box::pin(test) as _))
-                });
+            if let Some(line) = line {
+                if running.is_none() {
+                    running = waiting.pop_front().map(|(id, group)| {
+                        let test = async move {
+                            let asked = line.core().check_outbound_group(&group).await;
+                            asked.map_err(|error| error.to_string())
+                        };
+                        (id, Box::pin(test) as _)
+                    });
+                }
+                if reading.is_none() {
+                    reading = unread
+                        .pop_front()
+                        .map(|(id, file)| (id, Box::pin(line.read_rules(file)) as _));
+                }
             }
             tokio::select! {
-                line = self.lines.recv(), if open => match line {
+                said = self.lines.recv(), if open => match said {
                     None => open = false,
-                    Some(line) => {
-                        let (id, command) = match read(line) {
+                    Some(said) => {
+                        let (id, command) = match read(said) {
                             Ok(read) => read,
                             Err((id, why)) => {
                                 reply(events, id, Err(why));
                                 continue;
                             }
                         };
-                        let Some(core) = core else {
-                            reply(events, Some(id), Err("the session has no core".to_owned()));
+                        let Some(core) = line.map(CoreLine::core) else {
+                            reply(events, Some(id), Err(NO_CORE.to_owned()));
                             continue;
                         };
                         match command {
                             Command::Test { group } => waiting.push_back((id, group)),
+                            Command::Rules { file } => unread.push_back((id, file)),
                             Command::StopTests {} => {
                                 core.cancel_inflight_outbound_probes();
                                 for (waited, _) in waiting.drain(..) {
@@ -156,19 +177,24 @@ impl Commands {
                         }
                     }
                 },
-                (id, done) = test_done(&mut running) => {
+                (id, done) = over(&mut running) => {
                     running = None;
-                    reply(events, Some(id), done.map(|()| None).map_err(|error| error.to_string()));
+                    reply(events, Some(id), done.map(|()| None));
+                }
+                (id, read) = over(&mut reading) => {
+                    reading = None;
+                    let taken = line.map_or(Err(NO_CORE.to_owned()), |line| line.take_rules(read));
+                    reply(events, Some(id), taken.map(closed));
                 }
             }
         }
     }
 }
 
-/// Resolves when the test under way is over; never while there is none.
-async fn test_done(running: &mut Option<Running<'_>>) -> (u64, Result<(), OutboundProbeError>) {
+/// Resolves when what is under way is over; never while there is nothing.
+async fn over<T>(running: &mut Option<Running<'_, T>>) -> (u64, Result<T, String>) {
     match running {
-        Some((id, test)) => (*id, test.await),
+        Some((id, work)) => (*id, work.await),
         None => std::future::pending().await,
     }
 }
@@ -187,9 +213,13 @@ fn read(line: Line) -> Result<(u64, Command), (Option<u64>, String)> {
         .map_err(|error| (Some(id), format!("not a command: {error}")))
 }
 
+/// The answer that `count` connections were closed.
+fn closed(count: u64) -> Option<Value> {
+    Some(json!({ "closed": count }))
+}
+
 /// What is answered without waiting for anybody.
 fn at_once(core: &Core, command: Command) -> Result<Option<Value>, String> {
-    let closed = |closed: u64| Some(json!({ "closed": closed }));
     match command {
         Command::Groups {} => Ok(Some(documents::balancers(core))),
         Command::Connections {} => Ok(Some(documents::connections(core))),
@@ -211,7 +241,7 @@ fn at_once(core: &Core, command: Command) -> Result<Option<Value>, String> {
                     .map(|_| closed(1))
                     .map_err(|error| error.to_string())
             }),
-        Command::Test { .. } | Command::StopTests {} => Ok(None),
+        Command::Test { .. } | Command::StopTests {} | Command::Rules { .. } => Ok(None),
     }
 }
 
@@ -313,6 +343,7 @@ mod tests {
             r#"{"id":1,"command":"connections"}"#,
             r#"{"id":1,"command":"close","connection":7}"#,
             r#"{"id":1,"command":"closeGroup","group":"g1"}"#,
+            r#"{"id":1,"command":"rules","file":"/tmp/rules.json"}"#,
         ] {
             let (id, _) = read(Some(line.as_bytes().to_vec())).expect(line);
             assert_eq!(id, 1);
@@ -326,6 +357,7 @@ mod tests {
             r#"{"id":5,"command":"stop"}"#,
             r#"{"id":5,"command":"test"}"#,
             r#"{"id":5,"command":"test","group":"g1","members":["s1"]}"#,
+            r#"{"id":5,"command":"rules","routing":{}}"#,
         ] {
             assert_eq!(refusal(line).0, Some(5), "{line}");
         }

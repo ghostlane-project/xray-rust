@@ -1,16 +1,19 @@
 //! The core half of a session: an Xray JSON config run by `xray-core-rs`,
 //! as a library in this process. Its listeners are the session's inbounds,
 //! its log lines and the parser's remarks become events, and its sockets go
-//! through the session's way out when there is one.
+//! through the session's way out when there is one. Its rules may be changed
+//! while it runs ([`CoreLine::read_rules`]).
 
 use std::convert::Infallible;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::de::IgnoredAny;
+use serde::Deserialize;
 use serde_json::Value;
 use xray_config::{
-    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, ConfigParseError,
-    DiagnosticSeverity, InboundProtocol, ParsedConfig,
+    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, trim_geodata_cache,
+    ConfigParseError, DiagnosticSeverity, InboundProtocol, ParsedConfig, RoutingConfig,
 };
 use xray_core_rs::{Core, RuntimeLogKind, RuntimeLogger, TunRuntimeOptions};
 use xray_transport::TransportDialer;
@@ -24,15 +27,43 @@ pub struct CoreLine {
     core: Core,
     inbounds: Vec<Inbound>,
     tunnel: Option<Served>,
+    /// Where the lists of rules that come later are.
+    geodata_dir: Option<PathBuf>,
     ctx: Ctx,
 }
 
-fn parse(config: &Value, geodata_dir: Option<&Path>) -> Result<ParsedConfig, ConfigParseError> {
-    let raw = config.to_string();
+/// Rules for a running line, read and not yet taken.
+pub struct Rules {
+    routing: RoutingConfig,
+    remarks: Vec<Diagnostic>,
+}
+
+fn parse(config: &str, geodata_dir: Option<&Path>) -> Result<ParsedConfig, ConfigParseError> {
     match geodata_dir {
-        Some(dir) => parse_xray_json_with_exclusive_geodata_dirs(&raw, &[dir]),
-        None => parse_xray_json(&raw),
+        Some(dir) => parse_xray_json_with_exclusive_geodata_dirs(config, &[dir]),
+        None => parse_xray_json(config),
     }
+}
+
+fn read_rules(file: &Path, geodata_dir: Option<&Path>) -> Result<Rules, String> {
+    /// All that the file may have. What is in it is the parser's to say.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Whole {
+        #[serde(rename = "routing")]
+        _routing: IgnoredAny,
+    }
+
+    let text = session::read("rules file", file).map_err(|failure| failure.message)?;
+    serde_json::from_str::<Whole>(&text)
+        .map_err(|error| format!("the rules file does not hold `routing` alone: {error}"))?;
+    let (config, found) = match parse(&text, geodata_dir) {
+        Ok(parsed) => (Some(parsed.config), parsed.diagnostics),
+        Err(refusal) => (None, refusal.diagnostics),
+    };
+    let remarks: Vec<_> = found.into_iter().map(diagnostic).collect();
+    let routing = config.ok_or_else(|| sentence(&remarks))?.routing;
+    Ok(Rules { routing, remarks })
 }
 
 fn diagnostic(found: xray_config::Diagnostic) -> Diagnostic {
@@ -44,6 +75,16 @@ fn diagnostic(found: xray_config::Diagnostic) -> Diagnostic {
         source: Source::Core,
         path: found.path,
         message: found.message,
+    }
+}
+
+fn remark(ctx: &Ctx, remarks: impl IntoIterator<Item = Diagnostic>) {
+    for found in remarks {
+        ctx.events.emit(&Event::Warning {
+            source: found.source,
+            path: found.path,
+            message: found.message,
+        });
     }
 }
 
@@ -70,7 +111,7 @@ pub fn check(
 ) -> Vec<Diagnostic> {
     let refused = tunnel.and_then(|tunnel| tunnel::supported(tunnel).err());
     let mut unserved = refused.map(|refusal| refusal.message);
-    let found = match parse(config, geodata_dir) {
+    let found = match parse(&config.to_string(), geodata_dir) {
         Ok(parsed) => {
             let mut inbounds = parsed.config.inbounds.iter();
             let serves = inbounds.any(|inbound| inbound.protocol == InboundProtocol::Tun);
@@ -132,17 +173,11 @@ impl CoreLine {
         if let Some(tunnel) = tunnel {
             tunnel::supported(tunnel)?;
         }
-        let parsed = parse(config, geodata_dir).map_err(|refusal| {
+        let parsed = parse(&config.to_string(), geodata_dir).map_err(|refusal| {
             let findings: Vec<_> = refusal.diagnostics.into_iter().map(diagnostic).collect();
             Failure::new(FailureCode::Config, sentence(&findings))
         })?;
-        for found in parsed.diagnostics.into_iter().map(diagnostic) {
-            ctx.events.emit(&Event::Warning {
-                source: found.source,
-                path: found.path,
-                message: found.message,
-            });
-        }
+        remark(ctx, parsed.diagnostics.into_iter().map(diagnostic));
         let tags: Vec<Option<String>> = parsed
             .config
             .inbounds
@@ -208,6 +243,7 @@ impl CoreLine {
             core,
             inbounds,
             tunnel,
+            geodata_dir: geodata_dir.map(Path::to_owned),
             ctx: ctx.clone(),
         })
     }
@@ -222,6 +258,38 @@ impl CoreLine {
     #[must_use]
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    /// The routing rules in `file`, a JSON object with nothing but `routing`,
+    /// read as a session file is. Lists may be large: it is done on a thread
+    /// of its own, and nothing else waits for it.
+    ///
+    /// # Errors
+    /// Why there are none in it, in a sentence.
+    pub async fn read_rules(&self, file: PathBuf) -> Result<Rules, String> {
+        let lists = self.geodata_dir.clone();
+        tokio::task::spawn_blocking(move || read_rules(&file, lists.as_deref()))
+            .await
+            .unwrap_or_else(|error| Err(format!("the rules could not be read: {error}")))
+    }
+
+    /// Has the line go by the rules that were `read`, and closes the
+    /// connections that they lead another way: how many. The line keeps the
+    /// rules it has when there are none or the core refuses them.
+    ///
+    /// # Errors
+    /// Why, in a sentence.
+    pub fn take_rules(&self, read: Result<Rules, String>) -> Result<u64, String> {
+        let closed = read.and_then(|Rules { routing, remarks }| {
+            self.core
+                .replace_routing_policy(routing)
+                .map_err(|error| error.to_string())?;
+            remark(&self.ctx, remarks);
+            Ok(self.core.close_rerouted_connections())
+        });
+        // Of the lists, those that only the rules that are gone asked for.
+        trim_geodata_cache();
+        closed
     }
 
     /// Tells the core when the computer moves to another network
