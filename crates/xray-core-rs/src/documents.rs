@@ -2,6 +2,8 @@
 //! as the JSON documents that the C ABI and `ghostlane-engine` both hand out.
 //! Fields are only ever added.
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 use xray_routing::{Network, TargetAddr};
 
@@ -42,14 +44,16 @@ fn balancer(balancer: OutboundSelectorGroupSnapshot) -> Value {
 }
 
 fn member(member: OutboundGroupMember) -> Value {
+    let millis = |time: Duration| u64::try_from(time.as_millis()).ok();
     let delay = match member.answer {
-        OutboundGroupAnswer::In(delay) => u64::try_from(delay.as_millis()).ok(),
+        OutboundGroupAnswer::In(delay) => millis(delay),
         OutboundGroupAnswer::NotAsked | OutboundGroupAnswer::Silent => None,
     };
     json!({
         "tag": member.tag,
         "outbound": member.outbound,
         "delayMs": delay,
+        "roundTripMs": member.round_trip.and_then(millis),
         "silent": member.answer == OutboundGroupAnswer::Silent,
     })
 }

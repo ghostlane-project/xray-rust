@@ -1158,7 +1158,8 @@ fn ffi_shows_a_group_asks_its_members_and_moves_its_connections() {
     assert_eq!(before["current"], "one");
     assert_eq!(
         before["members"][1],
-        json!({"tag": "two", "outbound": "two", "delayMs": null, "silent": false})
+        json!({"tag": "two", "outbound": "two", "delayMs": null, "roundTripMs": null,
+            "silent": false})
     );
 
     assert_eq!(
@@ -1168,7 +1169,8 @@ fn ffi_shows_a_group_asks_its_members_and_moves_its_connections() {
         error_message(err)
     );
     for member in shown(&mut err)["members"].as_array().unwrap() {
-        assert!(member["delayMs"].is_u64(), "{member}");
+        let round_trip = member["roundTripMs"].as_u64().expect("it answered");
+        assert!(member["delayMs"].as_u64() >= Some(round_trip), "{member}");
     }
     let nobody = CString::new("nobody").unwrap();
     assert_eq!(

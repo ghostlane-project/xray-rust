@@ -400,8 +400,8 @@ from the C ABI so fields can be evolved deliberately. Schema version 1 is:
       "current": "proxy-b",
       "outbound": "proxy-b",
       "members": [
-        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "silent": true},
-        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 84, "silent": false}
+        {"tag": "proxy-a", "outbound": "proxy-a", "delayMs": null, "roundTripMs": null, "silent": true},
+        {"tag": "proxy-b", "outbound": "proxy-b", "delayMs": 184, "roundTripMs": 41, "silent": false}
       ]
     }
   ]
@@ -415,6 +415,12 @@ each member has what it said the last time it was asked: `delayMs`, or `silent`
 when it gave no answer, or neither when nobody has asked it. Both are `null`
 for `bySite` and `inTurn` while no member was chosen: their flows are spread
 over those that answer. A balancer in Xray's form has `null` in all three.
+
+`delayMs` is all that the answer took, the opening of a connection through the
+member included, and what the balancers choose by. `roundTripMs` (ABI 1.24) is
+the part of it from the request written to the first bytes of the answer, over
+what was open by then: what a person sees as the member's delay. It is `null`
+whenever `delayMs` is.
 
 `xray_core_check_balancer` (ABI 1.23) has every member of a balancer with
 `members` asked now, as the settings of its strategy say, and returns when all

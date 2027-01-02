@@ -578,8 +578,10 @@ fn a_parent_sees_the_groups_and_chooses_over_stdin() {
             "current": "direct",
             "outbound": "direct",
             "members": [
-                {"tag": "direct", "outbound": "direct", "delayMs": null, "silent": false},
-                {"tag": "proxy", "outbound": "proxy", "delayMs": null, "silent": false},
+                {"tag": "direct", "outbound": "direct", "delayMs": null, "roundTripMs": null,
+                    "silent": false},
+                {"tag": "proxy", "outbound": "proxy", "delayMs": null, "roundTripMs": null,
+                    "silent": false},
             ],
         }])
     );
@@ -590,7 +592,8 @@ fn a_parent_sees_the_groups_and_chooses_over_stdin() {
     );
     let asked = engine.ask(3, "\"groups\"").unwrap();
     for member in asked["groups"][0]["members"].as_array().unwrap() {
-        assert!(member["delayMs"].is_u64(), "{asked}");
+        let round_trip = member["roundTripMs"].as_u64().expect("it answered");
+        assert!(member["delayMs"].as_u64() >= Some(round_trip), "{asked}");
     }
 
     // A connection that is open when the choice is made ends with it.

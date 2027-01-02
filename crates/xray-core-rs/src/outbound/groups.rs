@@ -17,6 +17,7 @@ use xray_config::{RoutingBalancer, RoutingBalancerStrategy, RoutingGroupCheck};
 
 use super::{OutboundNode, OutboundNodeId, OutboundNodeKind, OutboundSelectionOverlay};
 use crate::health::{reaches_its_own_server, FailureReports};
+use crate::startup_probe::ProbeTimes;
 use crate::CoreError;
 
 /// Where a flow goes, for a group that keeps every site to one member.
@@ -197,6 +198,9 @@ pub struct OutboundGroupMember {
     /// The outbound it is, or the one it leads to now as a group itself.
     pub outbound: Option<String>,
     pub answer: OutboundGroupAnswer,
+    /// How long the answer took from the request written to its first bytes,
+    /// over what was open by then. `None` with no answer.
+    pub round_trip: Option<Duration>,
 }
 
 /// What a member said the last time it was asked.
@@ -369,6 +373,9 @@ fn inner_first(
 pub(super) struct GroupState {
     /// By check, what each leaf answered.
     answers: Box<[Box<[AtomicU32]>]>,
+    /// By check, the round trip of each leaf's last answer, in milliseconds.
+    /// It says something only beside an [`Answer::In`].
+    round_trips: Box<[Box<[AtomicU32]>]>,
     /// By balancer, the member its strategy chose, plus one; zero before.
     present: Box<[AtomicUsize]>,
     /// By balancer, whether a flow went by it since its members were asked.
@@ -386,16 +393,13 @@ impl GroupState {
         } else {
             leaf_count
         };
+        let by_check = |value: u32| -> Box<[Box<[AtomicU32]>]> {
+            let leaves = |_| (0..leaf_count).map(|_| AtomicU32::new(value)).collect();
+            plan.checks.iter().map(leaves).collect()
+        };
         Self {
-            answers: plan
-                .checks
-                .iter()
-                .map(|_| {
-                    (0..leaf_count)
-                        .map(|_| AtomicU32::new(Answer::UNKNOWN))
-                        .collect()
-                })
-                .collect(),
+            answers: by_check(Answer::UNKNOWN),
+            round_trips: by_check(0),
             present: plan
                 .groups
                 .iter()
@@ -604,10 +608,19 @@ impl OutboundSelectionOverlay {
             members: members
                 .iter()
                 .enumerate()
-                .map(|(member, node)| OutboundGroupMember {
-                    tag: tag(*node),
-                    outbound: self.end_of(*node).map(tag),
-                    answer: self.member_answer(index, member).into(),
+                .map(|(member, node)| {
+                    let end = self.end_of(*node);
+                    let answer = self.member_answer(index, member);
+                    let round_trip = |leaf: OutboundNodeId| {
+                        let millis = &self.group_state.round_trips[group.asked][leaf.index];
+                        Duration::from_millis(millis.load(Ordering::Acquire).into())
+                    };
+                    OutboundGroupMember {
+                        tag: tag(*node),
+                        outbound: end.map(tag),
+                        answer: answer.into(),
+                        round_trip: answer.delay().and(end).map(round_trip),
+                    }
                 })
                 .collect(),
         })
@@ -798,6 +811,19 @@ impl OutboundSelectionOverlay {
     pub(crate) fn record_answer(&self, check: usize, leaf: usize, answer: Answer) {
         self.group_state.answers[check][leaf].store(answer.encode(), Ordering::Release);
         self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Notes what `leaf` answered when it was asked, `None` for nothing.
+    pub(crate) fn record_heard(&self, check: usize, leaf: usize, heard: Option<ProbeTimes>) {
+        let answer = match heard {
+            Some(times) => {
+                let millis = u32::try_from(times.round_trip.as_millis()).unwrap_or(u32::MAX);
+                self.group_state.round_trips[check][leaf].store(millis, Ordering::Release);
+                Answer::In(times.delay)
+            }
+            None => Answer::Nothing,
+        };
+        self.record_answer(check, leaf, answer);
     }
 
     /// Whether a flow went by group `index` since this was last asked.

@@ -229,6 +229,16 @@ pub(crate) fn health_failure_label(failure: OutboundHealthFailure) -> &'static s
     }
 }
 
+/// How long the answer to a probe took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeTimes {
+    /// All of it: the connection opened, the request, the status line.
+    pub(crate) delay: Duration,
+    /// From the request written to the first bytes of the answer, over what
+    /// was open by then.
+    pub(crate) round_trip: Duration,
+}
+
 pub(crate) async fn run_startup_probe(
     outbound_router: &OutboundRouter,
     options: StartupProbeOptions,
@@ -266,6 +276,7 @@ pub(crate) async fn run_outbound_url_probe(
         status_policy,
     )
     .await
+    .map(|times| times.delay)
 }
 
 /// One bounded URL probe with the request an observatory asks for.
@@ -277,7 +288,7 @@ pub(crate) async fn run_health_probe(
     bootstrap_resolver: &dyn DnsResolver,
     transport_dialer: &TransportDialer,
     status_policy: ProbeStatusPolicy<'_>,
-) -> Result<Duration, StartupProbeError> {
+) -> Result<ProbeTimes, StartupProbeError> {
     let timeout_ms = options.timeout.as_millis();
     let url = diagnostic_probe_url(&options.url);
     timeout(
@@ -313,7 +324,7 @@ async fn run_startup_probe_inner(
     transport_dialer: &TransportDialer,
     tls_connector: Option<&TlsConnector>,
     status_policy: ProbeStatusPolicy<'_>,
-) -> Result<Duration, StartupProbeError> {
+) -> Result<ProbeTimes, StartupProbeError> {
     let started_at = tokio::time::Instant::now();
     let parsed = parse_probe_url(&options.url)?;
     let url = parsed.diagnostic_label();
@@ -401,6 +412,8 @@ async fn run_startup_probe_inner(
             url: url.clone(),
             source,
         })?;
+    // Not after the flush: some transports wait in it for the server.
+    let written_at = tokio::time::Instant::now();
     timeout(step_timeout, stream.flush())
         .await
         .map_err(|_| StartupProbeError::Timeout {
@@ -412,11 +425,14 @@ async fn run_startup_probe_inner(
             source,
         })?;
 
-    let status_line = read_http_status_line(&mut stream, &url).await?;
+    let (status_line, answered_at) = read_http_status_line(&mut stream, &url).await?;
     let status = parse_http_status_line(&status_line)
         .ok_or_else(|| StartupProbeError::MalformedHttpResponse(url.clone()))?;
     if status_policy.accepts(status) {
-        Ok(started_at.elapsed())
+        Ok(ProbeTimes {
+            delay: started_at.elapsed(),
+            round_trip: answered_at.duration_since(written_at),
+        })
     } else {
         Err(StartupProbeError::HttpStatus { url, status })
     }
@@ -468,12 +484,14 @@ fn default_port(scheme: ProbeScheme) -> u16 {
     }
 }
 
+/// The status line, and when the first bytes of it came.
 async fn read_http_status_line(
     stream: &mut (impl AsyncRead + Unpin),
     url: &str,
-) -> Result<Vec<u8>, StartupProbeError> {
+) -> Result<(Vec<u8>, tokio::time::Instant), StartupProbeError> {
     let mut status_line = Vec::with_capacity(128);
     let mut chunk = [0u8; 128];
+    let mut answered_at = None;
 
     loop {
         let read = stream
@@ -483,8 +501,9 @@ async fn read_http_status_line(
                 url: url.to_owned(),
                 source,
             })?;
+        let answered_at = *answered_at.get_or_insert_with(tokio::time::Instant::now);
         if read == 0 {
-            return Ok(status_line);
+            return Ok((status_line, answered_at));
         }
 
         status_line.extend_from_slice(&chunk[..read]);
@@ -493,7 +512,7 @@ async fn read_http_status_line(
                 return Err(StartupProbeError::MalformedHttpResponse(url.to_owned()));
             }
             status_line.truncate(line_end);
-            return Ok(status_line);
+            return Ok((status_line, answered_at));
         }
 
         if status_line.len() >= MAX_HTTP_STATUS_LINE_LEN {
@@ -594,6 +613,23 @@ fn parse_http_status_line(line: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_there_with_its_first_bytes() {
+        let (mut server, mut client) = tokio::io::duplex(64);
+        let asked_at = tokio::time::Instant::now();
+        let answering = async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            server.write_all(b"HTTP/1.1 ").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            server.write_all(b"204 No Content\r\n").await.unwrap();
+        };
+        let reading = read_http_status_line(&mut client, "http://probe.test/");
+        let (read, ()) = tokio::join!(reading, answering);
+        let (status_line, answered_at) = read.unwrap();
+        assert_eq!(status_line, b"HTTP/1.1 204 No Content");
+        assert_eq!(answered_at - asked_at, Duration::from_millis(40));
+    }
 
     #[test]
     fn parse_probe_url_accepts_https_with_default_port() {

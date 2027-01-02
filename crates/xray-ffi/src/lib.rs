@@ -46,7 +46,8 @@ pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
 /// `xray_core_check_balancer` and `xray_core_close_balancer_connections`, and
 /// to the snapshots what a balancer with `members` goes by and how each
 /// connection was routed, and `xray_core_set_program_callback`. 1.24 adds
-/// `xray_core_close_rerouted_connections`.
+/// `xray_core_close_rerouted_connections`, and to what the members answered
+/// the time of the round trip.
 pub const XRAY_FFI_ABI_MINOR: u32 = 24;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
